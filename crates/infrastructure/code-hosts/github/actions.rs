@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use gix::ObjectId;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use serde_with::{As, DisplayFromStr};
 use tokio::io::AsyncWriteExt;
 use url::Url;
@@ -54,34 +55,9 @@ impl Event {
 }
 
 #[derive(Deserialize)]
-struct Push {
-    commits: Vec<Pushed>,
-}
-
-#[derive(Deserialize)]
 struct Pushed {
     #[serde(with = "As::<DisplayFromStr>")]
     id: ObjectId,
-}
-
-#[derive(Deserialize)]
-struct Pull {
-    pull_request: PullRequest,
-}
-
-#[derive(Deserialize)]
-struct Queue {
-    merge_group: MergeGroup,
-}
-
-#[derive(Deserialize)]
-struct MergeGroup {
-    base_ref: String,
-}
-
-#[derive(Deserialize)]
-struct Dispatch {
-    inputs: Option<BTreeMap<String, String>>,
 }
 
 // --- [JOBS]
@@ -99,8 +75,6 @@ impl Run {
         _ = url.path_segments_mut().map(|mut path| _ = path.extend(["attempts", &self.attempt.to_string()]));
         url
     }
-
-    pub(super) fn has_logged(&self, log: &Url) -> bool { log.as_str().strip_prefix(self.url.as_str()).is_some_and(|rest| matches!(rest.as_bytes(), [] | [b'/', ..])) }
 }
 
 impl From<&Run> for Attempt {
@@ -135,27 +109,17 @@ impl Context {
         let sha = variable::<ObjectId>("GITHUB_SHA")?;
         let (event, id) = match variable::<String>("GITHUB_EVENT_NAME")?.as_str() {
             "push" => {
-                let Push { commits } = payload().await?;
-                let commits = commits.into_iter().map(|Pushed { id }| Commit { repository, id }).collect();
+                let commits = payload::<Vec<Pushed>>("/commits").await?.into_iter().map(|Pushed { id }| Commit { repository, id }).collect();
                 (Event::Push { branch: variable::<String>("GITHUB_REF")?.strip_prefix(BRANCHES).map(str::to_owned), commits }, sha)
             }
-            "pull_request" => {
-                let Pull { pull_request: PullRequest { number, head, .. } } = payload().await?;
-                (Event::PullRequest { number }, head.sha)
-            }
-            "pull_request_target" => {
-                let Pull { pull_request: PullRequest { number, head, .. } } = payload().await?;
-                (Event::PullRequestTarget { number }, head.sha)
-            }
+            "pull_request" => payload("/pull_request").await.map(|PullRequest { number, head, .. }| (Event::PullRequest { number }, head.sha))?,
+            "pull_request_target" => payload("/pull_request").await.map(|PullRequest { number, head, .. }| (Event::PullRequestTarget { number }, head.sha))?,
             "merge_group" => {
-                let Queue { merge_group: MergeGroup { base_ref } } = payload().await?;
-                (Event::MergeGroup { base: base_ref.strip_prefix(BRANCHES).unwrap_or(&base_ref).to_owned() }, sha)
+                let base = payload::<String>("/merge_group/base_ref").await?;
+                (Event::MergeGroup { base: base.strip_prefix(BRANCHES).unwrap_or(&base).to_owned() }, sha)
             }
             "schedule" => (Event::Schedule, sha),
-            "workflow_dispatch" => {
-                let Dispatch { inputs } = payload().await?;
-                (Event::WorkflowDispatch { inputs: inputs.unwrap_or_default() }, sha)
-            }
+            "workflow_dispatch" => (Event::WorkflowDispatch { inputs: payload::<Option<_>>("/inputs").await?.unwrap_or_default() }, sha),
             other => (Event::Other(other.to_owned()), sha),
         };
         Ok(Some(Self { run, event, commit: Commit { repository, id } }))
@@ -175,7 +139,10 @@ impl Context {
 
 fn variable<T: FromStr>(name: &'static str) -> Result<T, GitHubError> { env::var(name).ok().and_then(|value| value.parse().ok()).ok_or(GitHubError::Variable(name)) }
 
-async fn payload<T: DeserializeOwned>() -> Result<T, GitHubError> { parse(&fs_err::tokio::read(variable::<PathBuf>("GITHUB_EVENT_PATH")?).await?).map_err(GitHubError::Event) }
+async fn payload<T: DeserializeOwned>(field: &str) -> Result<T, GitHubError> {
+    let mut event = parse::<Value>(&fs_err::tokio::read(variable::<PathBuf>("GITHUB_EVENT_PATH")?).await?).map_err(GitHubError::Event)?;
+    serde_path_to_error::deserialize(event.pointer_mut(field).map_or_default(Value::take)).map_err(GitHubError::Event)
+}
 
 async fn append(file: &'static str, line: impl Display) -> Result<(), GitHubError> {
     let mut file = fs_err::tokio::OpenOptions::new().create(true).append(true).open(variable::<PathBuf>(file)?).await?;

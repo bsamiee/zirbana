@@ -12,7 +12,6 @@ use zirbana_machine::files::Owner;
 
 use crate::errors::VolumeRefusal;
 use crate::manifest::VersionId;
-use crate::trees::Attribute;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +35,7 @@ pub struct Permissions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Restored {
-    Copied { folder: Uuid, refused: BTreeSet<Attribute> },
+    Copied(Uuid),
     Staged(Uuid),
     Installed { former: Uuid },
 }
@@ -44,7 +43,7 @@ pub enum Restored {
 impl Restored {
     const fn folder(&self) -> Uuid {
         match self {
-            Self::Copied { folder, .. } | Self::Staged(folder) | Self::Installed { former: folder } => *folder,
+            Self::Copied(folder) | Self::Staged(folder) | Self::Installed { former: folder } => *folder,
         }
     }
 }

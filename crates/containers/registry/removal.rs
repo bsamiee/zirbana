@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 
 use futures::future;
+use http::Method;
 use itertools::{Either, Itertools};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest};
@@ -136,7 +137,7 @@ impl Repository {
 
     async fn delete(&self, manifest: &StoredManifest) -> Result<(), RegistryError> {
         let deleting = repeated(async || match &manifest.version {
-            Some(address) => self.registry.delete_version(address).await,
+            Some(address) => self.registry.call(Method::DELETE, address).await.map(drop),
             None => self.registry.delete(self.reference.repository(), &manifest.digest).await,
         });
         match deleting.await {

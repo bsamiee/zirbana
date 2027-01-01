@@ -1,4 +1,3 @@
-use core::cmp::Reverse;
 use core::fmt;
 use std::collections::BTreeMap;
 
@@ -8,9 +7,9 @@ use itertools::{Itertools, chain};
 use jiff::{SignedDuration, Timestamp, Unit};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Number;
 use sqlx::PgConnection;
 use sqlx::types::Json;
+use zirbana_telemetry::metrics::Measurement;
 
 use crate::errors::PostgresError;
 
@@ -26,7 +25,7 @@ pub trait Sample: DeserializeOwned + Send + Unpin + 'static {
 
 macro_rules! statuses {
     ($($status:ident { $($variant:ident = $text:literal),+ $(,)? })+) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, strum::Display, strum::IntoStaticStr, strum::VariantNames)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, strum::Display, strum::IntoStaticStr)]
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         pub enum $status {
             $(
@@ -91,29 +90,6 @@ impl fmt::Display for Seconds {
     }
 }
 
-// --- [READINGS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Instrument {
-    Counter,
-    UpDownCounter,
-    Gauge,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Reading {
-    pub name: String,
-    pub unit: String,
-    pub instrument: Instrument,
-    pub value: Number,
-    pub attributes: BTreeMap<String, String>,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub start: Option<Timestamp>,
-}
-
 // --- [SESSIONS]
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -173,29 +149,22 @@ pub struct Session {
 
 impl Session {
     pub(crate) async fn read(connection: &mut PgConnection, pids: &[i32]) -> Result<Vec<Self>, sqlx::Error> {
-        const SESSIONS: &str = concat!("with ", include_str!("statistics/sessions.sql"), "select to_jsonb(session) from session where pid = any($1)");
+        const SESSIONS: &str = concat!("select to_jsonb(session) from (", include_str!("statistics/sessions.sql"), ") session where pid = any($1)");
         let sessions = sqlx::query_scalar::<_, Json<Self>>(SESSIONS).bind(pids).fetch_all(connection).await?;
         Ok(sessions.into_iter().map(|Json(session)| session).collect())
     }
 
     pub(crate) async fn oldest_holder(connection: &mut PgConnection, table: &str, modes: &[&str]) -> Result<Option<Self>, sqlx::Error> {
-        const OLDEST: &str = "
-            select coalesce(array_agg(pid), '{}') from (
-                select coalesce(held.pid, 0) as pid from pg_catalog.pg_locks held join pg_catalog.pg_database d on d.oid = held.database and d.datname = current_database()
-                left join pg_catalog.pg_stat_activity session on session.pid = held.pid
-                where held.relation = $1::regclass and held.granted and held.mode = any($2) and held.pid is distinct from pg_backend_pid() order by session.xact_start nulls first limit 1) oldest";
-        let pids = sqlx::query_scalar::<_, Vec<i32>>(OLDEST).bind(table).bind(modes).fetch_one(&mut *connection).await?;
-        Ok(Self::read(connection, &pids).await?.into_iter().next())
+        const OLDEST: &str = concat!(
+            "select to_jsonb(session) from (",
+            include_str!("statistics/sessions.sql"),
+            ") session join pg_catalog.pg_locks held on session.pid = coalesce(held.pid, 0)
+            where held.database = (select oid from pg_catalog.pg_database where datname = current_database()) and held.relation = $1::regclass and held.granted and held.mode = any($2)
+              and held.pid is distinct from pg_backend_pid() order by transaction_duration desc nulls first limit 1"
+        );
+        let holder = sqlx::query_scalar::<_, Json<Self>>(OLDEST).bind(table).bind(modes).fetch_optional(connection).await?;
+        Ok(holder.map(|Json(session)| session))
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
-#[display("A lock has been awaited for {duration}, held by {}", blocker.as_ref().map_or_else(|| "a session that ended".to_owned(), Session::to_string))]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct LockWait {
-    pub duration: Seconds,
-    pub blockers: u64,
-    pub blocker: Option<Session>,
 }
 
 // --- [REPLICATION]
@@ -220,8 +189,6 @@ pub struct WalSenderStatus {
     pub client: String,
     pub state: WalSenderState,
     pub sync_state: SyncState,
-    pub write_lag: Option<Seconds>,
-    pub flush_lag: Option<Seconds>,
     pub replay_lag: Option<Seconds>,
     pub replay_lag_bytes: Option<u64>,
 }
@@ -237,19 +204,13 @@ pub struct WalSenderStatus {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Standby {
     pub receiver: Option<WalReceiverStatus>,
-    pub is_disconnected: bool,
     pub is_paused: bool,
     pub replay_backlog_bytes: Option<u64>,
     pub replay_delay: Option<Seconds>,
 }
 
-impl Standby {
-    pub const fn is_replaying(&self) -> bool { !self.is_disconnected && !self.is_paused }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr, strum::VariantNames)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SlotState {
@@ -260,59 +221,22 @@ pub enum SlotState {
     Invalid(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
-#[display(
-    "slot {name} is {state}{}{}{}{}",
-    inactive_duration.map_or_default(|duration| format!(" for {duration}")),
-    retained_wal_bytes.map_or_default(|bytes| format!(" and keeps {} of WAL", ByteSize(bytes))),
-    safe_wal_bytes.map_or_default(|bytes| format!(", {} before it is lost", ByteSize(bytes))),
-    matches!(state, SlotState::Invalid(_)).then_some(". Its consumer needs a new copy").unwrap_or_default()
-)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ReplicationSlot {
-    pub name: String,
-    pub state: SlotState,
-    pub inactive_duration: Option<Seconds>,
-    pub retained_wal_bytes: Option<u64>,
-    pub safe_wal_bytes: Option<u64>,
-}
-
 // --- [DATABASES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DatabaseAge {
-    pub transaction_age: u64,
-    pub multixact_age: u64,
-    pub nears_wraparound: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Checksums {
-    pub failures: u64,
-    pub databases: Vec<String>,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub last_failure: Option<Timestamp>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DatabaseSample {
     #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub time: Timestamp,
-    pub readings: Vec<Reading>,
+    pub readings: Vec<Measurement>,
 }
 
 impl Sample for DatabaseSample {
     const QUERY: &'static str = concat!(
-        "with ",
-        include_str!("statistics/counters.sql"),
-        "select json_object('time': statement_timestamp(), 'readings': array(select row_to_json(reading) from (
-            select * from counter where attributes ->> 'db.namespace' = current_database()
-            union all select null, jsonb_build_object('db.namespace', datname), metric.* from pg_catalog.pg_stat_database cross join lateral (values
-                ('postgresql.db_size', 'By', 'up_down_counter', pg_database_size(datid)), ('postgresql.database.connections', '{connection}', 'up_down_counter', greatest(numbackends - 1, 0))) metric
-            where datname = current_database()) reading))"
+        "select json_object('time': statement_timestamp(), 'readings': array(select row_to_json(reading) from (select * from (",
+        include_str!("statistics/databases.sql"),
+        ") reading where attributes ->> 'db.namespace' = current_database()
+            union all select null, jsonb_build_object('db.namespace', current_database()), 'postgresql.db_size', 'By', 'up_down_counter', pg_database_size(current_database())) reading))"
     );
 }
 
@@ -338,90 +262,52 @@ pub struct PreparedTransaction {
     pub duration: Seconds,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[display(
-    "{}, {}",
-    failed.map_or_else(|| "never failed".to_owned(), |time| format!("last failed at {time}")),
-    succeeded.map_or_else(|| "never succeeded".to_owned(), |time| format!("last succeeded at {time}"))
-)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct ArchiverActivity {
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub succeeded: Option<Timestamp>,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub failed: Option<Timestamp>,
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServerSample {
     #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub time: Timestamp,
     pub version: u32,
-    pub max_connections: u64,
-    pub reserved_connections: u64,
+    pub available_connections: u64,
     pub backends: Vec<BackendCount>,
-    pub exhausted_roles: BTreeMap<String, u64>,
     pub oldest: Option<Oldest>,
-    pub oldest_lock_wait: Option<LockWait>,
     pub prepared_transactions: Vec<PreparedTransaction>,
     pub wal_senders: Vec<WalSender>,
     pub standby: Option<Standby>,
-    pub replication_slots: Vec<ReplicationSlot>,
-    pub maintenance: Vec<String>,
+    pub maintenance: BTreeMap<String, u64>,
     pub pending_restart: Vec<String>,
-    pub databases: BTreeMap<String, DatabaseAge>,
-    pub checksums: Option<Checksums>,
-    pub archiver: Option<ArchiverActivity>,
-    pub readings: Vec<Reading>,
-}
-
-impl ServerSample {
-    pub fn clients(&self) -> impl Iterator<Item = (&BackendCount, &BackendStatus)> {
-        self.backends.iter().filter_map(|backend| backend.status.as_ref().filter(|status| status.backend_type == BackendType::Client).map(|status| (backend, status)))
-    }
-
-    pub fn connections(&self, matches: impl Fn(&BackendStatus) -> bool) -> u64 { self.clients().filter(|(_, status)| matches(status)).map(|(client, _)| client.count).sum() }
-    pub const fn available_connections(&self) -> u64 { self.max_connections.saturating_sub(self.reserved_connections) }
-
-    pub fn problems(&self) -> impl Iterator<Item = Problem<'_>> {
-        let is_full = self.connections(|_| true) >= self.available_connections();
-        chain!(
-            self.checksums.iter().filter(|checksums| checksums.failures > 0).map(Problem::DamagedPages),
-            self.databases.iter().filter(|(_, age)| age.nears_wraparound).map(|(database, age)| Problem::Wraparound { database, age }),
-            self.clients().max_by_key(|(client, _)| client.count).filter(|_| is_full).map(|(client, status)| Problem::ConnectionLimit { client, state: status.state }),
-            self.exhausted_roles.iter().map(|(role, &limit)| Problem::RoleConnectionLimit { role, limit }),
-            self.oldest_lock_wait.iter().map(Problem::LockWait),
-            self.archiver.iter().filter(|archiver| archiver.failed > archiver.succeeded).map(Problem::Archiver),
-            self.standby.iter().filter(|standby| !standby.is_replaying()).map(Problem::Standby),
-            self.replication_slots
-                .iter()
-                .filter(|slot| matches!(slot.state, SlotState::Inactive | SlotState::Invalid(_)) || slot.safe_wal_bytes == Some(0))
-                .sorted_by_key(|slot| Reverse(slot.retained_wal_bytes))
-                .map(Problem::ReplicationSlot),
-        )
-    }
+    pub problems: Vec<Problem>,
+    pub readings: Vec<Measurement>,
 }
 
 impl Sample for ServerSample {
-    const QUERY: &'static str = concat!("with ", include_str!("statistics/sessions.sql"), ", ", include_str!("statistics/counters.sql"), ", ", include_str!("statistics.sql"));
+    const QUERY: &'static str = concat!(
+        "with session as materialized (",
+        include_str!("statistics/sessions.sql"),
+        "), database_reading as (",
+        include_str!("statistics/databases.sql"),
+        ") select * from (",
+        include_str!("statistics.sql"),
+        ") sample"
+    );
 }
 
 impl fmt::Display for ServerSample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let role = self.standby.as_ref().map_or("primary", |_| "standby");
         write!(f, "  PostgreSQL {}.{} {role} at {} · ", self.version / 10_000, self.version % 10_000, self.time)?;
-        let backends = |is_counted: fn(&&BackendCount) -> bool| self.backends.iter().filter(is_counted).map(|backend| backend.count).sum::<u64>();
+        let backends = |is_counted: &dyn Fn(Option<&BackendStatus>) -> bool| self.backends.iter().filter(|backend| is_counted(backend.status.as_ref())).map(|backend| backend.count).sum::<u64>();
+        let clients = |matches: fn(&BackendStatus) -> bool| backends(&|status| status.is_some_and(|status| status.backend_type == BackendType::Client && matches(status)));
         match &self.oldest {
-            None => writeln!(f, "{} backends, {} of them with a state hidden from a role without pg_read_all_stats", backends(|_| true), backends(|backend| backend.status.is_none()))?,
+            None => writeln!(f, "{} backends, {} of them with a state hidden from a role without pg_read_all_stats", backends(&|_| true), backends(&|status| status.is_none()))?,
             Some(_) => writeln!(
                 f,
                 "{} of {} connections, {} active, {} idle in transaction, {} waiting for a lock",
-                self.connections(|_| true),
-                self.available_connections(),
-                self.connections(|status| status.state == SessionState::Active),
-                self.connections(|status| matches!(status.state, SessionState::IdleInTransaction | SessionState::IdleInTransactionAborted)),
-                self.connections(|status| status.wait_event_type == Some(WaitEventType::Lock))
+                clients(|_| true),
+                self.available_connections,
+                clients(|status| status.state == SessionState::Active),
+                clients(|status| matches!(status.state, SessionState::IdleInTransaction | SessionState::IdleInTransactionAborted)),
+                clients(|status| status.wait_event_type == Some(WaitEventType::Lock))
             )?,
         }
         let oldest = self.oldest.iter().flat_map(|Oldest { transaction, statement }| {
@@ -431,42 +317,47 @@ impl fmt::Display for ServerSample {
             )
         });
         chain!(
-            self.problems().map(|problem| format!("Problem: {problem}")),
+            self.problems.iter().map(|problem| format!("Problem: {problem}")),
             oldest,
             self.prepared_transactions.iter().map(|transaction| format!("Prepared transaction: {transaction}")),
-            self.standby.iter().filter(|standby| standby.is_replaying()).map(|standby| format!("Standby: {standby}")),
+            self.standby.iter().map(|standby| format!("Standby: {standby}")),
             self.wal_senders.iter().map(|sender| format!("Standby or subscriber: {sender}")),
-            self.maintenance.iter().dedup_with_count().map(|(count, command)| format!("Maintenance: {count} {command}")),
+            self.maintenance.iter().map(|(command, count)| format!("Maintenance: {count} {command}")),
             (!self.pending_restart.is_empty()).then(|| format!("Settings awaiting a restart: {}", self.pending_restart.iter().format(", "))),
         )
         .try_for_each(|line| writeln!(f, "  {line}"))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, derive_more::Display)]
-pub enum Problem<'sample> {
-    #[display("{} checksum failures in {}. Its storage returns damaged pages", _0.failures, _0.databases.iter().format(", "))]
-    DamagedPages(&'sample Checksums),
-    #[display("Database {database} stops accepting writes near 2 billion transactions, and is {} transactions and {} multixacts behind. Vacuum it", age.transaction_age, age.multixact_age)]
-    Wraparound {
-        database: &'sample str,
-        age: &'sample DatabaseAge,
-    },
-    #[display("New connections are refused. {} of {} are {state}", client.count, client.role.as_deref().unwrap_or("unknown"))]
-    ConnectionLimit {
-        client: &'sample BackendCount,
-        state: SessionState,
-    },
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Problem {
+    #[display("{failures} checksum failures in {}. Its storage returns damaged pages", databases.iter().format(", "))]
+    DamagedPages { failures: u64, databases: Vec<String> },
+    #[display("Database {database} stops accepting writes near 2 billion transactions, and is {transaction_age} transactions and {multixact_age} multixacts behind. Vacuum it")]
+    Wraparound { database: String, transaction_age: u64, multixact_age: u64 },
+    #[display("New connections are refused. {count} of {} are {state}", role.as_deref().unwrap_or("unknown"))]
+    ConnectionLimit { role: Option<String>, state: SessionState, count: u64 },
     #[display("New connections of role {role} are refused beyond its limit of {limit}")]
-    RoleConnectionLimit {
-        role: &'sample str,
-        limit: u64,
+    RoleConnectionLimit { role: String, limit: u64 },
+    #[display("A lock has been awaited for {duration}, held by {}", blocker.as_ref().map_or_else(|| "a session that ended".to_owned(), Session::to_string))]
+    LockWait { duration: Seconds, blockers: u64, blocker: Option<Session> },
+    #[display("WAL archiving last failed at {failed}, {}", succeeded.map_or_else(|| "never succeeded".to_owned(), |time| format!("last succeeded at {time}")))]
+    Archiving {
+        #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
+        failed: Timestamp,
+        #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
+        succeeded: Option<Timestamp>,
     },
-    LockWait(&'sample LockWait),
-    #[display("WAL archiving {_0}")]
-    Archiver(&'sample ArchiverActivity),
-    #[display("Standby {_0}")]
-    Standby(&'sample Standby),
-    #[display("Replication {_0}")]
-    ReplicationSlot(&'sample ReplicationSlot),
+    #[display("Its replay {}", if *is_paused { "is paused" } else { "gets nothing from the writer" })]
+    Replay { is_paused: bool },
+    #[display(
+        "Replication slot {name} is {state}{}{}{}{}",
+        inactive_duration.map_or_default(|duration| format!(" for {duration}")),
+        retained_wal_bytes.map_or_default(|bytes| format!(" and keeps {} of WAL", ByteSize(bytes))),
+        safe_wal_bytes.map_or_default(|bytes| format!(", {} before it is lost", ByteSize(bytes))),
+        matches!(state, SlotState::Invalid(_)).then_some(". Its consumer needs a new copy").unwrap_or_default()
+    )]
+    ReplicationSlot { name: String, state: SlotState, inactive_duration: Option<Seconds>, retained_wal_bytes: Option<u64>, safe_wal_bytes: Option<u64> },
 }

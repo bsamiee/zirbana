@@ -53,10 +53,20 @@ where Gap: From<E>
     fn from(read: Result<P, E>) -> Self { read.map_or_else(|error| Gap::from(error).into(), Into::into) }
 }
 
+impl<T, P: Into<Self>> Extend<P> for Partial<T> {
+    fn extend<Parts: IntoIterator<Item = P>>(&mut self, parts: Parts) {
+        parts.into_iter().map(Into::into).for_each(|Self { items, gaps }| {
+            self.items.extend(items);
+            self.gaps.extend(gaps);
+        });
+    }
+}
+
 impl<T, P: Into<Self>> FromIterator<P> for Partial<T> {
     fn from_iter<Parts: IntoIterator<Item = P>>(parts: Parts) -> Self {
-        let (items, gaps): (Vec<_>, Vec<_>) = parts.into_iter().map(Into::<Self>::into).map(|Self { items, gaps }| (items, gaps)).unzip();
-        Self { items: items.into_iter().flatten().collect(), gaps: gaps.into_iter().flatten().collect() }
+        let mut result = Self::default();
+        result.extend(parts);
+        result
     }
 }
 

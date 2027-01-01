@@ -4,12 +4,11 @@ use std::error::Report;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use itertools::Itertools;
 use jiff::Timestamp;
-use k8s_openapi::api::core::v1::{
-    Affinity, Container, EnvVar, EnvVarSource, NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector, PersistentVolumeClaim, Pod, PodSecurityContext, PodSpec, Secret,
-};
-use kube::ResourceExt;
-use kube::api::{AttachParams, AttachedProcess, ObjectMeta, PostParams};
+use k8s_openapi::api::core::v1::{Container, EnvVar, EnvVarSource, NodeSelectorTerm, ObjectFieldSelector, PersistentVolumeClaim, Pod, PodSecurityContext, PodSpec, Secret};
+use kube::api::{AttachParams, AttachedProcess, ObjectMeta, PatchParams};
+use kube::{Resource, ResourceExt};
 use nonempty_collections::{NEVec, nev};
 use tokio::io::{AsyncRead, AsyncWriteExt, copy, sink};
 use tokio::sync::Mutex;
@@ -17,16 +16,15 @@ use tokio::time::{Instant, sleep};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_service_manager::supervision::Stop;
 
-use crate::claims::{AccessMode, names};
+use crate::claims::{AccessMode, vacant};
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
-use crate::objects::delete;
+use crate::objects::succeeding;
 use crate::program::{Mount, Program, User, Workload, required};
 use crate::tasks::{Progress, Task, gated};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CLAIM: &str = concat!(env!("CARGO_PKG_NAME"), "/claim");
 const OPENING: &str = concat!(env!("CARGO_PKG_NAME"), "/opening-until");
 
 const ROOT: &str = "/claim";
@@ -88,45 +86,26 @@ impl OpenClaim {
     }
 
     pub async fn write(&self, folder: &Folder, archive: impl AsyncRead + Send) -> Result<String, KubernetesError> {
-        let _changing = self.changing.lock().await;
-        let occupied = self.run(Step::Probe, Some(folder)).await?;
-        occupied.is_empty().ok_or_else(|| KubernetesError::Exists { object: folder.object(), reason: "it has contents".to_owned() })?;
-        self.fill(folder, archive).await
+        self.fill(folder, 0, archive).await?.ok_or_else(|| KubernetesError::Exists { object: folder.object(), reason: "it has contents".to_owned() })
     }
 
     pub async fn remove(&self, folder: &Folder) -> Result<(), KubernetesError> {
         let _changing = self.changing.lock().await;
-        let (Self { namespace, claim, .. }, own) = (self, self.pod());
-        namespace.require_unused(claim, |pod| !pod.is_ended && pod.object.name_any() != own && folder.is_reached_by(pod.object, claim)).await?;
+        self.require_unused(|pod| folder.is_reached_by(pod, &self.claim)).await?;
         self.run(Step::Remove, Some(folder)).await.map(drop)
     }
 
     pub async fn room(&self) -> Result<Room, KubernetesError> {
-        let measured = self.run(Step::Measure, None).await?;
-        let measured = String::from_utf8_lossy(&measured);
-        let numbers = measured.lines().nth(1).into_iter().flat_map(str::split_ascii_whitespace).filter_map(|number| number.parse::<u64>().ok()).collect::<Vec<_>>();
-        match numbers[..] {
-            [bytes, free] => Ok(Room { bytes, free }),
-            _ => Err(KubernetesError::Refused { object: ObjectName::of::<PersistentVolumeClaim>(&self.claim), reason: format!("its size and free room read `{}`", measured.trim()) }),
-        }
+        let measured = String::from_utf8_lossy_owned(self.run(Step::Measure, None).await?);
+        let sizes = measured.split_ascii_whitespace().filter_map(|number| number.parse::<u64>().ok()).collect_tuple();
+        sizes.map(|(bytes, free)| Room { bytes, free }).ok_or_else(|| KubernetesError::Unreadable { value: measured, expected: "size and free room of a volume" })
     }
 
-    pub async fn stage(&self, name: &Folder, needed: u64, archive: impl AsyncRead + Send) -> Result<(), KubernetesError> {
-        let _changing = self.changing.lock().await;
-        let staged = name.staged();
-        if !self.run(Step::Probe, Some(&staged)).await?.is_empty() {
-            return Ok(());
-        }
-        let Room { free, .. } = self.room().await?;
-        (needed <= free).ok_or_else(|| KubernetesError::Room { claim: self.claim.clone(), needed, free })?;
-        self.fill(&staged, archive).await.map(drop)
-    }
+    pub async fn stage(&self, name: &Folder, needed: u64, archive: impl AsyncRead + Send) -> Result<(), KubernetesError> { self.fill(&name.staged(), needed, archive).await.map(drop) }
 
     pub async fn exchange(&self, name: &Folder, deadline: Instant) -> Result<(), KubernetesError> {
         let _changing = self.changing.lock().await;
-        let (Self { namespace, claim, .. }, own) = (self, self.pod());
-        let require_unused = || namespace.require_unused(claim, |pod| !pod.is_ended && pod.object.name_any() != own);
-        while let Err(failure) = require_unused().await {
+        while let Err(failure) = self.require_unused(|_| true).await {
             (matches!(failure, KubernetesError::InUse { .. }) && Instant::now() < deadline).ok_or(failure)?;
             sleep(PAUSE).await;
         }
@@ -147,14 +126,24 @@ impl OpenClaim {
     fn pod(&self) -> &str { &self.holder.attempt.name }
     fn uid(&self) -> &str { &self.holder.attempt.uid }
 
-    async fn fill(&self, folder: &Folder, archive: impl AsyncRead + Send) -> Result<String, KubernetesError> {
+    async fn require_unused(&self, is_reached: impl Fn(&Pod) -> bool) -> Result<(), KubernetesError> {
+        vacant(&self.claim, &self.namespace.mounting(&self.claim, |pod| !pod.is_ended && !is_holder(pod.object, &self.claim) && is_reached(pod.object)).await?)
+    }
+
+    async fn fill(&self, folder: &Folder, needed: u64, archive: impl AsyncRead + Send) -> Result<Option<String>, KubernetesError> {
+        let _changing = self.changing.lock().await;
+        if !self.run(Step::Probe, Some(folder)).await?.is_empty() {
+            return Ok(None);
+        }
+        let Room { free, .. } = self.room().await?;
+        (needed <= free).ok_or_else(|| KubernetesError::Room { claim: self.claim.clone(), needed, free })?;
         let filling = async {
             let mut archive = pin!(archive);
             let filled = self.namespace.commands(self.pod()).open(Step::Fill.command(self.uid(), [])).await?.output(&mut archive).await?;
             let remarks = String::from_utf8_lossy(&filled.stderr).trim_end().to_owned();
             filled.success("tar").map_err(|source| KubernetesError::Failed { pod: self.pod().to_owned(), source })?;
             copy(&mut archive, &mut sink()).await?;
-            self.run(Step::Settle, Some(folder)).await.map(|_| remarks)
+            self.run(Step::Settle, Some(folder)).await.map(|_| Some(remarks))
         };
         match filling.await {
             Err(failure) => {
@@ -198,31 +187,27 @@ impl Step {
 impl Namespace {
     pub async fn open_claim(&self, name: &str, uid: &str, tools: &Program, deadline: Instant) -> Result<OpenClaim, KubernetesError> {
         let claim = self.identified(name, uid).await?.ok_or_else(|| KubernetesError::Absent { object: ObjectName::of::<PersistentVolumeClaim>(name) })?;
-        let (access, pod) = (AccessMode::widest(&claim), pod_name(name));
+        let access = AccessMode::widest(&claim);
         let (created, secrets) = loop {
             self.release(name, deadline).await?;
             match self.create_holder(name, access, tools, deadline).await {
-                Err(failure) if failure.kind() == ErrorKind::AlreadyExists && Instant::now() < deadline => {
-                    let rival = self.owned::<Pod>(&pod).await?;
-                    rival.is_none_or(|rival| is_holder(&rival, name)).then_some(()).ok_or(failure)?;
-                    sleep(PAUSE).await;
-                }
+                Err(KubernetesError::Status(refusal)) if refusal.is_conflict() && Instant::now() < deadline => sleep(PAUSE).await,
                 created => break created?,
             }
         };
+        let (pod, holder) = (created.name_any(), self.task((&created).into()));
         let opening = async {
-            let task = self.supply(&created, secrets).await?;
-            task.start(deadline, None).await?;
-            let progress = task.reach(deadline, |progress| !matches!(progress, Progress::Prepared | Progress::Pending(_) | Progress::Ending { .. })).await?;
+            self.supply(&created.owner_ref(&()).unwrap_or_default(), secrets).await?;
+            holder.start(deadline, None).await?;
+            let progress = holder.reach(deadline, |progress| !matches!(progress, Progress::Prepared | Progress::Pending(_) | Progress::Ending { .. })).await?;
             matches!(progress, Progress::Running { .. }).ok_or_else(|| KubernetesError::Refused { object: ObjectName::of::<Pod>(&pod), reason: progress.to_string() })?;
             let attached = self.objects::<Pod>().attach(&pod, &AttachParams { stdin: true, stdout: false, stderr: false, ..AttachParams::default() }).await?;
-            Ok((task, AbortOnDropHandle::new(tokio::spawn(hold(attached)))))
+            Ok(AbortOnDropHandle::new(tokio::spawn(hold(attached))))
         };
         match opening.await {
-            Ok((holder, lease)) => Ok(OpenClaim { namespace: self.clone(), claim: name.to_owned(), holder, lease, changing: Mutex::default() }),
+            Ok(lease) => Ok(OpenClaim { namespace: self.clone(), claim: name.to_owned(), holder, lease, changing: Mutex::default() }),
             Err(failure) => {
-                let removed = delete(&self.objects::<Pod>(), &pod, &created.uid().unwrap_or_default()).await;
-                removed.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), pod, "could not remove the pod of a claim that was not opened"));
+                holder.stop().await.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), pod, "could not remove the pod of a claim that was not opened"));
                 Err(failure)
             }
         }
@@ -245,26 +230,27 @@ impl Namespace {
     async fn create_holder(&self, name: &str, access: AccessMode, tools: &Program, deadline: Instant) -> Result<(Pod, Vec<Secret>), KubernetesError> {
         let users = self.mounting(name, |pod| !pod.is_ended && !is_holder(pod.object, name)).await?;
         let host = match access {
-            AccessMode::ReadWriteOncePod => NEVec::try_from_vec(names(&users)).map_or(Ok(None), |pods| Err(KubernetesError::InUse { claim: name.to_owned(), pods }))?,
+            AccessMode::ReadWriteOncePod => vacant(name, &users).map(|()| None)?,
             AccessMode::ReadWriteOnce => users.iter().filter_map(|pod| pod.spec.as_ref()).find(|spec| spec.node_name.is_some()),
             AccessMode::ReadWriteMany | AccessMode::ReadOnlyMany => None,
         };
         let own = tools.user.map(|user| user.group.unwrap_or(user.id).into());
         let group = own.or_else(|| users.iter().find_map(|pod| pod.spec.as_ref()?.security_context.as_ref()?.fs_group));
 
-        let Workload { name: pod, template, secrets, .. } = holder(name, access, tools).workload(&pod_name(name), &self.owner.labels());
+        let Workload { name: pod, template, secrets, .. } = holder(name, access, tools).workload(&pod_name(name), &BTreeMap::new());
         let until = self.cluster.server_time(Timestamp::now()).saturating_add(deadline.saturating_duration_since(Instant::now())).unwrap_or(Timestamp::MAX);
-        let annotations = BTreeMap::from([(CLAIM.to_owned(), name.to_owned()), (OPENING.to_owned(), until.to_string())]);
+        let annotations = BTreeMap::from([(OPENING.to_owned(), until.to_string())]);
         let Pod { metadata, spec, .. } = gated(&pod, template, None);
         let spec = spec.unwrap_or_default();
         let uid = EnvVarSource { field_ref: Some(ObjectFieldSelector { api_version: None, field_path: "metadata.uid".to_owned() }), ..EnvVarSource::default() };
         let holder = EnvVar { name: "HOLDER".to_owned(), value: None, value_from: Some(uid) };
+        let near = |node| required("metadata.name", vec![node], |fields| NodeSelectorTerm { match_expressions: None, match_fields: Some(fields) });
         let attachable = |container: Container| Container { env: Some(vec![holder.clone()]), stdin: Some(true), stdin_once: Some(true), ..container };
         let fs_group_change_policy = group.map(|_| "OnRootMismatch".to_owned());
         let declared = Pod {
-            metadata: ObjectMeta { annotations: Some(annotations), ..metadata },
+            metadata: ObjectMeta { annotations: Some(annotations.clone()), ..metadata },
             spec: Some(PodSpec {
-                affinity: host.and_then(|host| host.node_name.clone()).map(on_node).or(spec.affinity),
+                affinity: host.and_then(|host| host.node_name.clone()).map(near).or(spec.affinity),
                 containers: spec.containers.into_iter().map(attachable).collect(),
                 security_context: spec.security_context.map(|context| PodSecurityContext { fs_group: group, fs_group_change_policy, ..context }),
                 tolerations: host.and_then(|host| host.tolerations.clone()),
@@ -272,11 +258,10 @@ impl Namespace {
             }),
             status: None,
         };
-        let creation = PostParams { dry_run: false, field_manager: Some(self.owner.field_manager()) };
-        let created = match self.objects::<Pod>().create(&creation, &declared).await.map_err(KubernetesError::from) {
-            Err(failure) if failure.kind() == ErrorKind::AlreadyExists => {
+        let created = match self.send(succeeding(declared, None), PatchParams::default()).await {
+            Err(failure) if failure.kind() == ErrorKind::ResourceBusy => {
                 let known = self.owned::<Pod>(&pod).await?;
-                known.filter(|known| known.annotations().get(OPENING) == declared.annotations().get(OPENING)).ok_or(failure)?
+                known.filter(|known| known.annotations().get(OPENING) == annotations.get(OPENING)).ok_or(failure)?
             }
             created => created?,
         };
@@ -303,27 +288,22 @@ async fn hold(mut attached: AttachedProcess) {
 }
 
 fn pod_name(claim: &str) -> String { format!("{claim}-files") }
-fn is_holder(pod: &Pod, claim: &str) -> bool { pod.annotations().get(CLAIM).is_some_and(|held| held == claim) }
+fn is_holder(pod: &Pod, claim: &str) -> bool { pod.annotations().contains_key(OPENING) && pod.name_any() == pod_name(claim) }
 
 fn holder(claim: &str, access: AccessMode, tools: &Program) -> Program {
     const SILENCE: Duration = Duration::from_mins(2);
     let mount = Mount { claim: claim.to_owned(), read_only: access == AccessMode::ReadOnlyMany, .. };
+    let Program { image, login, architectures, memory, millicpus, .. } = tools.clone();
     Program {
+        image,
+        login,
+        architectures,
         command: NEVec::try_from_vec(Step::Hold.command("sh", [SILENCE.as_secs().to_string()]).collect()),
-        arguments: Vec::new(),
-        listener: None,
-        readiness: None,
-        ready_within: None,
-        liveness: None,
         stop: Stop { signal: None, within: Duration::from_mins(1) },
         user: Some(User { id: 0, group: Some(0) }),
-        gpus: None,
+        memory,
+        millicpus,
         mounts: BTreeMap::from([(ROOT.to_owned(), mount)]),
-        ..tools.clone()
+        ..
     }
-}
-
-fn on_node(node: String) -> Affinity {
-    let requirement = NodeSelectorRequirement { key: "metadata.name".to_owned(), operator: "In".to_owned(), values: Some(vec![node]) };
-    required(NodeSelectorTerm { match_expressions: None, match_fields: Some(vec![requirement]) })
 }

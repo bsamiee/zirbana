@@ -89,15 +89,15 @@ impl Kind<Project> for InstanceSnapshot {
         (instance.power() == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(name, Refusal::State("restoring a snapshot requires a stopped instance")))?;
         (*change == Restore::Disk || instance.settings.config.as_ref().and_then(Properties::owner) == snapshot.observed.instance_owner)
             .ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its configuration names an earlier owner of the instance. Restore the disk alone")))?;
-        project.update::<Machine>(Method::PUT, name, etag, &json!({ "restore": id, "disk_only": *change == Restore::Disk, "stateful": *change == Restore::Running })).await
+        project.update(Method::PUT, &["instances", name], etag, &json!({ "restore": id, "disk_only": *change == Restore::Disk, "stateful": *change == Restore::Running })).await
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotRequest<'input> {
     pub machine: &'input Observation<Machine>,
-    pub stateful: bool,
-    pub expires_at: Option<Timestamp>,
+    pub stateful: bool = false,
+    pub expires_at: Option<Timestamp> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

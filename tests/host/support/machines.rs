@@ -9,7 +9,6 @@ use std::sync::{Arc, nonpoison};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use russh::keys::PrivateKey;
-use rustix::process::Signal;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
@@ -18,8 +17,10 @@ use zirbana::route::Ingress;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Capacity, Entrance, HostIdentity, IngressEntrancesItem, MachineConnection, MachineReference, NfsExport, PlaceOnItem, entrance, machine, nfs_export, ssh};
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_docker::{Docker, Host, Project};
-use zirbana_docker_tests::{Call, Interception, Interruption, Outage, Proxy, SystemContainer, docker, machine_image};
+use zirbana_docker::containers::events::{Action, ContainerEvent};
+use zirbana_docker::containers::names;
+use zirbana_docker::{Docker, DockerError, Host, Project};
+use zirbana_docker_tests::{Call, Interception, Interruption, Outage, Proxy, SystemContainer, docker, events_during, machine_image};
 use zirbana_faults::{Failpoint, Pause, Paused};
 use zirbana_machine::Forward;
 use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
@@ -120,6 +121,8 @@ impl Machine {
 
     pub(crate) fn intercept(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> io::Result<Interception> { self.proxy.intercept(point, is_effect) }
 
+    pub(crate) fn without_docker(&self) -> io::Result<Interception> { self.proxy.withdraw() }
+
     pub(crate) fn record(&self, is_selected: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> io::Result<(Interception, Arc<nonpoison::Mutex<Vec<Call>>>)> {
         let calls = Arc::<nonpoison::Mutex<Vec<Call>>>::default();
         let recorded = Arc::clone(&calls);
@@ -137,7 +140,7 @@ impl Machine {
 
     pub(crate) async fn kill_worker(&self, command: &mut Command, point: &Arc<Failpoint>, is_moment: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> Outcome {
         let _interception = self.intercept(point, is_moment)?;
-        interrupt_worker(point, command, Signal::KILL).await?.ok_or_else(|| format!("{:?} ended before {point}", command.as_std().get_args().collect::<Vec<_>>()).into())
+        interrupt_worker(point, command).await?.ok_or_else(|| format!("{:?} ended before {point}", command.as_std().get_args().collect::<Vec<_>>()).into())
     }
 
     pub(crate) async fn hold(&self, command: &mut Command, pause: Pause, is_moment: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> Outcome<Held> {
@@ -146,8 +149,6 @@ impl Machine {
         let paused = command.paused(pause).await?;
         Ok(Held { command, paused, interception })
     }
-
-    pub(crate) fn without_docker(&self) -> io::Result<Interception> { self.proxy.withdraw() }
 
     // --- [OBSERVATIONS]
 
@@ -240,6 +241,31 @@ impl Interrupted {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OBSERVATIONS]
+
+impl Containers {
+    pub(crate) async fn running(&self) -> Outcome<BTreeMap<String, String>> {
+        let prefix = self.project.container_name("");
+        let named = self.started().await?.into_iter().map(|held| {
+            let name = names(&held).next()?.trim_start_matches(&prefix).to_owned();
+            Some((name, held.id?))
+        });
+        Ok(named.collect::<Option<_>>().ok_or("Docker omitted a container's name or ID")?)
+    }
+
+    pub(crate) async fn psql(&self, component: impl AsRef<str>, url: &str, statement: &str) -> Outcome<String> {
+        let (container, ask) = (self.copy(component).await?, format!(r#"PGCONNECT_TIMEOUT=10 exec psql "{url}" -XAtq --set=ON_ERROR_STOP=1 --command "$0""#));
+        match self.commands(&container).exec(["sh", "-c", &ask, statement]).await {
+            Err(DockerError::Exited { source, .. }) => Err(source.diagnostic.into()),
+            answer => Ok(String::from_utf8(answer?)?.trim().to_owned()),
+        }
+    }
+
+    pub(crate) async fn changes<T>(&self, work: impl Future<Output = Outcome<T>>) -> Outcome<(T, Vec<ContainerEvent>)> {
+        let (done, mut events) = events_during(self, work).await?;
+        events.retain(|event| !matches!(event.action, Action::Healthy | Action::Unhealthy));
+        Ok((done?, events))
+    }
+}
 
 pub(crate) async fn copies(machines: &[&Machine], process: &str) -> Outcome<Vec<usize>> {
     let process = process.parse::<Address>()?;

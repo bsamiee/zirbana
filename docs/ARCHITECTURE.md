@@ -18,9 +18,9 @@ SDK calls and MCP tools return an [`OperationResult`](design/releases.md#031-res
 
 `zirbana init` uses [build discovery][build] to find apps and writes a starting definition. For operations that require a project, `Request::open` searches upward for the nearest definition, such as `backend.ts`. `Definition::load` runs it with the tools of its language in `Host::root` to [evaluate it](design/definition.md#01-evaluation) and read the document and source positions.
 
-[`Project::from_json`][project] checks SDK compatibility on decode, then compiles the declarations. `deployment` attaches source positions to errors where available. Rust callers can construct a document and use `Document::compile` directly.
+[`Document::decode`][project] checks SDK compatibility, and `Document::compile` the rules of the declarations. `deployment` attaches source positions to errors where available. Rust callers can also construct the document that they compile.
 
-Rust callers open `Project::document()` as a `Context` for this computer, and as an `Operator` for a named environment. `Operator::plan` answers with [a proposal][deployment], which callers inspect and apply in the same process. The registered `apply` request adds a [run journal and worker](#035-execution_owners).
+Rust callers get a `Context` of this computer from `Run::open`, and an `Operator` of a named environment from `Run::operate`. `Operator::plan` answers with [a proposal][deployment], which callers inspect and apply in the same process. The registered `apply` request adds a [run journal and worker](#035-execution_owners).
 
 ### [01.3]-[NAMED_ENVIRONMENTS]
 
@@ -72,7 +72,7 @@ Package paths start at `crates/`.
 |  [16]   | Runs of commands and their history            | `infrastructure/deployment`   | `application/workloads.rs`                     |
 |  [17]   | Volumes of an environment and their names     | `infrastructure/deployment`   | `state/volumes.rs`, `containers/volumes.rs`    |
 |  [18]   | What a container belongs to                   | `infrastructure/deployment`   | `host/ownership.rs`                            |
-|  [19]   | Directories of volumes and their owners       | `storage/volumes`             | `catalog.rs`, `ledger.rs`                      |
+|  [19]   | Directories of volumes and their owners       | `storage/volumes`             | `catalog.rs`, `directory.rs`                   |
 |  [20]   | Units of systemd, services and timers         | `hosts/service-manager`       | `units.rs`, `service.rs`, `supervision.rs`     |
 |  [21]   | Leases and shared resources                   | `hosts/leases`                | `server.rs`, `pool.rs`                         |
 |  [22]   | Fixtures and their servers                    | `infrastructure/deployment`   | `development/fixtures.rs`                      |
@@ -92,9 +92,9 @@ Package paths start at `crates/`.
 
 `bindings`, `configuration`, `placement`, `deployment` and `mcp` use the project model. Libraries that operate resources take their own request types. `state` and `provisioning` accept the caller's address type. Schema features let definitions use PostgreSQL settings and supervisor restart policies without building their clients.
 
-Modules of `deployment` have an order, and new code imports from the modules before its own: `errors`, `host`, `accounts`, `definition`, `state`, `operator`, `changes`, `machines`, `network`, `clusters`, `containers`, `services`, `grants`, `continuity`, `suppliers`, `observation`, `application`, `retirement`, `plan`, `releases`, `rotation`, `development`, `inspection`, `access`, `controller`, `requests`. About 85 of 4,100 imports between them still go the other way. Seven files of earlier modules write notes for a plan, whose types stand in `plan/notes.rs`. `machines` asks `network` which clients reach its file servers, and `containers/volumes` waits for copies with the types of `application/copies.rs`.
+Modules of `deployment` have an order, and new code imports from the modules before its own: `errors`, `host`, `accounts`, `definition`, `state`, `notes`, `operator`, `changes`, `machines`, `network`, `clusters`, `containers`, `filesystems`, `services`, `grants`, `continuity`, `suppliers`, `observation`, `application`, `retirement`, `plan`, `releases`, `rotation`, `development`, `inspection`, `access`, `controller`, `requests`. What a module tells a plan is a type of `notes`, so that every later module can write it. About ten of 2,400 imports between them still go the other way. Restores in `continuity` and tasks in `application` answer with the `Applied` of `releases`, and `containers/volumes` waits for copies with the types of `application/copies.rs`.
 
-Apps name connections with stable keys. Local settings and named environments select service instances. Backend defaults and environment overrides select hosted services by category. Suppliers own native requests, comparisons and replay guarantees. A valid definition can request an [unsupported operation](SHAPE.md#02-unsupported_choices).
+Apps name connections with stable keys. Local settings and named environments select service instances. Backend defaults and environment overrides select hosted services by category. Suppliers own native requests, comparisons and replay guarantees. `project` refuses a definition that contradicts itself. What a supplier takes, such as address ranges, boot disks and logins, stands in its library alone, and a plan asks `Supplier::review` before anything is ordered. A valid definition can still request an [unsupported operation](SHAPE.md#02-unsupported_choices).
 
 [References](design/definition.md#04-references) can select properties of another declaration. `project` defines valid properties and encodings. `placement` assigns a program to a machine from which it reaches what it refers to, and prefers the same machine. For remote processes, self-hosted services and proxy backends, it finds [private paths](design/networks.md#04-private_paths) in both directions. Before giving a container a remote service address, `deployment` tries the required ports from the container network.
 

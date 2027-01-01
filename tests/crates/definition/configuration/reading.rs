@@ -10,14 +10,12 @@ use zirbana::app::source::Source;
 use zirbana::names::VariableName;
 use zirbana::resource::connection::{Encoding, Property};
 use zirbana::{App, Document};
-use zirbana_configuration::{Inputs, Language, Library, Reader};
-use zirbana_declarations::{
-    Input, Process, Structure, StructureAllow, Unnamed, app, backend, bucket, cache, dotnet, files, identity, kv, node, postgres, python, queue, receive, rust, secret, stream,
-};
+use zirbana_configuration::{Inputs, Language, Library, Reader, SourceTree};
+use zirbana_declarations::{Input, Process, Structure, StructureAllow, Unnamed, app, backend, bucket, cache, files, identity, kv, postgres, queue, receive, secret, stream};
 use zirbana_project_tests::document;
 use zirbana_resources::{DatabaseUrl, Fault, Reason, Resource, Scalar, Secret, record};
 
-use crate::programs::{Failure, Project, ROOT, build_dotnet, run_command, write};
+use crate::programs::{Failure, Project, ROOT, application, build_dotnet, run_command, write};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -73,15 +71,13 @@ fn row(app: &str, form: &str, name: &str, text: String) -> Row { [app.to_owned()
 fn wanted((language, library): (Language, Library), apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTreeSet<Row> {
     let (is_script, has_secret_type) = (matches!(language, Language::TypeScript | Language::JavaScript | Language::Python), !matches!(language, Language::TypeScript | Language::JavaScript));
     let leased = apps.iter().filter(|app| (is_script || library == Library::Referenced) && !matches!(app.source, Source::Files(_)));
-    let requests = leased.clone().flat_map(|app| app.resources.iter().filter(|(_, request)| request.options().is_some()).map(move |(key, request)| (app, key, app.fixture(request))));
-    let fixtures = requests.map(|(app, key, request)| row(app.id.name().as_ref(), "fixture", key.as_ref(), json!([key, request, {}]).to_string()));
-    let running = leased.filter(|_| language != Language::Rust).flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
-    let processes = running.flat_map(|(app, name, process)| {
-        let endpoint = app
-            .serving_port(process)
-            .into_iter()
-            .flat_map(|_| ENDPOINT.into_iter().chain([(Property::Authority, "absent")]))
-            .map(move |(property, text)| (format!("{name}{property}"), text.to_owned()));
+    let requests = leased.clone().flat_map(App::connections).filter(|connection| connection.request.options().is_some());
+    let fixtures = requests.map(|connection| row(connection.app.id.name().as_ref(), "fixture", connection.key.as_ref(), json!([connection.key, connection.fixture(), {}]).to_string()));
+    let running = leased.filter(|_| language != Language::Rust).flat_map(App::processes);
+    let processes = running.flat_map(|process| {
+        let (app, name) = (process.app, process.name);
+        let endpoint =
+            process.serving_port().into_iter().flat_map(|_| ENDPOINT.into_iter().chain([(Property::Authority, "absent")])).map(move |(property, text)| (format!("{name}{property}"), text.to_owned()));
         iter::once((name.to_string(), name.to_string())).chain(endpoint).map(move |(part, text)| row(app.id.name().as_ref(), "process", &part, text))
     });
     let alone = held.iter().into_group_map_by(|(variable, _)| (variable.app, "alone", variable.entry));
@@ -143,12 +139,7 @@ fn read(program: &mut Command, held: &[(&Variable<'_>, Given)]) -> Result<BTreeS
 fn definition(language: Language) -> io::Result<Document> {
     const KEYS: &str = "app async base bool class constructor crate dataclass decode entries environment event fault field fields fixtures from func gen import int lambda match name none object port \
         process queries reader record resource resources secret self source static str string super t then toJSON toString type value values variables x1Y2 zirbana zirbanaUrl";
-    let own = |name: &str| match language {
-        Language::TypeScript | Language::JavaScript => app(name, node(format!("apps/{name}"))),
-        Language::Python => app(name, python(format!("apps/{name}"))),
-        Language::Rust => app(name, rust(format!("apps/{name}"))),
-        Language::CSharp => app(name, dotnet(format!("apps/{name}/App.csproj"))),
-    };
+    let own = |name: &str| application(name, language);
     let keys = KEYS.split_whitespace().filter(|key| document(&backend("readers").apps(own("keys").settings(*key, "text"))).is_ok()).collect_vec();
     let hidden = keys.iter().fold(own("hidden"), |app, key| app.settings(*key, secret(Unnamed)));
     let plain = keys.iter().enumerate().fold(own("plain"), |app, (index, key)| {
@@ -174,7 +165,7 @@ fn definition(language: Language) -> io::Result<Document> {
 
 fn variables(document: &Document) -> Vec<Variable<'_>> {
     let variables = document.apps.iter().flat_map(|app| {
-        let connected = app.connections().flat_map(|(key, connection)| connection.fields.into_iter().map(move |field| (key, Some(field.property), field.variable, field.encoding)));
+        let connected = app.connections().flat_map(|connection| connection.fields().map(move |field| (connection.key, Some(field.property), field.variable, field.encoding)));
         let settings = document.settings(app).into_iter().map(|(key, encoding)| (key, None, VariableName::from(key), encoding));
         connected.chain(settings).map(move |(key, property, name, encoding)| Variable {
             app: app.id.name().as_ref(),
@@ -219,8 +210,8 @@ fn unparsed(variable: &str, value: &str) -> Fault { Fault { variable: variable.t
 
 // --- [PROGRAMS]
 
-fn write_apps(folder: &Path, (language, library): (Language, Library), document: &Document) -> Result<(), Failure> {
-    document.apps.iter().try_for_each(|app| {
+async fn write_apps(folder: &Path, (language, library): (Language, Library), document: &Document) -> Result<(), Failure> {
+    let readers = document.apps.iter().map(|app| {
         let name = app.id.name();
         let path = match language {
             Language::Python => format!("{name}/__init__.py"),
@@ -228,9 +219,10 @@ fn write_apps(folder: &Path, (language, library): (Language, Library), document:
             Language::CSharp => format!("{name}/Zirbana.g.cs"),
             Language::TypeScript | Language::JavaScript => format!("{name}.ts"),
         };
-        let files = Reader { path: path.into(), language, library, .. }.render(document, app, Inputs { .. }).map_err(|refusals| Failure::Refused(refusals.into()))?;
-        Ok(write(folder, files)?)
-    })
+        (app, Ok(Reader { path: path.into(), language, library, .. }))
+    });
+    let files = SourceTree { root: folder, document, .. }.render(readers, Inputs { .. }).await?;
+    Ok(write(folder, files.into_iter().flat_map(|(_, files)| files))?)
 }
 
 fn csproj(output: &str, items: &str) -> String {
@@ -240,9 +232,9 @@ fn csproj(output: &str, items: &str) -> String {
     )
 }
 
-fn built(folder: &Path, (language, library): (Language, Library), document: &Document, variables: &[Variable<'_>]) -> Result<Command, Failure> {
+async fn built(folder: &Path, (language, library): (Language, Library), document: &Document, variables: &[Variable<'_>]) -> Result<Command, Failure> {
     const READERS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/crates/definition/configuration/readers");
-    write_apps(folder, (language, library), document)?;
+    write_apps(folder, (language, library), document).await?;
     let apps = &document.apps;
     let mut program = match language {
         Language::TypeScript | Language::JavaScript => {
@@ -321,7 +313,8 @@ fn rust_fields(variables: &[Variable<'_>]) -> String {
 #[case::python(Language::Python)]
 #[case::rust(Language::Rust)]
 #[case::csharp(Language::CSharp)]
-fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_secret(
+#[tokio::test]
+async fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_secret(
     #[case] language: Language,
     #[values(Library::Embedded, Library::Referenced)] library: Library,
 ) -> Result<(), Failure> {
@@ -332,7 +325,7 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
     let document = definition(language)?;
     let variables = variables(&document);
     let folder = TempDir::new()?;
-    let mut program = built(folder.path(), (language, library), &document, &variables)?;
+    let mut program = built(folder.path(), (language, library), &document, &variables).await?;
     [None, Some(0), Some(8)].into_iter().try_for_each(|round| {
         let held = variables.iter().enumerate().map(|(index, variable)| (variable, given(variable, index, round, &whole))).collect_vec();
         let (read, wanted) = (read(&mut program, &held)?, wanted((language, library), &document.apps, &held));
@@ -355,7 +348,8 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
     ]
 )]
 #[case::python(Language::Python, "server.connections", &[("shop/consumer.py", include_str!("readers/consumer.py"))])]
-fn app_code_is_checked_against_the_types_of_what_it_reads(
+#[tokio::test]
+async fn app_code_is_checked_against_the_types_of_what_it_reads(
     #[case] language: Language,
     #[case] embedded: &str,
     #[case] files: &[(&str, &str)],
@@ -365,15 +359,15 @@ fn app_code_is_checked_against_the_types_of_what_it_reads(
     let connections = if library == Library::Embedded { embedded } else { shared };
     let files = files.iter().map(|(path, text)| (*path, text.replace(shared, connections))).collect_vec();
     let project = Project::new(language, files.iter().map(|(path, text)| (*path, text.as_str())))?;
-    write_apps(&project.path("shop"), (language, library), &definition(language)?)?;
+    write_apps(&project.path("shop"), (language, library), &definition(language)?).await?;
     project.build().map(drop)
 }
 
-#[test]
-fn a_script_of_a_site_gets_its_types_from_the_file_beside_its_reader() -> Result<(), Failure> {
+#[tokio::test]
+async fn a_script_of_a_site_gets_its_types_from_the_file_beside_its_reader() -> Result<(), Failure> {
     let config = r#"{ "compilerOptions": { "checkJs": true, "module": "nodenext", "noEmit": true, "strict": true, "types": [] }, "files": ["main.js"] }"#;
     let project = Project::new(Language::JavaScript, [("shop/main.js", include_str!("readers/site.js")), ("shop/tsconfig.json", config)])?;
-    write_apps(&project.path("shop"), (Language::JavaScript, Library::Embedded), &definition(Language::JavaScript)?)?;
+    write_apps(&project.path("shop"), (Language::JavaScript, Library::Embedded), &definition(Language::JavaScript)?).await?;
     project.build().map(drop)
 }
 
@@ -381,13 +375,13 @@ fn a_script_of_a_site_gets_its_types_from_the_file_beside_its_reader() -> Result
 fn csharp_connection_strings_keep_each_address_and_the_options_of_its_url() -> Result<(), Failure> {
     let printed = run_command(&mut Project::new(Language::CSharp, [("shop/Program.cs", include_str!("readers/Strings.cs"))])?.build()?)?;
     let want = json!([
-        { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "ssl mode": "VerifyFull",
+        { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "sslmode": "VerifyFull",
           "options": "-c search_path=billing" },
-        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "verifyca",
-          "application name": "reports+jobs=\"night\"", "channel binding": "require" },
-        { "host": "::1", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" },
-        { "host": "one.example.test:5432,two.example.test:5433", "username": "app", "password": "hush&more", "database": "shop", "ssl mode": "VerifyFull",
-          "target session attributes": "read-write", "no reset on close": "True" }
+        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "sslmode": "verifyca",
+          "applicationname": "reports+jobs=\"night\"", "channelbinding": "require" },
+        { "host": "::1", "username": "local", "database": "portfolio", "sslmode": "Disable", "no reset on close": "True" },
+        { "host": "one.example.test:5432,two.example.test:5433", "username": "app", "password": "hush&more", "database": "shop", "sslmode": "VerifyFull",
+          "targetsessionattributes": "read-write", "no reset on close": "True" }
     ]);
     assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, want);
     Ok(())

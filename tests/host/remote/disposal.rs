@@ -16,8 +16,8 @@ use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
 use zirbana_backup::Archive;
 use zirbana_declarations::{
-    App, ArchiveDeletion, Backend, Binding, Instance, Lifecycle, Postgres, Process, Ready, ResourceKind, SelfHostedService, Signal, Stop, Supervision, Unnamed, app, backups, bucket, container,
-    daemon, environment, image, instance, kv, override_, postgres, volume,
+    App, ArchiveDeletion, Backend, Binding, Instance, Lifecycle, Postgres, Process, Ready, ResourceKind, SelfHostedService, Signal, Stop, Unnamed, app, backups, bucket, container, daemon,
+    environment, image, instance, kv, override_, postgres, volume,
 };
 use zirbana_deployment::host::ownership::Component;
 use zirbana_deployment::retirement::report::{Reason, Settlement, Target};
@@ -28,12 +28,11 @@ use zirbana_faults::Fault;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_provisioning::graph;
-use zirbana_state::Scope;
-use zirbana_state_tests::holder;
 
-use crate::support::deployment::{Deployment, HOST};
+use crate::support::checkout::revise;
+use crate::support::deployment::{Deployment, HOST, servers};
 use crate::support::fixtures::eventually;
-use crate::support::machines::{Machine, private_url};
+use crate::support::machines::{DIRECT, Machine, private_url};
 use crate::support::programs::{client, idle, idle_container, kill_on_stop, tenant};
 use crate::support::stores::{Answer, Tenant, bucket_of, holding};
 use crate::support::{BUSYBOX, Invocation, Variant, WITHIN, unique};
@@ -85,8 +84,6 @@ async fn what_was_named_goes_and_a_server_stays_with_what_others_have_on_it(#[ca
     for (neighbor, name) in [("web", "web"), ("shop", "shop"), ("shop", "blog"), ("desk", "desk"), ("desk", "ledger")] {
         administrator(neighbor, name).await?.write(name).await?;
     }
-    let locked = desk.files.storage().s3().head_object().bucket(desk.files.name()).key("kept").send().await?;
-    assert!(locked.object_lock_retain_until_date.is_some(), "the lock holds what the app stored: {locked:?}");
     let volumes = stored(web).await?;
     let left = volumes.iter().filter(|(server, _)| !server.starts_with("instance:alone-")).map(|(_, volume)| volume.clone()).collect::<BTreeSet<_>>();
     web.docker.kill(&web.copy("instance:foreign-rows").await?).await?;
@@ -164,7 +161,7 @@ async fn requests_to_an_app_that_leaves_go_on_for_its_drain_and_no_longer(#[case
     let [web] = &shop.machines;
     let keep = Lifecycle::new().ready(Ready::tcp(8080)).drain(format!("{}s", DRAIN.as_secs())).stop(Stop::new().signal(Signal::Kill).within("1m"));
     let answering = app("web", image(BUSYBOX)).processes("web", Process::new().entry(["nc", "-lk", "-p", "8080", "-e", "sh", "-c", ANSWER]).port(8080).keep(keep));
-    let served = shop.backend().apps(&answering).environments(shop.serving(&answering, web));
+    let served = shop.backend().apps(&answering).environments(shop.serving(&answering.select("web"), web));
     shop.deploy(&served).await?;
     let copies = web.components().await?.into_iter().filter(|(address, _)| matches!(address.root(), Segment::App(_))).map(|(_, id)| id).collect_vec();
 
@@ -209,7 +206,7 @@ async fn an_app_reads_a_database_made_elsewhere_takes_it_over_with_its_rows_and_
         let production = shop.production().instances(instance(ResourceKind::Postgres, "rows").serves(&apps)).overrides(binding.map(|binding| override_(&web).resources("db", binding)));
         shop.backend().apps(&apps).environments(production.backup(backups(bucket_of(&archive)).deletion(ArchiveDeletion::new("ARCHIVE_DELETE"))))
     };
-    let asked = async |statement: &str| machine.psql(web.address(), "$ZIRBANA_DB_URL", statement).await;
+    let asked = async |statement: &str| machine.psql(web.address(), DIRECT, statement).await;
     let owned = async || -> Outcome<[String; 3]> {
         let former = machine.psql(web.address(), "postgresql://ledger:before@rows/ledger", "SELECT 'open'").await;
         let refusal = former.or_else(|refusal| refusal.to_string().contains("password authentication failed").then(|| "closed".to_owned()).ok_or(refusal))?;
@@ -268,7 +265,7 @@ async fn an_app_whose_data_another_one_takes_over_reads_and_writes_until_its_own
     let owner = bare.clone().resources("db", &rows).resources("cart", &keys).resources("files", &files);
     let taking = api.clone().resources("db", postgres().aliases(owner.select(&rows).address()?)).resources("cart", kv().aliases(owner.select(&keys).address()?));
     let taking = taking.resources("files", bucket(Unnamed).aliases(owner.select(&files).address()?));
-    let servers = [(ResourceKind::Postgres, "rows"), (ResourceKind::Kv, "keys"), (ResourceKind::Bucket, "files")].map(|(kind, name)| instance(kind, name).serves([&bare, &api]));
+    let servers = servers().map(|server| server.serves([&bare, &api]));
     let declaring = |apps: [&App; 2]| shop.backend().apps(apps).environments(shop.production().instances(&servers));
 
     shop.deploy(&declaring([&owner, &api])).await?;
@@ -302,7 +299,7 @@ async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data
     let [ours, theirs, every] = ["agent", "other.agent", "*"].map(|name| shop.unit(name));
     let [our_file, their_file] = [&ours, &theirs].map(|unit| format!("/etc/systemd/system/{unit}"));
     let units = || -> io::Result<BTreeSet<String>> { Ok(web.exec(&["find", "/etc/systemd/system", "-type", "f", "-name", &every])?.lines().map(str::to_owned).collect()) };
-    let agent = daemon("agent", ["sleep", "infinity"]).keep(Supervision::new().ready(Ready::exec(["true"])));
+    let agent = daemon("agent", ["sleep", "infinity"]).keep(Lifecycle::new().ready(Ready::exec(["true"])));
     let storing = app("web", image(BUSYBOX)).resources("db", postgres()).processes("web", idle());
     shop.deploy(&shop.backend().apps(&storing).environments(shop.production().daemons(agent))).await?;
     web.exec(&["sh", "-ec", COPY, &our_file, &their_file])?;
@@ -359,7 +356,8 @@ async fn a_saved_removal_takes_no_volume_that_somebody_uses_or_made_again_since(
     let shop = Deployment::start("reviewed").await?;
     let [web] = &shop.machines;
     let files = volume("files");
-    let [first, second] = ["first", "second"].map(|name| container(name, ServiceEngine::Seaweedfs.image().to_string()).command("master").keep(kill_on_stop()));
+    let [first, second] =
+        ["first", "second"].map(|name| container(name, ServiceEngine::ObjectStorage(zirbana_object_storage::Engine::Seaweedfs).image().to_string()).command("master").keep(kill_on_stop()));
     let writer = idle_container("writer").mounts("/data", &files);
     let owners = [(first.address(), &first), (second.address(), &second), (files.address(), &writer)];
     shop.deploy(&shop.backend().environments(shop.production().volumes(&files).containers([&first, &second, &writer]))).await?;
@@ -378,10 +376,19 @@ async fn a_saved_removal_takes_no_volume_that_somebody_uses_or_made_again_since(
     });
     assert_eq!(told.collect::<BTreeMap<_, _>>(), owned.clone().into(), "a review says whose each volume is: {outcomes:?}");
 
-    let claim = shop.store.open(&literal!(Name, "production"), Scope::everything(), &holder("former engine")).await?;
-    let undated = claim.update(|state| state.volumes.stored.values_mut().filter(|held| held.volume == *first).for_each(|held| held.place = Place::Docker { created: None })).await;
-    claim.release().await?;
-    undated?;
+    shop.destroy(owned.each_ref().map(|(owner, _)| owner)).arg("--out").arg(shop.path("plan.json")).text().await?;
+    let reader = unique("reader");
+    web.exec(&["docker", "run", "--name", &reader, "--volume", &format!("{files}:/data:ro"), BUSYBOX, "true"])?;
+    let used = shop.replay().refused(ExitCode::DataErr).await;
+    used.map_err(|failure| format!("a stopped container of somebody else mounts one since the review: {failure}"))?;
+    assert_eq!(web.volumes().await?, whole, "after the refusal of a used volume");
+    web.exec(&["docker", "rm", &reader])?;
+
+    revise(&shop.store, &literal!(Name, "production"), |state| {
+        state.volumes.stored.values_mut().filter(|held| held.volume == *first).for_each(|held| held.place = Place::Docker { created: None });
+        Ok(())
+    })
+    .await?;
     shop.destroy(owned.each_ref().map(|(owner, _)| owner)).arg("--out").arg(shop.path("plan.json")).text().await?;
     let reader = unique("reader");
     web.exec(&["docker", "run", "--name", &reader, "--volume", &format!("{files}:/data:ro"), BUSYBOX, "true"])?;

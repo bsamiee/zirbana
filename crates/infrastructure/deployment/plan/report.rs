@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as};
+use zirbana::View;
 use zirbana::app::App;
-use zirbana::app::process::{Probed, Ready};
+use zirbana::app::process::Probe;
 use zirbana::backups::Backups;
 use zirbana::daemon::Daemon;
 use zirbana::diagnostics::Diagnostic;
@@ -18,18 +19,16 @@ use zirbana::overrides::{DataOwner, ExternalEndpoint, SchemaAuthority};
 use zirbana::provider::ProviderName;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference, Producer, RecordedAddress, Rewrite, Segment};
 use zirbana::route::{Addressed, Ingress};
-use zirbana::values::View;
-use zirbana::volume::Storage;
+use zirbana::volume::Volume;
 use zirbana::{app::source::Source, container::Container};
-use zirbana_build::Sources;
-use zirbana_placement::candidates::{Located, Stage};
+use zirbana_placement::candidates::{Assignment, Located, Stage};
 use zirbana_placement::catalog::{ServiceEngine, interface};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::Intent;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::scheduling::Choice;
-use zirbana_placement::selection::Selection;
+use zirbana_placement::selection::{Selection, Target};
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement, Share};
 use zirbana_postgres::installation::POOLER_PORT;
 use zirbana_provisioning::graph::{Graph, Reason, Wait};
@@ -37,14 +36,15 @@ use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_state::records::Fingerprint;
 
-use crate::application::artifacts::{Artifact, ImagePlan, Supply};
+use crate::application::image::{Artifact, ImagePlan, Supply};
 use crate::continuity::Coverage;
-use crate::definition::disclosure::{Disclosable, Kept, Withheld};
+use crate::definition::disclosure::{Disclosable, Printable, Withheld};
+use crate::errors::failure::report;
 use crate::grants::imports::ImportReport;
 use crate::host::ownership::ServiceRole;
+use crate::notes::Note;
 use crate::plan::Provenance;
 use crate::plan::inventory::Inventory;
-use crate::plan::notes::Note;
 use crate::plan::rollouts::Rollout;
 use crate::plan::values::Inputs;
 use crate::services::postgres::queues;
@@ -69,9 +69,8 @@ pub struct Plan {
     pub environment: Name,
     #[serde(flatten)]
     pub provenance: Provenance,
-    pub changes: Option<Graph<Disclosed>> = None,
-    #[serde(skip)]
-    pub graph: Option<Kept<Graph<Infrastructure>>> = None,
+    #[schemars(with = "Option<Graph<Disclosed>>")]
+    pub changes: Option<Changes> = None,
     #[serde(rename = "awaitingRestore", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub awaiting_restore: BTreeMap<Address, BTreeMap<Producer, Wait>> = BTreeMap::new(),
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -95,7 +94,7 @@ pub struct Plan {
     pub inputs: BTreeMap<Address, Inputs> = BTreeMap::new(),
     pub instances: BTreeMap<Name, Service>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<Volume>,
+    pub volumes: Vec<Placed<Volume>>,
     pub containers: Vec<Placed<Container>>,
     pub daemons: Vec<Placed<Daemon<Scope>>>,
     pub basis: Option<Fingerprint> = None,
@@ -119,16 +118,12 @@ impl Plan {
     where for<'server> Hosting<BTreeSet<Id<{ Kind::Machine }>>>: From<&'server On::Server> {
         let (Resources { containers, daemons, instances, volumes }, is_local) = (&intent.resources, view.environment.is_local());
         let on = |placed: &dyn Located| placed.places().occupied();
-        let machine = |placed: &dyn Located| on(placed).into_keys().find_map(ComputeTarget::try_as_machine);
-        let runs = intent.processes.iter().map(|run| {
-            let copies = on(&run.on).into_iter().filter_map(|(target, copies)| Some((target.try_as_machine()?, NonZero::new(copies)?)));
-            (run.process.app.clone(), [Run { on: copies.collect(), ..run.clone() }])
-        });
+        let runs = intent.processes.iter().map(|run| (run.process.app.clone(), [Run { on: Assignment(on(&run.on)), ..run.clone() }]));
         let (bindings, mut runs) = (Bindings::new(instances), grouped::<_, _, Vec<_>>(runs));
         let applications = view.document.apps.iter().filter_map(|app| Some((app.id.name().clone(), Application::new(view, app, runs.remove(&app.id)?, &bindings))));
         let started = |app: &App| {
-            let needed = intent.dependencies.command_resources(app);
-            instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
+            let selected = intent.select(&BTreeSet::from([Target::Command(Address::from(&app.id))]));
+            selected.map_or_default(|selected| selected.resources.instances.into_iter().map(|instance| instance.name).collect())
         };
         let proxy = instances.iter().find(|instance| is_local && instance.category == ServiceKind::ReverseProxy).map(Instance::name);
         Self {
@@ -138,9 +133,9 @@ impl Plan {
             exec: view.document.apps.iter().filter(|_| is_local).map(|app| (app.id.name().clone(), started(app))).collect(),
             applications: applications.collect(),
             instances: instances.iter().map(|instance| (instance.name().clone(), Service::new(instance, is_local, proxy))).collect(),
-            volumes: volumes.iter().map(|volume| Volume { id: volume.id.clone(), on: on(&volume.on).into_keys().collect(), storage: volume.storage.clone() }).collect(),
-            containers: containers.iter().map(|container| Placed { declared: Container { on: (), ..container.clone() }.into(), on: machine(&container.on) }).collect(),
-            daemons: daemons.iter().map(|daemon| Placed { declared: Daemon { on: (), ..daemon.clone() }.into(), on: machine(&daemon.on) }).collect(),
+            volumes: volumes.iter().map(|volume| Placed { declared: Volume { on: (), ..volume.clone() }.into(), on: on(&volume.on).into_keys().collect() }).collect(),
+            containers: containers.iter().map(|container| Placed { declared: Container { on: (), ..container.clone() }.into(), on: on(&container.on).into_keys().collect() }).collect(),
+            daemons: daemons.iter().map(|daemon| Placed { declared: Daemon { on: (), ..daemon.clone() }.into(), on: on(&daemon.on).into_keys().collect() }).collect(),
             ingress: view.environment.ingress.clone().map(|ingress| Box::new(ingress.into())),
             routes: intent.routes.clone(),
             inventory: Box::default(),
@@ -166,7 +161,9 @@ impl Plan {
     }
 
     pub(crate) fn failures(&self) -> impl Iterator<Item = &DeploymentError> { self.inventory.unscheduled.iter().chain(&self.inventory.failures) }
-    pub(crate) fn lacks_archives(&self) -> bool { self.archiving.as_deref().is_some_and(Archiving::lacks_data) }
+    pub(crate) fn lacks_archives(&self) -> bool {
+        self.archiving.as_deref().is_some_and(|Archiving { backup, coverage }| coverage.lacks_data() && backup.as_ref().is_some_and(|backup| backup.schedule.is_some()))
+    }
 
     pub(crate) fn joining_builders(&self) -> impl Iterator<Item = &Address> {
         let meshed = self.inventory.notes.iter().filter(|_| self.inventory.mesh.is_some());
@@ -180,7 +177,7 @@ impl Plan {
     }
 
     fn described(&self) -> impl Iterator<Item = (&Address, &[Id<{ Kind::App }>])> {
-        let changed = self.changes.iter().flat_map(Graph::changes).filter(|change| matches!(&change.reason, Reason::Declared(fields) if fields.contains("api")));
+        let changed = self.changes.iter().flat_map(|graph| graph.changes()).filter(|change| matches!(&change.reason, Reason::Declared(fields) if fields.contains("api")));
         let described = changed.filter_map(|change| {
             let Some(StepKind::Process(app, process)) = StepKind::of(&change.address) else { return None };
             Some((&change.address, self.applications.get(app)?.processes.get(process)?.callers.as_slice()))
@@ -199,41 +196,36 @@ impl Classified for PartialPlan {
     fn diagnostics(&self) -> Vec<Diagnostic<String>> { self.0.failures().flat_map(DeploymentError::diagnostics).collect() }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Volume {
-    pub id: Id<{ Kind::Volume }>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub on: BTreeSet<ComputeTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub storage: Option<Storage>,
+#[derive(Clone, derive_more::Debug, derive_more::Deref)]
+#[debug("Changes")]
+pub struct Changes(pub Graph<Infrastructure>);
+
+impl Printable for Changes {}
+
+impl Serialize for Changes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Disclosed::graph(self.0.clone()).serialize(serializer) }
 }
 
-#[derive(Debug, Serialize, Deserialize, derive_more::Deref, schemars::JsonSchema)]
+#[report(derive_more::Deref)]
 #[serde(bound(deserialize = "T: Rewrite + Disclosable + Deserialize<'de>"))]
 #[schemars(rename = "Placed_{T}")]
 pub struct Placed<T> {
     #[deref(forward)]
     #[serde(flatten)]
     pub declared: Withheld<T>,
-    pub on: Option<Id<{ Kind::Machine }>>,
+    pub on: BTreeSet<ComputeTarget>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Archiving {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup: Option<Withheld<Backups>>,
+    pub backup: Option<Withheld<Backups>> = None,
     #[serde(rename = "backupCoverage")]
     pub coverage: Coverage,
 }
 
-impl Archiving {
-    fn lacks_data(&self) -> bool { self.coverage.lacks_data() && self.backup.as_ref().is_some_and(|backup| backup.schedule.is_some()) }
-}
-
 // --- [WORKLOADS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
 pub enum AppImage {
     Build {
         capture: String,
@@ -255,44 +247,46 @@ pub enum AppImage {
     },
 }
 
-impl From<&Artifact> for AppImage {
-    fn from(artifact: &Artifact) -> Self {
+impl From<&Artifact<'_>> for AppImage {
+    fn from(artifact: &Artifact<'_>) -> Self {
         match &artifact.image {
-            ImagePlan::Build { sources: Err(waits_for), .. } | ImagePlan::Open { waits_for, .. } => Self::Open { reason: waits_for.to_string() },
-            ImagePlan::Build { capture, sources: Ok(sources), former, choice } => {
-                let former = former.iter().flat_map(Sources::iter).collect::<BTreeMap<_, _>>();
+            ImagePlan::Build { sources: Err(waits_for), .. } | ImagePlan::Open { platforms: Err(waits_for), .. } => Self::Open { reason: waits_for.to_string() },
+            ImagePlan::Open { platforms: Ok(_), .. } => Self::Open { reason: "no Docker answers that could read its project".to_owned() },
+            ImagePlan::Build { capture, sources: Ok(sources), former, builders } => {
                 let sources = sources.iter().map(|(input, pin)| {
-                    let former = former.get(input).filter(|former| **former != pin).map(ToString::to_string);
+                    let former = former.as_ref().and_then(|former| former.get(input)).filter(|former| *former != pin).map(ToString::to_string);
                     (input.to_owned(), BuildSource { pin: pin.to_string(), former })
                 });
-                Self::Build { capture: capture.digest().to_string(), sources: sources.collect(), builders: choice.builders.clone() }
+                Self::Build {
+                    capture: capture.digest().to_string(),
+                    sources: sources.collect(),
+                    builders: builders.iter().map(|(platform, builder)| (platform.clone(), builder.name.clone())).collect(),
+                }
             }
-            ImagePlan::Copy(from, _) => Self::Copy { from: from.to_string() },
+            ImagePlan::Copy { from, .. } => Self::Copy { from: from.to_string() },
             ImagePlan::Finished(image, _) => Self::Image { image: image.to_string() },
-            ImagePlan::Supplied(_) => Self::Transfer { images: artifact.supplies.iter().map(|(machine, supply)| (machine.clone(), supply.into())).collect() },
+            ImagePlan::Supplied(_) => {
+                let sent = |Supply { image, holder }: &Supply| MachineImage { image: image.to_string(), from: holder.as_ref().map(|holder| holder.machine.clone()) };
+                let images = artifact.supplies.iter().map(|(machine, supply)| (machine.clone(), sent(supply)));
+                Self::Transfer { images: images.collect() }
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 pub struct BuildSource {
     pub pin: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub former: Option<String>,
+    pub former: Option<String> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 pub struct MachineImage {
     pub image: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from: Option<Name>,
+    pub from: Option<Name> = None,
 }
 
-impl From<&Supply> for MachineImage {
-    fn from(supply: &Supply) -> Self { Self { image: supply.image.to_string(), from: supply.holder.as_ref().map(|holder| holder.machine.clone()) } }
-}
-
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Application {
     pub source: String,
     pub access: Option<String>,
@@ -301,14 +295,14 @@ pub struct Application {
 }
 
 impl Application {
-    fn new<'definition, P>(view: &View<'definition>, app: &'definition App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>, bindings: &Bindings<'definition, P>) -> Self {
+    fn new<'definition, P>(view: &View<'definition>, app: &'definition App, runs: Vec<Run>, bindings: &Bindings<'definition, P>) -> Self {
         let (source, access) = match &app.source {
             Source::Files(files) => (format!("files at {}", files.folder.display()), "loopback"),
             Source::Base(base) => (format!("build at {}", base.folder().display()), "bridge"),
             Source::Dockerfile(source) => (format!("Dockerfile at {}", source.path.display()), "bridge"),
             Source::Image(image) => (image.reference.to_string(), "bridge"),
         };
-        let resources = bindings.resolve(view, app).filter_map(|(key, need, binding)| {
+        let resources = bindings.resolve(view, app).map(|(connection, binding)| {
             let supplier = match binding {
                 Ok(Binding::Service(binding)) => Supplier::Service { instance: binding.instance.name().clone(), owner: binding.share.owner.clone() },
                 Ok(Binding::Process(process)) => Supplier::Process { process: process.clone() },
@@ -316,8 +310,8 @@ impl Application {
                 Ok(Binding::Granted(contract)) => Supplier::Granted { contract: contract.clone() },
                 Err(unresolved) => Supplier::Unresolved { unresolved: unresolved.into() },
             };
-            let variables = need.fields.into_iter().map(|field| field.variable).collect();
-            Some((key.to_string(), Resource { address: app.address(key)?, category: need.kind, role: need.interface.role().map(str::to_owned), variables, supplier }))
+            let (variables, interface) = (connection.fields().map(|field| field.variable).collect(), connection.interface());
+            (connection.key.to_string(), Resource { address: connection.address(), category: interface.kind(), role: interface.role().map(str::to_owned), variables, supplier })
         });
         let processes = runs.into_iter().map(|run| {
             let (entry, unavailable) = run.command(&app.source).map_or_else(|error| (None, Some(error.into())), |entry| (entry, None));
@@ -328,7 +322,7 @@ impl Application {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Resource {
     pub address: Address,
     pub category: ServiceKind,
@@ -353,17 +347,15 @@ pub enum Supplier {
     Unresolved { unresolved: DeploymentError },
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Process {
     #[serde(flatten)]
-    pub run: Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub callers: Vec<Id<{ Kind::App }>>,
+    pub run: Run,
+    pub callers: Vec<Id<{ Kind::App }>> = Vec::new(),
     pub unavailable: Option<DeploymentError>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct ObservedContainer {
     #[schemars(with = "Option<String>")]
     pub status: Option<ContainerStateStatusEnum>,
@@ -384,8 +376,8 @@ pub struct Service {
     pub bridge: BTreeMap<NonZero<u16>, String>,
     pub proxy: Option<Name>,
     #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
-    #[schemars(with = "BTreeMap<NonZero<u16>, Probed<Ready>>")]
-    pub ready: BTreeMap<NonZero<u16>, Probed<Ready>>,
+    #[schemars(with = "BTreeMap<NonZero<u16>, Probe>")]
+    pub ready: BTreeMap<NonZero<u16>, Probe>,
     pub roles: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
@@ -396,7 +388,7 @@ impl Service {
         let (name, engine) = (instance.name(), hosting.engine());
         let proxied = interface(instance.category).is_proxied;
         let pooler = (engine == Some(ServiceEngine::Postgres)).then(|| (POOLER_PORT, ServiceRole::Pooler.alias(name)));
-        let listening = engine.map_or_default(ServiceEngine::ports).iter().map(|&port| (port, name.to_string()));
+        let listening = engine.and_then(ServiceEngine::port).into_iter().map(|port| (port, name.to_string()));
         let bridge = listening.chain(pooler).filter(|_| is_local && !proxied).collect();
         let roles = instance.shares.iter().filter(|_| engine == Some(ServiceEngine::Postgres)).map(|share| (share.native_name.clone(), roles(share))).collect();
         let major = hosting.major();

@@ -7,18 +7,13 @@ use reqwest::StatusCode;
 use rust_decimal::Decimal;
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_json::{Value, json};
-use zirbana_accounts::azure::{PROVIDER, ResourceType, Subscription};
+use zirbana_accounts::azure::{PROVIDER, Resource, ResourceType, Subscription};
 use zirbana_accounts::{ProviderError, http::pages};
 
 use super::{Billing, Charge, ChargeCategory};
 use crate::rates::Currency;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct QueryResponse {
-    properties: Page,
-}
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,7 +68,7 @@ impl Billing for Subscription {
 
 async fn page(subscription: &Subscription, link: String, query: Value) -> Result<(Vec<Result<Charge, ProviderError>>, Option<String>), ProviderError> {
     let response = subscription.client.query(&link, &query).await?;
-    let page = if response.status == StatusCode::NO_CONTENT { Page::default() } else { response.decode::<QueryResponse>()?.properties };
+    let page = if response.status == StatusCode::NO_CONTENT { Page::default() } else { response.decode::<Resource<Page>>()?.properties };
     Ok((page.rows.iter().map(|row| charge(&page.columns, row)).collect(), page.next_link.filter(|next| !next.is_empty())))
 }
 

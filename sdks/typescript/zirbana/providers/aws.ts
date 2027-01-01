@@ -3,8 +3,7 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build } from "#values";
-import type * as values from "#values";
+import * as values from "#values";
 
 /** Image and network of an EC2 instance to create. */
 export type Launch = {
@@ -37,12 +36,9 @@ export type Ec2Options = {
 };
 
 /** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
-export interface Ec2 extends values.Declared<"aws.ec2"> {}
-
-/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
-function ec2(options: Ec2Options): Ec2;
+function ec2(options: Ec2Options): definition.Capacity;
 function ec2(...stated: unknown[]): unknown {
-    return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
+    return values.build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
 }
 
 export type EfsOptions = {
@@ -69,12 +65,9 @@ export type EfsOptions = {
 };
 
 /** Amazon EFS filesystem in an AWS region. It grows and shrinks with its files. */
-export interface Efs extends values.Declared<"aws.efs"> {}
-
-/** Amazon EFS filesystem in an AWS region. It grows and shrinks with its files. */
-function efs(options: EfsOptions): Efs;
+function efs(options: EfsOptions): definition.FilesystemSource;
 function efs(...stated: unknown[]): unknown {
-    return build({"builder":"aws.efs","kind":"FilesystemSource","tag":"aws.efs"}, stated);
+    return values.build({"builder":"aws.efs","kind":"FilesystemSource","tag":"aws.efs"}, stated);
 }
 
 export type RdsOptions = {
@@ -88,12 +81,9 @@ export type RdsOptions = {
 };
 
 /** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files. */
-export interface Rds extends values.Declared<"aws.rds"> {}
-
-/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files. */
-function rds(options: RdsOptions): Rds;
+function rds(options: RdsOptions): definition.HostedService;
 function rds(...stated: unknown[]): unknown {
-    return build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
+    return values.build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
 }
 
 export type ObjectStorageOptions = {
@@ -104,23 +94,17 @@ export type ObjectStorageOptions = {
 };
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
-export interface ObjectStorage extends values.Declared<"aws.objectStorage"> {}
-
-/** Amazon S3 for app object storage. Provisioning is unavailable. */
-function objectStorage(options: ObjectStorageOptions): ObjectStorage;
+function objectStorage(options: ObjectStorageOptions): definition.HostedService;
 function objectStorage(...stated: unknown[]): unknown {
-    return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
+    return values.build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
 }
 
 export type VpcOptions = { readonly credential?: string };
 
 /** Amazon VPC in one region. */
-export interface Vpc extends values.Declared<"aws.vpc"> {}
-
-/** Amazon VPC in one region. */
-function vpc(region: string, options?: VpcOptions): Vpc;
+function vpc(region: string, options?: VpcOptions): definition.NetworkProvider;
 function vpc(...stated: unknown[]): unknown {
-    return build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
+    return values.build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
 }
 
 export type SecretsManagerOptions = {
@@ -132,17 +116,14 @@ export type SecretsManagerOptions = {
     readonly stage?: string;
 };
 
-/** An AWS Secrets Manager secret holding a JSON object of string values. */
-export interface SecretsManager extends values.Declared<"aws.secretsManager"> {}
-
 /**
  * An AWS Secrets Manager secret holding a JSON object of string values.
  *
  * @param secret Secret name or ARN.
  */
-function secretsManager(secret: string, options?: SecretsManagerOptions): SecretsManager;
+function secretsManager(secret: string, options?: SecretsManagerOptions): definition.SecretSource;
 function secretsManager(...stated: unknown[]): unknown {
-    return build({"arguments":["secret"],"builder":"aws.secretsManager","kind":"SecretSource","tag":"aws.secretsManager"}, stated);
+    return values.build({"arguments":["secret"],"builder":"aws.secretsManager","kind":"SecretSource","tag":"aws.secretsManager"}, stated);
 }
 
 export type S3Options = {
@@ -153,12 +134,9 @@ export type S3Options = {
 };
 
 /** An existing Amazon S3 bucket. */
-export interface S3 extends values.Declared<"aws.s3"> {}
-
-/** An existing Amazon S3 bucket. */
-function s3(bucket: string, options?: S3Options): S3;
+function s3(bucket: string, options?: S3Options): definition.Store;
 function s3(...stated: unknown[]): unknown {
-    return build({"arguments":["bucket"],"builder":"aws.s3","kind":"Store","tag":"aws.s3"}, stated);
+    return values.build({"arguments":["bucket"],"builder":"aws.s3","kind":"Store","tag":"aws.s3"}, stated);
 }
 
 export type Route53Options = {
@@ -177,17 +155,14 @@ export type Route53Options = {
     readonly region?: string;
 };
 
-/** Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain. */
-export interface Route53 extends values.Declared<"aws.route53"> {}
-
 /**
  * Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function route53(domain: string, options?: Route53Options): Route53;
+function route53(domain: string, options?: Route53Options): definition.Zone;
 function route53(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"aws.route53","identity":["id","zone"],"kind":"Zone","tag":"aws.route53"}, stated);
+    return values.build({"arguments":["id"],"builder":"aws.route53","converted":{"id":{"address":"zone"}},"kind":"Zone","tag":"aws.route53"}, stated);
 }
 
 export const aws = { ec2, efs, rds, objectStorage, vpc, secretsManager, s3, route53 };

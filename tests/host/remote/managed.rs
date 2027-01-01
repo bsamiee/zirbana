@@ -120,6 +120,7 @@ exec pgbouncer --daemon /tmp/pgbouncer.ini"#;
     }
 
     fn admitted(&self) -> BTreeSet<String> { listed(&self.cluster(), "rules").iter().map(|rule| text(rule, "value").to_owned()).collect() }
+    fn sizes(&self) -> Vec<Option<u64>> { self.pools().into_values().sorted().collect() }
     fn pools(&self) -> BTreeMap<String, Option<u64>> { listed(&self.cluster(), "pools").iter().map(|pool| (text(pool, "user").to_owned(), pool["size"].as_u64())).collect() }
 
     fn follow(&self) -> io::Result<()> {
@@ -196,6 +197,19 @@ impl Supplier {
     }
 }
 
+#[derive(Deserialize)]
+struct Sampled {
+    machines: BTreeMap<String, Vec<Reading>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Reading {
+    source: String,
+    instance: Option<String>,
+    sample: Option<IgnoredAny>,
+    failure: Option<Value>,
+}
+
 #[async_trait]
 impl Cloud for Supplier {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
@@ -212,30 +226,7 @@ impl Cloud for Supplier {
     fn is_near(&self) -> bool { false }
 }
 
-#[derive(Deserialize)]
-struct Sampled {
-    machines: BTreeMap<String, Vec<Reading>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Reading {
-    source: String,
-    instance: Option<String>,
-    sample: Option<IgnoredAny>,
-    failure: Option<Value>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn listed<'cluster>(cluster: &'cluster Value, field: &str) -> &'cluster [Value] { cluster[field].as_array().map_or_default(Vec::as_slice) }
-
-fn deletes_a_server(request: &Request<Bytes>) -> bool { *request.method() == Method::DELETE && matches!(request.uri().path().split('/').collect_vec()[..], [_, _, "databases", _]) }
-
-fn grows_a_pool(account: &Shelf, request: &Request<Bytes>) -> bool {
-    let size = |pool: &Value| pool["size"].as_u64();
-    let asked = read::<Value>(request.body()).ok().as_ref().and_then(size);
-    account.change(|objects| objects.get(request.uri().path().trim_start_matches("/v2/")).and_then(size)).is_some_and(|size| asked > Some(size))
-}
 
 async fn measured<const MACHINES: usize>(shop: &Deployment<MACHINES>, source: &str) -> Outcome<BTreeSet<String>> {
     let (_, Sampled { machines }) = shop.engine(&["metrics", "production"]).answered().await?;
@@ -245,6 +236,16 @@ async fn measured<const MACHINES: usize>(shop: &Deployment<MACHINES>, source: &s
         unmeasured => Err(format!("{unmeasured:?}").into()),
     });
     measured.collect()
+}
+
+fn listed<'cluster>(cluster: &'cluster Value, field: &str) -> &'cluster [Value] { cluster[field].as_array().map_or_default(Vec::as_slice) }
+
+fn deletes_a_server(request: &Request<Bytes>) -> bool { *request.method() == Method::DELETE && matches!(request.uri().path().split('/').collect_vec()[..], [_, _, "databases", _]) }
+
+fn grows_a_pool(account: &Shelf, request: &Request<Bytes>) -> bool {
+    let size = |pool: &Value| pool["size"].as_u64();
+    let asked = read::<Value>(request.body()).ok().as_ref().and_then(size);
+    account.change(|objects| objects.get(request.uri().path().trim_start_matches("/v2/")).and_then(size)).is_some_and(|size| asked > Some(size))
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -385,7 +386,7 @@ fn queues_commit_with_their_app_and_a_restore_waits_for_a_yes_to_the_jobs_a_part
         for (receiver, queue, expected) in [(&mail, "orders", "archived"), (&store, "answers", "counted,posted")] {
             let stored = format!("SELECT string_agg(message #>> '{{}}', ',' ORDER BY message #>> '{{}}') FROM jobs.job WHERE queue = '{queue}'");
             settles(async || web.psql(receiver.address(), DIRECT, &stored).await, expected, queue).await?;
-            let leasing = format!("SELECT count(*) FROM jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL)");
+            let leasing = format!("SELECT json_array_length(jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL)->'grants')");
             assert_eq!(web.psql(receiver.address(), POOLED, &leasing).await?, expected.split(',').count().to_string(), "jobs of {queue} that a worker leases");
         }
         assert_eq!(measured(shop, "queue").await?, ["mail_db", "web_db"].map(str::to_owned).into(), "queues that are measured on the machine and at the supplier");
@@ -398,14 +399,14 @@ fn queues_commit_with_their_app_and_a_restore_waits_for_a_yes_to_the_jobs_a_part
         );
 
         let login = async || query("SELECT session_user").await;
-        let (archived, mut lost) = (login().await?, web.inside(store.address(), "printenv ZIRBANA_DB_URL").await?.parse::<Url>()?);
+        let (archived, sizes, mut lost) = (login().await?, first.sizes(), web.inside(store.address(), "printenv ZIRBANA_DB_URL").await?.parse::<Url>()?);
         first.administer("postgres", "CREATE DATABASE discarded OWNER doadmin")?;
         let copy = supplier.back_up(&shop.network).await?;
         first.administer("postgres", "DROP DATABASE discarded")?;
         query("INSERT INTO kept VALUES ('later')").await?;
         shop.rotate(&["app:web/database:db", "--apply"]).text().await?;
         let rotated = login().await?;
-        assert_ne!(rotated, archived, "the rotation gave the app another login");
+        assert_eq!((rotated == archived, first.sizes()), (false, sizes), "the rotation gave the app another login, which has the connections of the former one");
         web.psql(store.address(), POOLED, "SELECT jobs.send('orders', to_json('paid'::text))").await?;
         settles(async || web.psql(mail.address(), DIRECT, "SELECT count(*) FROM jobs.job WHERE queue = 'orders'").await, "2", "jobs of the partner, one of them after the backup").await?;
 
@@ -497,8 +498,7 @@ fn a_backend_reaches_a_database_at_a_supplier_from_its_own_machine_also_after_a_
         let (borrower, lent) = (shop.beside(desk, "borrower")?, studio.select(&db));
         let production = environment("production").machines(web).instances(rows([&studio])).grants(grant(&lent, borrower.environment()).access(Access::Write));
         shop.deploy(&shop.backend().apps(&studio).environments(production)).await?;
-        let sizes = |server: &Host| server.pools().into_values().collect_vec();
-        let alone = sizes(first);
+        let alone = first.sizes();
         assert_eq!(first.admitted(), sources([web], RANGE), "before anybody asked for the database");
 
         let borrowing = |[contract]: &[String; 1]| {
@@ -543,7 +543,7 @@ fn a_backend_reaches_a_database_at_a_supplier_from_its_own_machine_also_after_a_
         ended("after the revocation").await?;
         shop.converge().await?;
         ended("after an apply that still states the grant").await?;
-        assert_eq!((copy.admitted(), sizes(&copy)), (sources([web], RANGE), alone), "the server admits the machine of its own backend alone, whose pool has its connections back");
+        assert_eq!((copy.admitted(), copy.sizes()), (sources([web], RANGE), alone), "the server admits the machine of its own backend alone, whose pool has its connections back");
         assert_eq!(web.psql(studio.address(), DIRECT, "SELECT current_user").await?, owner, "the app of the backend that lent the database goes on");
         Ok(())
     })

@@ -25,32 +25,26 @@ pub trait Stage: Located + fmt::Debug + Clone + Eq {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Copies {
-    Each,
-    Count(NonZero<usize>),
-    Apart(NonZero<usize>),
-    Between { least: usize, most: NonZero<usize> },
+pub struct Copies {
+    pub least: usize,
+    pub most: NonZero<usize>,
+    pub is_apart: bool,
 }
 
 impl Copies {
-    pub(crate) const ONE: Self = Self::Count(NonZero::<usize>::MIN);
+    pub(crate) const ONE: Self = Self::exactly(NonZero::<usize>::MIN, false);
 
-    pub const fn per_target(self) -> NonZero<usize> {
-        match self {
-            Self::Each | Self::Apart(_) => NonZero::<usize>::MIN,
-            Self::Count(count) | Self::Between { most: count, .. } => count,
-        }
-    }
-}
+    pub(crate) const fn exactly(count: NonZero<usize>, is_apart: bool) -> Self { Self { least: count.get(), most: count, is_apart } }
 
-impl From<&Replicas> for Copies {
-    fn from(replicas: &Replicas) -> Self {
+    pub(crate) fn of(replicas: &Replicas, targets: NonZero<usize>) -> Self {
         match replicas {
-            Replicas::Each => Self::Each,
-            Replicas::Count(count) => Self::Count((*count).into()),
-            Replicas::Autoscale(range) => Self::Between { least: range.min().into(), most: range.max().into() },
+            Replicas::Each => Self::exactly(targets, true),
+            Replicas::Count(count) => Self::exactly((*count).into(), false),
+            Replicas::Autoscale(range) => Self { least: range.min().into(), most: range.max().into(), is_apart: false },
         }
     }
+
+    pub const fn per_target(self) -> NonZero<usize> { if self.is_apart { NonZero::<usize>::MIN } else { self.most } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,13 +55,6 @@ pub struct Candidates {
 
 impl Candidates {
     pub(crate) fn on(target: impl Into<ComputeTarget>) -> Self { Self { targets: NEBTreeSet::new(target.into()), copies: Copies::ONE } }
-
-    pub fn count(&self) -> usize {
-        match self.copies {
-            Copies::Each => self.targets.len().get(),
-            Copies::Count(count) | Copies::Apart(count) | Copies::Between { most: count, .. } => count.get(),
-        }
-    }
 
     pub fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> + Clone { self.targets.iter().filter_map(ComputeTarget::try_as_machine_ref) }
 }
@@ -134,7 +121,13 @@ impl Located for NEBTreeSet<Id<{ Kind::Machine }>> {
     fn places(&self) -> Assignment { self.iter().map(|machine| (machine.clone(), 1)).collect() }
 }
 
-pub(crate) fn candidates(environment: &Environment, workload: &impl fmt::Display, targets: Option<&ComputeTargets>, copies: Copies, takes: impl Fn(&Machine) -> bool) -> Result<Candidates, Refusal> {
+pub(crate) fn candidates(
+    environment: &Environment,
+    workload: &impl fmt::Display,
+    targets: Option<&ComputeTargets>,
+    copies: impl FnOnce(NonZero<usize>) -> Copies,
+    takes: impl Fn(&Machine) -> bool,
+) -> Result<Candidates, Refusal> {
     let reserved = environment.clusters.iter().flat_map(Cluster::members).collect::<BTreeSet<_>>();
     let machines = |includes: &dyn Fn(&Machine) -> bool| environment.machines.iter().filter(|machine| includes(machine)).map(|machine| machine.id.clone().into()).collect::<BTreeSet<ComputeTarget>>();
     let targets = match targets {
@@ -143,5 +136,7 @@ pub(crate) fn candidates(environment: &Environment, workload: &impl fmt::Display
         None => machines(&|machine| takes(machine) && !environment.builds.reserves(machine) && !reserved.contains(&machine.id)),
     };
     let refusal = || Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}"));
-    NEBTreeSet::try_from_set(targets).map(|targets| Candidates { targets, copies }).ok_or_else(refusal)
+    let targets = NEBTreeSet::try_from_set(targets).ok_or_else(refusal)?;
+    let copies = copies(targets.len());
+    Ok(Candidates { targets, copies })
 }

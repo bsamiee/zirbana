@@ -17,7 +17,6 @@ use rand::rngs::SysRng;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey};
 use serde::{Deserialize, Deserializer};
-use sqlx::PgConnection;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -27,31 +26,27 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, RecordedAddress};
 use zirbana_accounts_tests::{Cloud, Internet, Outcome, connected};
 use zirbana_declarations::{
-    Backend, Environment, Instance, MachineReference, ProcessHandle, RegistryConnection, ResourceKind, Visibility, Vpc, environment, external_zone, ingress, instance, place, route, subnet, vpc,
+    Backend, Elements, Environment, Exposure, Instance, MachineReference, ProcessHandle, RegistryConnection, ResourceKind, Vpc, external_zone, ingress, instance, place, route, subnet, vpc,
 };
-use zirbana_deployment::changes::comparison::Field;
+use zirbana_deployment::changes::observation::Field;
 use zirbana_deployment::host::ownership::project;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_deployment::notes::Note;
 use zirbana_deployment::plan::drift;
-use zirbana_deployment::plan::notes::Note;
 use zirbana_deployment::releases::runs::Action;
-use zirbana_deployment::state::work::Disclosed;
-use zirbana_deployment::state::work::routes::Exposure;
+use zirbana_deployment::state::work::{Disclosed, routes};
 use zirbana_deployment::state::{ClaimStore, Committed};
 use zirbana_deployment::{CallerPath, DeploymentError, ImportReport};
 use zirbana_docker_tests::{Endpoint, Launch, Network, Service, SystemContainer, Volume};
 use zirbana_filesystem::{Cache, digest};
 use zirbana_machine::Forward;
-use zirbana_postgres::installation::PORT;
-use zirbana_postgres_tests::login;
 use zirbana_provisioning::graph::{Change, Graph, Interruption, Reason};
 use zirbana_state::Files;
 
 use self::controllers::SharedState;
 use crate::support::checkout::{Workspace, module};
 use crate::support::machines::{Machine, unblocked};
-use crate::support::services::{administrator, database_server, recorded_port};
 use crate::support::{ENGINE, Invocation, Report, WITHIN, home, link_sdk, succeeded, unique};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -84,6 +79,7 @@ pub(crate) struct Deployment<const MACHINES: usize = 1> {
     pub(crate) options: Vec<String>,
     pub(super) sockets: TempDir,
     login: Arc<PrivateKey>,
+    production: Environment,
     shared: Option<SharedState>,
     suppliers: nonpoison::Mutex<Vec<Forward>>,
 }
@@ -119,7 +115,7 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) fn unit(&self, name: impl Display) -> String { format!("{}{name}.service", service_prefix(&self.project)) }
 
     async fn boot(network: Network, purpose: &str, names: [&str; MACHINES], engine: impl FnOnce(&Path) -> Outcome<Vec<String>>) -> Outcome<Self> {
-        let (home, backend, environment) = (Arc::new(home()?), Name::try_new(unique(purpose))?, literal!(Name, "production"));
+        let (home, backend, environment) = (Arc::new(home()?), unique(purpose).parse::<Name>()?, literal!(Name, "production"));
         let (project, login) = (project(&backend, &environment), Arc::new(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?));
         let (assets, libraries) = match env::var_os(ASSETS) {
             Some(path) => (PathBuf::from(path), Vec::new()),
@@ -140,25 +136,29 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
         let author = Workspace {
             project,
             store: ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Store)), &backend, None),
-            credentials: names.into_iter().chain(["web", "edge", "third"]).map(|name| (format!("ZIRBANA_MACHINE_{}_KEY", name.to_uppercase()), key.clone())).collect(),
+            credentials: names
+                .into_iter()
+                .chain(["web", "edge", "third", "builder_1", "burst_1", "burst_2", "burst_3"])
+                .map(|name| (format!("ZIRBANA_MACHINE_{}_KEY", name.to_uppercase()), key.clone()))
+                .collect(),
             environment,
             settings: vec![(ASSETS, assets.into()), ("DOCKER_HOST", format!("unix://{}", home.path().join("absent.sock").display()).into())],
             inherits: |variable| variable == "PATH" || INTERNET.contains(&variable),
             ..Workspace::local(home, backend)?
         };
-        Ok(Self { author, runner, machines, network, options, sockets, login, shared: None, suppliers: nonpoison::Mutex::default() })
+        Ok(Self { author, runner, machines, network, options, sockets, login, production: zirbana_declarations::environment("production"), shared: None, suppliers: nonpoison::Mutex::default() })
     }
 
     // --- [DEFINITIONS]
 
-    pub(crate) fn production(&self) -> Environment { environment("production").machines(&self.machines) }
+    pub(crate) fn production(&self) -> Environment { self.hosting(&self.machines) }
+    pub(crate) fn hosting<Form>(&self, machines: impl Elements<zirbana_declarations::Machine, Form>) -> Environment { self.production.clone().machines(machines) }
     pub(crate) fn office(&self) -> Vpc { self.office_of(&self.machines) }
     pub(crate) fn office_of(&self, machines: impl IntoIterator<Item: Into<MachineReference>>) -> Vpc { private_network("office", &self.network, machines) }
     pub(crate) fn with_entrance(&self, entrance: &Machine) -> Environment { self.production().networks(self.office()).zone(external_zone(HOST)).ingress(ingress(entrance)) }
 
-    pub(crate) fn serving(&self, process: impl Into<ProcessHandle>, on: &Machine) -> Environment {
-        let process = process.into();
-        self.with_entrance(on).routes(route(&process).visibility(Visibility::Private)).place(place(&process).on(on).replicas(2))
+    pub(crate) fn serving(&self, process: &ProcessHandle, on: &Machine) -> Environment {
+        self.with_entrance(on).routes(route(process).exposure(Exposure::private())).place(place(process).on(on).replicas(2))
     }
 
     pub(crate) fn declare(&self, backend: &Backend) -> io::Result<()> {
@@ -214,14 +214,6 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
             temp_env::with_vars(variables, || runtime.block_on(run(internet)))
         })
     }
-
-    // --- [OBSERVATIONS]
-
-    pub(crate) async fn postgres(&self, on: &Machine, database: &str) -> Outcome<PgConnection> {
-        let state = self.state().await?;
-        let server = database_server(&state)?;
-        Ok(login(on.forward(recorded_port(server, PORT)?).await?, "postgres", administrator(server)?, database).await?)
-    }
 }
 
 #[derive(Debug)]
@@ -251,7 +243,7 @@ pub(crate) struct Plan {
     #[serde(default)]
     pub(crate) paths: Vec<CallerPath>,
     #[serde(default)]
-    pub(crate) exposures: BTreeMap<Address, Exposure>,
+    pub(crate) exposures: BTreeMap<Address, routes::Exposure>,
     #[serde(default)]
     pub(crate) imports: BTreeMap<RecordedAddress, ImportReport>,
 }
@@ -278,8 +270,6 @@ impl Workspace {
 
     pub(crate) async fn last_release(&self) -> Outcome<Committed> { Ok(self.state().await?.releases.history().next().ok_or("nothing was released")?) }
 }
-
-pub(crate) fn field<'report>(report: &'report drift::Report, address: &Address, name: &str) -> Option<&'report Field> { report.differences.get(address)?.iter().find(|item| item.name == name) }
 
 fn told<'de, D: Deserializer<'de>>(failures: D) -> Result<Vec<String>, D::Error> { Ok(Vec::<DeploymentError>::deserialize(failures)?.iter().map(ToString::to_string).collect()) }
 

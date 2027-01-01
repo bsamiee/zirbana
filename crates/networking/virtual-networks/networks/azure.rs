@@ -29,42 +29,32 @@ const PEERINGS: ResourceType = ResourceType { name: "virtualNetworks/virtualNetw
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VirtualNetwork {
-    resource_guid: Option<String>,
     address_space: Option<AddressSpace>,
-    #[serde(default)]
     subnets: Vec<azure::Resource<NativeSubnet>>,
-    #[serde(default, rename = "virtualNetworkPeerings")]
+    #[serde(rename = "virtualNetworkPeerings")]
     peerings: Vec<azure::Resource<NativePeering>>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct AddressSpace {
-    #[serde(default)]
     address_prefixes: BTreeSet<IpNet>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct NativeSubnet {
     address_prefix: Option<IpNet>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     address_prefixes: BTreeSet<IpNet>,
     network_security_group: Option<Reference>,
     nat_gateway: Option<Reference>,
     route_table: Option<Reference>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ip_configurations: Vec<Reference>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     private_endpoints: Vec<Reference>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 impl NativeSubnet {
@@ -78,8 +68,6 @@ pub struct NativePeering {
     remote_address_space: Option<AddressSpace>,
     remote_virtual_network_address_space: Option<AddressSpace>,
     peering_state: Option<PeeringState>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 impl NativePeering {
@@ -152,9 +140,10 @@ fn owned<P>(native: &azure::Resource<P>, owner: Uuid) -> Result<(), ProviderErro
     (native.owner() == Some(Owner::Request(owner))).ok_or_else(|| PROVIDER.refuse(native.id.as_deref().unwrap_or("the Azure resource"), Refusal::Foreign))
 }
 
-fn observed<T>(native: azure::Resource<()>, guid: Option<String>, observed: T) -> Result<Observation<T>, ProviderError> {
+fn observed<T>(native: azure::Resource<()>, observed: T) -> Result<Observation<T>, ProviderError> {
     let id = native.path()?.to_ascii_lowercase();
-    azure::Resource { id: Some(id.clone()), ..native }.observe(Some(guid.unwrap_or(id)), observed)
+    let immutable = native.guid().unwrap_or(&id).to_owned();
+    azure::Resource { id: Some(id), ..native }.observe(Some(immutable), observed)
 }
 
 fn ready_once<T>(is_whole: bool, found: Observation<T>) -> Observation<T> {
@@ -170,14 +159,14 @@ impl Kind<Subscription> for Network {
     const ENDPOINT: ResourceType = NETWORKS;
 
     fn capabilities() -> NetworkCapabilities {
-        let egress = Egress { needs_exit: false, takes_public_addresses: true, .. };
-        NetworkCapabilities { firewall: FirewallEffects { denies_unlisted: true, ends_connections: false }, egress, separates_parts: true, .. }
+        let firewall = FirewallEffects { denies_unlisted: true, ends_connections: false };
+        NetworkCapabilities { firewall, egress: Egress { needs_exit: false, translates_public_addresses: true, .. }, separates_parts: true, .. }
     }
 
     fn observe(_: &Subscription, native: azure::Resource<VirtualNetwork>, (): &()) -> Result<Observation<Self>, ProviderError> {
-        let (native, VirtualNetwork { resource_guid, address_space, .. }) = native.into_parts();
+        let (native, VirtualNetwork { address_space, .. }) = native.into_parts();
         let network = Self { prefixes: address_space.map_or_default(|space| space.address_prefixes), region: native.location.clone(), ..Self::default() };
-        observed(native, resource_guid, network)
+        observed(native, network)
     }
 
     fn check(_: &Subscription, spec: &&NetworkSpec) -> Result<(), ProviderError> {
@@ -216,7 +205,7 @@ impl Kind<Subscription> for Subnet {
     fn observe(_: &Subscription, native: azure::Resource<NativeSubnet>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (native, held) = native.into_parts();
         let subnet = Self { network: parent_resource_id(native.path()?), prefixes: held.prefixes(), ipv6: None, location: None, default: false };
-        observed(native, None, subnet)
+        observed(native, subnet)
     }
 
     fn check(_: &Subscription, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
@@ -246,7 +235,7 @@ impl Kind<Subscription> for Peering {
         let is_stale = native.condition() == Condition::Ready && (held.is_severed() || held.is_outgrown());
         let peering = Self { network: parent_resource_id(native.path()?), remote, integrity: if is_stale { Integrity::Stale } else { Integrity::Intact } };
         let is_joined = held.peering_state == Some(PeeringState::Connected) && !is_stale;
-        observed(native, None, peering).map(|found| ready_once(is_joined, found))
+        observed(native, peering).map(|found| ready_once(is_joined, found))
     }
 
     fn id(_: &Subscription, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(PEERINGS.child(wanted.network, owner))) }

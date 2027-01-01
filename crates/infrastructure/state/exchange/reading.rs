@@ -5,8 +5,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::publication::{Admission, Contract, ContractId, Holding, Issued, Permit, Publication, Use};
-use super::{Borrowing, Exchange, Participant};
+use super::publication::{Contract, ContractId, Issued, Permit, Publication, Use};
+use super::{Declaration, Exchange, Participant};
 use crate::errors::StateFailure;
 use crate::records::Fingerprint;
 
@@ -67,7 +67,7 @@ impl<E: Exchange> Reading<E> {
 
     pub fn supplies(&self, object: &E::Address) -> impl Iterator<Item = (Uuid, &E::Supply)> {
         let contracts = self.published().into_iter().flat_map(|own| own.contracts.values()).filter(move |contract| contract.object == *object);
-        contracts.flat_map(|contract| contract.consumers.values()).filter_map(|admission| admission.issued.as_ref()).map(|issued| (issued.generation, &issued.supply))
+        contracts.filter_map(|contract| contract.issued.as_ref()).map(|issued| (issued.generation, &issued.supply))
     }
 
     pub(super) fn identity(&self, object: &E::Address, known: &BTreeSet<Uuid>) -> Option<Uuid> {
@@ -83,18 +83,9 @@ impl<E: Exchange> Reading<E> {
 
     // --- [CONSUMER]
 
-    pub fn offers(&self, producer: &E::Environment, object: &E::Address) -> Result<impl Iterator<Item = (ContractId<E::Environment>, &E::Terms)>, Absence> {
-        let offered = self.publication(producer)?.contracts.iter().filter(move |(_, contract)| contract.object == *object && contract.is_offered_to(&self.participant.environment));
-        Ok(offered.map(move |(&revision, contract)| (ContractId { producer: producer.clone(), revision }, &contract.terms)))
-    }
-
-    pub fn contracts(&self) -> impl Iterator<Item = (ContractId<E::Environment>, &Contract<E>, Permit)> {
-        self.publications.iter().filter_map(|(producer, answer)| Some((producer, answer.as_deref().ok()?))).flat_map(move |(producer, publication)| {
-            publication.contracts.iter().filter_map(move |(&revision, contract)| {
-                let admission = contract.consumers.get(&self.participant.environment)?;
-                Some((ContractId { producer: producer.clone(), revision }, contract, admission.permit))
-            })
-        })
+    pub fn contracts(&self, producer: &E::Environment) -> Result<impl Iterator<Item = (Uuid, &Contract<E>)>, Absence> {
+        let contracts = self.publication(producer)?.contracts.iter().filter(move |((_, consumer), _)| *consumer == self.participant.environment);
+        Ok(contracts.map(|((revision, _), contract)| (*revision, contract)))
     }
 
     pub fn uses(&self) -> impl Iterator<Item = (&E::Address, &ContractId<E::Environment>, &Use<E>)> {
@@ -102,31 +93,31 @@ impl<E: Exchange> Reading<E> {
     }
 
     pub fn import(&self, program: &E::Address, contract: &ContractId<E::Environment>) -> Result<Connection<E>, Absence> {
-        let (contract, issued) = self.admitted(contract, self.holding(program, contract).unwrap_or(&Holding::Awaited))?;
-        self.connect(contract, issued)
+        self.connect(self.admitted(contract, self.used(program, contract).is_some_and(|used| used.taken.is_some()))?)
     }
 
-    fn holding(&self, program: &E::Address, contract: &ContractId<E::Environment>) -> Option<&Holding> { self.published()?.uses.get(&(program.clone(), contract.clone())).map(|used| &used.holding) }
+    pub(super) fn used(&self, program: &E::Address, contract: &ContractId<E::Environment>) -> Option<&Use<E>> { self.published()?.uses.get(&(program.clone(), contract.clone())) }
 
-    fn admitted(&self, id: &ContractId<E::Environment>, holding: &Holding) -> Result<(&Contract<E>, &Issued<E>), Absence> {
-        let (publication, consumer) = (self.publication(&id.producer)?, &self.participant.environment);
-        let contract = publication.contracts.get(&id.revision).ok_or(Absence::Ungranted)?;
+    fn admitted(&self, id: &ContractId<E::Environment>, is_taken: bool) -> Result<(&Contract<E>, &Issued<E>), Absence> {
+        let (publication, environment) = (self.publication(&id.producer)?, &self.participant.environment);
         let superseded = |otherwise: Absence| {
-            let next = publication.contracts.iter().find(|(_, other)| other.identity == contract.identity && other.is_offered_to(consumer));
-            next.map_or(otherwise, |(&revision, _)| Absence::Superseded { revision })
+            let identity = publication.contracts.iter().find(|((revision, _), _)| *revision == id.revision).map(|(_, contract)| contract.identity);
+            let offered = self.contracts(&id.producer).ok().and_then(|mut contracts| contracts.find(|(_, contract)| contract.permit == Permit::Offered && Some(contract.identity) == identity));
+            offered.map_or(otherwise, |(revision, _)| Absence::Superseded { revision })
         };
-        let issued = match contract.consumers.get(consumer) {
-            Some(Admission { permit: Permit::Revoked, .. }) => Err(Absence::Revoked),
-            Some(Admission { permit: Permit::Offered, issued: Some(issued) }) => Ok(issued),
-            Some(Admission { permit: Permit::Offered, issued: None }) if publication.readers.is_some() && self.participant.readers.is_none() => Err(Absence::Unsealed),
-            Some(Admission { permit: Permit::Offered, issued: None }) => Err(Absence::Unissued),
-            Some(Admission { permit: Permit::Withdrawn, issued: Some(issued) }) => holding.is_taken().then_some(issued).ok_or_else(|| superseded(Absence::Withdrawn)),
-            Some(Admission { permit: Permit::Withdrawn, issued: None }) | None => Err(superseded(Absence::Ungranted)),
+        let contract = publication.contracts.get(&(id.revision, environment.clone())).ok_or_else(|| superseded(Absence::Ungranted))?;
+        let issued = match (contract.permit, &contract.issued) {
+            (Permit::Revoked, _) => Err(Absence::Revoked),
+            (Permit::Offered, Some(issued)) => Ok(issued),
+            (Permit::Offered, None) if publication.readers.is_some() && self.participant.readers.is_none() => Err(Absence::Unsealed),
+            (Permit::Offered, None) => Err(Absence::Unissued),
+            (Permit::Withdrawn, Some(issued)) => is_taken.then_some(issued).ok_or_else(|| superseded(Absence::Withdrawn)),
+            (Permit::Withdrawn, None) => Err(superseded(Absence::Ungranted)),
         };
         issued.map(|issued| (contract, issued))
     }
 
-    fn connect(&self, contract: &Contract<E>, issued: &Issued<E>) -> Result<Connection<E>, Absence> {
+    fn connect(&self, (contract, issued): (&Contract<E>, &Issued<E>)) -> Result<Connection<E>, Absence> {
         let credential = issued.credential.open(self.participant.exchange.key.as_deref())?;
         Ok(Connection { terms: contract.terms.clone(), supply: issued.supply.clone(), credential, receipt: issued.receipt()? })
     }
@@ -134,33 +125,22 @@ impl<E: Exchange> Reading<E> {
     // --- [ANNOUNCEMENTS]
 
     pub async fn supply(&self, program: &E::Address, contract: &ContractId<E::Environment>) -> Result<Connection<E>, Absence> {
-        let holding = self.holding(program, contract).ok_or(Absence::Unannounced)?;
+        let taken = self.used(program, contract).ok_or(Absence::Unannounced)?.taken.as_ref();
         let publications = BTreeMap::from([(contract.producer.clone(), self.participant.answer(&contract.producer).await)]);
         let current = Self { publications, ..self.clone() };
-        let (contract, issued) = match current.admitted(contract, holding) {
-            Ok((contract, issued)) if holding.includes(issued.generation) => (contract, issued),
-            Ok(_) | Err(Absence::Unread(_)) => self.admitted(contract, holding)?,
+        self.connect(match current.admitted(contract, taken.is_some()) {
+            Ok((contract, issued)) if taken.is_some_and(|taken| taken.contains(&issued.generation)) => (contract, issued),
+            Ok(_) | Err(Absence::Unread(_)) => self.admitted(contract, taken.is_some())?,
             Err(absence) => return Err(absence),
-        };
-        self.connect(contract, issued)
+        })
     }
 
-    pub(super) fn taking(&self, borrowing: &Borrowing<E>) -> BTreeMap<(E::Address, ContractId<E::Environment>), Use<E>> {
-        let taking = borrowing.owned().map(|(key @ (program, contract), used)| {
-            let holding = used.holding.joined(self.holding(program, contract).unwrap_or(&Holding::Awaited));
-            let issued = self.admitted(contract, &holding).map_or(Holding::Awaited, |(_, issued)| Holding::Taken([issued.generation].into()));
-            (key.clone(), Use { holding: holding.joined(&issued), ..used.clone() })
+    pub(super) fn taking(&self, declaration: &Declaration<E>) -> BTreeMap<(E::Address, ContractId<E::Environment>), Use<E>> {
+        let taking = declaration.owned().map(|(key @ (program, contract), used)| {
+            let used = used.clone().taking(self.used(program, contract).and_then(|held| held.taken.clone()));
+            let issued = self.admitted(contract, used.taken.is_some()).ok().map(|(_, issued)| [issued.generation].into());
+            (key.clone(), used.taking(issued))
         });
         taking.collect()
-    }
-
-    pub(super) fn announces(&self, borrowing: &Borrowing<E>) -> bool {
-        borrowing.owned().all(|((program, contract), _)| {
-            let holding = self.holding(program, contract).unwrap_or(&Holding::Awaited);
-            match self.admitted(contract, holding) {
-                Ok((_, issued)) => holding.includes(issued.generation),
-                Err(_) => true,
-            }
-        })
     }
 }

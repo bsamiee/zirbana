@@ -1,5 +1,6 @@
-use core::net::SocketAddr;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::{assert_matches, cell::Cell, error::Error, future::pending, num::NonZero, time::Duration};
+use std::io::ErrorKind;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
@@ -63,6 +64,23 @@ async fn a_silent_first_address_does_not_block_the_next_connection() -> Result<(
         }
     })
     .await?
+}
+
+#[tokio::test]
+async fn a_port_nobody_serves_and_a_host_that_hangs_up_are_worth_another_attempt() -> Result<(), Box<dyn Error>> {
+    let unserved = TcpSocket::new_v4()?;
+    unserved.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+    let silent = NonZero::try_from(unserved.local_addr()?.port())?;
+    let refused = Client::open(client_config("127.0.0.1", silent)).await;
+    assert_matches!(&refused, Err(SshError::Unreached { port, source, .. }) if (*port, source.kind()) == (silent, ErrorKind::ConnectionRefused));
+    assert_matches!(refused, Err(refusal) if refusal.is_retryable());
+
+    let (stream, mut peer) = duplex(1 << 16);
+    peer.write_all(b"SSH-2.0-peer\r\n").await?;
+    peer.shutdown().await?;
+    let cut = Client::connect_stream(client_config("box.example", silent), stream).await;
+    assert_matches!(cut, Err(refusal @ SshError::Handshake { .. }) if refusal.is_retryable());
+    Ok(())
 }
 
 #[test]

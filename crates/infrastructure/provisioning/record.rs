@@ -23,6 +23,8 @@ pub enum Order {}
 #[cfg(not(feature = "suppliers"))]
 impl Order {
     const fn is_open(&self) -> bool { match *self {} }
+    const fn awaiting(&self) -> Option<Waiting> { match *self {} }
+    const fn object(&self) -> Option<&Self> { match *self {} }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -142,13 +144,7 @@ impl<R: Resources> Request<R> {
     pub const fn rejection(&self) -> Option<&str> { if let State::Rejected { reason, .. } = &self.state { Some(reason.as_str()) } else { None } }
     pub const fn ended(&self) -> Option<Timestamp> { if let State::Completed { at, .. } | State::Rejected { at, .. } = &self.state { Some(*at) } else { None } }
 
-    pub fn waiting(&self) -> Option<Waiting> {
-        let ordered = cfg_select! {
-            feature = "suppliers" => self.orders.iter().find_map(Order::awaiting).map(Waiting::from),
-            _ => None,
-        };
-        ordered.or_else(|| self.state.try_as_open_ref()?.waiting.clone())
-    }
+    pub fn waiting(&self) -> Option<Waiting> { self.orders.iter().find_map(Order::awaiting).map(Waiting::from).or_else(|| self.state.try_as_open_ref()?.waiting.clone()) }
 
     pub fn holds(&self) -> impl Iterator<Item = (&R::Address, Hold)> {
         let named = self.references.iter().map(|address| (address, Hold::Reference));
@@ -167,7 +163,7 @@ impl<R: Resources> Request<R> {
         Change { address, action: *action, reason: Reason::Unfinished, work: work.clone(), basis: *basis, scope: scope.clone(), protected: *protected, .. }
     }
 
-    pub fn redacted(self) -> Self { Self { state: self.state.map(|_| None, Outputs::redacted), ..self } }
+    pub fn redacted(self) -> Self { Self { state: self.state.map(|_| None, |outputs| Outputs::new(outputs.values)), ..self } }
 
     pub(crate) fn superseded(&self, change: &Change<R>) -> (Box<Change<R>>, Box<Self>) {
         let mut withdrawn = Box::new(self.clone());
@@ -209,12 +205,7 @@ impl<R: Resources> Request<R> {
     }
 
     fn amended(&self, work: R::Work) -> Self {
-        let stays = |order: &&Order| {
-            cfg_select! {
-                feature = "suppliers" => order.is_open() || order.object().is_some(),
-                _ => order.is_open(),
-            }
-        };
+        let stays = |order: &&Order| order.is_open() || order.object().is_some();
         Self { work, orders: self.orders.iter().filter(stays).cloned().collect(), ..self.clone() }
     }
 

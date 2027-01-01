@@ -30,7 +30,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
         ("GET", ["catalog", "product-groups", group, "skus"]) => {
             let listed = objects.values(&format!("catalog/{group}")).chain(objects.template(group).filter(|price| price["sku"].is_string())).collect_vec();
             (!listed.is_empty()).ok_or(StatusCode::NOT_FOUND)?;
-            let (shown, next) = page(call.parameter("page_token"), objects.page_size(100), &listed);
+            let (shown, next) = page(call.parameter("page_token"), objects.page_size(100), listed);
             Ok(found(&json!({ "skus": shown, "next_page_token": next })))
         }
         ("POST", ["tags"]) => Ok(json_reply(StatusCode::CREATED, &json!({ "tag": call.body }))),

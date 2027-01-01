@@ -6,7 +6,7 @@ using Zirbana.Definition;
 using static Zirbana.Definition.Builders;
 
 var server = Instance(ResourceKind.Postgres, "accounts",
-    hosted: Azure.FlexibleServer(size: "Standard_D2s_v3", tier: "GeneralPurpose", region: "westus2", resourceGroup: "accounts", subscription: "data-team"),
+    hosted: Azure.FlexibleServer(size: "Standard_D2s_v3", region: "westus2", resourceGroup: "accounts", subscription: "data-team"),
     serves: [Parts.Accounts, Parts.Letters]);
 
 var live = Environment("production",

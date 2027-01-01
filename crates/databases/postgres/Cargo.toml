@@ -44,11 +44,12 @@ client = [
     "dep:strum",
     "dep:tokio",
     "dep:walkdir",
+    "dep:zirbana-telemetry",
 ]
 accounts = ["client", "dep:zirbana-accounts"]
 docker = ["client", "dep:bollard", "dep:ipnet", "dep:tar", "dep:tracing", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-machine", "dep:zirbana-registry", "dep:zirbana-terminal", "schemars?/uuid1", "tokio/io-util"]
-opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-schema = ["dep:schemars"]
+opentelemetry = ["client", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "zirbana-telemetry/signals"]
+schema = ["dep:schemars", "zirbana-telemetry?/schema"]
 
 [dependencies]
 backon = { workspace = true, optional = true }
@@ -64,7 +65,6 @@ ipnet = { workspace = true, optional = true }
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
-opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
@@ -94,8 +94,9 @@ walkdir = { workspace = true, optional = true }
 zirbana-accounts = { workspace = true, features = ["azure", "google", "object-store"], optional = true }
 zirbana-docker = { workspace = true, optional = true }
 zirbana-machine = { workspace = true, optional = true }
+zirbana-reachability.workspace = true
 zirbana-registry = { workspace = true, optional = true }
-zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
+zirbana-telemetry = { workspace = true, optional = true }
 zirbana-terminal = { workspace = true, optional = true }
 
 [dev-dependencies]

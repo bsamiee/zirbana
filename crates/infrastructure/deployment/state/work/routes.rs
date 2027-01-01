@@ -6,28 +6,30 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretSlice};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana::errors::grouped;
 use zirbana::names::Hostname;
-use zirbana::provider::DnsZone;
+use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Origin, ResourceOptions, Rewrite, Rewriter, Segment};
-use zirbana::route::{self, Acme, Addressed, Edge, Ingress, Route, Visibility};
-use zirbana_dns::Stage;
+use zirbana::route::{self, Acme, Addressed, Ingress, Route, Visibility};
+use zirbana_kubernetes::routes::Listener;
+use zirbana_kubernetes::traffic::Origin::{Adopted, Created};
 use zirbana_kubernetes::traffic::Traffic;
 use zirbana_monitoring::contact::Contact;
 use zirbana_provisioning::outputs::Secret;
-use zirbana_reverse_proxy::traefik::RouteState;
+use zirbana_provisioning::procedure::Stage;
+use zirbana_reverse_proxy::traefik::{self, RouteState};
 use zirbana_state::records::Revision;
 use zirbana_state::{Holder, StateFailure};
 
 use super::workloads::Container;
 use super::{Infrastructure, Rewrite, stored};
 use crate::definition::disclosure::{Disclose, Disclosure};
-use crate::network::connectivity::names::Names;
 use crate::state::replicas::after;
 use crate::state::{Claim, Snapshot};
 
@@ -189,10 +191,9 @@ impl Routes {
     pub(crate) const fn is_empty(&self) -> bool { self.hostnames.is_empty() }
 
     pub(crate) fn is_same_without_edges(&self, other: &Self) -> bool {
-        let direct = |routes: &Self| {
-            routes.hostnames.iter().map(|(hostname, routes)| (hostname.clone(), routes.iter().map(|route| Route { edge: None, ..route.clone() }).collect::<Vec<_>>())).collect::<Vec<_>>()
-        };
-        direct(self) == direct(other)
+        let direct = |route: &Route| Route { exposure: route.tunnel().map_or_else(|| route.exposure.clone(), |_| route::Exposure::Public), ..route.clone() };
+        let [own, others] = [self, other].map(|routes| routes.hostnames.values().map(|routes| routes.iter().map(direct).collect::<Vec<_>>()).collect::<Vec<_>>());
+        self.hostnames.keys().eq(other.hostnames.keys()) && own == others
     }
 }
 
@@ -203,8 +204,7 @@ impl<Routed: Borrow<Addressed>> From<&[Routed]> for Routes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, derive_more::Display, Rewrite)]
-#[display("{}", Address::from(self))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, Rewrite)]
 pub enum Carrier {
     Entrance(Id<{ Kind::Machine }>),
     ServiceProxy(Id<{ Kind::Machine }>),
@@ -286,6 +286,23 @@ impl Publication {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Names {
+    pub listeners: BTreeSet<Listener>,
+    pub created: BTreeMap<String, NonZero<u16>>,
+    pub adopted: BTreeSet<String>,
+}
+
+impl From<&Traffic> for Names {
+    fn from(Traffic { routes, services }: &Traffic) -> Self {
+        let (created, adopted) = services.iter().partition_map(|(name, service)| match &service.origin {
+            Created { port } => Either::Left((name.clone(), *port)),
+            Adopted { .. } => Either::Right(name.clone()),
+        });
+        Self { listeners: routes.values().map(|route| route.listener.clone()).collect(), created, adopted }
+    }
+}
+
 // --- [NAMES]
 
 #[stored]
@@ -298,7 +315,7 @@ pub struct Announcement {
 impl Announcement {
     pub(crate) fn new(Addressed { zone, route, .. }: &Addressed, ingress: Option<&Ingress>) -> Self {
         let entered = |Ingress { entrances, ttl, .. }: &Ingress| Destination::Entrances { entrances: entrances.clone(), ttl: *ttl };
-        Self { zone: zone.id().into(), visibility: route.visibility, destination: route.edge.clone().map(Destination::Edge).or_else(|| ingress.map(entered)) }
+        Self { zone: zone.id().into(), visibility: route.visibility(), destination: route.tunnel().cloned().map(Destination::Tunnel).or_else(|| ingress.map(entered)) }
     }
 
     pub(crate) fn withdrawal(known: &HostnameRecords) -> Self { Self { zone: known.declared.id().into(), visibility: known.visibility, .. } }
@@ -306,7 +323,7 @@ impl Announcement {
 
 #[stored]
 pub enum Destination {
-    Edge(Edge),
+    Tunnel(cloudflare::Tunnel),
     Entrances { entrances: NEVec<route::Entrance>, ttl: Option<NonZero<u32>> },
 }
 
@@ -319,15 +336,10 @@ pub struct HostnameRecords {
 }
 
 impl HostnameRecords {
-    pub(super) const fn stage(&self) -> &'static str {
-        match self.publication.stage {
-            Stage::Unsent => "unsent",
-            Stage::Sent => "sent",
-            Stage::Accepted { .. } => "accepted",
-            Stage::Served => "served",
-        }
-    }
+    pub(super) fn stage(&self) -> &'static str { (&self.publication.stage).into() }
 }
+
+impl Stage<Infrastructure> for HostnameRecords {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -399,7 +411,13 @@ impl Claim {
 
 impl Snapshot {
     pub(crate) fn fronting(&self, process: &Address) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<u16>> {
-        self.services.fronting(process).filter(|(machine, _)| self.target(machine.name()).retains_work()).map(|(machine, port)| (machine.clone(), port)).collect()
+        let members = self.services.instances.values().flat_map(|held| &held.members);
+        let fronts = members.filter_map(|(location, member)| Some((location.machine()?, *member.fronts.get(process)?)));
+        fronts.filter(|(machine, _)| self.target(machine.name()).retains_work()).map(|(machine, port)| (machine.clone(), port)).collect()
+    }
+
+    pub(crate) fn recorded_routes(&self, carrier: &Carrier) -> impl Iterator<Item = (&str, &traefik::Routes)> {
+        self.publications.values().filter_map(move |publication| Some((publication.file.as_str(), publication.routes.serving.get(carrier).filter(|routes| !routes.is_empty())?)))
     }
 
     pub(crate) fn lacks_fronts(&self, process: &Address) -> bool {
@@ -429,12 +447,13 @@ impl Snapshot {
 
     pub fn drain_left(&self, machine: &Id<{ Kind::Machine }>, now: Timestamp) -> core::time::Duration {
         let carried = self.carried(machine).map(|(workload, _)| after(now, self.drain(&workload)));
-        let withdrawn = self.entrance(machine).and_then(|entrance| entrance.withdrawal.as_ref()?.ends());
+        let withdrawn = self.withdrawal(machine).and_then(Withdrawal::ends);
         let until = self.draining.values().copied().chain(carried).chain(withdrawn).max();
         until.and_then(|until| until.duration_since(now).try_into().ok()).unwrap_or_default()
     }
 
     pub(crate) fn entrance(&self, machine: &Id<{ Kind::Machine }>) -> Option<&Entrance> { self.entrances.get(&Address::from(machine).child(Segment::Ingress)) }
+    pub(crate) fn withdrawal(&self, machine: &Id<{ Kind::Machine }>) -> Option<&Withdrawal> { self.entrance(machine)?.withdrawal.as_ref() }
     pub(crate) fn gateway(&self, cluster: &Id<{ Kind::Cluster }>) -> Option<&Entrance> { self.entrances.get(&Address::from(cluster).child(Segment::Ingress)) }
     pub(crate) fn ordered_at(&self, machine: &Id<{ Kind::Machine }>) -> Option<SecretSlice<u8>> { Some(self.entrance(machine)?.ordered.as_ref()?.expose_secret().as_bytes().to_vec().into()) }
 
@@ -453,8 +472,7 @@ impl Snapshot {
     pub(crate) fn incomplete(&self) -> BTreeSet<Address> { self.serving_machines().flat_map(|machine| self.lacking(&machine)).collect() }
 
     pub(crate) fn may_return(&self, machine: &Id<{ Kind::Machine }>) -> bool {
-        let withdrawal = self.entrance(machine).and_then(|entrance| entrance.withdrawal.as_ref());
-        withdrawal.is_some_and(|withdrawal| !matches!(withdrawal.cause, WithdrawalCause::Requested { .. })) && self.target(machine.name()).is_open_to_visitors()
+        self.withdrawal(machine).is_some_and(|withdrawal| !matches!(withdrawal.cause, WithdrawalCause::Requested { .. })) && self.target(machine.name()).is_open_to_visitors()
     }
 
     pub(crate) fn carried(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Address, &Publication)> {

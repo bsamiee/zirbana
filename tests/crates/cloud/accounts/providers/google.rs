@@ -121,9 +121,8 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Ans
                     objects.insert(&held, object);
                 }
                 "PATCH" => {
-                    let fields = call.parameter("updateMask").unwrap_or_default().split(',').collect_vec();
-                    objects.edit(place, &fields.iter().map(|field| ((*field).to_owned(), Value::Null)).collect()).ok_or(StatusCode::NOT_FOUND)?;
-                    objects.edit(place, &fields.iter().map(|field| ((*field).to_owned(), call.body[*field].clone())).collect());
+                    let fields = call.parameter("updateMask").unwrap_or_default().split(',').map(|field| (field.to_owned(), call.body[field].clone()));
+                    replaced(objects, place, &fields.collect())?;
                 }
                 _ => {
                     let has_snapshots = objects.rows(&format!("{place}/snapshots")).next().is_some();
@@ -144,15 +143,12 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Ans
             let left = deletions.iter().map(row).collect_vec();
             additions.iter().map(row).all(|set| objects.get(&set).is_none() || left.contains(&set)).ok_or(StatusCode::CONFLICT)?;
             left.iter().for_each(|set| drop(objects.remove(set)));
-            additions.iter().for_each(|set| objects.insert(&row(set), set.clone()));
+            additions.iter().for_each(|set| _ = objects.insert(&row(set), set.clone()));
             let id = objects.next_id().to_string();
             objects.insert(&format!("{place}/{id}"), json!({ "id": id, "status": "done" }));
             Ok(json!({ "id": id, "status": "pending" }))
         }
-        ("POST", [owner @ .., "setLabels"]) => {
-            objects.edit(&owner.join("/"), &json!({ "labels": null }));
-            edited(objects, &owner.join("/"), &json!({ "labels": at(&call.body, "/labels") }))
-        }
+        ("POST", [owner @ .., "setLabels"]) => replaced(objects, &owner.join("/"), &json!({ "labels": at(&call.body, "/labels") })),
         ("POST", [server @ .., "setMachineType"]) => {
             let (server, size) = (server.join("/"), at(&call.body, "/machineType"));
             let is_off = objects.get(&server).ok_or(StatusCode::NOT_FOUND)?["status"] == "TERMINATED";
@@ -235,10 +231,8 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Ans
             }
             Ok(object)
         }
-        ("PUT", ["v1", ..]) => {
-            objects.edit(place, &json!({ "settings": null })).ok_or(StatusCode::NOT_FOUND)?;
-            edited(objects, place, &call.body)
-        }
+        ("PUT", [server @ .., "users"]) => objects.get(&server.join("/")).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND),
+        ("PUT", ["v1", ..]) => replaced(objects, place, &call.body),
         ("PUT", _) => {
             let id = json!({ "id": objects.get(place).ok_or(StatusCode::NOT_FOUND)?["id"] });
             objects.create(place, &merged(call.body.clone(), &id));
@@ -278,6 +272,7 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Ans
 }
 
 fn edited(objects: &mut Objects, place: &str, stated: &Value) -> Answered<Value> { objects.edit(place, stated).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND) }
+fn replaced(objects: &mut Objects, place: &str, stated: &Value) -> Answered<Value> { objects.replace(place, stated).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND) }
 
 fn change_item(objects: &mut Objects, place: &str, list: &str, field: &str, name: Option<&str>, change: impl FnOnce(Value) -> Answered<Value>) -> Answered<Value> {
     let mut items = array(objects.get(place).ok_or(StatusCode::NOT_FOUND)?, &format!("/{list}")).to_vec();

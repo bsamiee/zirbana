@@ -14,7 +14,7 @@ use zirbana_service_manager::supervision::{Check, Restart, Scope, Stop};
 use zirbana_service_manager::{ProcessState, Readiness, Service, ServiceError, ServiceGroup, ServiceId, ServiceManager, Trigger};
 use zirbana_ssh_tests::Container;
 
-use crate::fixtures::{HOURLY, PREFIX, first, folders};
+use crate::fixtures::{HOURLY, PREFIX, first};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -91,7 +91,7 @@ pub(super) async fn pending(group: ServiceGroup<'_>, declared: &[Service]) -> Re
 
 pub(super) async fn manager(machine: Machine) -> Result<ServiceManager, MachineError> {
     let home = machine.home().await?;
-    Ok(ServiceManager::new(machine, home.clone(), folders(home), folders("/var/lib".into())))
+    Ok(ServiceManager::new(machine, home.clone(), home.into(), PathBuf::from("/var/lib").into()))
 }
 
 pub(super) fn system(name: &str) -> ServiceId { ServiceId::new(format!("{PREFIX}{name}"), Scope::System) }
@@ -109,7 +109,7 @@ pub(super) fn sleeper(name: &str, scope: Scope, seconds: &str) -> Service {
 }
 
 pub(super) fn scripted(name: &str, script: &str) -> Service { Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper(name, Scope::System, "") } }
-pub(super) fn exporting(script: &str) -> Service { Service { trigger: Trigger::Schedule { schedule: HOURLY, .. }, ..scripted("export", script) } }
+pub(super) fn exporting(script: &str) -> Service { Service { trigger: HOURLY, ..scripted("export", script) } }
 
 pub(super) fn checked(script: &str, within: Duration) -> Trigger {
     let check = Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]);

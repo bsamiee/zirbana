@@ -31,6 +31,7 @@ probes = [
     "dep:futures",
     "dep:http",
     "dep:http-body-util",
+    "dep:hyper-util",
     "dep:reqwest",
     "dep:rust_decimal",
     "dep:rustls-platform-verifier",
@@ -43,7 +44,6 @@ probes = [
     "dep:url",
     "dep:x509-cert",
 ]
-schema = ["dep:schemars"]
 storage = [
     "probes",
     "dep:lettre",
@@ -66,6 +66,7 @@ derive_more = { workspace = true, features = ["debug", "into"] }
 futures = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
+hyper-util = { workspace = true, features = ["client-legacy"], optional = true }
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 lettre = { workspace = true, optional = true }
@@ -76,7 +77,7 @@ opentelemetry-semantic-conventions = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["gzip", "http2", "rustls"], optional = true }
 rust_decimal = { workspace = true, features = ["serde-with-float", "std"], optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-schemars = { workspace = true, features = ["uuid1"], optional = true }
+schemars = { workspace = true, features = ["uuid1"] }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }

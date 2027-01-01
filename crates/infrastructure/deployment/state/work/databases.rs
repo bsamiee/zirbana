@@ -5,9 +5,10 @@ use zirbana::overrides::DataOwner;
 use zirbana::provider::ProviderName;
 use zirbana::reference::Address;
 use zirbana_placement::services::{self, DatabaseShare, Delivery};
-use zirbana_provisioning::procedure::{Cause, Undo};
+use zirbana_provisioning::procedure::{Cause, Stage, Undo};
+use zirbana_provisioning::record::Request;
 
-use super::stored;
+use super::{Infrastructure, stored};
 use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -33,8 +34,8 @@ pub enum MoveStage {
     GivingUp { reason: String },
 }
 
-impl MoveStage {
-    pub(crate) fn undo(self, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+impl Stage<Infrastructure> for MoveStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
         match (self, cause) {
             (Self::Moving, Cause::Failed(failure)) if failure.class().is_transient() => Undo::Irreversible,
             (Self::Moving, _) => Undo::Stage(Self::GivingUp { reason: cause.to_string() }),
@@ -54,15 +55,10 @@ pub struct Maintenance {
 
 #[stored]
 pub struct Endpoint {
-    pub connection: Option<EndpointConnection> = None,
+    pub address: Option<String> = None,
+    pub login: Option<String> = None,
     pub owner: DataOwner,
     pub account: Option<ProviderName> = None,
     pub declared: Option<DatabaseShare> = None,
     pub schema: Option<String> = None,
-}
-
-#[stored]
-pub struct EndpointConnection {
-    pub endpoint: String,
-    pub login: Option<String> = None,
 }

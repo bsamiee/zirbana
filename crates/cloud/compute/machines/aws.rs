@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::error::ProvideErrorMetadata;
+use aws_sdk_ec2::operation::run_instances::{RunInstancesInput, builders::RunInstancesInputBuilder};
 use aws_sdk_ec2::types::{
     self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, EbsStatusDetails, EventCode, HttpTokensState, InstanceBlockDeviceMappingSpecification,
     InstanceLifecycleType, InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, InstanceStatusDetails, InstanceStatusEvent, InstanceStatusSummary,
@@ -19,7 +20,7 @@ use zirbana_accounts::aws::ec2::{Regional, filter, made, owner_tags, tag};
 use zirbana_accounts::aws::{Account, PROVIDER, read_error, write_error};
 use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Mutations, Natives, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
-use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request, addresses};
+use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, MachineOrder, Power, PowerState, Recovery, Request, addresses};
 use crate::accounts::{Compute, Suppliers};
 use crate::disks;
 use crate::hardware::{self, DiskKind, Hardware, architecture};
@@ -85,10 +86,8 @@ impl Kind<Account> for Machine {
                 boot: mapping.device_name() == instance.root_device_name(),
             })
         });
-        let is_primary =
-            |card: &types::InstanceNetworkInterface| card.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or_default() == 0);
-        let cards = instance.network_interfaces().iter().sorted_by_key(|card| !is_primary(card)).collect::<Vec<_>>();
-        let interfaces = cards.iter().filter_map(|card| Some(NetworkInterface { id: card.network_interface_id()?.to_owned(), primary: is_primary(card) }));
+        let slot = |card: &types::InstanceNetworkInterface| card.attachment().map_or((i32::MAX, None), |slot| (slot.network_card_index().unwrap_or_default(), slot.device_index()));
+        let cards = instance.network_interfaces().iter().sorted_by_key(|card| slot(card)).collect::<Vec<_>>();
         let kind = listed.get(&[regional.region.clone(), size.clone()]).map(Result::as_ref);
         let has_local_disks = kind.and_then(Result::ok).and_then(InstanceTypeInfo::instance_storage_supported) != Some(false);
         let specification = kind.map_or_default(|kind| kind.map_or_else(Hardware::unknown, hardware::aws::hardware));
@@ -108,7 +107,7 @@ impl Kind<Account> for Machine {
             size: Some(size),
             hardware: Hardware { vcpus: vcpus.or(specification.vcpus), architectures, ..specification },
             disks: instance_store.into_iter().chain(disks).collect(),
-            interfaces: interfaces.collect(),
+            interfaces: cards.iter().filter_map(|card| card.network_interface_id()).map(str::to_owned).collect(),
             public,
             private,
             ..
@@ -116,45 +115,14 @@ impl Kind<Account> for Machine {
         regional.observation(condition, machine)
     }
 
-    fn check(_: &Account, request: &Request<'_>) -> Result<(), ProviderError> {
-        interface(request)?;
-        request.order.size.name(PROVIDER).map(drop)
-    }
+    fn check(_: &Account, request: &Request<'_>) -> Result<(), ProviderError> { order(request, Owner::NOBODY).map(drop) }
 
     async fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, interface) = (request.launch::<Launch>(PROVIDER)?, interface(&request)?);
-        let (size, (kind, iops, throughput)) = (request.order.size.name(PROVIDER)?, performance(request.order.boot.kind.as_ref()));
-        let zone = account.zone_name(None).await?;
-        let boot = EbsBlockDevice::builder()
-            .encrypted(true)
-            .set_volume_size(request.order.boot.bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?)
-            .volume_type(kind)
-            .set_iops(iops)
-            .set_throughput(throughput)
-            .delete_on_termination(false)
-            .build();
-        let image = hardware::aws::boot_image(account, &launch.image).await?;
-        let root = image.root_device_name().ok_or_else(|| PROVIDER.refuse(&launch.image, "the image names no root device"))?;
-        let launched = account
-            .writer(account.location())
-            .run_instances()
-            .client_token(owner)
-            .image_id(&launch.image)
-            .instance_type(size.into())
-            .min_count(1)
-            .max_count(1)
-            .network_interfaces(interface)
-            .placement(Placement::builder().set_availability_zone(zone).build())
-            .metadata_options(InstanceMetadataOptionsRequest::builder().http_tokens(HttpTokensState::Required).build())
-            .tag_specifications(TagSpecification::builder().resource_type(ResourceType::Instance).tags(tag("Name", request.name)).tags(tag(Owner::KEY, owner)).build())
-            .tag_specifications(owner_tags(ResourceType::Volume, owner))
-            .tag_specifications(owner_tags(ResourceType::NetworkInterface, owner))
-            .block_device_mappings(BlockDeviceMapping::builder().device_name(root).ebs(boot).build())
-            .set_key_name(launch.ssh_key.clone())
-            .user_data(base64::encode(request.login.user_data(request.port)))
-            .send()
-            .await
-            .map_err(write_error)?;
+        let (Launch { image: id, .. }, (order, boot)) = (request.launch::<Launch>(PROVIDER)?, order(&request, owner)?);
+        let (zone, image) = (account.zone_name(None).await?, hardware::aws::boot_image(account, id).await?);
+        let root = image.root_device_name().ok_or_else(|| PROVIDER.refuse(id, "the image names no root device"))?;
+        let order = order.placement(Placement::builder().set_availability_zone(zone).build()).block_device_mappings(BlockDeviceMapping::builder().device_name(root).ebs(boot).build());
+        let launched = order.send_with(&account.writer(account.location())).await.map_err(write_error)?;
         made(launched.instances.into_iter().flatten().next().and_then(|instance| instance.instance_id), owner)
     }
 
@@ -200,7 +168,7 @@ impl Kind<Account> for Machine {
                 let answer = Client::new(&account.at(&machine.location)).describe_spot_instance_requests().filters(filter("instance-id", &machine.identity.id)).send().await;
                 answer.map_err(read_error)?.spot_instance_requests.unwrap_or_default()
             }
-            Lifecycle::Persistent { .. } | Lifecycle::Prepaid => Vec::new(),
+            Lifecycle::Persistent { .. } | Lifecycle::Prepaid { .. } => Vec::new(),
         };
         let renews = |request: &SpotInstanceRequest| {
             request.r#type() == Some(&SpotInstanceType::Persistent) && matches!(request.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled))
@@ -214,11 +182,27 @@ impl Kind<Account> for Machine {
     }
 }
 
-fn interface(request: &Request<'_>) -> Result<InstanceNetworkInterfaceSpecification, ProviderError> {
-    let Launch { subnet, public_ip, security_groups, .. } = request.launch::<Launch>(PROVIDER)?;
+fn order(request: &Request<'_>, owner: Uuid) -> Result<(RunInstancesInputBuilder, EbsBlockDevice), ProviderError> {
+    let (Launch { image, subnet, public_ip, security_groups, ssh_key }, MachineOrder { size, boot, .. }) = (request.launch::<Launch>(PROVIDER)?, request.order);
     let subnet = subnet.as_deref().ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a subnet"))?;
     let interface = InstanceNetworkInterfaceSpecification::builder().device_index(0).subnet_id(subnet).set_associate_public_ip_address(*public_ip);
-    Ok(interface.set_groups(Some(security_groups.clone())).delete_on_termination(true).build())
+    let (kind, iops, throughput) = performance(boot.kind.as_ref());
+    let bytes = boot.bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
+    let boot = EbsBlockDevice::builder().encrypted(true).set_volume_size(bytes).volume_type(kind).set_iops(iops).set_throughput(throughput).delete_on_termination(false);
+    let order = RunInstancesInput::builder()
+        .client_token(owner)
+        .image_id(image)
+        .instance_type(size.name(PROVIDER)?.into())
+        .min_count(1)
+        .max_count(1)
+        .network_interfaces(interface.set_groups(Some(security_groups.clone())).delete_on_termination(true).build())
+        .metadata_options(InstanceMetadataOptionsRequest::builder().http_tokens(HttpTokensState::Required).build())
+        .tag_specifications(TagSpecification::builder().resource_type(ResourceType::Instance).tags(tag("Name", request.name)).tags(tag(Owner::KEY, owner)).build())
+        .tag_specifications(owner_tags(ResourceType::Volume, owner))
+        .tag_specifications(owner_tags(ResourceType::NetworkInterface, owner))
+        .set_key_name(ssh_key.clone())
+        .user_data(base64::encode(request.login.user_data(request.port)));
+    Ok((order, boot.build()))
 }
 
 fn assigned(cards: &[&types::InstanceNetworkInterface]) -> Result<[Vec<IpAddr>; 2], ProviderError> {

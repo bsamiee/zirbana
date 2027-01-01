@@ -12,7 +12,7 @@ use zirbana_accounts::google::{Mutation, PROVIDER, Project};
 use zirbana_accounts::{Condition, Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
 
 use super::{linked, regional_resource_path};
-use crate::networks::named;
+use crate::networks::{named, reserved};
 use crate::resources::{Integrity, NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, TimeoutSeconds};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,7 +39,7 @@ impl Kind<Project> for NatGateway {
 
     fn observe(_: &Project, native: Router, addresses: &BTreeMap<String, Ipv4Addr>) -> Result<Observation<Self>, ProviderError> {
         let network = linked(native.network.as_deref());
-        let place = |subnet: Option<String>| Placement { network: network.clone(), subnet, default_gateway: true };
+        let place = |subnet: Option<String>| Placement { network: network.clone(), subnet };
         let placements = native.nats.iter().flat_map(|nat| match nat.subnetworks.as_slice() {
             [] => vec![place(None)],
             served => served.iter().map(|subnet| place(Some(linked(subnet.name.as_deref())))).collect(),
@@ -62,12 +62,12 @@ impl Kind<Project> for NatGateway {
         let served = RouterNatSubnetworkToNat::new().set_name(wanted.subnet).set_source_ip_ranges_to_nat([SourceIpRangesToNat::AllIpRanges]);
         let nat = RouterNat::new().set_name(named(owner)).set_nat_ip_allocate_option(NatIpAllocateOption::AutoOnly);
         let nat = nat.set_source_subnetwork_ip_ranges_to_nat(SourceSubnetworkIpRangesToNat::ListOfSubnetworks).set_subnetworks([served]);
-        let nat = configure_nat(nat, &wanted, &reserved(project, &wanted).await?);
+        let nat = configure_nat(nat, &wanted, &links(project, &wanted).await?);
         project.insert::<Self, _>(&wanted, owner, Router::new().set_description(owner).set_network(wanted.network).set_nats([nat])).await
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, wanted: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let (path, addresses) = (Router::at(project, found)?, reserved(project, wanted).await?);
+        let (path, addresses) = (Router::at(project, found)?, links(project, wanted).await?);
         let serves = |nat: &RouterNat| nat.subnetworks.is_empty() || nat.subnetworks.iter().any(|subnet| linked(subnet.name.as_deref()) == wanted.subnet);
         let nats = Self::current(project, found).await?.nats.into_iter().map(|nat| if serves(&nat) { configure_nat(nat, wanted, &addresses) } else { nat });
         PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
@@ -78,15 +78,10 @@ fn subnet_region<'input>(project: &'input Project, wanted: &NatGatewayRequest<'i
     Ok(Subnetwork::path(project, &project.location, wanted.subnet)?.place.name())
 }
 
-async fn reserved(project: &Project, wanted: &NatGatewayRequest<'_>) -> Result<Vec<String>, ProviderError> {
+async fn links(project: &Project, wanted: &NatGatewayRequest<'_>) -> Result<Vec<String>, ProviderError> {
     let region = subnet_region(project, wanted)?;
-    let links = wanted.addresses.iter().map(async |ip| {
-        let address = ip.to_string();
-        let is_held = |native: &model::Address| native.address.as_deref() == Some(address.as_str()) && last(native.region.as_deref()).as_deref() == Some(region);
-        let held = model::Address::list(project, Some(format!("address = \"{ip}\""))).try_filter(|native| ready(is_held(native))).try_next().await?;
-        held.and_then(|native| native.self_link).ok_or_else(|| PROVIDER.refuse(ip, Refusal::State("no address of the project in the region of the subnet has it reserved")))
-    });
-    join_all(links).await.into_iter().collect()
+    let held = model::Address::list(project, None).try_filter(move |native| ready(last(native.region.as_deref()).as_deref() == Some(region)));
+    reserved(PROVIDER, wanted.addresses, held.try_filter_map(|native| ready(Ok(native.address.and_then(|ip| ip.parse::<Ipv4Addr>().ok()).zip(native.self_link))))).await
 }
 
 fn configure_nat(nat: RouterNat, wanted: &NatGatewayRequest<'_>, addresses: &[String]) -> RouterNat {

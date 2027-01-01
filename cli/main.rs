@@ -1,4 +1,4 @@
-#![feature(nonpoison_mutex, sync_nonpoison)]
+#![feature(nonpoison_mutex, sync_nonpoison, try_blocks_heterogeneous)]
 
 use std::process::ExitCode;
 

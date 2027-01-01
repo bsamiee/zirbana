@@ -13,10 +13,10 @@ use zirbana_accounts::{Answer, ProviderError};
 use zirbana_build::BuildError;
 use zirbana_configuration::{ProjectError, WriteError};
 use zirbana_docker::DockerError;
-use zirbana_provisioning::errors::{ChangeError, Failure, Fault, Pending};
+use zirbana_provisioning::errors::{ChangeError, Fault, Pending};
 use zirbana_state::StateFailure;
 
-use super::failure::{RemovalSelection, SuggestedArguments, SuggestedCall, SuggestedRemoval};
+use super::failure::{RemovalSelection, SuggestedCall, SuggestedRemoval};
 use super::{DeploymentError, Ended, Regroup, Reported, Stale, Unsupplied};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -105,24 +105,9 @@ impl Classified for StateFailure {
     }
 
     fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> {
-        let (partition, call): (_, fn(SuggestedArguments) -> SuggestedCall) = match self {
-            Self::Held { partition, .. } => (partition, SuggestedCall::StateInspect),
-            Self::Changed { partition, .. } => (partition, SuggestedCall::Plan),
-            Self::Altered { .. }
-            | Self::Arriving { .. }
-            | Self::Conflict { .. }
-            | Self::Encode(_)
-            | Self::Ended { .. }
-            | Self::Key(_)
-            | Self::Moved { .. }
-            | Self::Reader { .. }
-            | Self::Sealing(_)
-            | Self::Store(_)
-            | Self::Unconditional { .. }
-            | Self::Unread { .. } => return None,
-        };
+        let Self::Held { partition, .. } = self else { return None };
         let own = partition.parse::<Name>().ok().filter(|own| own.as_ref() == environment.map_or(LOCAL, AsRef::as_ref))?;
-        Some(call(own.into()))
+        Some(SuggestedCall::StateInspect(own.into()))
     }
 }
 
@@ -235,7 +220,6 @@ classified! {
     Refusal { _ => FailureClass::Refused } => |message| Diagnostic { message, position: None, related: Vec::new() }.into();
     zirbana_registry::RegistryError;
     zirbana_certificates::acme::RequestError;
-    zirbana_volumes::ServerError;
     zirbana_service_manager::ServiceError;
     zirbana_ssh::SshError;
     zirbana_telemetry::storage::StoreError;
@@ -252,6 +236,10 @@ classified! {
         Self::Independent(failures) => failures.into(),
         error => Arc::new(error).into(),
     };
+    zirbana_object_storage::BucketError => |error| match error {
+        Self::Transfer(source) => source.into(),
+        error => Arc::new(error).into(),
+    };
     zirbana_object_storage::container::ContainerError => |error| match error {
         Self::Docker(source) => (*source).into(),
         Self::Store(source) => source.into(),
@@ -265,19 +253,7 @@ classified! {
         Self::Cleanup { failure, cleanup } => DeploymentError::from(*failure).cleanup(*cleanup),
         error => Arc::new(error).into(),
     };
-    zirbana::DocumentError { _ => FailureClass::Refused } => |error| match error {
-        Self::Rules { refusals, .. } => refusals.into(),
-        Self::Shape(source) => source.into(),
-    };
-    Failure<Address, ProviderError> {
-        Self::Change(error) => error.class(),
-        Self::Effect(error) => error.class(),
-        Self::Unrestored { failure, .. } => failure.class(),
-    } => |error| match error {
-        Failure::Change(error) => error.into(),
-        Failure::Effect(error) => error.into(),
-        Failure::Unrestored { failure, cleanup } => DeploymentError::from(*failure).cleanup(*cleanup),
-    };
+    zirbana::DocumentError { _ => FailureClass::Refused } => |error| error.refusals.into();
     zirbana_placement::PlanError { error => error.kind().into() } => |error| match error {
         Self::Refused(refusals) => refusals.into(),
         Self::Unconnected { subject, reason } => DeploymentError::reported(FailureClass::Refused, reason.to_string()).at(*subject),

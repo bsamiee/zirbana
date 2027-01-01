@@ -21,13 +21,14 @@ use zirbana_accounts::{
 };
 use zirbana_costs::Partial;
 use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
+use zirbana_reachability::paths::Trust;
 
-use super::{DatabaseService, Trust, nonempty};
+use super::{DatabaseService, nonempty};
 use crate::offers::{Offer, Terms};
 use crate::pools::{self, Pool};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, CopyMethod, Copying, Endpoint, Engine, Firewall, Network, Origin, Point, Request, Role, Server, Setting,
-    Software, Source,
+    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Firewall, Network, Origin, Point, Request, Role, Server, Software,
+    Source,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -324,17 +325,17 @@ impl Kind<Team> for Server {
     async fn apply(team: &Team, server: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &*server.identity.id;
         let update = async |setting: &str, body: Value| team.client.submit(Method::PUT, ["databases", id, setting], Some(&body)).await;
-        match change.lacking(Some(&server.observed)).first() {
-            Some(Setting::ExpiresAt(at)) => {
-                let tag = expiry_tag(*at, server.name.as_deref().unwrap_or(id));
+        match change.lacking(Some(&server.observed)) {
+            Change { expires_at: Some(at), .. } => {
+                let tag = expiry_tag(at, server.name.as_deref().unwrap_or(id));
                 Mutations::new().then(expiry_of(server).iter().map(|former| team.client.delete(["tags", former]))).then([team.tag_resources(&tag, "database", [id])]).await
             }
-            Some(Setting::Sources(sources)) => update("firewall", json!({ "rules": rules(sources)? })).await,
-            Some(Setting::Capacity(Capacity { size, nodes, storage_bytes, .. })) => {
+            Change { sources: Some(sources), .. } => update("firewall", json!({ "rules": rules(&sources)? })).await,
+            Change { capacity: Some(Capacity { size, nodes, storage_bytes, .. }), .. } => {
                 let nodes = nodes.or_else(|| server.observed.capacity.as_ref()?.nodes);
                 update("resize", json!({ "size": size, "num_nodes": nodes, "storage_size_mib": storage_bytes.map(|bytes| bytes.get().div_ceil(MIB)) })).await
             }
-            Some(Setting::Administrator(_)) | None => Ok(Operation::default()),
+            Change { .. } => Ok(Operation::default()),
         }
     }
 
@@ -350,8 +351,8 @@ impl DatabaseService for Team {
         const DECODE: &str = "decode the authority of the cluster";
         let id = &server.identity.id;
         match self.client.get::<Cluster>(["databases", id], &[]).await?.engine.as_deref() {
-            Some(ADVANCED) => Ok(Trust::PublicRoots),
-            Some(engine) if engine == slug(Engine::Valkey) => Ok(Trust::Unknown),
+            Some(ADVANCED) => Ok(Trust::Public),
+            Some(engine) if engine == slug(Engine::Valkey) => Ok(Trust::Unverified),
             Some(_) | None => {
                 let Certificate { certificate } = self.client.get(["databases", id, "ca"], &[]).await?;
                 let certificate = base64::Engine::decode(&BASE64_STANDARD, certificate).map_err(ProviderError::sdk(PROVIDER, DECODE))?;
@@ -360,7 +361,7 @@ impl DatabaseService for Team {
         }
     }
 
-    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
+    async fn administrator_password(&self, server: &Observation<Server>, _: &str) -> Result<Option<SecretString>, ProviderError> {
         Ok(self.client.get::<Cluster>(["databases", &server.identity.id], &[]).await?.connection.and_then(|connection| connection.password))
     }
 
@@ -373,7 +374,7 @@ impl DatabaseService for Team {
     }
 
     fn copying(&self, _: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
-        Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation: true, increment_seconds: const { NonZero::new(3_600).unwrap() }, .. }, .. })
+        Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation: true, increment: SignedDuration::from_hours(1), .. }, .. })
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {

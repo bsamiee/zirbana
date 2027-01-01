@@ -53,7 +53,7 @@ Provider rules allow traffic inside a network and from its peers. Direct public 
 
 Manage access yourself for networks declared with `existing` or `adopt` and for EC2 instances with explicit `launch.securityGroups`. Declaring a subnet, route or gateway in such a network can manage that part independently. In a network with a managed firewall, `plan` names each instance that has security groups of its own.
 
-`plan` reports other owners' rules, wider SSH access and rules it cannot interpret. A denial covering an entire requested rule blocks the change. Partial denials can prevent access. AWS checks include network ACLs of subnets with an internet gateway route. Lowest matching rule number wins and replies need outbound ports 1024 through 65535. At Google Cloud, firewall policies of the organization, the network and the regions of its subnets count in the order in which Google Cloud evaluates them. Private AWS subnet ACLs and Azure interface groups are outside the read.
+`plan` reports other owners' rules, wider SSH access and rules it cannot interpret. A denial covering an entire requested rule blocks the change. Partial denials can prevent access. AWS checks include network ACLs of subnets with an internet gateway route. Lowest matching rule number wins and replies need outbound ports 1024 through 65535. At Google Cloud, firewall policies of the organization, the network and the regions of its subnets count in the order in which Google Cloud evaluates them, once the network exists. An `apply` that creates it reads them after its subnets. Private AWS subnet ACLs and Azure interface groups are outside the read.
 
 `apply` opens new provider rules before preparing machines. Closing former rules requires a complete environment apply and expiry of prior DNS answers. Failed or selected-app runs can leave both sets open.
 
@@ -104,12 +104,13 @@ NetBird's client lets all traffic of its interface into this table, and puts tha
 
 Declare nonoverlapping CIDR blocks and subnets. Blocks of peered networks must be disjoint. DigitalOcean subnet ranges must be disjoint across networks using the same credential. Reserve ranges outside your office and VPN networks. AWS and Azure can add blocks. Existing blocks stay for the network's lifetime.
 
-New networks meet the limits of their supplier on ranges:
+One plan names everything a supplier does not take of your networks and servers, each at its line of the definition, before anything is ordered:
 - AWS takes private blocks from one of `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, and none of `198.19.0.0/16` beside them
 - AWS takes one block of `10.0.0.0/16` at most, and none of `172.31.0.0/16` with another one of `172.16.0.0/12`
 - AWS excludes `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` and `224.0.0.0/4`
 - AWS has the [whole table](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-cidr-blocks.html) in its guide
 - Azure needs an IPv4 block, and takes an IPv6 one beside it. New subnets there have an IPv4 `cidr`
+- DigitalOcean keeps `10.229.0.0/16`, `10.244.0.0/15` and `10.246.0.0/24` for itself
 
 Declare each machine in one provider subnet within its account and location, or supply an existing interface, network or subnet in its launch settings. A plan refuses both at once. A [pool](machines.md#06-placement) in `machines` stands for all its members. New AWS subnets need an Availability Zone and Google Cloud subnets a region. New machines join at launch. Listing an existing machine describes its attachment and never moves it. [Inventory](providers.md#031-inventory) lists native networks and subnets in configured scopes.
 
@@ -164,7 +165,10 @@ Processes and the programs that call them can run on different machines. In an e
 - `drift` names a route that somebody changed in such a proxy, with the machine and the process it leads to. The next `apply` puts it back
 - Calls get status 404 until the first copy is released, and 503 while no copy is healthy
 - Traefik opens its ports when it starts, so an `apply` that brings the first call to a process on a machine replaces the proxy there
-- Replacing the proxy interrupts the calls and buckets behind it for seconds. The plan shows that as `fronts` of the proxy
+- Plans show that as `fronts` of the proxy
+- Its successor starts beside it with every recorded route, and the former proxy ends its calls before it leaves
+- Where programs of the host call a process, or the machine serves buckets, the proxy holds ports of the machine
+- Replacing such a proxy interrupts the calls and buckets behind it for seconds, and the plan says so
 
 One calculation answers which ways lead from a program to a server. Placement, connections, grants, published ports and firewalls ask it, and [`zirbana-reachability`](../../crates/networking/reachability/README.md) offers it to other programs.
 

@@ -25,8 +25,7 @@ use zirbana_declarations::{Disk, DiskFilesystem, Environment, Machine, ProcessRu
 use zirbana_declarations::{app, backend, container, disk, environment, nfs, node, place, postgres, shared_filesystem, subnet, volume, vpc};
 use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::Run;
-use zirbana_deployment::inspection::{Decision, Recovery, Requests, Settlement};
-use zirbana_deployment::plan::inventory::holdings::{Held, Holdings};
+use zirbana_deployment::inspection::{Decision, Recovery, Settlement};
 use zirbana_deployment::plan::report::Plan;
 use zirbana_deployment::releases::Applied;
 use zirbana_deployment::state::work::lifecycle::MachineStage;
@@ -34,14 +33,13 @@ use zirbana_deployment::state::work::machines::MachineOrder;
 use zirbana_deployment::state::work::storage::{self, AttachedServer, Attachment, DiskDetails, Filesystem, MountedDisk};
 use zirbana_deployment::state::work::workloads::{Attempt, Process, Program, Purpose, TaskRun};
 use zirbana_deployment::state::work::{Infrastructure, Receipt};
-use zirbana_deployment::{Context, DeploymentError};
+use zirbana_deployment::{Context, DeploymentError, Operator};
 use zirbana_faults::{Failpoint, Fault, Pause};
 use zirbana_placement::{candidates::Assignment, resources};
 use zirbana_project_tests::document;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_service_manager::runs::Exit;
-use zirbana_state::Scope;
 use zirbana_volumes::mounts::{self, Format, Mount, Source};
 
 use crate::environments::{Checkout, OWNER, bought, is_refused, lost, object, unserved};
@@ -62,26 +60,25 @@ pub(crate) struct Studio<'cloud> {
 impl Studio<'_> {
     pub(crate) fn capacity(&self) -> incus::Machine { incus::machine(Endpoint::unix(self.internet.socket.display().to_string()), "default").pool("default") }
     pub(crate) fn server(&self, name: &str) -> Machine { server(name, self.capacity().launch(Launch::new("debian"))) }
-    pub(crate) fn declaring(&self, environment: &Environment) -> Outcome<Checkout> { Ok(self.checkout.beside(document(&backend("tools").environments(environment))?)?) }
 
     fn sized(&self, cpus: i64) -> Environment { environment("production").machines(server("web", self.capacity().cpus(cpus).launch(Launch::new("debian")))) }
 
     // --- [RUNS]
 
-    pub(crate) async fn apply(&self, environment: &Environment) -> Outcome<Applied> { Ok(self.declaring(environment)?.apply().await?) }
+    pub(crate) async fn apply(&self, environment: &Environment) -> Outcome<Applied> { Ok(self.checkout.next(environment)?.apply().await?) }
     pub(crate) async fn losing(&self, point: &Arc<Failpoint>, loss: Loss, environment: &Environment) -> Outcome<Applied> { self.internet.losing_writes(point, loss, self.apply(environment)).await }
 
     async fn cut(&self, order: usize, environment: &Environment) -> Outcome<Applied> { self.losing(&Fault::Unreachable.at(order), Loss::Closed, environment).await }
 
-    async fn settle(&self, environment: &Environment, requests: Requests) -> Outcome<(Option<Settlement>, usize)> {
-        let mut settled = self.declaring(environment)?.recover(requests).await?;
+    async fn settle(&self, environment: &Environment, decided: Option<(Uuid, Decision)>) -> Outcome<(Option<Settlement>, usize)> {
+        let mut settled = self.checkout.next(environment)?.recover(decided).await?;
         Ok((settled.resources.remove(&"disk:data".parse()?), self.internet.written()))
     }
 
     // --- [RECORDS]
 
     pub(crate) async fn recorded(&self, environment: &Environment) -> Outcome {
-        for declared in self.declaring(environment)?.document.environments.iter().flat_map(|named| &named.machines) {
+        for declared in self.checkout.next(environment)?.document.environments.iter().flat_map(|named| &named.machines) {
             let server = bought(object::<machines::Machine>(None, declared.id.name().as_ref()), ());
             self.checkout.place(&declared.id.to_string(), Request::completed(MachineOrder::from(declared), server)).await?;
         }
@@ -95,7 +92,7 @@ impl Studio<'_> {
 
     async fn left_on(&self, former: &str, environment: &Environment) -> Outcome<Identity> {
         let identity = Identity { id: "default/ledger".to_owned(), immutable: format!("default/ledger@{CREATED}") };
-        let declared = self.declaring(environment)?.document.environments.pop().ok_or("no environment is declared")?;
+        let declared = self.checkout.next(environment)?.document.environments.pop().ok_or("no environment is declared")?;
         let (machine, disk) = declared.machines.first().zip(declared.disks.first()).ok_or("no disk is declared")?;
         let scope = json!(machine.capacity.provider_scope().ok_or("the machine has no supplier")?.without_placement());
         let ordered = storage::Disk { scope, size: disk.size, kind: None, snapshot: None, filesystem: disk.filesystem, placement: None, origin: Origin::Create };
@@ -146,7 +143,13 @@ fn earlier(plan: &Plan) -> Outcome<BTreeMap<Address, BTreeSet<Address>>> {
 }
 
 impl Checkout {
-    async fn recover(&self, requests: Requests) -> Result<Recovery, DeploymentError> { self.operate("state settle", async |operator| operator.settle(requests).await).await }
+    async fn recover(&self, decided: Option<(Uuid, Decision)>) -> Result<Recovery, DeploymentError> {
+        let settling = async |operator: &Operator<'_>| match decided {
+            Some((request, decision)) => operator.settle_request(request, decision).await,
+            None => operator.settle(None).await,
+        };
+        self.operate("state settle", settling).await
+    }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -184,9 +187,9 @@ fn a_lost_order_is_settled_by_its_supplier_or_an_operator_and_sent_by_neither() 
             let order = studio.order().await?.id;
             Ok((order, format!("volume-{}", order.simple())))
         };
-        let settle = async |request: Uuid, decision: Decision| studio.settle(&declared, Requests::One { request, decision }).await;
+        let settle = async |request: Uuid, decision: Decision| studio.settle(&declared, Some((request, decision))).await;
         let named = |object: &str| Decision::Id(format!("default/{object}"));
-        let repair = async || studio.settle(&declared, Requests::All).await;
+        let repair = async || studio.settle(&declared, None).await;
         let is_open = |(settlement, written): (Option<Settlement>, usize)| (settlement.as_ref().map(Settlement::is_open), written);
 
         let (first, volume) = lose().await?;
@@ -221,7 +224,7 @@ fn a_repair_settles_a_lost_resize_by_what_was_sent_and_not_by_a_later_declaratio
         assert_eq!((studio.order().await?.id, studio.internet.written()), (resize, 0), "another size waits for the open request");
         studio.edit(&volume_path("ledger"), &json!({ "config": { "size": "37GiB" } }));
         let settled = Settlement::Settled { object: Some("default/ledger".to_owned()) };
-        assert_eq!((studio.settle(&sized("53GiB"), Requests::All).await?, studio.order().await?.id), ((Some(settled), 0), resize));
+        assert_eq!((studio.settle(&sized("53GiB"), None).await?, studio.order().await?.id), ((Some(settled), 0), resize));
         Ok(())
     })
 }
@@ -237,9 +240,9 @@ fn a_seed_whose_machine_left_ends_on_the_word_of_an_operator_and_is_due_again() 
         let shop = app("shop", node("shop")).resources("db", postgres()).processes("fill", zirbana_declarations::Process::new().run(ProcessRun::seed("db")));
         let checkout = studio.checkout.beside(document(&backend("tools").apps(shop).environments(environment("production")))?)?;
         checkout.update(|state| state.place(&address, sent.clone())).await?;
-        let named = checkout.recover(Requests::One { request: sent.id, decision: Decision::Id("archives/shop_db".to_owned()) }).await;
+        let named = checkout.recover(Some((sent.id, Decision::Id("archives/shop_db".to_owned())))).await;
         assert!(is_refused(&named, &address), "nobody can name an object for it");
-        let closed = checkout.recover(Requests::One { request: sent.id, decision: Decision::Absent }).await?;
+        let closed = checkout.recover(Some((sent.id, Decision::Absent))).await?;
         assert_matches!(closed.resources.get(&address), Some(Settlement::Closed { .. }), "{closed}");
         let left = checkout.state().await?.record(&address).and_then(Record::open).and_then(|open| open.receipt.clone());
         assert_eq!(left, Some(Receipt::from(Attempt::Due(Purpose::Seed(database)))), "what the next `apply` finds of it");
@@ -255,14 +258,14 @@ fn an_apply_that_lost_its_claim_waits_for_no_answer(#[case] meanwhile: fn(&Cance
     supplied(silent, async |studio| {
         let web = studio.server("web");
         let disks = ["data", "index"].map(|name| disk(name, &web).size("20GiB").detached(true));
-        let checkout = studio.declaring(&environment("production").machines(&web).disks(disks))?;
-        let (run, apps, second) = (Run::new("apply", checkout.host.started), Apps::new(), Pause::before(1));
+        let checkout = studio.checkout.next(&environment("production").machines(&web).disks(disks))?;
+        let (run, apps, second) = (Run::new("apply"), Apps::new(), Pause::before(1));
         let operator = Context::new(&run, &checkout.host, &checkout.document).operator(&checkout.environment)?;
         let point = Arc::clone(&second.point);
         let mut applying = pin!(studio.internet.losing_writes(&point, Loss::Closed, Box::pin(operator.apply(&apps))));
         let paused = second.during(&mut applying).await?;
         meanwhile(&run.cancellation);
-        checkout.partition([checkout.document.backend.as_ref(), checkout.environment.as_ref()]).take_over(&Scope::everything()).await?;
+        checkout.operator()?.unlock(&checkout.environment, &[]).await?;
         paused.resume();
         let ended = timeout(Duration::from_secs(5), applying).await;
         assert_eq!((ended.is_ok(), studio.internet.written()), (true, 2), "the run ends while its supplier still owes an answer");
@@ -301,7 +304,7 @@ fn one_change_at_a_time_acts_on_a_machine_whatever_disks_come_stay_and_leave() -
         for (name, from) in moves.iter().filter_map(|(name, from, _)| Some((name, (*from)?))) {
             studio.checkout.place(&format!("disk:{name}/attachment"), attached(from)).await?;
         }
-        let plan = studio.declaring(&declared)?.inspect().await?;
+        let plan = studio.checkout.next(&declared)?.inspect().await?;
         let earlier = earlier(&plan)?;
         let is_ordered = |one: &Address, other: &Address| [(one, other), (other, one)].into_iter().any(|(first, then)| earlier.get(then).is_some_and(|needs| needs.contains(first)));
         for machine in PLACES.into_iter().flatten() {
@@ -325,7 +328,7 @@ fn a_program_starts_after_the_disk_of_another_machine_serves_its_files() -> Outc
         let reader = container("reader", unserved("reader")).mounts("/files", &shared);
         let office = vpc("office", "10.20.0.0/16").subnets(subnet("10.20.1.0/24").machines((&files, &web)));
         let stored = environment("production").machines((&files, &web)).networks(office).disks(media).shared_filesystems(served).volumes(shared);
-        let plan = studio.declaring(&stored.place(place(&reader).on(&web)).containers(reader))?.inspect().await?;
+        let plan = studio.checkout.next(&stored.place(place(&reader).on(&web)).containers(reader))?.inspect().await?;
         let before = earlier(&plan)?.remove(&"container:reader".parse()?).ok_or_else(|| plan.to_string())?;
         let needed = ["disk:media/filesystem", "shared-filesystem:media", "shared-filesystem:media/machine:web", "volume:files/machine:web"].try_map(str::parse::<Address>)?;
         assert_eq!(&BTreeSet::from(needed) - &before, BTreeSet::new(), "{plan}");
@@ -430,9 +433,10 @@ fn a_server_takes_another_storage_pool_for_the_next_disks_of_its_machine() -> Ou
         let storing = |pool: &str| environment("production").machines(server("web", studio.capacity().pool(pool).launch(Launch::new("debian"))));
         studio.recorded(&storing("default")).await?;
         let applied = studio.apply(&storing("fast")).await?;
-        let (state, declared) = (studio.checkout.state().await?, studio.declaring(&storing("fast"))?.ordered()?);
+        let (state, next) = (studio.checkout.state().await?, studio.checkout.next(&storing("fast"))?);
         let order = state.record(&"machine:web".parse()?).and_then(Record::work_of::<MachineOrder>);
-        assert_eq!(order.map(|order| &order.capacity), Some(&declared.capacity), "{applied}");
+        let declared = next.document.environments.iter().flat_map(|named| &named.machines).map(|machine| &machine.capacity).next();
+        assert_eq!(order.map(|order| &order.capacity), declared, "{applied}");
         Ok(())
     })
 }
@@ -450,9 +454,8 @@ fn a_plan_reads_an_account_once_for_the_volumes_of_each_storage_pool() -> Outcom
             }
         });
         ["web", "worker"].into_iter().for_each(|name| studio.stand(name, 103, None));
-        let plan = studio.declaring(&environment("production").machines(machines))?.inspect().await?;
-        let [Holdings { held: Held::Compute(stock), .. }] = plan.inventory.holdings.as_slice() else { return Err(plan.to_string().into()) };
-        let volumes = stock.disks.iter().flat_map(|disks| &disks.resources).map(|disk| disk.found.identity.id.as_str()).sorted().collect_vec();
+        let plan = studio.checkout.next(&environment("production").machines(machines))?.inspect().await?;
+        let volumes = plan.inventory.holdings.objects.iter().map(|object| object.identity.id.as_str()).filter(|id| id.ends_with("/ledger")).sorted().collect_vec();
         assert_eq!(volumes, ["default/ledger", "fast/ledger"], "{plan}");
         Ok(())
     })
@@ -470,7 +473,7 @@ fn the_changes_and_the_drift_of_a_plan_agree_on_a_server(#[case] cpus: &str, #[c
         studio.edit("instances/web", &json!({ "config": { "limits.cpu": cpus } }));
         let (declared, web) = (studio.sized(1), "machine:web".parse::<Address>()?);
         studio.recorded(&declared).await?;
-        let plan = studio.declaring(&declared)?.inspect().await?;
+        let plan = studio.checkout.next(&declared)?.inspect().await?;
         let planned = plan.changes.as_ref().and_then(|changes| changes.find(&web)).map(|change| change.action);
         let fields = plan.drift.iter().filter_map(|report| report.differences.get(&web)).flatten();
         let drifted = fields.filter(|field| field.is_drifted()).map(|field| field.name.as_str()).collect_vec();
@@ -485,7 +488,7 @@ fn a_borrowed_server_of_another_size_is_refused_once_beside_what_it_has() -> Out
         studio.stand("web", 103, None);
         studio.edit("instances/web", &json!({ "config": { "limits.cpu": "2" } }));
         let borrowed = server("web", studio.capacity().cpus(1)).existing("web");
-        let (report, web) = (studio.declaring(&environment("production").machines(borrowed))?.drift().await?, "machine:web".parse::<Address>()?);
+        let (report, web) = (studio.checkout.next(&environment("production").machines(borrowed))?.drift().await?, "machine:web".parse::<Address>()?);
         let fields = report.differences.get(&web).into_iter().flatten().map(|field| field.name.as_str());
         let refusals = report.unread.iter().filter(|unread| unread.address.as_ref() == Some(&web));
         assert_eq!((fields.collect_vec(), refusals.count()), (vec!["cpus"], 1), "{report}");

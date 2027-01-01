@@ -56,7 +56,7 @@ impl Site {
     pub(super) async fn folders(&self) -> Result<[BTreeSet<PathBuf>; 2], VolumeError> { self.folders_on(&self.machine, &self.mount.path).await }
 
     pub(super) async fn record(&self, id: Uuid) -> Result<Option<(Option<u32>, Option<VolumeRefusal>)>, VolumeError> {
-        Ok(self.mount.records(&self.machine).await?.remove(&id).map(|Listing { owner, contents, .. }| (owner, contents.err())))
+        Ok(self.mount.records(&self.machine).await?.remove(&id).map(|Listing { owner, contents }| (owner, contents.err())))
     }
 
     pub(super) async fn folders_on(&self, server: &Machine, root: &Path) -> Result<[BTreeSet<PathBuf>; 2], VolumeError> {
@@ -119,7 +119,7 @@ impl Computer {
     pub(super) fn unmount(&self) -> io::Result<String> { self.sh("umount --all --force --lazy --types nfs4") }
 
     pub(super) async fn share(&self, export: Export) -> Result<Site, VolumeError> {
-        let (mount, _) = Mount::share(&self.machine, Path::new(MOUNTPOINT), export, None, WITHIN).await?;
+        let mount = Mount::share(&self.machine, Path::new(MOUNTPOINT), export, None, WITHIN).await?;
         Ok(Site { machine: self.machine.clone(), mount })
     }
 }

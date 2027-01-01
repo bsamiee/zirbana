@@ -8,7 +8,7 @@ use futures::future::join_all;
 use globset::GlobBuilder;
 use itertools::Itertools;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Deserializer, Map, Value};
 use tempfile::TempDir;
 use walkdir::WalkDir;
 use zirbana::app::App;
@@ -126,8 +126,8 @@ struct Restoration {
 
 impl Restoration {
     async fn read(assets: &Path) -> Result<Self, ProjectError> {
-        let text = existing(fs_err::tokio::read(assets).await).map_err(inaccessible(assets))?;
-        text.map_or_else(|| Ok(Self::default()), |text| serde_json::from_slice(&text).map_err(|error| refused(assets, format_args!("holds no restored packages: {error}"))))
+        let Some(text) = existing(fs_err::tokio::read(assets).await).map_err(inaccessible(assets))? else { return Ok(Self::default()) };
+        serde_path_to_error::deserialize(&mut Deserializer::from_slice(&text)).map_err(|error| refused(assets, format_args!("holds no restored packages: {error}")))
     }
 }
 
@@ -170,7 +170,7 @@ impl CompileGlob {
 
 // --- [PROJECTS]
 
-pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environment: &[(&str, &str)], app: &App) -> Result<Reader, ProjectError> {
+pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environment: &[(&str, String)], app: &App) -> Result<Reader, ProjectError> {
     let is_project = fs_err::tokio::metadata(project).await.map_err(inaccessible(project))?.is_file() && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"));
     is_project.then_some(()).ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
     let folder = project.parent().unwrap_or(project);
@@ -187,7 +187,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environmen
     Ok(Reader::within(folder, Language::CSharp, is_referenced.then(|| LAYOUT.library.to_owned())))
 }
 
-async fn evaluate(workspace: &Workspace<'_>, project: &Path, framework: Option<&str>, environment: &[(&str, &str)]) -> Result<Evaluation, ProjectError> {
+async fn evaluate(workspace: &Workspace<'_>, project: &Path, framework: Option<&str>, environment: &[(&str, String)]) -> Result<Evaluation, ProjectError> {
     let mut command = msbuild(project, framework);
     command.args(framework.is_none().then_some("-target:_GenerateRestoreGraph"));
     command.args(["-getProperty:TargetFramework,TargetFrameworks,ProjectAssetsFile", "-p:MSBuildProvideItemGlobs=Compile", "-getItem:Compile,MSBuildItemGlob,_RestoreGraphEntry"]);
@@ -203,7 +203,7 @@ fn msbuild(project: &Path, framework: Option<&str>) -> Command {
 
 // --- [GRPC]
 
-pub(crate) async fn compile_protos(workspace: &Workspace<'_>, project: &Path, protos: &Protos, environment: &[(&str, &str)]) -> Result<Vec<(PathBuf, String)>, ProjectError> {
+pub(crate) async fn compile_protos(workspace: &Workspace<'_>, project: &Path, protos: &Protos, environment: &[(&str, String)]) -> Result<Vec<(PathBuf, String)>, ProjectError> {
     const GRPC_PACKAGES: [&str; 3] = ["Google.Protobuf", "Grpc.Net.Client", "Grpc.Tools"];
     const OPTIONS: [&str; 5] =
         ["--descriptor_set_in=/dev/stdin", "--csharp_out=.", "--csharp_opt=base_namespace=,file_extension=.g.cs", "--grpc_out=.", "--grpc_opt=no_server,base_namespace=,file_suffix=Grpc.g.cs"];
@@ -222,7 +222,7 @@ pub(crate) async fn compile_protos(workspace: &Workspace<'_>, project: &Path, pr
     let output = TempDir::new().map_err(inaccessible(project))?;
     let mut compiling = Command::new(program);
     compiling.current_dir(output.path()).args(OPTIONS).args(&protos.sources).arg(format!("--plugin=protoc-gen-grpc={}", plugin.display()));
-    workspace.run(compiling, &protos.descriptors(), project, "protoc", &[]).await?;
+    workspace.run(compiling, &protos.descriptors.encode_to_vec(), project, "protoc", &[]).await?;
     let reading = move || {
         let files = WalkDir::new(output.path()).sort_by_file_name().into_iter().filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
             let file = entry.map_err(|error| inaccessible(output.path())(error.into()))?.into_path();

@@ -6,6 +6,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
+use serde_with::skip_serializing_none;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,8 +23,7 @@ impl Expression {
     pub fn call(function: &str, arguments: impl IntoIterator<Item = Self>) -> Self { Self(format!("{function}({})", arguments.into_iter().format(", "))) }
 
     pub fn equals(&self, value: &Self) -> Self { Self(format!("{self} == {value}")) }
-    pub fn differs(&self, value: &Self) -> Self { Self(format!("{self} != {value}")) }
-    pub fn is_set(&self) -> Self { self.differs(&Self::literal("")) }
+    pub fn is_set(&self) -> Self { Self(format!("{self} != ''")) }
 
     pub fn embedded(&self) -> String { format!("${{{{ {self} }}}}") }
 }
@@ -103,17 +103,13 @@ impl Serialize for Queue {
 
 // --- [TRIGGERS]
 
+#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize)]
 pub struct Triggers {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub push: Option<Filter> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pull_request: Option<Filter> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pull_request_target: Option<Filter> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub merge_group: Option<Filter> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push: Option<Trigger> = None,
+    pub pull_request: Option<Trigger> = None,
+    pub pull_request_target: Option<Trigger> = None,
+    pub merge_group: Option<Trigger> = None,
     pub workflow_dispatch: Option<Dispatch> = None,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub schedule: Vec<Schedule> = Vec::new(),
@@ -122,7 +118,7 @@ pub struct Triggers {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct Filter {
+pub struct Trigger {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<String> = Vec::new(),
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -137,14 +133,13 @@ pub struct Dispatch {
     pub inputs: BTreeMap<String, Input> = BTreeMap::new(),
 }
 
+#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize)]
 pub struct Input {
     #[serde(flatten)]
     pub kind: InputType = InputType::String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String> = None,
     pub required: bool = false,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Value> = None,
 }
 
@@ -155,7 +150,7 @@ pub enum InputType {
     Boolean,
     Number,
     Environment,
-    Choice { options: Vec<String> },
+    Choice { options: NEVec<String> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,23 +162,22 @@ pub struct Schedule {
 
 // --- [JOBS]
 
+#[serde_with::apply(
+    BTreeMap => #[serde(skip_serializing_if = "BTreeMap::is_empty")],
+    Option => #[serde(skip_serializing_if = "Option::is_none")],
+    Vec => #[serde(skip_serializing_if = "Vec::is_empty")],
+)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Job {
-    #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "if")]
     pub condition: Option<Expression> = None,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<String> = Vec::new(),
     pub runs_on: Runner,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<Environment> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<Concurrency> = None,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub permissions: BTreeMap<String, Access> = BTreeMap::new(),
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String> = BTreeMap::new(),
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, Expression> = BTreeMap::new(),
     pub steps: Vec<Step>,
     #[serde(flatten)]
@@ -215,13 +209,12 @@ pub struct Environment {
 
 // --- [STEPS]
 
+#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize)]
 pub struct Step {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String> = None,
-    #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "if")]
     pub condition: Option<Expression> = None,
     #[serde(flatten)]
     pub work: Work,

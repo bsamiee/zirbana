@@ -11,10 +11,11 @@ use itertools::Itertools;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Cmd, FromRedisValue, IntoConnectionInfo, RedisConnectionInfo, RedisResult, ToRedisArgs};
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::PgConnection;
 use sqlx::error::DatabaseError;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{Connection, PgConnection};
 use url::Url;
-use zirbana::app::process::Ready;
+use zirbana::app::process::Lifecycle;
 use zirbana_accounts::Provider;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts_tests::Outcome;
@@ -26,6 +27,7 @@ use zirbana_deployment::state::work::servers::ServedShare;
 use zirbana_docker::ProjectClient;
 use zirbana_object_storage::{ObjectStorage, REGION};
 use zirbana_placement::connection::Credential;
+use zirbana_postgres_tests::options;
 use zirbana_resources::{KeyValue, RelationalDatabase};
 
 use super::checkout::Workspace;
@@ -79,7 +81,7 @@ impl Bucket {
         Ok(Self(Login { object: bucket.clone(), port, user: access_key_id.clone(), password: secret_access_key.to_string().into() }))
     }
 
-    pub(crate) fn recorded(state: &Snapshot, app: &str) -> Outcome<Self> { Login::issued(state, format!("{app}-files")).map(Self) }
+    pub(crate) fn recorded(state: &Snapshot, app: &str) -> Outcome<Self> { Login::issued(state, &format!("{app}-files")).map(Self) }
 
     pub(crate) async fn administrator(docker: &ProjectClient, state: &Snapshot, neighbor: &str, app: &str) -> Outcome<Self> {
         let ServedShare { server, endpoint, .. } = served(state, &format!("{neighbor}-files"))?;
@@ -119,7 +121,7 @@ pub(crate) struct Tenant {
 
 impl Tenant {
     pub(crate) fn recorded(state: &Snapshot, app: &str) -> Outcome<Self> {
-        Ok(Self { database: Login::issued(state, format!("{app}_db"))?, keys: Login::issued(state, format!("{app}_cart"))?, files: Bucket::recorded(state, app)? })
+        Ok(Self { database: Login::issued(state, &format!("{app}_db"))?, keys: Login::issued(state, &format!("{app}_cart"))?, files: Bucket::recorded(state, app)? })
     }
 
     pub(crate) fn leased(database: &RelationalDatabase, keys: &KeyValue, files: &zirbana_resources::ObjectStorage) -> Outcome<Self> {
@@ -131,7 +133,7 @@ impl Tenant {
     pub(crate) fn asked_by(&self, other: &Self) -> Self { Self { database: self.database.asked_by(&other.database), keys: self.keys.asked_by(&other.keys), files: self.files.asked_by(&other.files) } }
 
     pub(crate) fn borrowed(&self, state: &Snapshot) -> Outcome<Self> {
-        let shared = |held: &Login, separator: char| Outcome::Ok(held.asked_by(&Login::issued(state, format!("{}{separator}shared", held.object))?));
+        let shared = |held: &Login, separator: char| Outcome::Ok(held.asked_by(&Login::issued(state, &format!("{}{separator}shared", held.object))?));
         Ok(Self { database: shared(&self.database, '_')?, files: Bucket(shared(&self.files.0, '-')?), ..self.clone() })
     }
 
@@ -146,7 +148,7 @@ impl Tenant {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn administrator(docker: &ProjectClient, state: &Snapshot, neighbor: &str, app: &str) -> Outcome<Self> {
-        let at = |suffix: &str| Login::administrator(state, &format!("{neighbor}{suffix}"), format!("{app}{suffix}"));
+        let at = |suffix: &str| Login::administrator(state, &format!("{neighbor}{suffix}"), &format!("{app}{suffix}"));
         Ok(Self { database: at("_db")?, keys: at("_cart")?, files: Bucket::administrator(docker, state, neighbor, app).await? })
     }
 
@@ -156,8 +158,7 @@ impl Tenant {
     }
 
     pub(crate) async fn session(&self, pooler: Option<NonZero<u16>>) -> Result<PgConnection, sqlx::Error> {
-        let Login { object, port, user, password } = &self.database;
-        zirbana_postgres_tests::login(pooler.unwrap_or(*port), user, password, object).await
+        Login { port: pooler.unwrap_or(self.database.port), ..self.database.clone() }.database().await
     }
 
     pub(crate) async fn write(&self, mark: &str) -> Outcome {
@@ -180,54 +181,62 @@ impl Tenant {
 
     pub(crate) async fn read(&self) -> Outcome<[Answer; 3]> {
         let row = async { sqlx::query_scalar::<_, String>("SELECT mark FROM kept").fetch_optional(&mut self.session(None).await?).await };
-        let value = async { call::<Option<String>>(&self.client().await?, &["GET", &self.key("kept")]).await };
+        let value = async { call::<Option<String>>(&self.keys.keys().await?, &["GET", &self.key("kept")]).await };
         Ok([Answer::row(row.await)?, Answer::value(value.await)?, self.files.read().await?])
     }
 
     pub(crate) async fn set(&self, name: &str, value: &str) -> RedisResult<()> {
         const PATIENCE: usize = 10_000;
-        let keys = self.client().await?;
+        let keys = self.keys.keys().await?;
         call::<()>(&keys, &["SET", &self.key(name), value]).await?;
         let (flushed, _) = call::<(u64, u64)>(&keys, ("WAITAOF", 1, 0, PATIENCE)).await?;
         (flushed == 1).ok_or_else(|| io::Error::other(format!("{} acknowledged a write it had not flushed", self.keys.object)).into())
     }
 
-    async fn client(&self) -> RedisResult<MultiplexedConnection> { login(self.keys.port, &self.keys.user, &self.keys.password).await }
     fn key(&self, name: &str) -> String { format!("{}:{name}", self.keys.object) }
 }
 
 #[derive(Debug, Clone)]
-struct Login {
-    object: String,
-    port: NonZero<u16>,
-    user: String,
-    password: SecretString,
+pub(crate) struct Login {
+    pub(crate) object: String,
+    pub(crate) port: NonZero<u16>,
+    pub(crate) user: String,
+    pub(crate) password: SecretString,
 }
 
 impl Login {
-    fn new(object: String, port: NonZero<u16>, credential: Credential<'_>) -> Self {
-        let (user, password) = match credential {
-            Credential::Login { user, password } => (user, password),
-            Credential::Key { id, secret } => (id.expose_secret(), secret),
-        };
-        Self { object, port, user: user.to_owned(), password: password.clone() }
-    }
-
-    fn issued(state: &Snapshot, share: String) -> Outcome<Self> {
-        let ServedShare { endpoint, login, .. } = served(state, &share)?;
+    pub(crate) fn issued(state: &Snapshot, share: &str) -> Outcome<Self> {
+        let ServedShare { endpoint, login, .. } = served(state, share)?;
         Ok(Self::new(share, endpoint.port, login))
     }
 
-    #[cfg(target_os = "linux")]
-    fn administrator(state: &Snapshot, beside: &str, object: String) -> Outcome<Self> {
+    pub(crate) fn administrator(state: &Snapshot, beside: &str, object: &str) -> Outcome<Self> {
         let ServedShare { endpoint, administrator, .. } = served(state, beside)?;
         Ok(Self::new(object, endpoint.port, administrator.ok_or_else(|| format!("the server of {beside} has no administrator"))?))
     }
 
-    fn asked_by(&self, Self { user, password, .. }: &Self) -> Self { Self { user: user.clone(), password: password.clone(), ..self.clone() } }
+    fn new(object: &str, port: NonZero<u16>, credential: Credential<'_>) -> Self {
+        let (user, password) = match credential {
+            Credential::Login(login) => (login.user, login.password),
+            Credential::Key { id, secret } => (id.expose_secret(), secret),
+        };
+        Self { object: object.to_owned(), port, user: user.to_owned(), password: password.clone() }
+    }
+
+    pub(crate) fn asked_by(&self, Self { user, password, .. }: &Self) -> Self { Self { user: user.clone(), password: password.clone(), ..self.clone() } }
 
     #[cfg(target_os = "linux")]
-    async fn through(self, machine: &Machine) -> Outcome<Self> { Ok(Self { port: machine.forward(self.port).await?, ..self }) }
+    pub(crate) async fn through(self, machine: &Machine) -> Outcome<Self> { Ok(Self { port: machine.forward(self.port).await?, ..self }) }
+
+    pub(crate) fn options(&self) -> PgConnectOptions { options(self.port, &self.user, &self.password, &self.object) }
+    pub(crate) async fn database(&self) -> Result<PgConnection, sqlx::Error> { PgConnection::connect_with(&self.options()).await }
+
+    pub(crate) async fn keys(&self) -> RedisResult<MultiplexedConnection> {
+        let credentials = RedisConnectionInfo::default().set_username(&self.user).set_password(self.password.expose_secret());
+        let address = ("127.0.0.1", self.port.get()).into_connection_info()?.set_redis_settings(credentials);
+        let timeout = Some(Lifecycle::START_TIMEOUT.into());
+        redis::Client::open(address)?.get_multiplexed_async_connection_with_config(&AsyncConnectionConfig::new().set_connection_timeout(timeout).set_response_timeout(timeout)).await
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -239,13 +248,6 @@ impl Workspace {
 pub(crate) fn bucket_of(store: &ArchiveStore) -> S3Compatible { s3_compatible(ArchiveStore::BUCKET, store.endpoint(), REGION) }
 
 pub(crate) fn holding(marks: [&str; 3]) -> [Answer; 3] { marks.map(|mark| Answer::Holds(mark.to_owned())) }
-
-pub(crate) async fn login(port: NonZero<u16>, user: &str, password: &SecretString) -> RedisResult<MultiplexedConnection> {
-    let credentials = RedisConnectionInfo::default().set_username(user).set_password(password.expose_secret());
-    let address = ("127.0.0.1", port.get()).into_connection_info()?.set_redis_settings(credentials);
-    let timeout = Some(Ready::within().into());
-    redis::Client::open(address)?.get_multiplexed_async_connection_with_config(&AsyncConnectionConfig::new().set_connection_timeout(timeout).set_response_timeout(timeout)).await
-}
 
 pub(crate) async fn call<T: FromRedisValue>(session: &MultiplexedConnection, words: impl ToRedisArgs) -> RedisResult<T> { Cmd::new().arg(words).query_async(&mut session.clone()).await }
 

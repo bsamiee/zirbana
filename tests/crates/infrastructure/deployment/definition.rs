@@ -14,15 +14,14 @@ use zirbana::project::Version;
 use zirbana_accounts_tests::Outcome;
 use zirbana_build::Edit;
 use zirbana_declarations::{Environment, HostFile, Upkeep};
-use zirbana_declarations::{alert_receiver, alert_webhook, backend, cluster, container, environment, json, k3s, tree};
+use zirbana_declarations::{alert_receiver, alert_webhook, cluster, container, environment, json, k3s, tree};
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::definition::disclosure::Withheld;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_filesystem::locks::{Access, LockFile};
-use zirbana_project_tests::document;
 
 use crate::closed;
-use crate::environments::{host, runtime};
+use crate::environments::{declared, host, runtime};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -31,7 +30,7 @@ pub(crate) fn evaluated(host: &Host) -> Outcome<Definition> { evaluated_during(h
 fn evaluated_during(host: &Host, work: impl Future<Output = io::Result<()>>) -> Outcome<Definition> {
     const SDKS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks");
     let evaluators = [("ZIRBANA_EVALUATOR", "typescript/zirbana/evaluation.ts"), ("PYTHONPATH", "python/zirbana/python")].map(|(name, path)| (name, Some(format!("{SDKS}/{path}"))));
-    let run = Run::new("config", host.started);
+    let run = Run::new("config");
     let (definition, worked) = temp_env::with_vars(evaluators, || Ok::<_, io::Error>(runtime()?.block_on(async { tokio::join!(Definition::load(&run, host), work) })))?;
     worked?;
     Ok(definition?)
@@ -173,9 +172,8 @@ fn a_definition_loads_the_packages_that_bun_is_linking() -> Outcome {
     |text: &str| environment("production").machines(closed("web")).clusters(cluster("main", k3s("v1.37.4+k3s1", closed("web")).settings("datastore-endpoint", text))),
     ["postgres://trial:hush@db.internal/k3s", "postgres://db.internal/k3s"]
 )]
-fn a_declaration_in_a_report_withholds_the_text(#[case] declared: fn(&str) -> Environment, #[case] texts: [&str; 2]) -> Outcome {
-    let environments = texts.try_map(|text| Outcome::Ok(document(&backend("tools").environments(declared(text)))?.environments.pop().ok_or("no declared environment")?));
-    let [stated, shown] = environments?;
+fn a_declaration_in_a_report_withholds_the_text(#[case] holding: fn(&str) -> Environment, #[case] texts: [&str; 2]) -> Outcome {
+    let [stated, shown] = texts.try_map(|text| declared(&holding(text)))?;
     assert_eq!(json!(Withheld::from(stated)), json!(shown));
     Ok(())
 }

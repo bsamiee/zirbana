@@ -4,7 +4,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use itertools::Itertools;
 use secrecy::SecretString;
@@ -16,30 +16,28 @@ use zirbana::hosting::{Failover, Standbys};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_docker::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{Docker, Host, Project};
+use zirbana_docker::{Docker, Host, Project, ProjectClient};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
 use zirbana_placement::connection::DatabaseEndpoint;
-use zirbana_placement::inventory::FailureDomain;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::connection::Tls;
-use zirbana_postgres::docker::{ReplicatedServer, Turn};
+use zirbana_postgres::docker::{Container, ReplicatedServer, Turn};
 use zirbana_postgres::pgbackrest::Stanza;
-use zirbana_postgres::replication::{self, MemberName, Membership, Nonvoter, Policy};
-use zirbana_reachability::paths::Namespace;
+use zirbana_postgres::replication::{self, MemberName, Membership, Policy};
+use zirbana_reachability::paths::{Namespace, Transport};
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Control, Service};
+use zirbana_service_manager::{Control, Service, ServiceManager};
 use zirbana_state::records::Fingerprint;
 
 use crate::accounts::compute::provider;
 use crate::errors::refused;
 use crate::host::Run;
 use crate::host::duty::{Duty, Output};
-use crate::machines::daemons::{UnitName, manager, services_on, settings_path};
+use crate::machines::daemons::{UnitName, services_on, settings_path};
 use crate::network::connectivity::Connectivity;
-use crate::plan::notes::{DatabaseMember, DatabaseRole, Note};
+use crate::notes::{DatabaseMember, DatabaseRole, Note};
 use crate::state::Snapshot;
 use crate::state::logins::PasswordLogin;
 use crate::state::volumes::VolumeEntry;
@@ -49,8 +47,8 @@ use crate::{DeploymentError, FailureClass};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Members<'run> {
-    instance: &'run Instance<Hosting>,
-    connectivity: &'run Connectivity<'run>,
+    pub(super) instance: &'run Instance<Hosting>,
+    pub(super) connectivity: &'run Connectivity<'run>,
 }
 
 impl<'run> Members<'run> {
@@ -60,12 +58,12 @@ impl<'run> Members<'run> {
 
     pub(crate) fn name(&self, on: &Name) -> Result<MemberName, DeploymentError> {
         let taken = self.state().services.members(self.instance.name()).filter_map(|server| server.member.slot.as_deref()).collect::<BTreeSet<_>>();
-        let name = self.slot(on).map_or_else(|| MemberName::unused(on.as_ref(), |name| taken.contains(name.to_string().as_str())), str::parse);
+        let own = self.state().services.member(self.instance.name(), Some(on)).ok().and_then(|server| server.member.slot.as_deref());
+        let name = own.map_or_else(|| MemberName::unused(on.as_ref(), |name| taken.contains(name.to_string().as_str())), str::parse);
         name.map_err(|error| DeploymentError::reported(FailureClass::Defect, error))
     }
 
     const fn state(&self) -> &'run Snapshot { self.connectivity.state }
-    fn slot(&self, on: &Name) -> Option<&'run str> { self.state().services.member(self.instance.name(), Some(on)).ok()?.member.slot.as_deref() }
 
     // --- [POLICIES]
 
@@ -77,11 +75,10 @@ impl<'run> Members<'run> {
         Ok(Policy::new(self.voters(writer, |on| self.has_data(on))?, self.synchronous()).unwrap_or_default())
     }
 
-    pub(crate) fn nonvoter(&self, on: &Id<{ Kind::Machine }>, writer: &Id<{ Kind::Machine }>) -> Result<Option<Nonvoter>, DeploymentError> {
-        let (name, policy) = (self.name(on.name())?, self.policy(writer)?);
-        let recorded = self.state().replication(self.instance.name()).and_then(|replication| replication.quorum.as_ref());
-        let will_vote = self.has_data(on.name()) && policy.relies_on(&name);
-        Ok(Nonvoter::new(name, recorded).ok().filter(|_| !will_vote))
+    pub(crate) fn votes(&self, on: &Id<{ Kind::Machine }>, writer: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+        let (name, next) = (self.name(on.name())?, self.policy(writer)?);
+        let recorded = self.state().quorum(self.instance.name());
+        Ok(recorded.is_some_and(|quorum| quorum.policy.relies_on(&name)) || self.has_data(on.name()) && next.relies_on(&name))
     }
 
     fn synchronous(&self) -> usize { declared(self.connectivity.environment, self.instance).map_or(0, |standbys| standbys.synchronous.into()) }
@@ -95,20 +92,17 @@ impl<'run> Members<'run> {
 
     // --- [MEMBERSHIPS]
 
-    pub(crate) fn lacks_certificate(&self, on: &Id<{ Kind::Machine }>) -> bool {
-        let has_loaded = self.state().services.member(self.instance.name(), Some(on.name())).is_ok_and(|server| server.member.has_certificate);
-        !has_loaded && self.connectivity.certificate(self.instance, on).is_some()
-    }
+    pub(crate) fn lacks_certificate(&self, on: &Id<{ Kind::Machine }>) -> bool { !self.connectivity.has_loaded(self.instance, on) && self.connectivity.certificate(self.instance, on).is_some() }
 
     pub(crate) fn endpoints(
         &self,
         on: &Id<{ Kind::Machine }>,
         namespace: Namespace,
-        is_dialed: impl Fn(&Id<{ Kind::Machine }>) -> bool,
+        except: Option<&Id<{ Kind::Machine }>>,
     ) -> Result<Vec<(&'run Id<{ Kind::Machine }>, DatabaseEndpoint)>, DeploymentError> {
         let from = self.connectivity.caller(on.into(), namespace);
         let writer = self.state().writer_of(self.instance);
-        let dialed = self.instance.hosting.machines().filter(|member| is_dialed(member) && (self.has_data(member.name()) || writer == Some(*member))).collect::<Vec<_>>();
+        let dialed = self.instance.hosting.machines().filter(|member| except != Some(*member) && (self.has_data(member.name()) || writer == Some(*member))).collect::<Vec<_>>();
         let offered = dialed.iter().map(|member| self.connectivity.member_endpoints(self.instance, &from, member)).collect::<Result<Vec<_>, _>>()?;
         let endpoints = DatabaseEndpoint::alike(offered).ok_or_else(|| {
             let lacking = self.instance.hosting.machines().filter(|member| self.lacks_certificate(member)).format(", ");
@@ -119,8 +113,8 @@ impl<'run> Members<'run> {
     }
 
     pub(crate) fn membership(&self, on: &Id<{ Kind::Machine }>, policy: Policy, stanza: Option<Stanza>) -> Result<Membership, DeploymentError> {
-        let others = self.endpoints(on, Namespace::Container, |other| other != on)?;
-        let tls = others.first().map_or(Tls::Disabled, |(_, endpoint)| endpoint.tls.clone());
+        let others = self.endpoints(on, Namespace::Container, Some(on))?;
+        let tls = others.first().map_or(Transport::Plain, |(_, endpoint)| endpoint.tls.clone());
         let others = others.into_iter().map(|(other, DatabaseEndpoint { host, port, .. })| Ok((self.name(other.name())?, replication::Address { host, port, .. })));
         let stored = self.state().services.stored(self.instance.name())?;
         let PasswordLogin { user, password } = &stored.member_logins()?.replication;
@@ -132,32 +126,38 @@ impl<'run> Members<'run> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Attendance {
-    pub(crate) server: ReplicatedServer,
-    pub(crate) nonvoter: Option<Nonvoter>,
+    pub(crate) project: Project,
+    pub(crate) instance: Name,
+    pub(crate) data_directory: String,
+    pub(crate) membership: Membership,
 }
 
 impl Attendance {
     pub(crate) async fn read(machine: &Machine, project: &Project, instance: &Name) -> Result<Option<Self>, DeploymentError> { UnitName::Member(instance.to_string()).settings(machine, project).await }
 
-    pub(crate) fn service(&self, version: &str) -> Result<Service, DeploymentError> { self.unit_name().lasting(self, &self.server.project, version) }
+    pub(crate) fn server<'run>(&'run self, docker: &'run ProjectClient) -> ReplicatedServer<'run> {
+        Container { docker, name: self.instance.as_ref(), data_directory: &self.data_directory }.member(&self.membership)
+    }
 
-    pub(crate) async fn install(&self, machine: Machine, home: &Path, version: &str) -> Result<Fingerprint, DeploymentError> {
-        manager(machine, home).install(&self.service(version)?).await?;
+    pub(crate) fn service(&self, version: &str) -> Result<Service, DeploymentError> { self.unit_name().continuous(self, &self.project, version) }
+
+    pub(crate) async fn install(&self, services: &ServiceManager, version: &str) -> Result<Fingerprint, DeploymentError> {
+        services.install(&self.service(version)?).await?;
         Ok(Fingerprint::of(self)?)
     }
 
     pub(crate) async fn pause(&self, machine: Machine) -> Result<(), DeploymentError> {
-        services_on(machine.clone()).await?.stop(&self.unit_name().id(&self.server.project, Scope::System)).await?;
-        Ok(machine.root().place([(path(&self.server.project, &self.server.name), Content::Absent)]).await.map(drop)?)
+        services_on(machine.clone()).await?.stop(&self.unit_name().id(&self.project, Scope::System)).await?;
+        Ok(machine.root().place([(path(&self.project, &self.instance), Content::Absent)]).await.map(drop)?)
     }
 
     pub(crate) async fn resume(&self, machine: Machine) -> Result<(), DeploymentError> {
-        let (manager, id) = (services_on(machine).await?, self.unit_name().id(&self.server.project, Scope::System));
+        let (manager, id) = (services_on(machine).await?, self.unit_name().id(&self.project, Scope::System));
         manager.control(&id, Control::Enable).await?;
         Ok(manager.control(&id, Control::Start).await?)
     }
 
-    fn unit_name(&self) -> UnitName { UnitName::Member(self.server.name.clone()) }
+    fn unit_name(&self) -> UnitName { UnitName::Member(self.instance.to_string()) }
 }
 
 impl Duty for Attendance {
@@ -165,19 +165,18 @@ impl Duty for Attendance {
 
     async fn perform(self, run: &Run, _: &mut Output<'_>) -> Result<(), DeploymentError> {
         const INTERVAL: Duration = Duration::from_secs(5);
-        let Self { server, nonvoter } = &self;
-        let (docker, settings) = (&Docker::connect(Host::socket(SYSTEM_SOCKET.as_ref()))?.project(&server.project, NonZero::<usize>::MIN), Fingerprint::of(&self)?);
+        let (docker, settings) = (&Docker::connect(Host::socket(SYSTEM_SOCKET.as_ref()))?.project(&self.project, NonZero::<usize>::MIN), Fingerprint::of(&self)?);
         let attending = async || -> Result<(), DeploymentError> {
             let mut last = None;
             let report = async |turn: Result<Turn, PostgresError>| {
                 let attended = Attended { settings, turn: turn.map_err(|error| Report::new(error).to_string()) };
                 if last.as_ref() != Some(&attended) {
-                    let placed = attended.record(&server.project, &server.name).await;
+                    let placed = attended.record(&self.project, &self.instance).await;
                     placed.unwrap_or_else(|error| tracing::warn!(%error, "could not note how the member is"));
                     last = Some(attended);
                 }
             };
-            server.attend(docker, INTERVAL, nonvoter.as_ref(), report).await
+            self.server(docker).attend(INTERVAL, report).await
         };
         run.serve(attending).await
     }
@@ -196,7 +195,7 @@ impl Attended {
         Ok(noted.map(|noted| zirbana::decoding::read(&noted)).transpose()?)
     }
 
-    async fn record(&self, project: &Project, instance: &str) -> Result<(), DeploymentError> {
+    async fn record(&self, project: &Project, instance: &Name) -> Result<(), DeploymentError> {
         let content = Content::file(serde_json::to_vec(self)?, 0o600);
         Machine::LOCAL.root().place([(path(project, instance), content)]).await?;
         Ok(())
@@ -205,7 +204,7 @@ impl Attended {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn review(environment: &Environment, placement: &Placement, state: Option<&Snapshot>, domains: &BTreeMap<Name, FailureDomain>) -> (Vec<Note>, Vec<DeploymentError>) {
+pub(crate) fn review(environment: &Environment, placement: &Placement, state: Option<&Snapshot>) -> (Vec<Note>, Vec<DeploymentError>) {
     let instances = placement.resources.instances.iter();
     let replicated = instances.filter_map(|instance| Some((instance, instance.hosting.machines().next()?, declared(environment, instance)?)));
     let reviewed = replicated.map(|(instance, first, standbys)| {
@@ -217,14 +216,14 @@ pub(crate) fn review(environment: &Environment, placement: &Placement, state: Op
                 (false, true) => DatabaseRole::Standby,
                 (false, false) => DatabaseRole::Joining,
             },
-            failure_domain: domains.get(on.name()).map(ToString::to_string),
+            failure_domain: placement.failure_domain(on.name()).map(ToString::to_string),
         });
         let unsupplied = environment.machines.iter().filter(|machine| instance.hosting.runs_on(machine.id.name()) && provider(&machine.capacity).is_none());
         let unsupplied = unsupplied.filter(|_| standbys.failover() != Failover::Manual).map(|machine| Address::from(&machine.id)).collect::<BTreeSet<_>>();
         let attended = (!unsupplied.is_empty()).then(|| Note::AttendedFailover { server: server.clone(), machines: unsupplied });
         let placed = Note::DatabaseMembers { server, members: members.sorted_by_key(|member| member.role).collect(), synchronous: standbys.synchronous };
-        let (synchronous, exposed) = (usize::from(standbys.synchronous), instance.hosting.exposed(standbys.synchronous.into(), |on| domains.get(on)));
-        let places = instance.hosting.machines().map(|on| match domains.get(on.name()) {
+        let (synchronous, exposed) = (usize::from(standbys.synchronous), instance.hosting.exposed(standbys.synchronous.into(), |on| placement.failure_domain(on)));
+        let places = instance.hosting.machines().map(|on| match placement.failure_domain(on.name()) {
             Some(domain) => format!("{on} in {domain}"),
             None => format!("{on} where nobody states"),
         });

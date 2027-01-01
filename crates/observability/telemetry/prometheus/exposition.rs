@@ -9,51 +9,17 @@ use reqwest::header::HeaderValue;
 
 use super::families::conventions;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const OFFERS: [(Format, &str); 5] = [
+    (Format::Protobuf, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"),
+    (Format::Text(TextFormat::OpenMetrics), "application/openmetrics-text;version=1.0.0"),
+    (Format::Text(TextFormat::OpenMetrics), "application/openmetrics-text;version=0.0.1"),
+    (Format::Text(TextFormat::Prometheus), "text/plain;version=1.0.0"),
+    (Format::Text(TextFormat::Prometheus), "text/plain;version=0.0.4"),
+];
+
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exposition {
-    Protobuf,
-    OpenMetrics,
-    Text,
-}
-
-impl Exposition {
-    pub(super) const OFFERS: [(Self, &str); 5] = [
-        (Self::Protobuf, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"),
-        (Self::OpenMetrics, "application/openmetrics-text;version=1.0.0"),
-        (Self::OpenMetrics, "application/openmetrics-text;version=0.0.1"),
-        (Self::Text, "text/plain;version=1.0.0"),
-        (Self::Text, "text/plain;version=0.0.4"),
-    ];
-
-    // --- [NEGOTIATION]
-
-    pub fn announced(content_type: &HeaderValue) -> Option<Self> {
-        let stated = content_type.to_str().ok()?.split(';').next()?.trim();
-        let is_stated = |media: &str| media.split(';').next().is_some_and(|media| media.eq_ignore_ascii_case(stated));
-        Self::OFFERS.iter().find(|(_, media)| is_stated(media)).map(|(exposition, _)| *exposition)
-    }
-
-    pub fn guessed(exposition: &[u8]) -> Self { if exposition.trim_ascii_end().ends_with(b"# EOF") { Self::OpenMetrics } else { Self::Text } }
-
-    pub(super) fn accept(offers: &[(Self, &str)]) -> String {
-        let offers = offers.iter().zip((2..offers.len() + 2).rev());
-        let offers = offers.format_with(",", |((_, media), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
-        format!("{offers},*/*;q=0.1")
-    }
-
-    // --- [DECODING]
-
-    pub(super) fn families(self, exposition: &[u8]) -> Vec<Result<MetricFamily<'_>, ParseError>> {
-        let dialect = match self {
-            Self::Protobuf => return parse_payload(exposition, Format::Protobuf).collect(),
-            Self::OpenMetrics => TextFormat::OpenMetrics,
-            Self::Text => TextFormat::Prometheus,
-        };
-        split_families(exposition).map(|family| text_parse_family(str::from_utf8(family).map_err(ParseError::InvalidUtf8)?, dialect)).collect()
-    }
-}
 
 struct Header<'text> {
     name: Cow<'text, str> = Cow::Borrowed(""),
@@ -85,6 +51,27 @@ impl<'text> Header<'text> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [NEGOTIATION]
+
+pub fn announced(content_type: &HeaderValue) -> Option<Format> {
+    let stated = content_type.to_str().ok()?.split(';').next()?.trim();
+    let is_stated = |media: &str| media.split(';').next().is_some_and(|media| media.eq_ignore_ascii_case(stated));
+    OFFERS.iter().find(|(_, media)| is_stated(media)).map(|(format, _)| *format)
+}
+
+pub(super) fn accept(offers: &[(Format, &str)]) -> String {
+    let offers = offers.iter().zip((2..offers.len() + 2).rev());
+    let offers = offers.format_with(",", |((_, media), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
+    format!("{offers},*/*;q=0.1")
+}
+
+// --- [DECODING]
+
+pub(super) fn families(exposition: &[u8], format: Format) -> Vec<Result<MetricFamily<'_>, ParseError>> {
+    let Format::Text(dialect) = format else { return parse_payload(exposition, format).collect() };
+    split_families(exposition).map(|family| text_parse_family(str::from_utf8(family).map_err(ParseError::InvalidUtf8)?, dialect)).collect()
+}
 
 fn split_families(exposition: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = exposition;

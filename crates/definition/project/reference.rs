@@ -5,12 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use http::uri::PathAndQuery;
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator};
-use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
@@ -25,13 +23,13 @@ use zirbana_monitoring::alerts::{Rule, Severity};
 use zirbana_monitoring::thresholds::Threshold;
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_rollouts::{autoscaling::Policy, rollout::Strategy};
-use zirbana_service_manager::supervision::{Attempts, Limits, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Start, Stop};
+use zirbana_service_manager::supervision::{Attempts, Limits, Logs, OnChange, Reload, Restart, Scope, Start, Stop};
 use zirbana_telemetry::Protocol;
 use zirbana_volumes::Throughput;
 
 use crate::errors::{InvalidValue, prefixed};
 use crate::names::{Domain, Hostname, Key, Label, NAME, Name, PrivateText, domain};
-use crate::quantities::{ComputeUnits, Cpus, Days, Duration, Interval, Size};
+use crate::quantities::{Duration, Size};
 use crate::schema::{Annotation, group, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -92,11 +90,11 @@ segments! {
     named {
         App(Name) as Id, Process(Name), Replica(NonZero<usize>),
         Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
-        Backend(Name), Environment(Name) as Id, Machine(Name) as Id, MachinePool(Name) as Id, Cluster(Name) as Id, Disk(Name) as Id, Snapshot(Name) as Id, Address(Name) as Id, Image(Name) as Id,
+        Environment(Name) as Id, Machine(Name) as Id, MachinePool(Name) as Id, Cluster(Name) as Id, Disk(Name) as Id, Snapshot(Name) as Id, Address(Name) as Id, Image(Name) as Id,
         Network(Name) as Id, Subnet(IpNet), Peering(Name), Mesh(Uuid),
         Instance(Name) as Id, Container(Name) as Id, Daemon(Name) as Id, Volume(Name) as Id, SharedFilesystem(Name) as Id, Zone(Domain), Route(Hostname), Order(Uuid), Plan(Uuid),
     }
-    single { Ingress, Forwarding, Gateway, RouteTable, Certificate, Attachment, Filesystem, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release, Operation }
+    single { Backend, Ingress, Forwarding, Gateway, RouteTable, Certificate, Attachment, Filesystem, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release, Operation }
 }
 
 impl fmt::Display for Segment {
@@ -214,11 +212,6 @@ impl Renames {
     pub fn affects(&self, kinds: &[Kind]) -> bool { self.aliases.keys().any(|address| kinds.contains(&address.kind())) }
     pub fn current(&self, recorded: &Address) -> Address { Renaming { renames: self, .. }.current(recorded) }
 
-    pub fn changes_owner(&self, former: &Address) -> bool {
-        let app = |address: &Address| matches!(address.root(), Segment::App(_)).then(|| address.owner());
-        app(&self.current(former)) != app(former).map(|app| self.current(&app))
-    }
-
     pub fn apply<T>(&self, change: impl FnOnce(&mut Renaming<'_>) -> T) -> Result<(T, BTreeMap<Address, Address>), Collision> {
         let mut renaming = Renaming { renames: self, .. };
         let changed = change(&mut renaming);
@@ -257,7 +250,6 @@ impl Renaming<'_> {
 
 impl Rewriter for Renaming<'_> {
     fn address(&mut self, address: Address) -> Address { self.current(&address) }
-    fn changes_owner(&self, former: &Address) -> bool { self.renames.changes_owner(former) }
     fn collided(&mut self, key: &impl fmt::Display) { _ = self.collision.get_or_insert_with(|| Collision { key: key.to_string() }); }
 }
 
@@ -283,8 +275,12 @@ pub trait Rewriter {
     fn text(&mut self, text: String) -> String { text }
     fn url(&mut self, url: Url) -> Url { url }
     fn private(&mut self, text: String) -> String { text }
-    fn changes_owner(&self, _: &Address) -> bool { false }
     fn collided(&mut self, _: &impl fmt::Display) {}
+
+    fn changes_owner(&mut self, former: &Address) -> bool {
+        let app = |address: &Address| matches!(address.root(), Segment::App(_)).then(|| address.owner());
+        app(&self.address(former.clone())) != app(former).map(|app| self.address(app))
+    }
 }
 
 #[derive(Debug)]
@@ -344,7 +340,7 @@ pub struct Id<const KIND: Kind> {
 impl<const KIND: Kind> Id<KIND> {
     pub fn parse_name(name: &str) -> Result<Self, InvalidValue> {
         (KIND.reserved() != Some(name)).ok_or_else(|| KIND.refused(format!("{KIND}:{name}")))?;
-        Name::try_new(name).map(Self::from)
+        name.parse::<Name>().map(Self::from)
     }
 
     pub const fn name(&self) -> &Name { &self.name }
@@ -384,11 +380,10 @@ where for<'id> Address: From<&'id Self>
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self::try_from(&rewriter.address(Address::from(&self))).expect("an address of the same kind") }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::From)]
 #[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]
 #[schemars(with = "String", transform = Annotation::Kind { word: &Kind::Zone.to_string(), part: field!(Self, domain) })]
 #[schemars(extend("pattern" = format!(r"^{}:(?!(?:.*\.)?[0-9]+$){}$", Kind::Zone, domain()), "maxLength" = Kind::Zone.to_string().len() + 254))]
-#[display("{}:{domain}", Kind::Zone)]
 pub struct ZoneId {
     domain: Domain,
 }
@@ -400,9 +395,8 @@ impl ZoneId {
 crate::Rewrite! { ZoneId }
 
 #[expect(clippy::module_name_repetitions, reason = "`Process` is the process itself")]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, crate::Rewrite)]
 #[schemars(with = "String", description = "Address of an app's process, such as `app:shop/process:web`.", transform = Annotation::Reference(vec!["process"]))]
-#[display("{app}/{}:{process}", Kind::Process)]
 pub struct ProcessReference {
     pub app: Id<{ Kind::App }>,
     pub process: Name,
@@ -418,7 +412,7 @@ impl ProcessReference {
 #[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
 pub struct ProgramReference;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, strum::EnumTryAs, crate::Rewrite)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::From, strum::EnumTryAs, crate::Rewrite)]
 #[schemars(untagged, inline)]
 pub enum ComputeTarget {
     Machine(Id<{ Kind::Machine }>),
@@ -428,6 +422,10 @@ pub enum ComputeTarget {
 #[macro_export]
 macro_rules! references {
     ($($name:ident as $expected:literal { $([$root:ident $(($owner:ident))? $(/ $kind:ident $(($part:ident))?)*] = { $($value:tt)+ })+ })+) => {$(
+        impl core::fmt::Display for $name {
+            fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { core::fmt::Display::fmt(&$crate::reference::Address::from(self), out) }
+        }
+
         impl core::str::FromStr for $name {
             type Err = $crate::errors::InvalidValue;
 
@@ -673,9 +671,8 @@ impl<Owner> Rewrite<Owner> for PrivateText {
 // --- [LEAVES]
 
 Rewrite! {
-    (), bool, i64, u16, u32, u64, usize, NonZero<u8>, NonZero<u16>, NonZero<u32>, NonZero<u64>, NonZero<usize>, Cow<'static, str>, IpAddr, Ipv4Addr, PathBuf, SocketAddr,
-    Decimal, Digest, IpNet, Ipv4Net, Number, PathAndQuery, Reference, Timestamp, Uuid, url::Host,
-    Attempts, Cron, Currency, HazardKind, Limits<Size>, Logs<Size>, MissedTimes, OnChange, Policy<Duration>, Protocol, Rate, Reload, Restart, Rule<Threshold>, Scope, ServiceReload, Severity,
-    Start, Stop<Duration>, Strategy<Duration>, Throughput,
-    ComputeUnits, Cpus, Days, Duration, Interval, Size,
+    (), bool, i64, u16, u32, u64, usize, NonZero<u16>, NonZero<u32>, NonZero<u64>, NonZero<usize>, Cow<'static, str>, IpAddr, Ipv4Addr, PathBuf, SocketAddr,
+    Decimal, Digest, IpNet, Ipv4Net, Number, Timestamp, Uuid, url::Host,
+    Attempts, Cron, Currency, HazardKind, Limits<Size>, Logs<Size>, MissedTimes, OnChange, Policy<Duration>, Protocol, Rate, Reload, Restart, Rule<Threshold>, Scope,
+    Severity, Start, Stop<Duration>, Strategy<Duration>, Throughput,
 }

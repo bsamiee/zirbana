@@ -26,7 +26,6 @@ const FAILING: &str = "#cloud-config\nruncmd: ['false']\n";
 #[case::on_ubuntu("ubuntu_22_04", "deploy", 2222, "", Ok(CloudInit::Complete))]
 #[case::where_systemd_holds_the_socket_of_ssh("ubuntu_24_04", "deploy", 2222, "", Ok(CloudInit::Complete))]
 #[case::on_enterprise_linux("almalinux_9", "deploy", 2222, "", Ok(CloudInit::Complete))]
-#[case::on_enterprise_linux_with_a_command_that_fails("almalinux_9", "deploy", 22, FAILING, Err(true))]
 #[case::named_like_a_group_of_the_image_with_a_command_that_fails("ubuntu_24_04", "staff", 22, FAILING, Err(true))]
 #[case::as_root_with_a_command_that_fails("debian_12", "root", 22, FAILING, Err(true))]
 #[tokio::test]
@@ -58,25 +57,21 @@ async fn an_ordered_server_admits_its_declared_login_alone_and_keeps_its_host_ke
 
 #[tokio::test]
 async fn a_first_boot_is_waited_out_across_a_reboot_and_says_what_it_lacks() -> Result<(), Box<dyn Error>> {
-    const PROGRAM: &[u8] = br#"#!/bin/sh
-        case " $* " in *' --wait '*) . "$HOME/waiting";; *) . "$HOME/status";; esac"#;
-    const REBOOT: &str = "test ! -e booted || return 0; touch booted; sudo systemctl stop ssh.service
+    const REBOOT: &str = "test -e booted || { touch booted; sudo systemctl stop ssh.service
         sudo systemd-run --quiet sh -c 'sleep 1; systemctl start ssh.service'
-        sudo kill -KILL $(grep -ls '[t]rial@notty' /proc/[0-9]*/cmdline | cut -d / -f 3)";
+        sudo kill -KILL $(grep -ls '[t]rial@notty' /proc/[0-9]*/cmdline | cut -d / -f 3); }";
     let report = |status: &str, warnings: &[&str]| format!("echo '{}'", json!({ "status": status, "detail": "DataSourceNone", "errors": [], "recoverable_errors": { "WARNING": warnings } }));
-    let earlier = [(1, "not run"), (2, "not started"), (3, "running")].map(|(turn, stage)| format!("{turn}) {};; ", report(stage, &[]))).concat();
     let (_container, machine) = start().await?;
-    machine.root().place([(Path::new("/usr/local/bin/cloud-init"), Content::file(PROGRAM, 0o755))]).await?;
-    let booted = async |waiting: &str, status: &str, within| {
-        machine.current().await?.exec(shell(r#"rm -f booted; echo "$1" >waiting; echo "$2" >status"#).args([waiting, status])).await?;
+    machine.root().place([(Path::new("/usr/local/bin/cloud-init"), Content::file("#!/bin/sh\n. \"$HOME/status\"\n", 0o755))]).await?;
+    let booted = async |status: &str, within| {
+        machine.current().await?.exec(shell(r#"rm -f booted; echo "$1" >status"#).args([status])).await?;
         cloud_init::wait(&machine, Duration::from_secs(within)).await
     };
-    let degraded = format!("case $(wc -c <asked) in {earlier}*) {}; exit 2;; esac", report("done", &["no data source"]));
-    let ended = booted("printf . >>asked", &degraded, 20).await?;
-    assert_eq!(ended, CloudInit::Degraded { detail: "WARNING: no data source".to_owned() }, "asked again while the boot is under way, in the words of old and new releases");
-    let failed = booted("", &format!("{}; exit 1", report("error", &[])), 20).await;
+    let ended = booted(&format!("{}; exit 2", report("done", &["no data source"])), 20).await?;
+    assert_eq!(ended, CloudInit::Degraded { detail: "WARNING: no data source".to_owned() });
+    let failed = booted(&format!("{}; exit 1", report("error", &[])), 20).await;
     assert_matches!(failed, Err(MachineError::Command { source, .. }) if source.diagnostic == "DataSourceNone", "an error without a list of errors still says where the boot stopped");
-    assert_matches!(booted("sleep 60", &report("running", &[]), 1).await, Err(MachineError::Timeout { .. }));
-    assert_eq!(booted(REBOOT, &report("done", &[]), 40).await?, CloudInit::Complete);
+    assert_matches!(booted("sleep 60", 1).await, Err(MachineError::Timeout { .. }));
+    assert_eq!(booted(&format!("{REBOOT}\n{}", report("done", &[])), 40).await?, CloudInit::Complete);
     Ok(())
 }

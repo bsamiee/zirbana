@@ -111,11 +111,10 @@ struct QueueReading {
 
 impl QueueReading {
     async fn read(operator: &Operator<'_>, state: &Snapshot, app: &App, most: NonZero<u32>, former: Option<&Self>) -> Result<Self, DeploymentError> {
-        let received = app.resources.iter().filter(|(_, request)| request.capabilities().contains(&Capability::Receiver));
-        let stored = received.filter_map(|(key, request)| {
-            let message = state.work_of::<databases::Message>(&request.address(&app.id, key))?;
-            let (instance, database) = state.services.home(&message.store)?;
-            Some((Database { instance: instance.clone().into(), name: database.to_owned() }, [message.name.clone()]))
+        let received = app.connections().filter(|connection| connection.request.capabilities().contains(&Capability::Receiver));
+        let stored = received.filter_map(|connection| {
+            let message = state.work_of::<databases::Message>(&connection.address())?;
+            Some((state.services.database(&message.store)?, [message.name.clone()]))
         });
         let read = each(grouped::<_, _, BTreeSet<String>>(stored), operator.run.parallel, async |(database, names)| {
             let read = operator.with_queues(state.into(), &database, async |connection, schema| schema.backlog(connection, most).await).await?;

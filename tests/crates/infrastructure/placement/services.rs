@@ -92,8 +92,9 @@ fn a_share_states_how_old_the_data_may_be_that_its_app_reads() -> Result<(), Fai
 fn a_server_names_each_program_that_uses_it_also_one_without_a_place() -> Result<(), Failure> {
     let [blog, shop] = [("blog", 8), ("shop", 1)].map(|(name, cpus)| program(name, Process::new().cpus(cpus)).resources("media", bucket("media")));
     let placement = Fleet::new(&studio(production(["web"])).apps([blog, shop]))?.placed()?;
-    let programs = placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| placement.programs(instance));
-    assert_eq!((placement.refused.keys().map(ToString::to_string).collect_vec(), programs.collect_vec()), (vec!["app:blog".to_owned()], vec![[web("blog"), web("shop")].into()]));
+    let programs =
+        placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| placement.dependencies.consumers(&instance.address()).into_iter().cloned().collect_vec());
+    assert_eq!((placement.refused.keys().map(ToString::to_string).collect_vec(), programs.collect_vec()), (vec!["app:blog".to_owned()], vec![vec![web("blog"), web("shop")]]));
     Ok(())
 }
 
@@ -102,7 +103,8 @@ fn a_server_names_each_program_that_uses_it_also_one_without_a_place() -> Result
 #[rstest]
 #[case::the_supplier_of_the_backend(studio(production(["web"])).hosted(cloudflare::object_storage()).apps(uploading()), Hosting::Provider { offering: HostedService::CloudflareR2 {}, major: None })]
 #[case::the_machine_of_its_category_over_a_supplier(
-    studio(production(["web"]).place(place(ResourceKind::Bucket).on(server("web")))).hosted(cloudflare::object_storage()).apps(uploading()), here(ServiceEngine::Seaweedfs)
+    studio(production(["web"]).place(place(ResourceKind::Bucket).on(server("web")))).hosted(cloudflare::object_storage()).apps(uploading()),
+    here(ServiceEngine::ObjectStorage(zirbana_object_storage::Engine::Seaweedfs))
 )]
 #[case::the_supplier_of_the_environment_over_that_of_the_backend(
     studio(production(["web"]).hosted(rds())).hosted(managed()).apps(storing()),
@@ -124,8 +126,10 @@ fn a_server_names_each_program_that_uses_it_also_one_without_a_place() -> Result
     ])).apps(storing()),
     here(ServiceEngine::Postgres)
 )]
-#[case::the_chosen_object_storage(studio(production(["web"]).self_hosted(SelfHostedService::Rustfs)).apps(uploading()), here(ServiceEngine::Rustfs))]
-#[case::the_chosen_key_value_store(studio(production(["web"]).self_hosted(SelfHostedService::Redis)).apps(app("shop", node("shop")).resources("login", kv())), here(ServiceEngine::Redis))]
+#[case::the_chosen_object_storage(studio(production(["web"]).self_hosted(SelfHostedService::Rustfs)).apps(uploading()), here(ServiceEngine::ObjectStorage(zirbana_object_storage::Engine::Rustfs)))]
+#[case::the_chosen_key_value_store(
+    studio(production(["web"]).self_hosted(SelfHostedService::Redis)).apps(app("shop", node("shop")).resources("login", kv())), here(ServiceEngine::KeyValue(zirbana_valkey::Engine::Redis))
+)]
 fn a_request_goes_to(#[case] declared: Backend, #[case] want: Hosting) -> Result<(), Failure> {
     let instances = Fleet::new(&declared)?.placed()?.intent.resources.instances;
     assert_eq!(instances.into_iter().filter(|instance| !instance.shares.is_empty()).map(|instance| instance.hosting).collect_vec(), [want]);
@@ -180,7 +184,10 @@ fn no_machine_holds_a_server_that(#[case] declared: Backend) -> Result<(), Failu
 #[case::alone(&["db"], None, |fleet: Fleet| fleet, &[32])]
 #[case::beside_a_large_app(&["db"], Some("28GiB"), |fleet: Fleet| fleet, &[4])]
 #[case::beside_another_server(&["db", "ledger"], Some("28GiB"), |fleet: Fleet| fleet, &[2, 2])]
-#[case::beside_a_store_whose_app_left(&["db"], Some("28GiB"), |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Kv, ServiceEngine::Valkey), "web").running(left(), on(&[("web", 1)])), &[3])]
+#[case::beside_a_store_whose_app_left(
+    &["db"], Some("28GiB"),
+    |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Kv, ServiceEngine::KeyValue(zirbana_valkey::Engine::Valkey)), "web").running(left(), on(&[("web", 1)])), &[3]
+)]
 #[case::beside_a_database_whose_app_left(
     &["db"], Some("28GiB"), |fleet: Fleet| fleet.keeping(left(), (hosting::ResourceKind::Postgres, ServiceEngine::Postgres), "web").running(left(), on(&[("web", 1)])), &[3]
 )]
@@ -197,9 +204,7 @@ fn database_servers_share_the_memory_that_is_left(#[case] databases: &[&str], #[
     let shop = databases.iter().fold(program("shop", process), |shop, key| shop.resources(*key, postgres()));
     let fleet = Fleet::new(&studio(production(["web"])).apps(shop))?.each(|limits| limits.memory_bytes = Some(32 << 30));
     let (earlier, now) = (fleet.placed()?, observed(fleet));
-    let admitted = earlier.admit(None, &now.evidence);
-    admitted.result.map_err(PlanError::Conflicts)?;
-    let budgets = [&now.placed()?.memory, &admitted.memory].map(|memory| memory.values().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 30).collect_vec());
+    let budgets = [now.placed()?.memory, earlier.admit(None, &now.evidence)?].map(|memory| memory.values().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 30).collect_vec());
     assert_eq!(budgets, [want, want]);
     Ok(())
 }

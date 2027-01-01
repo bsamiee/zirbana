@@ -1,11 +1,10 @@
-use core::net::SocketAddr;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::{net::TcpListener, sync::nonpoison::Mutex, thread};
 
 use reqwest::{Url, redirect::Policy};
 use serde_json::Value;
-use zirbana_accounts::{Provider, ProviderError, http::Client};
+use zirbana_accounts::{Provider, http::Client};
 use zirbana_accounts_tests::{Answers, Cloud, Outcome, reply};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -18,11 +17,10 @@ pub(crate) fn in_turn(answers: impl IntoIterator<Item = (u16, Value)>) -> impl C
     })
 }
 
-pub(crate) fn unreachable() -> Result<Client, ProviderError> { client(SocketAddr::from(([127, 0, 0, 1], 0))) }
-
 pub(crate) fn serve(answers: impl IntoIterator<Item = String> + Send + 'static) -> Outcome<(Client, impl FnOnce() -> Outcome)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let client = client(listener.local_addr()?)?;
+    let http = reqwest::Client::builder().redirect(Policy::none()).build()?;
+    let client = Client::new(Provider::Digitalocean, http, Url::parse(&format!("http://{}/v2/", listener.local_addr()?))?)?;
     let server = thread::spawn(move || {
         answers.into_iter().try_for_each(|answer| {
             let (mut stream, _) = listener.accept()?;
@@ -37,9 +35,3 @@ pub(crate) fn serve(answers: impl IntoIterator<Item = String> + Send + 'static) 
 }
 
 pub(crate) fn answer(head: &str, body: &str) -> String { format!("HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()) }
-
-fn client(address: SocketAddr) -> Result<Client, ProviderError> {
-    let http = reqwest::Client::builder().redirect(Policy::none()).build().map_err(ProviderError::sdk(Provider::Digitalocean, "open a client"))?;
-    let endpoint = Url::parse(&format!("http://{address}/v2/")).map_err(ProviderError::sdk(Provider::Digitalocean, "address the API"))?;
-    Client::new(Provider::Digitalocean, http, endpoint)
-}

@@ -1,8 +1,6 @@
 use core::{iter, num::NonZero};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
-use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana::declaration::Lookup;
@@ -10,8 +8,8 @@ use zirbana::delivery::{CronExpression, Delivery, EngineRelease, ReleaseVersion,
 use zirbana::names::Name;
 use zirbana::project::{Document, Version};
 use zirbana_code_hosts::github::actions::login::Login;
-use zirbana_code_hosts::github::actions::toolchain::Toolchain;
-use zirbana_code_hosts::github::actions::workflow::{Access, Concurrency, Dispatch, Environment, Expression, Filter, Job, Queue, Schedule, Step, Triggers, Workflow, escape_pattern};
+use zirbana_code_hosts::github::actions::toolchain;
+use zirbana_code_hosts::github::actions::workflow::{Access, Concurrency, Dispatch, Environment, Expression, Job, Queue, Schedule, Step, Trigger, Triggers, Workflow, escape_pattern};
 
 use super::{BRANCH, ENVIRONMENT, FROM, PLAN_BASIS, PREVIEW, PREVIEW_FOR, Policy, RELEASE, TOKEN, undeclared};
 use crate::DeploymentError;
@@ -90,35 +88,26 @@ impl<'settings> Pipeline<'settings> {
         let next = from.map(|from| self.stage(environment, Some(from), context(&format!("needs.promote-{from}.outputs.release")).is_set()));
         let queued = is_event("merge_group") & is_branch("github.event.merge_group.base_ref");
         let check = self.job(first, queued, format!("{first}-plan"), &[], "zirbana delivery plan", None);
-        let upkeep = match (schedule, preview) {
-            (None, None) => "zirbana delivery report",
-            (Some(_), _) | (None, Some(_)) => "zirbana delivery drift",
-        };
+        let upkeep = if schedule.is_some() || preview.is_some() { "zirbana delivery drift" } else { "zirbana delivery report" };
         let access = iter::chain([("actions", Access::Read), ("deployments", Access::Write)], Self::PLANNING).collect::<Vec<_>>();
         let maintenance = iter::chain(from, [environment]).map(|name| (format!("maintenance-{name}"), self.job(name, is_event("schedule"), format!("{name}-maintenance"), &access, upkeep, None)));
         let branches = vec![escape_pattern(branch.as_ref())];
-        let pulls = preview.as_ref().map(|_| Filter { branches: branches.clone(), types: ["opened", "reopened", "synchronize", "edited", "closed"].map(str::to_owned).into(), .. });
+        let pulls = preview.as_ref().map(|_| Trigger { branches: branches.clone(), types: ["opened", "reopened", "synchronize", "edited", "closed"].map(str::to_owned).into(), .. });
         let triggers = Triggers {
-            push: Some(Filter { branches, .. }),
+            push: Some(Trigger { branches, .. }),
             pull_request_target: pulls,
-            merge_group: Some(Filter { types: vec!["checks_requested".to_owned()], .. }),
+            merge_group: Some(Trigger { types: vec!["checks_requested".to_owned()], .. }),
             workflow_dispatch: Some(Dispatch { .. }),
             schedule: vec![Schedule { cron: schedule.as_ref().map_or("*/5 * * * *", AsRef::as_ref).to_owned(), .. }],
             ..
         };
         let previews = preview.as_ref().map(|(template, lifetime)| [(PREVIEW, template.to_string()), (PREVIEW_FOR, lifetime.to_string())]);
-        let queue = |part: &str, property| Expression::call("format", [literal(&format!("{}-{part}-{{0}}", group(environment))), context(property)]);
-        let queues = [
-            is_event("pull_request_target"),
-            queue("pr", "github.event.pull_request.number"),
-            is_event("schedule"),
-            literal(&format!("{}-maintenance", group(environment))),
-            queue("run", "github.run_id"),
-        ];
+        let subjects = [is_event("pull_request_target"), context("github.event.pull_request.number"), is_event("schedule"), literal("all"), context("github.run_id")];
+        let queue = [literal(&format!("{}-{{0}}-{{1}}", group(environment))), context("github.event_name"), Expression::call("case", subjects)];
         Workflow {
             name: format!("Deliver {environment}"),
             on: triggers,
-            concurrency: Some(Concurrency { group: Expression::call("case", queues).embedded(), queue: Queue::Max }),
+            concurrency: Some(Concurrency { group: Expression::call("format", queue).embedded(), queue: Queue::Max }),
             env: iter::chain([(BRANCH, branch.to_string())], previews.into_iter().flatten()).map(|(name, value)| (name.to_owned(), value)).collect(),
             jobs: start.into_iter().chain(next.into_iter().flatten()).chain(maintenance).chain([("check".to_owned(), check)]).chain(self.previews().into_iter().flatten()).collect(),
             ..
@@ -130,12 +119,11 @@ impl<'settings> Pipeline<'settings> {
         let basis = Expression::context(&format!("needs.{planning}.outputs.basis"));
         let plan = self.job(environment, condition, format!("{environment}-plan"), &Self::PLANNING, "zirbana delivery plan", None);
         let promote = self.job(environment, basis.is_set(), environment.to_string(), &Self::DEPLOYING, "zirbana delivery promote", Some(&basis));
-        let tested = from.map(|from| [(FROM, from.to_string()), (RELEASE, Expression::context(&format!("needs.promote-{from}.outputs.release")).embedded())]);
-        let tested = tested.into_iter().flatten().map(|(name, value)| (name.to_owned(), value)).collect::<Vec<_>>();
+        let tested = from.into_iter().flat_map(|from| [(FROM, from.to_string()), (RELEASE, Expression::context(&format!("needs.promote-{from}.outputs.release")).embedded())]);
         let staged = |planned: Option<String>, job: Job| Job {
             needs: from.map(|from| format!("promote-{from}")).into_iter().chain(planned).collect(),
             concurrency: Some(Concurrency { group: group(environment), .. }),
-            env: iter::chain(job.env, tested.clone()).collect(),
+            env: iter::chain(job.env, tested.clone().map(|(name, value)| (name.to_owned(), value))).collect(),
             ..job
         };
         [(planning.clone(), staged(None, plan)), (promoting, staged(Some(planning), promote))]
@@ -189,14 +177,13 @@ impl<'settings> Pipeline<'settings> {
                 variable: or_default("BAO_TOKEN_VARIABLE", "BAO_TOKEN"),
             },
         ];
-        let toolchains = match self.language {
-            Language::TypeScript => vec![Toolchain::Node { version: or_default("DELIVERY_NODE_VERSION", "27") }, Toolchain::Bun { version: variable("DELIVERY_BUN_VERSION") }],
-            Language::Python => vec![Toolchain::Uv { version: or_default("DELIVERY_UV_VERSION", "latest") }],
-            Language::CSharp => vec![Toolchain::DotNet { version: or_default("DELIVERY_DOTNET_VERSION", "11.0.x") }],
-            Language::Rust => vec![Toolchain::Rust { channel: env!("RUST_TOOLCHAIN").to_owned() }],
+        let language = match self.language {
+            Language::TypeScript => iter::chain(toolchain::node(&or_default("DELIVERY_NODE_VERSION", "27")), [toolchain::bun(&variable("DELIVERY_BUN_VERSION"))]).collect::<Vec<_>>(),
+            Language::Python => vec![toolchain::uv(&or_default("DELIVERY_UV_VERSION", "latest"))],
+            Language::CSharp => vec![toolchain::dot_net(&or_default("DELIVERY_DOTNET_VERSION", "11.0.x"))],
+            Language::Rust => vec![toolchain::rust(env!("RUST_TOOLCHAIN"))],
         };
-        let installed = toolchains.into_iter().flat_map(Toolchain::steps).chain([self.installation()]);
-        installed.chain(logins.map(Step::from)).chain([delivery(command, basis, &self.archives)]).collect()
+        language.into_iter().chain([self.installation()]).chain(logins.map(Step::from)).chain([delivery(command, basis, &self.archives)]).collect()
     }
 
     fn installation(&self) -> Step {
@@ -211,15 +198,13 @@ uv pip install --python "$bundle/python3" --target "$evaluator" --no-index --fin
             Language::Rust => ("zirbana-declarations-*.crate", "cargo", "$evaluator", UNPACKED),
         };
         let release = r#"gh release download "v$ENGINE_VERSION" --repo "$ENGINE_REPOSITORY""#;
-        let download = self.engine.run.map_or_else(
-            || {
-                format!(
-                    r#"{release} --dir "$bundle/engines" --pattern "$ENGINE_ASSET" --pattern 'zirbana-linux-*' --pattern SHA256SUMS
+        let download = match self.engine.run {
+            Some(run) => format!(r#"gh run download {run} --repo "$ENGINE_REPOSITORY" --name "install-$ENGINE_VERSION" --dir "$bundle""#),
+            None => format!(
+                r#"{release} --dir "$bundle/engines" --pattern "$ENGINE_ASSET" --pattern 'zirbana-linux-*' --pattern SHA256SUMS
 {release} --dir "$packages" --pattern "$asset""#
-                )
-            },
-            |run| format!(r#"gh run download {run} --repo "$ENGINE_REPOSITORY" --name "install-$ENGINE_VERSION" --dir "$bundle""#),
-        );
+            ),
+        };
         let script = format!(
             r#"bundle=$(mktemp -d "$RUNNER_TEMP/delivery.XXXXXX")
 packages="$bundle/{folder}"
@@ -253,7 +238,11 @@ printf '%s=%s\n' ZIRBANA_ENGINE_ASSETS "$bundle/engines" {} "{location}" >>"$GIT
 fn group(environment: &Name) -> String { format!("delivery-{environment}") }
 
 fn delivery(command: &str, basis: Option<&Expression>, archives: &[String]) -> Step {
-    const GOOGLE: &str = r#"[[ -z $GOOGLE_GHA_CREDS_PATH ]] || export GOOGLE_EXTERNAL_ACCOUNT_JSON="$(<"$GOOGLE_GHA_CREDS_PATH")""#;
+    const IMPORT: &str = r#"for name in "${!DELIVERY_CREDENTIAL_@}"; do
+  [[ -z ${!name} ]] || export "${name#DELIVERY_CREDENTIAL_}=${!name}"
+  unset "$name"
+done
+[[ -z $GOOGLE_GHA_CREDS_PATH ]] || export GOOGLE_EXTERNAL_ACCOUNT_JSON="$(<"$GOOGLE_GHA_CREDS_PATH")""#;
     let logins = [
         (ROOT_KEY, Expression::secret(ROOT_KEY)),
         ("PGPASSWORD", Expression::secret("PGPASSWORD")),
@@ -263,10 +252,7 @@ fn delivery(command: &str, basis: Option<&Expression>, archives: &[String]) -> S
         ("AZURE_AUTHORITY_HOST", Expression::variable("AZURE_AUTHORITY_HOST")),
     ];
     let archives = archives.iter().map(|name| (name.as_str(), Expression::secret(name)));
-    let credentials = iter::chain(archives, logins).collect::<BTreeMap<_, _>>();
-    let exports = credentials.iter().format_with("\n", |(name, _), out| out(&format_args!("[[ -z $DELIVERY_{name} ]] || export {name}=\"$DELIVERY_{name}\"\nunset DELIVERY_{name}")));
-    let script = format!("{exports}\n{GOOGLE}\n{command}");
+    let credentials = iter::chain(archives, logins).map(|(name, value)| (format!("DELIVERY_CREDENTIAL_{name}"), value.embedded()));
     let settings = iter::chain([(TOKEN, Expression::context("github.token"))], basis.map(|basis| (PLAN_BASIS, basis.clone()))).map(|(name, value)| (name.to_owned(), value.embedded()));
-    let env = settings.chain(credentials.iter().map(|(name, value)| (format!("DELIVERY_{name}"), value.embedded()))).collect();
-    Step { id: Some("delivery".to_owned()), env, ..Step::run(script) }
+    Step { id: Some("delivery".to_owned()), env: settings.chain(credentials).collect(), ..Step::run(format!("{IMPORT}\n{command}")) }
 }

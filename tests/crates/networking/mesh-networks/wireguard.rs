@@ -1,17 +1,14 @@
 use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr};
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::{IpNet, Ipv4Net};
-use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, nebts};
 use rstest::rstest;
 use uuid::Uuid;
-use zirbana_mesh_networks::wireguard::{Member, Network, Peer, RangeFull, Settings, admissions, free_range};
+use zirbana_mesh_networks::wireguard::{Member, Network, Peer, RangeFull, Settings, free_range};
 use zirbana_mesh_networks::{Mesh, MeshError, Prerequisite};
-use zirbana_reachability::networks::{self, Attachment, Host, Interface, NetworkIdentity};
-use zirbana_reachability::rules::{IngressRule, Protocol};
+use zirbana_reachability::networks::{self, Attachment, Host, Interface, NetworkIdentity, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,11 +42,9 @@ fn member(name: &str, site: Site) -> Result<Member, Box<dyn Error>> {
     let overlay = site.overlay.map(|address| attached("overlay", "100.64.0.0/10", Some(NetworkIdentity::Mesh("overlay".to_owned())), address));
     let office = site.office.map(|address| attached("office", "10.0.0.0/24", None, address));
     let interfaces = overlay.into_iter().chain(office).collect::<Result<Vec<_>, _>>()?;
-    let addresses = interfaces.iter().filter_map(|interface| interface.attachment.address).collect();
     let egress = site.egress.map(|addresses| addresses.iter().map(|address| address.parse::<IpAddr>().map(IpNet::from)).collect::<Result<BTreeSet<_>, _>>()).transpose()?;
-    let host = Host { id: name.to_owned(), addresses, egress, interfaces };
     let public = site.public.iter().map(|address| address.parse()).collect::<Result<_, _>>()?;
-    Ok(Member { host, public, key: None, machine: None, relays: site.relays })
+    Ok(Member { host: Host { id: name.to_owned(), public, egress, interfaces, .. }, identity: None, machine: None, relays: site.relays })
 }
 
 fn members(sites: &[(&str, Site)]) -> Result<Vec<Member>, Box<dyn Error>> { sites.iter().map(|&(name, site)| member(name, site)).collect() }
@@ -90,10 +85,10 @@ async fn machines_without_an_address_for_each_other_meet_at_the_relay_or_are_nam
 
 #[tokio::test]
 async fn a_port_admits_the_addresses_of_its_callers_and_names_a_caller_whose_address_is_unknown() -> Result<(), Box<dyn Error>> {
-    const PORT: NonZero<u16> = NonZero::new(51820).unwrap();
     let sites = [("hub", Site { office: Some("10.0.0.4"), ..HUB }), ("beside", Site { office: Some("10.0.0.5"), .. }), ("home", BEHIND_NAT), ("unknown", Site { egress: None, .. })];
-    let admitted = ["10.0.0.5/32", "198.51.100.7/32"].map(|source| source.parse().map(|source| IngressRule { protocol: Protocol::Udp(PORT.into()), source }));
-    assert_eq!(admissions(members(&sites)?, PORT).remove("hub"), Some(admitted.into_iter().collect::<Result<BTreeSet<_>, _>>()?));
+    let topology = Topology::new(members(&sites)?.into_iter().map(|member| member.host));
+    let callers = ["10.0.0.5/32", "198.51.100.7/32"].map(str::parse::<IpNet>).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
+    assert_eq!(topology.underlay_sources(&"hub".to_owned()), callers);
     assert_eq!(prerequisites(network(&sites)?).await?, [Prerequisite::Egress("unknown".to_owned())].into());
     Ok(())
 }
@@ -101,17 +96,12 @@ async fn a_port_admits_the_addresses_of_its_callers_and_names_a_caller_whose_add
 // --- [ADDRESSES]
 
 #[rstest]
-#[case::a_recorded_one_keeps_its_own(nebts![range(77, 29)], &[("web", 77, 2)], Ok(&[("api", 77, 1), ("web", 77, 2)][..]))]
 #[case::one_that_left_holds_its_own(nebts![range(77, 29)], &[("former", 77, 1)], Ok(&[("api", 77, 2), ("former", 77, 1), ("web", 77, 3)][..]))]
-#[case::one_recorded_twice(nebts![range(77, 29)], &[("api", 77, 1), ("web", 77, 1)], Ok(&[("api", 77, 2), ("web", 77, 1)][..]))]
 #[case::a_range_that_is_added(nebts![range(77, 29), range(78, 29)], &[("web", 77, 5)], Ok(&[("api", 77, 1), ("api", 78, 1), ("web", 77, 5), ("web", 78, 2)][..]))]
 #[case::a_range_that_goes(nebts![range(78, 29)], &[("web", 77, 5), ("web", 78, 1)], Ok(&[("api", 78, 2), ("web", 78, 1)][..]))]
 #[case::a_full_range(nebts![range(77, 30)], &[("former", 77, 1), ("web", 77, 2)], Err("api"))]
 fn each_machine_gets_an_address_that_nobody_holds(#[case] ranges: NEBTreeSet<Ipv4Net>, #[case] reserved: &[(&str, u8, u8)], #[case] want: Result<&'static [(&'static str, u8, u8)], &str>) {
-    let numbered = |rows: &[(&str, u8, u8)]| {
-        let addresses = rows.iter().map(|&(name, network, host)| (name.to_owned(), Ipv4Addr::new(10, network, 0, host))).into_grouping_map().collect::<BTreeSet<_>>();
-        addresses.into_iter().filter_map(|(name, addresses)| Some((name, NEBTreeSet::try_from_set(addresses)?))).collect::<BTreeMap<_, _>>()
-    };
+    let numbered = |rows: &[(&str, u8, u8)]| rows.iter().map(|&(name, network, host)| (Ipv4Addr::new(10, network, 0, host), name.to_owned())).collect::<BTreeMap<_, _>>();
     let assigned = Settings { id: Uuid::nil(), ranges, .. }.assign(["api", "web"], &numbered(reserved));
     assert_eq!(assigned, want.map(numbered).map_err(|member| RangeFull { range: range(77, 30), member: member.to_owned() }));
 }

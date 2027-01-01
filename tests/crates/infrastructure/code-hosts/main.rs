@@ -41,7 +41,7 @@ struct Repository<'run> {
 impl Repository<'_> {
     fn commit(&self, revision: &str) -> Outcome<Commit> { Ok(Commit { repository: self.github.id(), id: git(&self.hosts.repository("acme/shop"), &["rev-parse", revision])?.parse()? }) }
 
-    async fn checkout(&self, commit: Commit, token: Option<&str>) -> Result<TempDir, GitHubError> { self.github.checkout(commit, token.map(SecretString::from).as_ref(), self.scratch).await }
+    async fn checkout(&self, commit: Commit) -> Result<TempDir, GitHubError> { self.github.checkout(commit, self.scratch).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -50,7 +50,7 @@ fn run(id: u64) -> Outcome<Run> { Ok(Run { id: id.try_into()?, attempt: 2_u64.tr
 
 async fn open(name: &str) -> Result<GitHub, GitHubError> {
     let name = RepositoryName { owner: "acme".to_owned(), name: name.to_owned() };
-    GitHub::open(GitHub::client(Some(&SecretString::from(TOKEN)))?, &name).await
+    GitHub::open(Some(SecretString::from(TOKEN)), &name).await
 }
 
 fn shop(prepare: impl Fn(&mut Objects) + Send + Sync + 'static) -> Shelf {

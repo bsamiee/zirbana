@@ -27,11 +27,19 @@ pub(super) fn difference(lower: Definition, upper: Definition) -> Result<Definit
     Ok(match (result(&lower)?, result(&upper)?) {
         (Some(below), Some(above)) => {
             let operation = DiffOp { lower: Some(LowerDiffInput { input: 0 }), upper: Some(UpperDiffInput { input: 1 }) };
-            let stages = Definition { def: lower.def.into_iter().chain(upper.def).unique().collect(), metadata: lower.metadata.into_iter().chain(upper.metadata).collect(), source: None };
-            definition(op::Op::Diff(operation), vec![below, above], stages)
+            definition(op::Op::Diff(operation), vec![below, above], joined([lower, upper]))
         }
         (None, _) | (_, None) => upper,
     })
+}
+
+pub(super) fn joined(graphs: impl IntoIterator<Item = Definition>) -> Definition {
+    let joining = |graph: Definition, next: Definition| Definition {
+        def: graph.def.into_iter().chain(next.def).unique().collect(),
+        metadata: graph.metadata.into_iter().chain(next.metadata).collect(),
+        source: None,
+    };
+    graphs.into_iter().reduce(joining).unwrap_or_default()
 }
 
 fn definition(operation: op::Op, inputs: Vec<Input>, Definition { mut def, mut metadata, .. }: Definition) -> Definition {
@@ -60,22 +68,17 @@ pub(super) fn paths(graph: &Definition, context: &str) -> Result<BTreeSet<String
         matches!(read, Some(op::Op::Source(source)) if source.identifier.strip_prefix("local://") == Some(context))
     };
     let read = steps.values().flat_map(|step| match &step.op {
-        Some(op::Op::File(FileOp { actions })) => actions.iter().filter(|action| is_context(step, action.secondary_input)).filter_map(|action| action.action.as_ref()).flat_map(copied).collect(),
+        Some(op::Op::File(FileOp { actions })) => actions.iter().filter(|action| is_context(step, action.secondary_input)).flat_map(copied).collect(),
         Some(op::Op::Exec(ExecOp { mounts, .. })) => mounts.iter().filter(|mount| is_context(step, mount.input)).map(|mount| mount.selector.replace(['*', '[', ']', '\\'], "?")).collect(),
         _ => Vec::new(),
     });
     Ok(read.collect())
 }
 
-fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> {
-    let last = stage.def.last().map(|last| Op::decode(last.as_slice())).transpose()?;
-    Ok(last.and_then(|last| last.inputs.into_iter().next()))
-}
+fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> { stage.def.last().map_or(Ok(None), |last| Ok(Op::decode(last.as_slice())?.inputs.into_iter().next())) }
 
-fn copied(action: &Action) -> Vec<String> {
-    match action {
-        Action::Copy(FileActionCopy { src, include_patterns, .. }) if include_patterns.is_empty() => vec![src.clone()],
-        Action::Copy(FileActionCopy { src, include_patterns, .. }) => include_patterns.iter().map(|pattern| Path::new(src).join(pattern).display().to_string()).collect(),
-        _ => Vec::new(),
-    }
+fn copied(step: &FileAction) -> Vec<String> {
+    let Some(Action::Copy(FileActionCopy { src, include_patterns, .. })) = &step.action else { return Vec::new() };
+    let within = include_patterns.iter().map(|pattern| Path::new(src).join(pattern).display().to_string());
+    within.chain(include_patterns.is_empty().then(|| src.clone())).collect()
 }

@@ -9,7 +9,7 @@ import { app, backend, environment, environmentSecrets, local, machine, node, se
 import { doppler } from 'zirbana/doppler';
 
 const shop = app('shop', node('./shop'), { settings: { stripeKey: secret('STRIPE_API_KEY') } });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 const production = environment('production', web, {
     secrets: {
         application: doppler.project('acme', 'prd'),
@@ -150,7 +150,7 @@ During `moving`, rotation also updates recorded containers and daemons that refe
 
 If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs), a running backup or base backup, or a copy of an app still holds a former login, rotation stays in `moving` and waits for its end. A copy that leaves finishes its requests and the jobs it took with the login it started with. Rotation releases the claim meanwhile, so runs and schedules go on, and what they start uses the new login. The former login ends only after rotation has claimed the environment again and found no program, run, backup or copy that holds it. If the definition's `timeout` passes or you stop the command, repeat it later. Follow a run with `zirbana workload runs <address> production`.
 
-Rotation goes on without a [machine recorded as lost](backup-and-movement.md#054-machine_loss). A machine lost before `moving` keeps its former credentials, and the report names it. One lost later is the last thing a rotation waits for: everything else ends, the environment can be deployed again, and repeating the command ends the former credentials there once the machine answers or has a successor. Recording a loss and replacing a machine never wait for a rotation. A machine that is silent when the rotation begins, although nobody recorded it as lost, also keeps its credentials and is named. Once a machine or a server has left the environment for good, the rotation ends without it. A login whose data is deleted meanwhile, or that a [restore](backup-and-movement.md#05-recovery) replaces, leaves the rotation too, and the restore ends its former credential.
+Rotation goes on without a [machine recorded as lost](backup-and-movement.md#054-machine_loss). A machine lost before `moving` keeps its former credentials, and the report names it. One lost later is the last thing a rotation waits for: everything else ends, the environment can be deployed again, and repeating the command ends the former credentials there once the machine answers or has a successor. Recording a loss and replacing a machine never wait for a rotation. A machine that is silent when the rotation begins, although nobody recorded it as lost, also keeps its credentials and is named with the error of its connection. Once a machine or a server has left the environment for good, the rotation ends without it. A login whose data is deleted meanwhile, or that a [restore](backup-and-movement.md#05-recovery) replaces, leaves the rotation too, and the restore ends its former credential.
 
 Both credentials can remain valid after an interruption. Repeat `rotate production --apply` to continue, with the original addresses or without any. Other addresses are refused until the open rotation finishes. Without `--apply`, the same command shows its phase and what is left. After completion, `--id` retrieves the receipt until another rotation starts.
 

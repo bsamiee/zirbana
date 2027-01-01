@@ -78,6 +78,8 @@ copy() {
 
 fetch() {
     digest=${detail%% *} url=${detail#* }
+    { test -f "$path" && test ! -L "$path" && received=$(sha256sum < "$path") && test "${received%% *}" = "$digest" && ln -- "$path" "$staged" && chmod "$mode" "$staged"; } 2>/dev/null && return
+    rm -f -- "$staged"
     curl --fail --silent --show-error --location --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 3 --output "$staged" -- "$url"
     received=$(sha256sum < "$staged")
     test "${received%% *}" = "$digest" || refuse "$url" "SHA-256 ${received%% *} in place of $digest"
@@ -170,9 +172,10 @@ beside() {
     done
 }
 
-removed() { test ! -d "$former" || "$@" "$former"; }
-
-keep() { rmdir -- "$1" 2>/dev/null || :; }
+clean() {
+    beside rm -rf --
+    case $status in 0) rm -rf -- "$former";; *) rmdir -- "$former" 2>/dev/null || :;; esac
+}
 
 # --- [ENTRY_POINTS] ---------------------------------------------------------------------
 
@@ -184,13 +187,12 @@ trap : HUP INT TERM
     trap '' HUP INT PIPE TERM
     each commit "$@"
 )
-status=$? discard=keep
+status=$?
 trap '' HUP INT PIPE TERM
-test "$status" -ne 0 || { discard='rm -rf --' && each above "$@" | persist -prune; } || status=$?
+test "$status" -ne 0 || each above "$@" | persist -prune || status=$?
 (
     set -e
     each restore "$@"
-    each 'beside rm -rf --' "$@"
-    each "removed $discard" "$@"
+    each clean "$@"
 )
 test "$?" -eq 0 && exit "$status"

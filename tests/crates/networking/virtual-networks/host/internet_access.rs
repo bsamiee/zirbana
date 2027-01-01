@@ -24,8 +24,8 @@ fn shop() -> Outcome<NetworkSpec> { with_subnet(&spec("10.20.0.0/16", &[])?, SUB
 fn ports_narrow_and_close_across_a_cut_at_any_write_and_those_of_others_stay() -> Outcome {
     on_aws(moto()?, async |internet, client, networks| {
         let (shop, by_hand, ssh) = (shop()?, rule(5432, "198.51.100.0/24")?, rule(22, "203.0.113.7/32")?);
-        let wide = topology(networks, [("shop", opening(&shop, &[rule(22, "203.0.113.0/24")?, rule(443, "0.0.0.0/0")?]))])?;
-        let narrow = topology(networks, [("shop", opening(&shop, &[ssh]))])?;
+        let wide = topology(networks, [("shop", opening(&shop, &[rule(22, "203.0.113.0/24")?, rule(443, "0.0.0.0/0")?]))]);
+        let narrow = topology(networks, [("shop", opening(&shop, &[ssh]))]);
         let opened = async || {
             let network = wide.reconcile(None, WITHIN).await?.remove(&key(Part::Network)).ok_or("the network is missing")?.identity.id;
             let groups = client.describe_security_groups().send().await?;
@@ -61,7 +61,7 @@ fn ports_narrow_and_close_across_a_cut_at_any_write_and_those_of_others_stay() -
 fn aws_tells_a_rule_that_a_network_acl_denies() -> Outcome {
     on_aws(moto()?, async |internet, client, networks| {
         let ssh = rule(22, "203.0.113.7/32")?;
-        let declared = topology(networks, [("shop", opening(&shop()?, &[ssh]))])?;
+        let declared = topology(networks, [("shop", opening(&shop()?, &[ssh]))]);
         let network = declared.reconcile(None, WITHIN).await?.remove(&key(Part::Network)).ok_or("the network is missing")?.identity.id;
         let acls = client.describe_network_acls().send().await?;
         let acl = acls.network_acls().iter().find(|acl| acl.vpc_id() == Some(&network)).and_then(|acl| acl.network_acl_id()).ok_or("the network has no ACL")?;

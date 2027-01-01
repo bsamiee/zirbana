@@ -29,7 +29,7 @@ use zirbana_deployment::plan::inventory::Stays;
 use zirbana_deployment::retirement::report::{Reason, Settlement, Target};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::availability::{AwaitedArchive, AwaitedSource, Condition, Evidence, Fenced};
-use zirbana_deployment::state::record::{Cluster, Engine, Instance, Location, Member, Ownership, Reader};
+use zirbana_deployment::state::record::{Cluster, Instance, Location, Member, Ownership, Reader};
 use zirbana_deployment::state::release::Replica;
 use zirbana_deployment::state::replication::Replication;
 use zirbana_deployment::state::volumes::{Layout, MountPoint, Place, StoredVolume, VolumeKey, Volumes};
@@ -38,7 +38,7 @@ use zirbana_deployment::state::work::machines::MachineOrder;
 use zirbana_deployment::state::work::routes::Announcement;
 use zirbana_deployment::state::work::{Supplied, continuity};
 use zirbana_dns::zones;
-use zirbana_object_storage::servers;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{self, DatabaseShare, ShareKind};
 use zirbana_project_tests::document;
 use zirbana_provisioning::record::Request;
@@ -74,17 +74,23 @@ impl Stored<'_> {
         let machines = machines.iter().map(|machine| literal!(Id<Machine>, machine)).collect::<Vec<_>>();
         let writer = machines.first().ok_or("no machine runs the server")?;
         let (category, engine, declared, held) = match data {
-            BUCKET => (hosting::ResourceKind::Bucket, Engine::ObjectStorage(servers::Engine::Seaweedfs), None, Request::completed(share(data, "shop", Origin::Create, ShareKind::Prefix)?, ())),
+            BUCKET => (
+                hosting::ResourceKind::Bucket,
+                ServiceEngine::ObjectStorage(zirbana_object_storage::Engine::Seaweedfs),
+                None,
+                Request::completed(share(data, "shop", Origin::Create, ShareKind::Prefix)?, ()),
+            ),
             _ => {
                 state.writers.insert(SERVER.parse()?, Replication::new(writer.clone(), "7-1-0/1000000".parse()?));
                 let database = share(data, "shop", Origin::Create, ShareKind::Database(DatabaseShare { .. }))?;
-                (hosting::ResourceKind::Postgres, Engine::Postgres(Some(Cluster { system: Some(7), ..Cluster::default() })), Some(SERVER.parse()?), Request::completed(database, ()))
+                (hosting::ResourceKind::Postgres, ServiceEngine::Postgres, Some(SERVER.parse()?), Request::completed(database, ()))
             }
         };
         let ownership = Ownership { category: category.into(), engine, declared, shares: [("shop".to_owned(), data.parse()?)].into(), readers, .. };
+        let cluster = (data != BUCKET).then(|| Cluster { system: Some(7), ..Cluster::default() });
         let slot = |machine: &Id<{ Kind::Machine }>| (machines.len() > 1).then(|| machine.name().to_string());
         let members = machines.iter().map(|machine| (Location::Machine(machine.clone()), Member { slot: slot(machine), .. })).collect();
-        state.services.instances.insert(literal!(Name, "store").into(), Instance { members, ownership: Some(Box::new(ownership)), .. });
+        state.services.instances.insert(literal!(Name, "store").into(), Instance { members, ownership: Some(Box::new(ownership)), cluster, .. });
         state.hosts.insert(writer.clone(), HOST_KEY.to_owned());
         state.conditions.extend(awaited.map(awaiting).transpose()?.map(|condition| (writer.clone(), condition)));
         machines.iter().try_for_each(|machine| volume_on(state, machine, SERVER))?;
@@ -139,6 +145,7 @@ fn awaiting(owner: &str) -> Outcome<Condition> {
 fn shop() -> App { app("shop", image(unserved("shop"))) }
 fn on(machine: &str) -> Environment { environment("production").machines(closed(machine)) }
 fn store() -> zirbana_declarations::Instance { instance(ResourceKind::Postgres, "store") }
+
 fn with_media(production: Environment, media: Bucket) -> Backend { backend("tools").apps(shop().resources("media", media)).environments(production) }
 
 fn with_rows(production: Environment, store: zirbana_declarations::Instance) -> Backend {
@@ -153,11 +160,9 @@ fn with_rows(production: Environment, store: zirbana_declarations::Instance) -> 
 #[property_test]
 fn checkout_paths_with_the_same_folder_name_get_distinct_dns_names(#[strategy = "[a-zA-Z0-9_. \u{645}-]{1,80}"] folder: String) {
     let backend = literal!(Name, "tools");
-    let [first, second] = ["/one/work", "/two/work"].map(|parent| Domain::try_new(checkout(&backend, &Path::new(parent).join(&folder)).container_name("web")));
+    let [first, second] = ["/one/work", "/two/work"].map(|parent| checkout(&backend, &Path::new(parent).join(&folder)).container_name("web").parse::<Domain>());
     prop_assert_ne!(first?, second?);
 }
-
-// --- [ROUTES]
 
 #[rstest]
 #[case::implied(|_: &App, _: &Container| Vec::new())]
@@ -174,7 +179,7 @@ async fn a_selected_app_requires_credentials_only_for_the_zone_it_publishes_in(#
         .routes(routes(&shop, &search))
         .containers(&search);
     let planned = Checkout::declaring(&backend("tools").apps(&shop).environments(production))?.planned(&Apps::from(["app:shop".parse()?])).await?;
-    let missing = planned.unresolved().filter_map(|cause| cause.site()?.subject.try_as_declared()).filter(|address| matches!(address.root(), Segment::Zone(_)));
+    let missing = planned.unresolved().filter_map(|cause| Some(cause.site()?.subject)).filter(|address| matches!(address.root(), Segment::Zone(_)));
     assert_eq!(missing.collect::<Vec<_>>(), [ZONE.parse::<Address>()?]);
     Ok(())
 }
@@ -186,9 +191,9 @@ async fn a_selected_app_requires_credentials_only_for_the_zone_it_publishes_in(#
 #[case::under_existing(|zone: digitalocean::Zone| zone.existing("example.com"))]
 #[tokio::test]
 async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] stated: fn(digitalocean::Zone) -> digitalocean::Zone) -> Outcome {
-    let adopted = declared(environment("production").zone(digitalocean::zone("example.com").adopt("example.com")))?.zone.ok_or("no zone is declared")?;
+    let adopted = declared(&environment("production").zone(digitalocean::zone("example.com").adopt("example.com")))?.zone.ok_or("no zone is declared")?;
     let taken = Supplied { origin: Origin::Adopt { id: "example.com".to_owned(), mark: None }, ..bought(object::<zones::Zone>(None, "example.com"), ()) };
-    let checkout = Checkout::declaring(&backend("tools").environments(environment("production").zone(stated(digitalocean::zone("example.com")))))?;
+    let checkout = Checkout::with(&environment("production").zone(stated(digitalocean::zone("example.com"))))?;
     checkout.place(ZONE, Request::completed(adopted, taken)).await?;
     assert!(is_refused(&checkout.remove(naming(&[ZONE])?).await, ZONE));
     let applied = checkout.apply().await?;
@@ -199,7 +204,7 @@ async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] state
 #[tokio::test]
 async fn a_public_route_nobody_answers_is_named_once_and_forgotten() -> Outcome {
     const ROUTE: &str = "route:shop.example.com";
-    let checkout = Checkout::declaring(&backend("tools").environments(environment("production")))?;
+    let checkout = Checkout::with(&environment("production"))?;
     checkout.place(ROUTE, settled(Announcement { zone: ZONE.parse()?, visibility: Visibility::Public, .. })).await?;
     let route = ROUTE.parse::<Address>()?;
     for (attempt, named) in [("first", BTreeMap::from([(route.clone(), Stays::Read)])), ("second", BTreeMap::new())] {
@@ -211,7 +216,7 @@ async fn a_public_route_nobody_answers_is_named_once_and_forgotten() -> Outcome 
 
 #[tokio::test]
 async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds_data_or_was_made_here() -> Outcome {
-    let (left, held) = (declared(environment("production").machines(closed("left")))?, declared(environment("production").machines(["made", "read"].map(closed)))?);
+    let (left, held) = (declared(&environment("production").machines(closed("left")))?, declared(&environment("production").machines(["made", "read"].map(closed)))?);
     let checkout = Stored { machines: &["store"], .. }.within(&backend("tools").environments(environment("production"))).await?;
     let recording = checkout.update(|state| {
         state.hosts.extend(["left", "made", "old", "read"].map(|machine| (literal!(Id<Machine>, machine), HOST_KEY.to_owned())));
@@ -235,14 +240,14 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
 #[tokio::test]
 async fn a_server_of_the_team_that_left_is_forgotten_by_its_name_and_what_others_need_of_it_stays() -> Outcome {
     const LEDGER: &str = "app:ledger/database:db";
-    let (old, left, videos) = (literal!(Id<Machine>, "old"), declared(environment("production").machines(closed("old")))?, literal!(Id<Volume>, "videos"));
+    let (old, left, videos) = (literal!(Id<Machine>, "old"), declared(&environment("production").machines(closed("old")))?, literal!(Id<Volume>, "videos"));
     let checkout = Stored { machines: &["old"], awaited: Some(LEDGER), .. }.within(&backend("tools").environments(environment("production"))).await?;
     let recording = checkout.update(|state| -> Outcome {
+        let fence = Fenced { evidence: Evidence::Supplier { server: "7".to_owned(), reports: fencing::Evidence::Gone }, at: Timestamp::UNIX_EPOCH };
+        state.conditions.entry(old.clone()).or_default().fences.insert("instance:store/machine:old".parse()?, fence);
         state.declared = Some(Box::new(left));
         ["container:page", "app:shop/process:serve"].iter().try_for_each(|owner| volume_on(state, &old, owner))?;
         state.volumes.stored.insert(videos.clone().into(), shared("videos", &["old", "web"]));
-        let fence = Fenced { evidence: Evidence::Supplier { server: "7".to_owned(), reports: fencing::Evidence::Gone }, at: Timestamp::UNIX_EPOCH };
-        state.conditions.entry(old.clone()).or_default().fences.insert("instance:store/machine:old".parse()?, fence);
         Ok(())
     });
     recording.await??;
@@ -261,7 +266,7 @@ async fn a_server_of_the_team_that_left_is_forgotten_by_its_name_and_what_others
 #[case::a_directory_of_a_shared_filesystem([("first", "web"), ("second", "edge")].map(|(volume, on)| shared(volume, &[on])))]
 #[tokio::test]
 async fn two_volumes_are_never_recorded_in_one_place(#[case] volumes: [StoredVolume; 2]) -> Outcome {
-    let checkout = Checkout::declaring(&backend("tools").environments(environment("production")))?;
+    let checkout = Checkout::with(&environment("production"))?;
     let owners = ["first", "second"].map(|volume| VolumeKey::from(literal!(Id<Volume>, volume)));
     let recorded = checkout.update(|state| state.volumes.stored.extend(owners.into_iter().zip(volumes))).await;
     assert_matches!(recorded, Err(StateFailure::Conflict { .. }));
@@ -282,7 +287,7 @@ async fn two_volumes_are_never_recorded_in_one_place(#[case] volumes: [StoredVol
     Stored { machines: &["old"], protected: Some(SERVER), .. },
     with_rows(on("old"), store().protect(false)),
     DATABASE,
-    |reason: &Reason| matches!(reason, Reason::Stated(told) if told.starts_with("only retained data"))
+    |reason: &Reason| matches!(reason, Reason::Unretained(_))
 )]
 #[case::rows_whose_archive_waits_to_be_restored(
     Stored { machines: &["old"], protected: Some(SERVER), awaited: Some(DATABASE), .. },
@@ -294,7 +299,7 @@ async fn two_volumes_are_never_recorded_in_one_place(#[case] volumes: [StoredVol
     Stored { machines: &["web", "db"], .. },
     with_rows(on("new"), store()),
     "instance:store/machine:web",
-    |reason: &Reason| matches!(reason, Reason::Stated(told) if !told.starts_with("only retained data"))
+    |reason: &Reason| matches!(reason, Reason::Writes(_))
 )]
 #[tokio::test]
 async fn a_removal_refuses(#[case] recorded: Stored<'_>, #[case] declared: Backend, #[case] data: &str, #[case] is_its_reason: fn(&Reason) -> bool) -> Outcome {
@@ -363,11 +368,11 @@ async fn a_server_and_its_slot_follow_the_new_name_of_a_machine_unless_that_has_
 #[test]
 fn a_lost_machine_needs_an_archive_only_for_data_that_no_other_machine_holds() -> Outcome {
     let web = machine("web", digitalocean::droplet("s-1vcpu-1gb").region("fra1").launch(Launch::new("ubuntu-24-04-x64"))).connection(unprivileged());
-    let declared = with_rows(environment("production").machines(web), store());
+    let declared = with_rows(environment("production").machines(&web), store());
     supplied(Shelf::digitalocean(|_| ()), async || {
         let replaces = async |machines: &[&str]| -> Outcome<_> {
             let checkout = Stored { machines, .. }.within(&declared).await?;
-            checkout.record_server(Some("token"), "7").await?;
+            checkout.record_server(web.clone(), Some("token"), "7").await?;
             let (operator, web) = (checkout.operator()?, "machine:web".parse()?);
             Ok(Box::pin(operator.replace_server(&web, BTreeSet::new(), false)).await.and_then(|(_, failure)| DeploymentError::all(failure)))
         };

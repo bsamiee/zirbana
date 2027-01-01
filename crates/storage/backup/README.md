@@ -82,11 +82,18 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - `find` describes the archive a `Selection` names, and answers `None` when there is none
 - `Selection` reads `latest`, a UUID or `UUID@VERSION`, and comes from an `ArchiveId` or a UUID too
 - `latest` goes by capture time and then by ID. The clock of the store plays no part. Archives with an end of their own (`Expiry::At`) are passed over
-- `Listing::latest` takes a predicate of yours in place of that rule
+- `Listing::latest` takes a predicate of yours in place of that rule, such as a latest capture time
 - `id` of an archive is its `ArchiveId`, a UUID with the `version` a store with versions gave it. Without a `version`, it means the current one
 - `refresh` describes the archive of a receipt again, with its present hold. It reports `Problem::Conflict` when the store holds another capture there
 - `download` fills a temporary file you supply and returns it as `file` of a `Download` once length and SHA-256 digest match the receipt
 - `download` deletes the file on any failure
+
+This restores what was current a day ago:
+
+```rust
+let yesterday = Timestamp::now() - SignedDuration::from_hours(24);
+let archive = repository.list(Some(&orders), Versions::Current).await?.latest(|archive| archive.captured <= yesterday)?;
+```
 
 Reading writes nothing to the store, so a login that can list and read one prefix is enough to find the latest archive there and download it. Give archives for other readers a repository with its own prefix.
 
@@ -204,35 +211,32 @@ Whoever has a login that deletes archives can delete them all, and one who can w
 
 ## [04]-[STORES]
 
-| [INDEX] | [CONSTRUCTOR]    | [STORE]                                                           | [VERSIONS] | [LOCKS]                            |
-| :-----: | :--------------- | :---------------------------------------------------------------- | :--------- | :--------------------------------- |
-|  [01]   | `Store::s3`      | Bucket of [`zirbana-object-storage`](../object-storage/README.md) | Yes        | Object Lock. None at R2 and Spaces |
-|  [02]   | `Store::google`  | Google Cloud Storage over its SDK, with feature `google`          | Yes        | Object retention of the bucket     |
-|  [03]   | `Store::azure`   | Container of Azure Blob Storage, with feature `azure`             | Yes        | Version-level immutability         |
-|  [04]   | `Store::folder`  | Folder of this computer or a mounted share                        | No         | None                               |
-|  [05]   | `Store::objects` | Any `object_store` client with metadata and conditional creation  | No         | None                               |
+| [INDEX] | [CONSTRUCTOR]   | [STORE]                                                           | [VERSIONS]  | [LOCKS]                            |
+| :-----: | :-------------- | :---------------------------------------------------------------- | :---------- | :--------------------------------- |
+|  [01]   | `Store::s3`     | Bucket of [`zirbana-object-storage`](../object-storage/README.md) | Yes         | Object Lock. None at R2 and Spaces |
+|  [02]   | `Store::google` | Google Cloud Storage over its SDK, with feature `google`          | Yes         | Object retention of the bucket     |
+|  [03]   | `Store::azure`  | Container of Azure Blob Storage, with feature `azure`             | Yes         | Version-level immutability         |
+|  [04]   | `Store::folder` | Folder of this computer or a mounted share                        | No          | None                               |
+|  [05]   | `Store::new`    | Your own implementation of `Backend`                              | Your choice | Your choice                        |
 
 `Store::google` takes the clients `Storage` and `StorageControl` of its SDK. `Store::open` opens S3, Google or Azure from a [`Bucket`](../../cloud/accounts/README.md), which knows its endpoint and login.
 
+`Backend` is the contract of a store. It lists, describes, creates, downloads and removes objects under a key, each with its record and a version where the store keeps them. `create` stores an object only while its key is free and answers `Uploaded::PreconditionFailed` otherwise. A store that locks single objects implements `has_object_lock` and `retain_until` too. `create` gets a `retain_until` only where `has_object_lock` is true, and has to lock the object with its upload. A store that uploads in parts implements `finished` and `discard`. Failures are a `ProviderError` of [`zirbana-accounts`](../../cloud/accounts/README.md).
+
 Stores must list an object as soon as its write succeeded. [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel), [R2](https://developers.cloudflare.com/r2/reference/consistency/), [Google](https://docs.cloud.google.com/storage/docs/consistency) and [Azure](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage) guarantee that. The documentation of B2 does not mention it. Mount an NFS share with `actimeo=0`. An operation whose own entry is missing in the listing stops with an error before it changes anything.
 
-- `Store::objects` sends parts of 16 MiB unless you state another size. They grow for files of more than 10,000 parts
 - `Store::azure` sends blocks of 4 MiB. They grow for archives above 195 GiB, as a blob holds 50,000 of them
 - `Store::google` resumes an upload where its connection broke, however long it runs, and gives up after ten attempts
 - Azure refuses to delete the current version of a blob, so `Store::azure` makes it a former one first
 - When the process dies in between, the next `prune` of the subject deletes that version
 - Azure can lock an archive just then. `prune` names it with `Need::Held` until the lock has ended, and `list` shows it among `Versions::All` alone
-- `object_store` ends a request after 30 seconds
-- For large archives on a slow line, open the client with `Bucket::object_store` of [`zirbana-accounts`](../../cloud/accounts/README.md)
-- Tell it how long the supplier may stay silent, which then replaces that limit
-- Canceled uploads leave nothing behind at S3, in a folder and with `Store::objects`, except when its client is one for Azure
+- Canceled uploads leave nothing behind at S3 and in a folder
 - Azure has no request that discards the blocks of an unfinished upload, and the SDK of Google keeps the address of its upload to itself
 - Both suppliers delete such uploads after a week, as after a kill
 - At S3 and in a folder, the next `save` of the same subject does that, if its login may. `prune` does it sooner
-- With an S3 or Google client in `Store::objects`, set a lifecycle rule for the uploads of killed programs
 - `Store::folder` keeps `contents` and `metadata` of each archive and each entry in a folder of its own and publishes it with one rename
 
-B2, and `Store::objects` for files over one part, complete an upload without a condition. When saves of one ID overlap there, a slower one replaces an archive that the other has already confirmed. Its receipt and reservation then name contents that only a versioned bucket still has, which every B2 bucket is. Give each capture an ID of its own.
+B2 completes an upload without a condition. When saves of one ID overlap there, a slower one replaces an archive that the other has already confirmed. Its receipt and reservation then name contents that only a versioned bucket still has, which every B2 bucket is. Give each capture an ID of its own.
 
 To restore without this package, download the object. `archive` in its metadata, and the file `metadata` in a folder, is JSON in raw DEFLATE and base64, with the capture time, expiry, SHA-256 digest and description of the archive.
 
@@ -252,7 +256,7 @@ Use separate logins for writing and deleting archives. On Amazon S3 they need th
 |  [10]   | `prune`                                          | Those of `remove`, `list` and `hold`                                         |
 |  [11]   | `prune`, to find unfinished uploads              | `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts`               |
 |  [12]   | `prune`, to end unfinished uploads               | `s3:AbortMultipartUpload`                                                    |
-|  [13]   | `has_object_lock`                                | `s3:GetBucketObjectLockConfiguration`                                        |
+|  [13]   | `has_object_lock`, `save` with `retain_until`    | `s3:GetBucketObjectLockConfiguration`                                        |
 
 Elsewhere these rights go beyond reading, writing and deleting objects:
 
@@ -261,10 +265,10 @@ Elsewhere these rights go beyond reading, writing and deleting objects:
 |  [01]   | `save` with `retain_until`    | `storage.objects.setRetention`              | `blobs/immutableStorage/runAsSuperUser/action`           |
 |  [02]   | `Repository::retain_until`    | Same, with `storage.objects.update`         | Same                                                     |
 |  [03]   | Over an `Unlocked` retention  | `storage.objects.overrideUnlockedRetention` | Same                                                     |
-|  [04]   | `has_object_lock`             | `storage.buckets.get`                       | `containers/read`                                        |
+|  [04]   | `has_object_lock`, and row 01 | `storage.buckets.get`                       | `containers/read`                                        |
 |  [05]   | `reserve`, `leased`, `remove` | `storage.objects.create` under `.journal/`  | `blobs/write` under `.journal/`                          |
 |  [06]   | `remove` and `prune`          | `storage.objects.delete` alone              | `blobs/deleteBlobVersion/action` where versions are kept |
 
 Actions of Azure begin with `Microsoft.Storage/storageAccounts/blobServices/`. Containers with locks keep versions. `Storage Blob Data Owner` is the smallest built-in role that can lock a blob or delete a version. With `Storage Blob Data Contributor`, each deletion in a container with versions is refused, and the archive stays as it is.
 
-Saving an archive for the first time needs no read access. A retry does, as does an ID whose former archive was deleted, and so do B2 and files over one part with `Store::objects`. The deletion login creates objects under `.journal/` in every store. R2 and B2 can limit long-lived credentials to the bucket. B2 applies a key's optional prefix to all its capabilities. [Amazon S3 policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security_iam_service-with-iam.html), [Google Cloud IAM](https://docs.cloud.google.com/storage/docs/access-control/iam), [Google object retention](https://docs.cloud.google.com/storage/docs/object-lock), [Azure immutability](https://learn.microsoft.com/en-us/azure/storage/blobs/immutable-version-level-worm-policies), [Azure versions](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview), [Azure Blob conditions](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples), [R2 credentials](https://developers.cloudflare.com/r2/api/tokens/), [B2 application keys](https://www.backblaze.com/docs/en/cloud-storage-application-keys)
+Saving an archive for the first time needs no read access. A retry does, as does an ID whose former archive was deleted, and so does B2. The deletion login creates objects under `.journal/` in every store. R2 and B2 can limit long-lived credentials to the bucket. B2 applies a key's optional prefix to all its capabilities. [Amazon S3 policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security_iam_service-with-iam.html), [Google Cloud IAM](https://docs.cloud.google.com/storage/docs/access-control/iam), [Google object retention](https://docs.cloud.google.com/storage/docs/object-lock), [Azure immutability](https://learn.microsoft.com/en-us/azure/storage/blobs/immutable-version-level-worm-policies), [Azure versions](https://learn.microsoft.com/en-us/azure/storage/blobs/versioning-overview), [Azure Blob conditions](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples), [R2 credentials](https://developers.cloudflare.com/r2/api/tokens/), [B2 application keys](https://www.backblaze.com/docs/en/cloud-storage-application-keys)

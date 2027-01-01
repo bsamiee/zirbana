@@ -6,19 +6,13 @@ use std::sync::{Arc, nonpoison::Mutex};
 
 use clap::ValueEnum;
 use itertools::Itertools;
-use jiff::Timestamp;
-use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::stderr;
 use tokio::task::spawn_blocking;
 use tokio_util::io::InspectWriter;
 use zirbana::decoding;
 use zirbana::diagnostics::{Diagnostic, Position, SourceMap};
-use zirbana::errors::grouped;
-use zirbana::overrides::{Binding, DataOwner, ExternalEndpoint, Override, SchemaAuthority};
-use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, Segment};
-use zirbana::resource::connection::Property;
-use zirbana::{Document, DocumentError, Project};
+use zirbana::{Document, DocumentError};
 use zirbana_build::Edit;
 use zirbana_filesystem::existing;
 use zirbana_terminal::capture::Capture;
@@ -26,11 +20,7 @@ use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{self, ExitStatus};
 
 use self::reads::Reads;
-use crate::host::ownership::checkout;
-use crate::host::paths::EngineHome;
 use crate::host::{DefinitionSource, Host, Run};
-use crate::state::Snapshot;
-use crate::state::checkouts::{BranchedDatabase, recorded};
 use crate::{Classified, DeploymentError, FailureClass, during};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -47,7 +37,7 @@ pub(crate) mod values;
 #[derive(Debug)]
 pub struct Definition {
     bytes: Arc<[u8]>,
-    project: Project,
+    document: Document,
     positions: SourceMap,
     reads: Option<Reads>,
 }
@@ -84,10 +74,7 @@ impl Definition {
             .await
             .map_err(|source| DeploymentError::reported(FailureClass::Unavailable, source).during("evaluate the definition"))?
             .map_err(|cancel| run.ended(cancel))?;
-        match status {
-            ExitStatus::Exited(0) => Ok(()),
-            ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(EvaluationError::Failed { language, status, stderr: String::from_utf8_lossy_owned(faults.into_inner().finish().into()) }.into()),
-        }
+        (status == ExitStatus::Exited(0)).ok_or_else(|| EvaluationError::Failed { language, status, stderr: String::from_utf8_lossy_owned(faults.into_inner().finish().into()) }.into())
     }
 
     fn read(host: &Host, language: Language, output: &Path) -> Result<Self, DeploymentError> {
@@ -98,17 +85,14 @@ impl Definition {
     }
 
     fn compile(bytes: Arc<[u8]>, positions: SourceMap, reads: Option<Reads>) -> Result<Self, DeploymentError> {
-        let project = Project::from_json(&bytes).map_err(|error| match error {
-            DocumentError::Shape(source) => EvaluationError::Malformed { position: positions.shape(&source).cloned(), source }.into(),
-            DocumentError::Rules { document, refusals } => DeploymentError::from(positions.locate(&document, None, refusals)),
-        })?;
-        Ok(Self { bytes, project, positions, reads })
+        let stated = Document::decode(&bytes).map_err(|source| EvaluationError::Malformed { position: positions.shape(&source).cloned(), source })?;
+        let document = stated.compile().map_err(|DocumentError { document, refusals }| positions.locate(&document, None, refusals))?;
+        Ok(Self { bytes, document, positions, reads })
     }
 
-    pub const fn document(&self) -> &Document { self.project.document() }
-    pub fn into_document(self) -> Document { self.project.into_document() }
+    pub const fn document(&self) -> &Document { &self.document }
+    pub fn into_document(self) -> Document { self.document }
     pub fn bytes(&self) -> &[u8] { &self.bytes }
-    pub fn value(&self) -> Result<Value, DeploymentError> { Ok(decoding::read(&self.bytes)?) }
     pub fn reads(&self) -> impl Iterator<Item = &Path> { self.reads.iter().flat_map(|reads| &reads.paths).map(PathBuf::as_path) }
 
     pub fn is_affected_by<'edits>(&self, edits: &'edits BTreeMap<PathBuf, Edit>) -> Option<&'edits Path> {
@@ -118,12 +102,7 @@ impl Definition {
 
     pub(crate) const fn positions(&self) -> &SourceMap { &self.positions }
 
-    pub(crate) async fn bound(&self, host: &Host) -> Result<Option<Self>, DeploymentError> {
-        let document = self.document();
-        let state = recorded(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).await?;
-        let Some(bound) = branched(document, &state) else { return Ok(None) };
-        Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone()).map(Some)
-    }
+    pub(crate) fn with_document(&self, document: &Document) -> Result<Self, DeploymentError> { Self::compile(serde_json::to_vec(document)?.into(), self.positions.clone(), self.reads.clone()) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -164,29 +143,6 @@ impl DefinitionSource {
             Self::Document(_) => Ok(Some(folder.to_owned())),
         }
     }
-}
-
-pub(crate) fn branched(document: &Document, state: &Snapshot) -> Option<Document> {
-    let now = Timestamp::now();
-    let (current, ended): (Vec<_>, Vec<_>) = state.branched_databases().partition(|(_, database)| database.expires.is_none_or(|expires| expires > now));
-    ended.into_iter().for_each(|(owner, BranchedDatabase { environment, .. })| {
-        tracing::warn!(%owner, "its branch has ended, so a server of this checkout holds it. `zirbana copy {environment} --replace` starts it from another");
-    });
-    (!current.is_empty()).then(|| bind(document, current))
-}
-
-pub(crate) fn bind<'bound>(document: &Document, databases: impl IntoIterator<Item = (&'bound Address, &'bound BranchedDatabase)>) -> Document {
-    let bindings = databases.into_iter().filter_map(|(owner, BranchedDatabase { url, environment, .. })| {
-        let [Segment::App(app), Segment::Database(key)] = owner.segments() else { return None };
-        let owner = DataOwner::Environment(EnvironmentAddress { backend: document.backend.clone(), environment: environment.0.clone().into() });
-        let endpoint = ExternalEndpoint { fields: BTreeMap::from([(Property::Url, url.clone().into())]), owner, schema: SchemaAuthority::Reconcile, .. };
-        Some((Id::<{ Kind::App }>::from(app.clone()), [(key.clone(), Binding::Endpoint(endpoint))]))
-    });
-    let (mut bindings, mut bound) = (grouped::<_, _, BTreeMap<_, _>>(bindings), document.clone());
-    let overrides = &mut bound.local.environment.overrides;
-    overrides.iter_mut().for_each(|stated| stated.resources.extend(bindings.remove(&stated.app).unwrap_or_default()));
-    overrides.extend(bindings.into_iter().map(|(app, resources)| Override { app, resources, .. }));
-    bound
 }
 
 fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("read the definition") }

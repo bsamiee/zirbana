@@ -22,11 +22,6 @@ impl CallerPaths {
         let versions = self.0.entry(host.clone()).or_default();
         versions.extend((versions.last() != Some(paths)).then(|| paths.clone()));
     }
-
-    fn settled(&self, runs_on: impl Fn(&Address) -> bool) -> Self {
-        let settled = self.0.iter().filter(|(host, _)| runs_on(host)).map(|(host, versions)| (host.clone(), versions.last().cloned().into_iter().collect()));
-        Self(settled.collect())
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -60,8 +55,11 @@ impl Snapshot {
             Some(work) => work.machines().any(|on| Address::from(on) == *host),
             None => false,
         };
-        let settled = self.paths.iter().map(|(caller, paths)| (caller.clone(), paths.settled(|host| runs_on(caller, host))));
-        self.paths = settled.filter(|(_, paths)| !paths.0.is_empty()).collect();
+        let settled = self.paths.iter().map(|(caller, CallerPaths(hosts))| {
+            let staying = hosts.iter().filter(|(host, _)| runs_on(caller, host)).map(|(host, versions)| (host.clone(), versions.last().cloned().into_iter().collect()));
+            (caller.clone(), CallerPaths(staying.collect()))
+        });
+        self.paths = settled.filter(|(_, CallerPaths(hosts))| !hosts.is_empty()).collect();
     }
 }
 

@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde_json::Value;
 use zirbana_machine::{Machine, files::Content};
-use zirbana_service_manager::supervision::{Period, Restart, Scope};
-use zirbana_service_manager::{Folders, Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing, Trigger};
+use zirbana_service_manager::supervision::{Manager, Period, Restart, Scope};
+use zirbana_service_manager::{Service, ServiceError, ServiceId, ServiceManager, Timing, Trigger};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const PREFIX: &str = "example.";
-pub(super) const HOURLY: Schedule = Schedule { timing: Timing::Interval(Period::from_mins(60).unwrap()), within: Duration::from_mins(5) };
+pub(super) const HOURLY: Trigger = Trigger::Schedule { timing: Timing::Interval(Period::from_mins(60).unwrap()), within: Duration::from_mins(5), .. };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -27,10 +27,9 @@ pub(super) fn property_list(files: &BTreeMap<PathBuf, Content>, path: &str) -> R
 }
 
 pub(super) const fn home(manager: Manager) -> &'static str { if matches!(manager, Manager::Launchd) { "/Users/dev" } else { "/home/dev" } }
-pub(super) fn folders(root: PathBuf) -> Folders { Folders { state: root.join("services"), programs: root.join("programs"), logs: root.join("logs"), working: root } }
 
 pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
-    ServiceManager { manager, ..ServiceManager::new(Machine::LOCAL, home.to_owned(), folders(home.join(".example")), folders(PathBuf::from("/var/lib/example"))) }
+    ServiceManager { manager, ..ServiceManager::new(Machine::LOCAL, home.to_owned(), home.join(".example").into(), PathBuf::from("/var/lib/example").into()) }
 }
 
 pub(super) fn service(name: &str, scope: Scope, command: &[&str]) -> Service {

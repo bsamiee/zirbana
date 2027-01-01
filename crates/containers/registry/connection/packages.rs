@@ -31,25 +31,14 @@ pub(crate) struct Container {
     pub(crate) tags: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct Account {
-    r#type: String,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Registry {
     pub(crate) fn has_packages(&self) -> bool { self.host == Host::GITHUB }
 
     pub(crate) async fn versions(&self, repository: &str) -> Result<Vec<Version>, RegistryError> {
-        const API: &str = "https://api.github.com";
         let (owner, package) = repository.split_once('/').unwrap_or((repository, ""));
-        let account = format!("{API}/users/{owner}");
-        let owners = match decode::<Account>(&account, &self.call(Method::GET, &account).await?)?.r#type.as_str() {
-            "Organization" => "orgs",
-            _ => "users",
-        };
-        let versions = format!("{API}/{owners}/{owner}/packages/container/{}/versions?per_page=100&page=", package.replace('/', "%2F"));
+        let versions = format!("https://api.github.com/users/{owner}/packages/container/{}/versions?per_page=100&page=", package.replace('/', "%2F"));
         let pages = stream::try_unfold(1_u32, async |page| {
             let address = format!("{versions}{page}");
             let listed = decode::<Vec<Version>>(&address, &self.call(Method::GET, &address).await?)?;
@@ -58,9 +47,7 @@ impl Registry {
         pages.try_concat().await
     }
 
-    pub(crate) async fn delete_version(&self, address: &str) -> Result<(), RegistryError> { self.call(Method::DELETE, address).await.map(drop) }
-
-    async fn call(&self, method: Method, address: &str) -> Result<Bytes, RegistryError> {
+    pub(crate) async fn call(&self, method: Method, address: &str) -> Result<Bytes, RegistryError> {
         let Some(Credential::Password(_, token) | Credential::Identity(token)) = self.login(None).await? else {
             return Err(RegistryError::Unauthorized { host: self.host.clone(), repository: address.to_owned() });
         };

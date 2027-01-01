@@ -1,7 +1,7 @@
 use core::assert_matches;
 use core::error::Error;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::nonpoison::Mutex;
@@ -13,11 +13,8 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::task::yield_now;
 use zirbana_build::{
-    Application, Archives, Build, BuildError, Capture, Content, Development, DevelopmentStage, Dockerfile, Ecosystem, EcosystemError, Evaluation, Evaluator, Image, LockedRevision, Reaction,
-    WorkingTree,
+    Application, Archives, Build, BuildError, Capture, Content, Development, DevelopmentStage, Dockerfile, Ecosystem, EcosystemError, Evaluation, Image, LockedRevision, Reaction, WorkingTree,
 };
-use zirbana_docker::{Docker, Host, Namespace};
-use zirbana_filesystem::Cache;
 use zirbana_registry::{Client, platforms};
 
 use crate::{shell, unasked};
@@ -50,7 +47,7 @@ echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock"#;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn packed(development: &Development, archives: &Path) -> Result<LockedRevision, BuildError> {
-    development.revision(&Archives::new(archives.to_owned()), &Build { builders: &[], registry: &Client::default(), .. }).await
+    development.revision(&Archives { folder: archives.to_owned() }, &Build { builders: &[], registry: &Client::default(), .. }).await
 }
 
 async fn archived(development: &Development, archives: &Path) -> Result<BTreeMap<String, (String, u64)>, BuildError> {
@@ -67,31 +64,44 @@ async fn archived(development: &Development, archives: &Path) -> Result<BTreeMap
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn followed(folder: &Path, content: Content, reaction: Reaction, read: &[&str]) -> Result<Development, BuildError> {
-    let platform = platforms::new(Os::Linux, Arch::Amd64, None);
+async fn followed(working: &WorkingTree, content: Content, (architecture, reaction): (Arch, Reaction), read: &[&str]) -> Result<Development, BuildError> {
+    let platform = platforms::new(Os::Linux, architecture, None);
     let paths = async |_: &Capture| Ok(read.iter().map(|&path| path.to_owned()).collect());
-    WorkingTree::read(folder, None).await?.develop(&Image { content, .. }, &platform, reaction, unasked, paths).await
+    working.develop(&Image { content, .. }, &platform, reaction, unasked, paths).await
 }
+
+async fn restarted(folder: &Path, content: Content, read: &[&str]) -> Result<Development, BuildError> {
+    followed(&WorkingTree::read(folder, None).await?, content, (Arch::Amd64, Reaction::Restart), read).await
+}
+
+fn app() -> Content { Content::Application(Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. }) }
 
 fn synchronized(path: &str, sync: &[(&str, &str)]) -> Content {
     let sync = sync.iter().map(|&(source, place)| (source.into(), place.to_owned())).collect();
     Content::Dockerfile(Dockerfile { path: path.into(), develop: Some(DevelopmentStage { sync, .. }), .. })
 }
 
-async fn developed(folder: &Path, reaction: Reaction) -> Result<Development, BuildError> {
-    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-    followed(folder, Content::Application(application), reaction, &[]).await
+async fn installed(folder: &Path, command: Option<NEVec<String>>, architecture: Arch) -> Result<[Digest; 3], Box<dyn Error>> {
+    let (ecosystem, inputs) = (Ecosystem::Python { folder: ".".into() }, Some(["schemas".into()].into()));
+    let application = Application { project: "shop".to_owned(), ecosystem, command, inputs, .. };
+    let development = followed(&WorkingTree::read(folder, None).await?, Content::Application(application), (architecture, Reaction::Restart), &[]).await?;
+    let installation = development.archives().nth(1).cloned().ok_or("an archive of the installation")?;
+    Ok([development.image.digest(), installation, development.digest])
 }
 
-async fn installed(folder: &Path, command: Option<&NEVec<String>>) -> Result<[Digest; 3], Box<dyn Error>> {
-    let (ecosystem, inputs) = (Ecosystem::Python { folder: ".".into() }, Some(["schemas".into()].into()));
-    let application = Application { project: "shop".to_owned(), ecosystem, command: command.cloned(), inputs, .. };
-    let development = followed(folder, Content::Application(application), Reaction::Restart, &[]).await?;
-    let installation = development.archives().nth(1).cloned().ok_or("an archive of the installation")?;
-    Ok([development.image().digest(), installation, development.digest().clone()])
+async fn installed_again(edit: &str, command: Option<NEVec<String>>, architecture: Arch) -> Result<[bool; 2], Box<dyn Error>> {
+    let home = TempDir::new()?;
+    shell(home.path(), PYTHON, &[]).await?;
+    let [image, installation, revision] = installed(home.path(), command.clone(), Arch::Amd64).await?;
+    shell(home.path(), edit, &[]).await?;
+    let [edited_image, edited_installation, edited] = installed(home.path(), command, architecture).await?;
+    assert_ne!(edited, revision, "`{edit}` is a revision of its own");
+    Ok([edited_image != image, edited_installation != installation])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [IMAGES]
 
 #[rstest]
 #[case::source("echo 'other()' > server.js", false)]
@@ -103,11 +113,11 @@ async fn installed(folder: &Path, command: Option<&NEVec<String>>) -> Result<[Di
 async fn an_edit_needs_another_image_only_where_an_install_reads_it(#[case] edit: &str, #[case] installs: bool) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     shell(home.path(), SOURCE, &[]).await?;
-    let before = developed(home.path(), Reaction::Restart).await?;
+    let before = restarted(home.path(), app(), &[]).await?;
     shell(home.path(), edit, &[]).await?;
-    let after = developed(home.path(), Reaction::Restart).await?;
-    assert_ne!(after.digest(), before.digest(), "`{edit}` is a revision of its own");
-    assert_eq!(after.image().digest() != before.image().digest(), installs, "`{edit}`");
+    let after = restarted(home.path(), app(), &[]).await?;
+    assert_ne!(after.digest, before.digest, "`{edit}` is a revision of its own");
+    assert_eq!(after.image.digest() != before.image.digest(), installs, "`{edit}`");
     Ok(())
 }
 
@@ -117,8 +127,7 @@ async fn an_edit_needs_another_image_only_where_an_install_reads_it(#[case] edit
 #[case::new_file("echo 'new' > Order.cs", 2)]
 #[tokio::test]
 async fn a_project_is_evaluated_again_once_a_manifest_or_the_list_of_its_files_changed(#[case] edit: &str, #[case] evaluations: usize) -> Result<(), Box<dyn Error>> {
-    const GRAPH: &str =
-        r#"{"projects":["Api.csproj"],"imports":[],"references":[],"extensions":[],"intermediates":[],"aot":false,"runtime":{"folder":"/usr/share/dotnet","framework":11,"supported":true}}"#;
+    const GRAPH: &str = r#"{"projects":["Api.csproj"],"imports":[],"references":[],"extensions":[],"intermediates":[],"aot":false,"framework":11,"installation":"/usr/share/dotnet","runs":true}"#;
     let (home, asked) = (TempDir::new()?, AtomicUsize::new(0));
     shell(home.path(), "echo '<Project Sdk=\"Microsoft.NET.Sdk.Web\" />' > Api.csproj; echo 'first' > Program.cs", &[]).await?;
     let (platform, ecosystem) = (platforms::new(Os::Linux, Arch::Amd64, None), Ecosystem::Dotnet { project: "Api.csproj".into() });
@@ -133,30 +142,65 @@ async fn a_project_is_evaluated_again_once_a_manifest_or_the_list_of_its_files_c
     shell(home.path(), edit, &[]).await?;
     let after = develop(&WorkingTree::read(home.path(), Some(&earlier)).await?).await?;
     assert_eq!(asked.load(Ordering::Relaxed), evaluations, "after `{edit}`");
-    assert_ne!(after.digest(), before.digest(), "`{edit}` is a revision of its own");
+    assert_ne!(after.digest, before.digest, "`{edit}` is a revision of its own");
+    Ok(())
+}
+
+#[rstest]
+#[case::module("echo 'def main(): serve()' > src/shop/main.py", [false, false])]
+#[case::module_beside_it("echo > src/shop/routes.py", [false, false])]
+#[case::template("echo > src/shop/page.html", [false, false])]
+#[case::package_beside_it("mkdir src/billing; echo > src/billing/__init__.py", [false, true])]
+#[case::script("sed -i 's/shop.main:main/shop.main:run/' pyproject.toml", [false, true])]
+#[case::linter_setting("echo '[tool.ruff]' >> pyproject.toml", [false, true])]
+#[case::build_hook("echo 'import hatchling' > hatch_build.py", [false, true])]
+#[case::compiled_module("echo 'int answer;' > src/shop/_core.c", [false, true])]
+#[case::file_the_project_names("mkdir messages; echo > messages/order.proto", [false, true])]
+#[case::module_the_project_names("echo '__version__ = \"2\"' > src/shop/version.py", [false, true])]
+#[case::dependency("sed -i '/^version/a dependencies = [\"iniconfig\"]' pyproject.toml", [true, true])]
+#[case::another_platform("", [false, true], Arch::ARM64)]
+#[tokio::test]
+async fn a_python_package_is_installed_again_only_after_an_edit_its_editable_install_reads(
+    #[case] edit: &str,
+    #[case] changed: [bool; 2],
+    #[case(default(Arch::Amd64))] architecture: Arch,
+    #[values(None, Some(nev!["make".to_owned()]))] command: Option<NEVec<String>>,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(installed_again(edit, command, architecture).await?, changed, "image and installation after `{edit}`");
+    Ok(())
+}
+
+#[rstest]
+#[case::the_installation(None, true)]
+#[case::a_build_of_its_own(Some(nev!["make".to_owned()]), false)]
+#[tokio::test]
+async fn a_file_the_application_names_beside_a_python_package_belongs_to_what_builds_it(#[case] command: Option<NEVec<String>>, #[case] installs: bool) -> Result<(), Box<dyn Error>> {
+    assert_eq!(installed_again("echo two > schemas/order.sql", command, Arch::Amd64).await?, [false, installs]);
     Ok(())
 }
 
 #[tokio::test]
-async fn compiled_files_have_an_archive_for_each_platform_beside_one_image() -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    shell(home.path(), PYTHON, &[]).await?;
-    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: ".".into() }, .. };
-    let (working, image) = (WorkingTree::read(home.path(), None).await?, Image { content: Content::Application(application), .. });
-    let on = async |architecture| {
-        let platform = platforms::new(Os::Linux, architecture, None);
-        working.develop(&image, &platform, Reaction::Restart, unasked, async |_: &Capture| Ok(BTreeSet::new())).await
-    };
-    let (one, other) = (on(Arch::Amd64).await?, on(Arch::ARM64).await?);
-    assert_eq!(one.image().digest(), other.image().digest());
-    assert_eq!((one.archives().count(), one.archives().chain(other.archives()).collect::<HashSet<_>>().len()), (2, 4), "revision and installation of both");
+async fn a_reloader_takes_the_place_of_the_build_of_its_app() -> Result<(), Box<dyn Error>> {
+    let (home, archives) = (TempDir::new()?, TempDir::new()?);
+    shell(home.path(), SOURCE, &[]).await?;
+    shell(home.path(), r#"echo '{"packageManager":"pnpm@12.23.0","scripts":{"build":"bundle","dev":"serve"}}' > package.json"#, &[]).await?;
+    let working = WorkingTree::read(home.path(), None).await?;
+    let restart = followed(&working, app(), (Arch::Amd64, Reaction::Restart), &[]).await?;
+    let reload = followed(&working, app(), (Arch::Amd64, Reaction::Reload), &[]).await?;
+    assert_matches!(archived(&restart, archives.path()).await, Err(BuildError::Unoffered { .. }), "a build needs a builder");
+    assert!(archived(&reload, archives.path()).await?.contains_key("app/server.js"));
+    assert_eq!(restart.image.digest(), reload.image.digest(), "both run from one image");
+
+    let site = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, static_files: Some("dist".into()), .. };
+    let site = followed(&working, Content::Application(site), (Arch::Amd64, Reaction::Reload), &[]).await?;
+    assert_matches!(archived(&site, archives.path()).await, Err(BuildError::Unoffered { .. }), "a file server has no reloader that builds");
     Ok(())
 }
 
 #[tokio::test]
 async fn an_image_is_free_once_the_last_session_that_holds_it_has_ended() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
-    let [one, other] = [(); 2].map(|()| Archives::new(folder.path().to_owned()));
+    let [one, other] = [(); 2].map(|()| Archives { folder: folder.path().to_owned() });
     let image = "zirbana/shop/web:0f1e-linux-amd64".parse::<Reference>()?;
     let building = Mutex::new(Vec::new());
     let build = async |name: &'static str| {
@@ -180,55 +224,15 @@ async fn an_image_is_free_once_the_last_session_that_holds_it_has_ended() -> Res
     Ok(())
 }
 
-#[rstest]
-#[case::module("echo 'def main(): serve()' > src/shop/main.py", [false, false])]
-#[case::module_beside_it("echo > src/shop/routes.py", [false, false])]
-#[case::package_beside_it("mkdir src/billing; echo > src/billing/__init__.py", [false, true])]
-#[case::script("sed -i 's/shop.main:main/shop.main:run/' pyproject.toml", [false, true])]
-#[case::compiled_module("echo 'int answer;' > src/shop/_core.c", [false, true])]
-#[case::build_hook("echo 'import hatchling' > hatch_build.py", [false, true])]
-#[case::template("echo > src/shop/page.html", [false, false])]
-#[case::file_the_project_names("mkdir messages; echo > messages/order.proto", [false, true])]
-#[case::module_the_project_names("echo '__version__ = \"2\"' > src/shop/version.py", [false, true])]
-#[case::linter_setting("echo '[tool.ruff]' >> pyproject.toml", [false, true])]
-#[case::dependency("sed -i '/^version/a dependencies = [\"iniconfig\"]' pyproject.toml", [true, true])]
-#[tokio::test]
-async fn a_python_package_is_installed_again_only_after_an_edit_its_editable_install_reads(
-    #[case] edit: &str,
-    #[case] changed: [bool; 2],
-    #[values(None, Some(nev!["make".to_owned()]))] command: Option<NEVec<String>>,
-) -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    shell(home.path(), PYTHON, &[]).await?;
-    let [image, installation, revision] = installed(home.path(), command.as_ref()).await?;
-    shell(home.path(), edit, &[]).await?;
-    let [edited_image, edited_installation, edited] = installed(home.path(), command.as_ref()).await?;
-    assert_eq!([edited_image != image, edited_installation != installation], changed, "image and installation after `{edit}`");
-    assert_ne!(edited, revision, "`{edit}` is a revision of its own");
-    Ok(())
-}
-
-#[rstest]
-#[case::the_installation(None, true)]
-#[case::a_build_of_its_own(Some(nev!["make".to_owned()]), false)]
-#[tokio::test]
-async fn a_file_the_application_names_beside_a_python_package_belongs_to_what_builds_it(#[case] command: Option<NEVec<String>>, #[case] installs: bool) -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    shell(home.path(), PYTHON, &[]).await?;
-    let [_, installation, revision] = installed(home.path(), command.as_ref()).await?;
-    shell(home.path(), "echo two > schemas/order.sql", &[]).await?;
-    let [_, edited_installation, edited] = installed(home.path(), command.as_ref()).await?;
-    assert_eq!((edited_installation != installation, edited != revision), (installs, true));
-    Ok(())
-}
+// --- [ARCHIVES]
 
 #[tokio::test]
 async fn a_project_with_nothing_to_run_is_packed_without_a_builder_and_dates_files_by_their_content() -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
     shell(home.path(), SOURCE, &[]).await?;
-    let first = archived(&developed(home.path(), Reaction::Restart).await?, archives.path()).await?;
+    let first = archived(&restarted(home.path(), app(), &[]).await?, archives.path()).await?;
     shell(home.path(), "echo 'edited()' > server.js", &[]).await?;
-    let second = archived(&developed(home.path(), Reaction::Restart).await?, archives.path()).await?;
+    let second = archived(&restarted(home.path(), app(), &[]).await?, archives.path()).await?;
     let [before, after] = [&first, &second].map(|files| files.get("app/server.js"));
     assert_eq!([before, after].map(|file| file.map(|(text, _)| text.as_str())), [Some("serve()\n"), Some("edited()\n")]);
     assert_ne!(before.map(|(_, time)| time), after.map(|(_, time)| time), "a program that compares times sees the edit");
@@ -240,11 +244,11 @@ async fn a_project_with_nothing_to_run_is_packed_without_a_builder_and_dates_fil
 async fn an_archive_stays_while_a_revision_holds_it_or_somebody_needs_it() -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
     shell(home.path(), SOURCE, &[]).await?;
-    let first = developed(home.path(), Reaction::Restart).await?;
+    let first = restarted(home.path(), app(), &[]).await?;
     shell(home.path(), "echo 'edited()' > server.js", &[]).await?;
-    let second = developed(home.path(), Reaction::Restart).await?;
+    let second = restarted(home.path(), app(), &[]).await?;
     let retained = async |needed: &[&Digest]| {
-        Archives::new(archives.path().to_owned()).retain(needed.iter().copied()).await?;
+        Archives { folder: archives.path().to_owned() }.retain(needed.iter().copied()).await?;
         Ok::<_, io::Error>(fs_err::read_dir(archives.path())?.count())
     };
     let written_twice = async |development: &Development| tokio::join!(packed(development, archives.path()), packed(development, archives.path()));
@@ -254,83 +258,56 @@ async fn an_archive_stays_while_a_revision_holds_it_or_somebody_needs_it() -> Re
     fs_err::write(archives.path().join(".cut.tar"), "what a killed writer left")?;
     assert_eq!(retained(&[]).await?, 2, "one archive for each revision, whichever of its writers was faster");
     drop(held);
-    assert_eq!(retained(&[first.digest()]).await?, 1);
+    assert_eq!(retained(&[&first.digest]).await?, 1);
     assert_eq!(retained(&[]).await?, 0);
     Ok(())
 }
 
-#[tokio::test]
-async fn a_reloader_takes_the_place_of_the_build_of_its_app() -> Result<(), Box<dyn Error>> {
-    let (home, archives) = (TempDir::new()?, TempDir::new()?);
-    shell(home.path(), SOURCE, &[]).await?;
-    shell(home.path(), r#"echo '{"packageManager":"pnpm@12.23.0","scripts":{"build":"bundle","dev":"serve"}}' > package.json"#, &[]).await?;
-    let [restart, reload] = [developed(home.path(), Reaction::Restart).await?, developed(home.path(), Reaction::Reload).await?];
-    assert_matches!(archived(&restart, archives.path()).await, Err(BuildError::Unoffered { .. }), "a build needs a builder");
-    assert!(archived(&reload, archives.path()).await?.contains_key("app/server.js"));
-    let site = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, static_files: Some("dist".into()), .. };
-    let site = followed(home.path(), Content::Application(site), Reaction::Reload, &[]).await?;
-    assert_matches!(archived(&site, archives.path()).await, Err(BuildError::Unoffered { .. }), "a file server has no reloader that builds");
-    assert_eq!(restart.image().digest(), reload.image().digest(), "both run from one image");
-    Ok(())
-}
+// --- [SYNCHRONIZATION]
 
 #[rstest]
-#[case::file_no_copy_names("cmd/main.go", ".", "/app", false, Some("app/cmd/main.go"))]
-#[case::file_a_copy_names("go.mod", ".", "/app", true, Some("app/go.mod"))]
-#[case::file_a_pattern_names("go.sum", ".", "/app", true, Some("app/go.sum"))]
-#[case::file_in_a_folder_a_copy_names("docs/legal/text.md", ".", "/app", true, Some("app/docs/legal/text.md"))]
-#[case::file_beside_that_folder("docs/draft.md", ".", "/app", false, Some("app/docs/draft.md"))]
-#[case::manifest_no_copy_names("package.json", ".", "/app", true, Some("app/package.json"))]
-#[case::toolchain_no_copy_names("rust-toolchain.toml", ".", "/app", true, Some("app/rust-toolchain.toml"))]
-#[case::file_beside_the_synchronized_folder("assets/logo.svg", "cmd", "/app/cmd", true, None)]
-#[case::synchronized_file("assets/logo.svg", "assets/logo.svg", "/srv/logo.svg", false, Some("srv/logo.svg"))]
+#[case::file_no_copy_names("cmd/main.go", &[(".", "/app")], false, &["app/cmd/main.go"])]
+#[case::file_a_copy_names("go.mod", &[(".", "/app")], true, &["app/go.mod"])]
+#[case::file_a_pattern_names("go.sum", &[(".", "/app")], true, &["app/go.sum"])]
+#[case::file_in_a_folder_a_copy_names("docs/legal/text.md", &[(".", "/app")], true, &["app/docs/legal/text.md"])]
+#[case::file_beside_that_folder("docs/draft.md", &[(".", "/app")], false, &["app/docs/draft.md"])]
+#[case::manifest_no_copy_names("package.json", &[(".", "/app")], true, &["app/package.json"])]
+#[case::toolchain_no_copy_names("rust-toolchain.toml", &[(".", "/app")], true, &["app/rust-toolchain.toml"])]
+#[case::file_beside_the_synchronized_folder("assets/logo.svg", &[("cmd", "/app/cmd")], true, &[])]
+#[case::synchronized_file("assets/logo.svg", &[("assets/logo.svg", "/srv/logo.svg")], false, &["srv/logo.svg"])]
+#[case::file_of_two_synchronized_folders("docs/legal/text.md", &[("docs", "/srv/docs"), ("docs/legal", "/etc/legal")], false, &["etc/legal/text.md", "srv/docs/legal/text.md"])]
 #[tokio::test]
 async fn a_dockerfile_builds_again_for_what_its_steps_name_and_gets_the_rest_as_files(
     #[case] edited: &str,
-    #[case] source: &str,
-    #[case] place: &str,
+    #[case] sync: &[(&str, &str)],
     #[case] builds: bool,
-    #[case] arrives: Option<&str>,
+    #[case] arrives: &[&str],
 ) -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
     shell(home.path(), FOLDERS, &[]).await?;
-    let develop = async || followed(home.path(), synchronized("Dockerfile", &[(source, place)]), Reaction::Restart, &["/", "/go.mod", "/go.su[m]", "/docs/legal"]).await;
+    let develop = async || restarted(home.path(), synchronized("Dockerfile", sync), &["/", "/go.mod", "/go.su[m]", "/docs/legal"]).await;
     let before = develop().await?;
     shell(home.path(), r#"echo edited > "$1"; echo noise > run.log"#, &[edited]).await?;
     let after = develop().await?;
-    assert_eq!(after.image().digest() != before.image().digest(), builds, "image after an edit of `{edited}`");
+    assert_eq!(after.image.digest() != before.image.digest(), builds, "image after an edit of `{edited}`");
     let files = archived(&after, archives.path()).await?;
     let edits = files.iter().filter(|(_, (text, _))| text == "edited\n").map(|(path, _)| path.as_str()).collect::<Vec<_>>();
-    assert_eq!(edits, arrives.into_iter().collect::<Vec<_>>());
+    assert_eq!(edits, arrives);
     assert!(!files.contains_key("app/run.log"), "ignore rules hold for synchronized files");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_dockerfile_with_synchronized_files_is_refused_while_no_engine_says_what_it_reads() -> Result<(), Box<dyn Error>> {
-    let (home, readings) = (TempDir::new()?, TempDir::new()?);
+    let home = TempDir::new()?;
     shell(home.path(), FOLDERS, &[]).await?;
-    let (docker, registry) = (Docker::connect(Host::socket(&readings.path().join("docker.sock")))?, Client::default());
-    let evaluator = Evaluator { cache: Cache::new(readings.path().join("answers"), home.path().to_owned()), namespace: Namespace::new("zirbana-build-tests"), .. };
     let (working, platform) = (WorkingTree::read(home.path(), None).await?, platforms::new(Os::Linux, Arch::Amd64, None));
     let develop = async |sync: &[(&str, &str)]| {
-        let paths = async |capture: &Capture| evaluator.paths(&docker, &platform, &registry, "web", capture).await;
-        working.develop(&Image { content: synchronized("Dockerfile", sync), .. }, &platform, Reaction::Restart, unasked, paths).await
+        let silence = async |_: &Capture| Err(BuildError::Connection { reason: "no engine answers".into() });
+        working.develop(&Image { content: synchronized("Dockerfile", sync), .. }, &platform, Reaction::Restart, unasked, silence).await
     };
-    assert_matches!(develop(&[("cmd", "/app/cmd")]).await, Err(BuildError::Docker(failure)) if failure.is_stopped());
+    assert_matches!(develop(&[("cmd", "/app/cmd")]).await, Err(BuildError::Connection { .. }));
     assert_matches!(develop(&[]).await, Ok(_), "nobody is asked for a Dockerfile that is built whole");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_file_arrives_at_the_place_of_each_synchronized_folder_around_it() -> Result<(), Box<dyn Error>> {
-    let (home, archives) = (TempDir::new()?, TempDir::new()?);
-    shell(home.path(), "mkdir -p api/settings; echo 'FROM scratch\nCOPY api /srv/api\nCOPY api/settings /etc/api' > Dockerfile; echo text > api/settings/app.toml", &[]).await?;
-    let content = synchronized("Dockerfile", &[("api", "/srv/api"), ("api/settings", "/etc/api")]);
-    let development = followed(home.path(), content, Reaction::Restart, &["/api", "/api/settings"]).await?;
-    let files = archived(&development, archives.path()).await?;
-    let arrived = files.iter().filter(|(_, (text, _))| text == "text\n").map(|(path, _)| path.as_str()).collect::<Vec<_>>();
-    assert_eq!(arrived, ["etc/api/app.toml", "srv/api/settings/app.toml"]);
     Ok(())
 }
 
@@ -338,11 +315,11 @@ async fn a_file_arrives_at_the_place_of_each_synchronized_folder_around_it() -> 
 async fn a_served_folder_changes_beside_its_file_server_and_brings_nothing_else() -> Result<(), Box<dyn Error>> {
     let (home, archives) = (TempDir::new()?, TempDir::new()?);
     shell(home.path(), "mkdir -p site/assets; echo first > site/index.html; echo mark > site/assets/logo.svg; echo beside > notes.txt", &[]).await?;
-    let site = async || followed(home.path(), Content::Files("./site".into()), Reaction::Restart, &[]).await;
+    let site = async || restarted(home.path(), Content::Files("./site".into()), &[]).await;
     let before = site().await?;
     shell(home.path(), "echo second > site/index.html; rm site/assets/logo.svg; echo other > notes.txt", &[]).await?;
     let after = site().await?;
-    assert_eq!(after.image().digest(), before.image().digest());
+    assert_eq!(after.image.digest(), before.image.digest());
     let texts = async |development: &Development| {
         Ok::<_, BuildError>(archived(development, archives.path()).await?.into_iter().filter(|(_, (text, _))| !text.is_empty()).map(|(path, (text, _))| (path, text)).collect::<Vec<_>>())
     };
@@ -356,7 +333,7 @@ async fn a_served_folder_changes_beside_its_file_server_and_brings_nothing_else(
 async fn a_folder_is_synchronized_from_the_context_of_its_dockerfile_alone() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     shell(home.path(), "mkdir api shared; echo 'FROM scratch' > api/Dockerfile; echo text > shared/word.txt", &[]).await?;
-    let refused = followed(home.path(), synchronized("api/Dockerfile", &[("shared", "/shared")]), Reaction::Restart, &[]).await;
+    let refused = restarted(home.path(), synchronized("api/Dockerfile", &[("shared", "/shared")]), &[]).await;
     assert_matches!(refused, Err(BuildError::Ecosystem(EcosystemError::OutsideContext { path, context })) if path == Path::new("shared") && context == Path::new("api"));
     Ok(())
 }

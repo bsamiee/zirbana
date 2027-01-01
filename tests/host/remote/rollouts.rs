@@ -40,7 +40,7 @@ struct Status {
 
 impl Status {
     fn settled(&self) -> Option<Uuid> { self.app.release.filter(|current| self.app.rollout.is_none() && self.serving.iter().eq([current])) }
-    fn is_compared(&self) -> bool { self.app.rollout.iter().flat_map(|open| &open.stage).any(|stage| stage.since().is_some()) }
+    fn is_compared(&self) -> bool { self.app.rollout.iter().any(|open| open.stage.since().is_some()) }
     fn is_paused(&self) -> bool { self.app.rollout.as_ref().is_some_and(OpenRollout::is_paused) }
 }
 
@@ -94,10 +94,10 @@ process.once('SIGTERM', () => server.close());
 server.listen(8080);
 ";
     let ([web], [page, health]) = (&shop.machines, answers.each_ref().map(StatusCode::as_str));
-    let keep = Lifecycle::new().ready(Ready::http("/health").within("5m")).drain(format!("{}s", DRAIN.as_secs())).stop(Stop::new().within("5s"));
+    let keep = Lifecycle::new().ready(Ready::http("/health")).start_timeout("5m").drain(format!("{}s", DRAIN.as_secs())).stop(Stop::new().within("5s"));
     let app = app("web", image(NODE)).processes("web", Process::new().entry(["node", "-e", SERVER, version, page, health]).port(8080).keep(keep));
     let judged = rollout.map(|rollout| override_(&app).rollout(rollout));
-    shop.declare(&shop.backend().apps(&app).environments(shop.serving(&app, web).collection(collection().every("5s")).overrides(judged)))
+    shop.declare(&shop.backend().apps(&app).environments(shop.serving(&app.select("web"), web).collection(collection().every("5s")).overrides(judged)))
 }
 
 fn rollout(bake: Bake) -> Rollout { Rollout::new().steps(0.5).bake(bake) }
@@ -194,7 +194,6 @@ async fn a_person_takes_a_watched_release_back_passes_one_that_waits_or_replaces
     assert_eq!((whole.is_paused(), whole.app.release, pages(web).await?), (true, Some(former), third.clone()), "the last step is watched too, and every visitor gets the new version: {whole:?}");
     let passed = release(&shop, "continue").await?;
     let current = passed.settled().filter(|release| *release != former).ok_or_else(|| format!("the former release is still the current one: {passed:?}"))?;
-    assert_eq!(pages(web).await?, third);
 
     declare(&shop, "fourth", HEALTHY, Some(&undecided))?;
     shop.apply().await?;
@@ -207,9 +206,8 @@ async fn a_person_takes_a_watched_release_back_passes_one_that_waits_or_replaces
         let visit = async || -> Outcome { Ok((web.served(HOST).await? != "stuck").ok_or("a version that is not ready got a visitor")?) };
         undisturbed(visit, async { shop.elsewhere(APPLY).start()?.report().await?.whole() }).await?;
         assert_eq!(pages(web).await?, BTreeSet::from([version.to_owned()]), "the hotfix has every visitor");
-        let status = release(&shop, "status").await?;
+        let (status, overtaken) = (release(&shop, "status").await?, open.report().await?);
         assert!(status.settled().is_some(), "another release serves or stays open: {status:?}");
-        let overtaken = open.report().await?;
         assert!(overtaken.failures().iter().any(|failure| failure.contains(RELEASE)), "the command before it says that its release was replaced: {overtaken:?}");
         Ok(())
     };

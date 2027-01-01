@@ -61,7 +61,7 @@ fn a_renamed_repository_is_read_by_its_id() -> Outcome {
 fn a_commit_of_another_repository_is_refused_before_it_is_read() -> Outcome {
     with_api(shop(|_| {}), async |_, _, github, commit| {
         let (foreign, scratch) = (Commit { repository: NonZero::<u64>::MIN, ..commit }, TempDir::new()?);
-        let refused = (github.checkout(foreign, None, scratch.path()).await, github.merged_pulls([foreign], "main").await);
+        let refused = (github.checkout(foreign, scratch.path()).await, github.merged_pulls(foreign, &[], "main").await);
         assert_matches!(refused, (Err(GitHubError::OtherRepository { .. }), Err(GitHubError::OtherRepository { .. })));
         Ok(())
     })
@@ -93,9 +93,9 @@ fn every_pull_request_that_a_push_merged_into_its_branch_is_found() -> Outcome {
         objects.stock(&format!("{SHOP}/pulls/7/commits/{BROUGHT}"), &json!({}));
     });
     with_api(merged, async |_, _, github, merge| {
-        let commits = [Commit { id: BROUGHT.parse()?, ..merge }, merge, Commit { id: SQUASH.parse()?, ..merge }];
+        let (earlier, squash) = ([Commit { id: BROUGHT.parse()?, ..merge }, merge], Commit { id: SQUASH.parse()?, ..merge });
         let expected = [7_u64, 8].map(NonZero::try_from).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
-        assert_eq!(github.merged_pulls(commits, "main").await?, expected, "a merge with the commit it brought, and a squash");
+        assert_eq!(github.merged_pulls(squash, &earlier, "main").await?, expected, "a merge with the commit it brought, and a squash");
         Ok(())
     })
 }

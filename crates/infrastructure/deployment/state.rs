@@ -3,26 +3,26 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use itertools::{EitherOrBoth, Itertools};
+use itertools::{EitherOrBoth, Itertools, chain};
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 use uuid::Uuid;
+use zirbana::View;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, FormerAddress, Id, Kind, Origin, RecordedName, Renames, Segment};
-use zirbana::values::View;
 use zirbana_accounts::{ObjectReference, Provider};
-use zirbana_certificates::Trust;
+use zirbana_certificates::{Trust, acme::Renewal};
 use zirbana_docker::projects;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::Intent;
 use zirbana_placement::services::{Delivery, Hosting, Instance, NativeNames, reverse_proxy};
 use zirbana_provisioning::outputs::Secret;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::exchange::Grant;
+use zirbana_state::exchange::Ledger;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
 
@@ -30,14 +30,15 @@ use self::archives::FormerStore;
 use self::availability::Condition;
 use self::checkouts::Checkout;
 use self::grants::Backends;
+use self::logins::ManagedKey;
 use self::partitions::{Partitioned, partitioned};
 use self::plans::SavedPlan;
-use self::record::MemberRecord;
+use self::record::{Location, MemberRecord};
 use self::replicas::Replicas;
 use self::replication::Replication;
 use self::volumes::{VolumeEntry, VolumeKey, Volumes};
-use self::work::certificates::RenewalSchedule;
 use self::work::databases::{Maintenance, Message, Share};
+use self::work::filesystems::DiskExport;
 use self::work::machines::InstalledRules;
 use self::work::routes::{Entrance, Publication};
 use self::work::servers::Disposal;
@@ -45,9 +46,8 @@ use self::work::steps::StepKind;
 use self::work::workloads::TaskRun;
 use self::work::{Infrastructure, Receipt, Work, sustained};
 use crate::DeploymentError;
-use crate::changes::Protections;
+use crate::errors::failure::report;
 use crate::errors::refused;
-use crate::machines::connections::ManagedKey;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -58,6 +58,7 @@ mod claims;
 mod consumers;
 pub(crate) mod controllers;
 pub mod copies;
+pub(crate) mod firewalls;
 pub(crate) mod generations;
 pub(crate) mod grants;
 mod identities;
@@ -78,7 +79,7 @@ pub mod work;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Basis {
     pub(crate) scope: Scope,
@@ -100,10 +101,13 @@ impl Basis {
 
     pub(crate) fn changed<'basis>(&'basis self, current: &'basis Self) -> impl Iterator<Item = &'basis Address> { differing(&self.parts, &current.parts) }
 
-    pub(crate) fn require(&self, state: &Snapshot, environment: &Name) -> Result<(), StateFailure> {
+    pub(crate) fn require(&self, state: &Snapshot, environment: &Name) -> Result<(), DeploymentError> {
         let current = Self::of(state, self.scope.clone())?;
-        let changed = state.unreviewed_move(&self.moves).or_else(|| self.changed(&current).next());
-        changed.map_or(Ok(()), |address| Err(StateFailure::Changed { partition: environment.to_string(), address: address.to_string() }))
+        self.overtaken(state, &current, |_| false).map_or(Ok(()), |address| Err(DeploymentError::changed(environment, address)))
+    }
+
+    pub(crate) fn overtaken<'basis>(&'basis self, state: &'basis Snapshot, current: &'basis Self, is_own: impl Fn(&Address) -> bool) -> Option<&'basis Address> {
+        state.unreviewed_move(&self.moves).or_else(|| self.changed(current).find(|address| !is_own(address)))
     }
 }
 
@@ -127,7 +131,8 @@ pub struct Snapshot {
     #[part(Recorded => shown)]
     pub(crate) former_stores: BTreeMap<Fingerprint, FormerStore>,
     #[part(Recorded, hidden)]
-    pub(crate) grants: BTreeMap<Address, Grant<Backends>>,
+    #[serde(skip_serializing_if = "Ledger::is_empty")]
+    pub(crate) grants: Ledger<Backends>,
     #[part(Recorded, hidden)]
     pub waiting: BTreeMap<Address, release::WaitingVersion>,
     #[part(Recorded, hidden)]
@@ -171,7 +176,7 @@ pub struct Snapshot {
     #[part(Operating => shown)]
     pub conditions: BTreeMap<Id<{ Kind::Machine }>, Condition>,
     #[part(Operating, hidden)]
-    pub renewals: BTreeMap<Address, RenewalSchedule>,
+    pub renewals: BTreeMap<Address, Renewal>,
     #[part(Operating => shown)]
     pub maintenance: BTreeMap<Address, Maintenance>,
     #[part(Operating => shown)]
@@ -188,7 +193,7 @@ pub struct Snapshot {
     #[part(Recorded, hidden)]
     pub(crate) trust: Option<Trust>,
     #[part(Recorded, hidden)]
-    workload_renames: Option<claims::WorkloadRenames>,
+    workload_renames: Option<Renames>,
     #[part(Reviewed, hidden)]
     release_key: Option<Secret>,
     #[serde(skip)]
@@ -202,9 +207,7 @@ impl Snapshot {
 
     pub fn record(&self, address: &Address) -> Option<&Record<Infrastructure>> { if is_operating(address) { self.operations.get(&address.subject()) } else { self.records.get(address) } }
 
-    pub fn condition(&self, machine: &Name) -> &Condition {
-        self.conditions.get(machine).unwrap_or(const { &Condition { fences: BTreeMap::new(), awaiting: BTreeMap::new(), updated: None, idle_since: None } })
-    }
+    pub fn condition(&self, machine: &Name) -> &Condition { self.conditions.get(machine).unwrap_or(const { &Condition { .. } }) }
 
     pub(crate) fn all_records(&self) -> impl Iterator<Item = (Address, &Record<Infrastructure>)> {
         let operations = self.operations.iter().map(|(subject, record)| (subject.operation(), record));
@@ -220,15 +223,19 @@ impl Snapshot {
     pub(crate) fn work(&self, address: &Address) -> Option<&Work> { self.current(address).map(|request| &request.work) }
 
     pub(crate) fn native(&self) -> NativeNames {
-        let mut names = self.services.native();
+        let owned = self.services.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?)));
+        let instances = owned.clone().flat_map(|(name, held)| match &held.declared {
+            Some(id) => vec![(id.into(), name.0.clone())],
+            None => held.shares.values().map(|owner| (owner.clone(), name.0.clone())).collect(),
+        });
+        let stored = owned.clone().flat_map(|(_, held)| held.shares.iter().map(|(native, owner)| (owner, native)));
         let shares = self.works::<Share>().map(|(owner, share)| (owner, &share.native_name));
         let messages = self.works::<Message>().map(|(owner, message)| (owner, &message.name));
         let bound = self.works::<Share>().flat_map(|(_, share)| share.kind.messages()).map(|binding| &binding.delivery);
         let senders = bound.chain(self.works::<Message>().map(|(_, message)| &message.delivery)).flat_map(Delivery::senders).map(|(owner, sender)| (owner, &sender.role));
-        names.resources.extend(shares.chain(messages).chain(senders).map(|(owner, name)| (owner.clone(), name.clone())));
-        let lending = self.services.instances.iter().filter(|(name, _)| self.leases_on(name).next().is_some());
-        names.retained.extend(lending.filter_map(|(name, held)| Some((name.0.clone(), held.ownership.as_deref()?.category))));
-        names
+        let resources = chain!(stored, shares, messages, senders).map(|(owner, name)| (owner.clone(), name.clone()));
+        let retained = owned.filter(|(name, _)| self.leases_on(name).next().is_some()).map(|(name, held)| (name.0.clone(), held.category));
+        NativeNames { instances: instances.collect(), resources: resources.collect(), retained: retained.collect(), ..NativeNames::default() }
     }
 
     pub(crate) fn intent(&self, view: &View<'_>) -> Result<Intent, DeploymentError> {
@@ -236,9 +243,9 @@ impl Snapshot {
     }
 
     pub(crate) fn service_volumes<'state>(&'state self, instance: &Name) -> impl Iterator<Item = VolumeEntry<'state>> + use<'state> {
-        self.services.instances.get_key_value(instance).into_iter().flat_map(move |(name, held)| {
-            let anonymous = self.volumes.mounted_by(held.address(name)).map(|(_, volume)| volume);
-            held.volumes().filter_map(|volume| self.volumes.find(volume)).chain(anonymous)
+        self.services.stored(instance).into_iter().flat_map(move |server| {
+            let anonymous = self.volumes.mounted_by(server.address()).map(|(_, volume)| volume);
+            server.instance.volumes().filter_map(|volume| self.volumes.find(volume)).chain(anonymous)
         })
     }
 
@@ -252,16 +259,15 @@ impl Snapshot {
     }
 
     pub(crate) fn service_copies(&self) -> impl Iterator<Item = (Address, &Name, &Name)> {
-        let replicated = self.services.instances.keys().filter(|name| self.service_volumes(name).nth(1).is_some());
-        replicated.flat_map(move |name| self.service_volumes(name).filter_map(VolumeEntry::machine).map(move |on| (self.services.address(name).child(Segment::Machine(on.clone())), &name.0, on)))
+        let replicated = self.stored().filter(|(name, _)| self.service_volumes(name).nth(1).is_some());
+        replicated.map(|(name, on)| (self.services.address(name).child(Segment::Machine(on.clone())), name, on))
     }
 
     // --- [SERVERS]
 
     pub(crate) fn replication(&self, instance: &Name) -> Option<&Replication> {
-        let (name, held) = self.services.instances.get_key_value(instance)?;
-        let system = held.cluster()?.system?;
-        self.writers.get(&held.address(name)).filter(|replication| replication.system == system)
+        let server = self.services.stored(instance).ok()?;
+        self.writers.get(&server.address()).filter(|replication| server.instance.system() == Some(replication.system))
     }
 
     pub(crate) fn writer(&self, instance: &Name) -> Result<MemberRecord<'_>, PlanError> {
@@ -283,38 +289,25 @@ impl Snapshot {
     pub(crate) fn member_volume(&self, server: MemberRecord<'_>) -> Option<VolumeEntry<'_>> {
         match &server.member.volume {
             Some(source) => self.volumes.find(&source.volume),
-            None => self.volumes.mounted_by(server.instance.address(server.name)).map(|(_, volume)| volume).find(|volume| volume.machine() == server.machine.map(Id::name)),
+            None => self.volumes.mounted_by(server.address()).map(|(_, volume)| volume).find(|volume| volume.machine() == server.machine.map(Id::name)),
         }
     }
 
-    pub(crate) fn forget_memberships(&mut self, name: &Name, has_ended: impl Fn(Uuid) -> bool) {
-        self.records.retain(|address, _| !matches!(StepKind::of(address), Some(StepKind::Membership(machine, mesh)) if machine == name && has_ended(*mesh)));
-    }
-
-    pub(crate) fn forget_mounts(&mut self, name: &Name) {
-        let is_mount = |address: &Address| matches!(StepKind::of(address), Some(StepKind::Mount(_, on) | StepKind::MountRelease(_, on) | StepKind::VolumeMount(_, on)) if on == name);
-        self.records.retain(|address, _| !is_mount(address));
-    }
-
     pub(crate) fn files_on(&self, name: &Name) -> impl Iterator<Item = &Address> {
-        let is_here = move |(address, record): &(&Address, &Record<Infrastructure>)| match StepKind::of(address) {
-            Some(StepKind::Mount(_, on) | StepKind::MountRelease(_, on) | StepKind::VolumeMount(_, on)) => on == name,
-            Some(StepKind::SharedFilesystem(_)) => record.current.as_ref().is_some_and(|request| matches!(&request.work, Work::Export(export) if export.on.name() == name)),
-            _ => false,
-        };
-        self.records.iter().filter(is_here).map(|(address, _)| address)
+        let exported = self.works::<DiskExport>().filter(move |(_, export)| export.on.name() == name).map(|(address, _)| address);
+        self.records.keys().filter(move |address| is_mounted_on(address, name)).chain(exported)
     }
 
     pub(crate) fn forget_machine(&mut self, name: &Name) {
+        let here = Location::Machine(name.clone().into());
         self.services.instances.iter_mut().for_each(|(server, held)| {
             let holds_data = self.volumes.mounted_by(held.address(server)).any(|(point, _)| point.replica.machine() == Some(name));
-            held.members.retain(|location, member| holds_data || member.volume.is_some() || location.machine().is_none_or(|machine| machine.name() != name));
-            held.poolers.retain(|location, _| location.machine().is_none_or(|machine| machine.name() != name));
+            held.members.retain(|location, member| holds_data || member.volume.is_some() || *location != here);
+            held.poolers.remove(&here);
         });
         self.hosts.remove(name);
         self.ssh_keys.remove(name);
         self.firewalls.remove(&Address::from(StepKind::Runtime(name)));
-        self.forget_memberships(name, |_| true);
         let files = self.files_on(name).cloned().collect::<BTreeSet<_>>();
         self.records.retain(|address, _| !files.contains(address));
         self.paths.retain(|caller, _| caller.root().try_as_machine_ref() != Some(name));
@@ -381,23 +374,17 @@ impl Snapshot {
     // --- [PROTECTION]
 
     pub(crate) fn protections<'state>(&'state self, address: &Address) -> impl Iterator<Item = &'state Address> {
-        let server = self.services.home(address).map(|(instance, _)| self.services.address(instance));
-        let holds = move |held: &Address| {
-            iter::once(address).chain(&server).any(|covering| covering.contains(held)) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address))
-        };
+        let server_of = move |owner: &Address| self.services.server_of(owner).map(|(server, _)| server.address());
+        let server = server_of(address);
+        let holds = move |held: &Address| iter::once(address).chain(&server).any(|covering| covering.contains(held)) || server_of(held).is_some_and(|server| server.contains(address));
         self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).filter(move |held| holds(held))
     }
 
     pub(crate) fn protection(&self, address: &Address) -> Option<&Address> { self.protections(address).next() }
 
-    pub(crate) fn guard(&mut self, stated: &Protections, is_written: impl Fn(&Address) -> bool) {
-        let written = self.records.iter_mut().filter(|(address, _)| address.kind() != Kind::Backup && is_written(address));
-        written.filter_map(|(address, record)| Some((stated.of(address)?, record))).for_each(|(is_protected, record)| record.protect(is_protected));
-    }
-
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
-        let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
-        fronted.map(|name| reverse_proxy(self.writing_machine(name).map(Id::name), |engine| engine).name).collect()
+        let fronted = self.services.proxied().filter(|server| is_kept(&server.address()));
+        fronted.map(|server| reverse_proxy(self.writing_machine(server.name).map(Id::name), |engine| engine).name).collect()
     }
 
     pub(crate) fn require_idle(&self, environment: &Name, own: Option<&Address>) -> Result<(), DeploymentError> {
@@ -438,7 +425,7 @@ impl Snapshot {
             let instance = Address::from(StepKind::Server(server));
             self.volumes.retain(|volume| volume.owner() != instance || volume.machine() != Some(on));
             let server = self.services.instances.iter_mut().find(|(name, held)| held.address(name) == instance);
-            server.into_iter().for_each(|(_, held)| held.members.retain(|location, _| location.machine().map(Id::name) != Some(on)));
+            server.into_iter().for_each(|(_, held)| drop(held.members.remove(&Location::Machine(on.clone().into()))));
             return;
         }
         let data = self.volumes.selected(address).flat_map(|volume| self.services.occupants(volume.name())).collect::<BTreeSet<_>>();
@@ -504,12 +491,12 @@ impl Snapshot {
     // --- [FINGERPRINTS]
 
     pub fn fingerprint(&self) -> Result<Fingerprint, StateFailure> {
-        Ok(Fingerprint::of(&Self { grants: BTreeMap::new(), former: BTreeMap::new(), ..self.clone() }.only(|address| !is_operating(address)))?)
+        Ok(Fingerprint::of(&Self { grants: Ledger::default(), former: BTreeMap::new(), ..self.clone() }.only(|address| !is_operating(address)))?)
     }
 
-    pub(crate) fn require_unchanged(&self, expected: Option<Fingerprint>, environment: &Name) -> Result<(), StateFailure> {
+    pub(crate) fn require_unchanged(&self, expected: Option<Fingerprint>, environment: &Name) -> Result<(), DeploymentError> {
         let current = expected.map(|_| self.fingerprint()).transpose()?;
-        (current == expected).ok_or_else(|| StateFailure::Changed { partition: environment.to_string(), address: environment_address().to_string() })
+        (current == expected).ok_or_else(|| DeploymentError::changed(environment, environment_address()))
     }
 
     pub(crate) fn changing(&self, later: &Self) -> BTreeSet<Address> {
@@ -557,6 +544,19 @@ pub(crate) fn is_operating(address: &Address) -> bool { matches!(address.segment
 pub(crate) fn environment_scope() -> Scope { Scope::everything().except([Segment::Operation]) }
 pub(crate) fn covered(apps: &BTreeSet<Id<{ Kind::App }>>) -> BTreeSet<Address> { if apps.is_empty() { BTreeSet::from([environment_address()]) } else { apps.iter().map(Address::from).collect() } }
 pub(crate) fn is_released(address: &Address) -> bool { matches!(StepKind::of(address), Some(StepKind::Release(_) | StepKind::Publication(Segment::Container(_)))) }
+
+pub(crate) fn writing_program(address: &Address) -> Option<Address> {
+    match address.segments() {
+        [owner @ (Segment::App(_) | Segment::Container(_) | Segment::Daemon(_))]
+        | [owner @ Segment::App(_), Segment::Process(_) | Segment::Release]
+        | [Segment::Machine(_), owner @ Segment::Daemon(_)] => Some(owner.clone().into()),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_mounted_on(address: &Address, machine: &Name) -> bool {
+    matches!(StepKind::of(address), Some(StepKind::Mount(_, on) | StepKind::MountRelease(_, on) | StepKind::VolumeMount(_, on)) if on == machine)
+}
 
 pub(crate) fn covers<'covered>(covered: impl IntoIterator<Item = &'covered Address>, address: &Address) -> bool {
     covered.into_iter().any(|holder| matches!(holder.segments(), [Segment::Release]) || holder.contains(address))

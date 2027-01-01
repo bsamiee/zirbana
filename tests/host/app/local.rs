@@ -85,7 +85,7 @@ async fn containers_keep_their_ports_names_files_and_protected_data_while_an_app
     let unit = trial.project.container_name("web");
     trial.docker.restart(&unit).await?;
     let restarted = trial.docker.container(&unit).await?.ok_or("the container is gone")?;
-    trial.docker.wait_ready_as_recorded(&restarted).await?;
+    trial.docker.wait_ready(&restarted).await?;
     assert_eq!(answers().await?, ["amber", "amber"], "after a restart without a session");
 
     let next = search().files("/etc/settings/site.conf", ProgramFile::new("port 81").mode("0600"));

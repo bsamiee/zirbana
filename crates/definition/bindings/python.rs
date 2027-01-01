@@ -49,19 +49,13 @@ impl Spelling {
         })
     }
 
-    pub(crate) fn declared(
-        self,
-        name: &str,
-        Declaration { description, is_generic, body, .. }: &Declaration,
-        named: &impl Fn(&str) -> python::Tokens,
-        documented: &impl Fn(&str) -> String,
-    ) -> python::Tokens {
-        let documentation = description.as_deref().map(|text| documentation(&documented(text)));
-        let parameters = if *is_generic { "[T]" } else { "" };
+    pub(crate) fn declared(self, name: &str, Declaration { description, body }: &Declaration, named: &impl Fn(&str) -> python::Tokens, documented: &impl Fn(&str) -> String) -> python::Tokens {
+        let summary = description.as_deref().map(|text| documentation(&documented(text)));
+        let parameters = if body.is_generic() { "[T]" } else { "" };
         let Body::Record { fields, others } = body else {
             return quote! {
                 type $name$parameters = $(self.body(body, named))
-                $documentation
+                $summary
             };
         };
         let evaluated = |annotation: &Type| -> python::Tokens {
@@ -75,14 +69,13 @@ impl Spelling {
             Others::Refused => quote!(, closed=True),
             Others::Typed(value) => quote!(, extra_items=$(evaluated(value))),
         };
-        let members = fields.iter().map(|Field { key, description, is_required, is_deprecated, annotation, .. }| Member {
-            key,
-            description: description.as_deref().map(documented),
-            is_required: *is_required,
-            is_deprecated: *is_deprecated,
-            annotation: if self.is_deferred && is_plain(key) { self.spelled(annotation, named) } else { evaluated(annotation) },
+        let members = fields.iter().map(|Field { key, description, is_required, is_deprecated, annotation, .. }| {
+            let annotation = if self.is_deferred && is_plain(key) { self.spelled(annotation, named) } else { evaluated(annotation) };
+            let annotation = if *is_required { annotation } else { quote!($(python::import("typing", "NotRequired"))[$annotation]) };
+            let description = iter::chain(is_deprecated.then(|| "Deprecated.".to_owned()), description.as_deref().map(documented)).join(" ");
+            (key.as_str(), annotation, documentation(&description))
         });
-        typed_dict(name, parameters, documentation, &members.collect_vec(), &keywords)
+        typed_dict(name, parameters, summary, &members.collect_vec(), &keywords)
     }
 
     pub(crate) fn body(self, body: &Body, named: &impl Fn(&str) -> python::Tokens) -> python::Tokens {
@@ -97,21 +90,6 @@ impl Spelling {
             }
             Body::Alias(target) | Body::Recursive(target) => self.spelled(target, named),
         }
-    }
-}
-
-struct Member<'record> {
-    key: &'record str,
-    description: Option<String>,
-    is_required: bool,
-    is_deprecated: bool,
-    annotation: python::Tokens,
-}
-
-impl Member<'_> {
-    fn annotation(&self) -> python::Tokens {
-        let annotation = &self.annotation;
-        if self.is_required { annotation.clone() } else { quote!($(python::import("typing", "NotRequired"))[$annotation]) }
     }
 }
 
@@ -143,31 +121,30 @@ pub(crate) fn listed(open: &python::Tokens, items: &[python::Tokens], close: &st
     }
 }
 
-fn typed_dict(name: &str, parameters: &str, documented: Option<python::Tokens>, members: &[Member<'_>], keywords: &python::Tokens) -> python::Tokens {
+fn typed_dict(name: &str, parameters: &str, summary: Option<python::Tokens>, members: &[(&str, python::Tokens, python::Tokens)], keywords: &python::Tokens) -> python::Tokens {
     let typed_dict = &python::import("typing", "TypedDict");
-    let (plain, others): (Vec<_>, Vec<_>) = members.iter().partition(|member| is_plain(member.key));
+    let (plain, others): (Vec<_>, Vec<_>) = members.iter().partition(|(key, ..)| is_plain(key));
     let keyed = |class: &str, keywords: Option<&python::Tokens>| -> python::Tokens {
         quote! {
             $class = $typed_dict($(quoted(class)), {
-                $(for member in &others => $(Value::from(member.key).to_string()): $(member.annotation()),$['\r'])
+                $(for (key, annotation, _) in &others => $(Value::from(*key).to_string()): $annotation,$['\r'])
             }$keywords)
         }
     };
     if plain.is_empty() && parameters.is_empty() {
         return quote! {
             $(keyed(name, Some(keywords)))
-            $documented
+            $summary
         };
     }
     let base = format!("_{name}");
-    let (above, base): (Option<python::Tokens>, python::Tokens) = if others.is_empty() { (None, quote!($typed_dict)) } else { (Some(quote!($(keyed(&base, None))$("\n\n"))), quote!($(&base))) };
+    let (above, base): (Option<python::Tokens>, python::Tokens) = if others.is_empty() { (None, quote!($typed_dict)) } else { (Some(quote!($(keyed(&base, None))$("\n\n\n"))), quote!($(&base))) };
     quote! {
-        $above
-        class $name$parameters($base$keywords):
-            $(if documented.is_some() => $documented$['\n'])
-            $(for member in plain =>
-                $(member.key): $(member.annotation())
-                $(documentation(&iter::chain(member.is_deprecated.then_some("Deprecated."), member.description.as_deref()).join(" ")))
+        $(above)class $name$parameters($base$keywords):
+            $(if summary.is_some() => $summary$['\n'])
+            $(for (key, annotation, documentation) in plain =>
+                $(*key): $annotation
+                $documentation
                 $['\r']
             )
     }
@@ -190,7 +167,7 @@ pub(crate) fn literal(values: impl IntoIterator<Item = Value>) -> python::Tokens
 pub fn identifier(word: &str) -> String {
     const RESERVED: &str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with \
         yield";
-    unreserved(AsSnakeCase(word).to_string(), RESERVED)
+    unreserved(AsSnakeCase(word).to_string(), RESERVED, |name| format!("{name}_"))
 }
 
 pub(crate) fn is_plain(key: &str) -> bool {

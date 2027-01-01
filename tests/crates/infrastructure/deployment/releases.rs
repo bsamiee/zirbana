@@ -30,8 +30,8 @@ use zirbana_accounts_tests::{Outcome, Shelf};
 use zirbana_compute::machines::Machine;
 use zirbana_declarations::cloudflare;
 use zirbana_declarations::digitalocean::{self, Launch};
-use zirbana_declarations::{Binding, Builder, Builds, Maintenance, Process, Unnamed, wireguard};
-use zirbana_declarations::{app, backend, environment, files, image, machine, machine_pool, override_, place, postgres, queue, subnet, vpc};
+use zirbana_declarations::{Builder, Builds, Maintenance, Process, Unnamed, wireguard};
+use zirbana_declarations::{app, backend, environment, files, granted, image, machine, machine_pool, override_, place, postgres, queue, subnet, vpc};
 use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::engine::Engine;
@@ -41,8 +41,8 @@ use zirbana_deployment::releases::redeployment::RedeploymentError;
 use zirbana_deployment::requests::programs::{Status, WorkloadRun};
 use zirbana_deployment::retirement::Retirement;
 use zirbana_deployment::retirement::report::Target;
-use zirbana_deployment::state::release::{Contents, RefusedStart, Running, WaitingVersion};
-use zirbana_deployment::state::replicas::Service;
+use zirbana_deployment::state::release::{Contents, RefusedStart, RolloutStage, Running, WaitingVersion};
+use zirbana_deployment::state::replicas::{Replicas, Service};
 use zirbana_deployment::state::retention::{Consumer, OpenJobs, Retained};
 use zirbana_deployment::state::work::Infrastructure;
 use zirbana_deployment::state::work::workloads::{Artifacts, Attempt, Purpose, TaskRun};
@@ -57,6 +57,8 @@ use zirbana_project_tests::document;
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
+use zirbana_rollouts::autoscaling::{Cause, Desired};
+use zirbana_rollouts::rollout;
 use zirbana_service_manager::runs::Exit;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Partition, Scope, StateFailure};
@@ -65,7 +67,8 @@ use zirbana_telemetry::storage::{BatchFilter, Query};
 use zirbana_telemetry::{TelemetryStore, signals::text};
 
 use crate::aliases::HOST_KEY;
-use crate::environments::{Checkout, bought, boxed, contents, declared, deploy, holder, identity, is_refused, member, object, placed, request, runtime, served_image, settled, stage, unserved};
+use crate::environments::{Checkout, bought, boxed, contents, declared, deploy, holder, identity, is_refused, object, request, runtime, served_image, settled, unserved};
+use crate::state::member;
 use crate::{closed, server, supplied, unprivileged};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -94,7 +97,7 @@ impl Deployment {
         let is_moved = |app: &&App| self.covers(&app.id) && !leaves.contains(&app.id) && (changes.contains(&app.id) || running(state, &app.id).is_none());
         let requests = backend.document.apps.iter().filter(is_moved).flat_map(|app| {
             let (owner, is_over) = (Address::from(&app.id), !breaks.contains(&app.id));
-            let stored = app.resources.iter().filter(|(_, held)| !matches!(held, resource::Request::Process(_))).map(|(key, held)| held.address(&app.id, key));
+            let stored = app.connections().filter(|connection| !matches!(connection.request, resource::Request::Process(_))).map(resource::connection::Connection::address);
             let started = || Request { receipt: Some(Attempt::Due(Purpose::Seed(owner.clone())).into()), ..request(Action::Update, Artifacts::Checkout(None)) };
             let program = if is_over { settled(Artifacts::Checkout(None)) } else { started() };
             let version = is_over.then(|| released(contents(app, release.fingerprint)));
@@ -124,7 +127,7 @@ impl Past {
 
 fn running(state: &Snapshot, app: &Id<{ Kind::App }>) -> Option<Uuid> { state.record(&release_of(app))?.basis() }
 
-fn is_refused_at(applied: &Result<releases::Outcome, DeploymentError>, changed: &Address) -> bool {
+fn is_refused_at<T>(applied: &Result<T, DeploymentError>, changed: &Address) -> bool {
     matches!(applied.as_ref().err().and_then(DeploymentError::only), Some(Stale { reason, .. }) if reason.split_whitespace().any(|word| word == changed.to_string()))
 }
 
@@ -170,7 +173,7 @@ impl Checkout {
     async fn interrupt(&self, saved: &Executable, [stopped, killed]: [usize; 2]) -> Result<(), DeploymentError> {
         let (seen, stop, death) = (AtomicUsize::new(0), CancellationToken::new(), CancellationToken::new());
         let ends = [(stopped, stop.clone()), (killed, death.clone())];
-        let run = Run::new("apply", self.host.started).with_cancellation(stop).with_progress(move |_| {
+        let run = Run::new("apply").with_cancellation(stop).with_progress(move |_| {
             let event = seen.fetch_add(1, Ordering::Relaxed);
             ends.iter().filter(|(at, _)| *at == event).for_each(|(_, end)| end.cancel());
         });
@@ -199,7 +202,7 @@ impl Checkout {
 
     async fn releases_a_window_alone(&self) -> Outcome {
         let applied = self.repeated(async || Ok(self.apply().await?.outcome)).await?;
-        let window = declared(environment("production").maintenance(Maintenance::new("0 2 * * SUN", "1h")))?;
+        let window = declared(&environment("production").maintenance(Maintenance::new("0 2 * * SUN", "1h")))?;
         let maintained = self.beside(Document { environments: vec![window], ..self.document.clone() })?;
         let saved = maintained.saved().await?;
         assert_ne!(maintained.execute(&saved).await?.release, applied, "a new maintenance window alone is a release");
@@ -240,7 +243,6 @@ fn serve() -> Segment { Segment::Process(literal!(Name, "serve")) }
 fn site(name: &str, reference: String) -> zirbana_declarations::App { app(name, image(reference)).processes("serve", Process::new()) }
 fn compiled(app: zirbana_declarations::App) -> Outcome<App> { Ok(document(&backend("tools").apps(app))?.apps.pop().ok_or("no app is declared")?) }
 fn silent_server() -> zirbana_declarations::Machine { server("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3")).existing("7") }
-fn emptied() -> Outcome<Checkout> { Checkout::declaring(&backend("tools").environments(environment("production"))) }
 
 fn guarded() -> Outcome<(Document, App)> {
     let web = silent_server();
@@ -255,12 +257,21 @@ fn guarded() -> Outcome<(Document, App)> {
 fn release_of(app: &Id<{ Kind::App }>) -> Address { Address::from(app).child(Segment::Release) }
 fn version(app: &App, name: &str) -> Outcome<Contents> { Ok(contents(app, Fingerprint::of(&name)?)) }
 fn released(version: Contents) -> (Address, Request<Infrastructure>) { (release_of(&version.app.id), Request::completed(version, Running::default())) }
-fn cut_off(version: Contents) -> (Address, Request<Infrastructure>) { (release_of(&version.app.id), Request { receipt: Some(stage().into()), ..request(Action::Update, version) }) }
+
+fn cut_off(version: Contents) -> (Address, Request<Infrastructure>) {
+    let stage = RolloutStage { strategy: rollout::Strategy::default(), running: Running::default(), parts: BTreeMap::new(), .. };
+    (release_of(&version.app.id), Request { receipt: Some(stage.into()), ..request(Action::Update, version) })
+}
+
+pub(crate) fn placed(copies: usize) -> Outcome<Replicas> {
+    let desired = Desired { copies, since: Timestamp::UNIX_EPOCH, cause: Cause::Declared };
+    Ok(Replicas { desired, places: [("machine:web".parse()?, copies)].into(), .. })
+}
 
 async fn waiting(reference: String, ran: &[&str], change: fn(WaitingVersion) -> Outcome<WaitingVersion>) -> Outcome<Checkout> {
     const GRANTED: &str = "studio/production/app:api/database:db@0198c0de-6f1a-5c3e-9b2d-5a4f3e2d1c0b";
     let shop = site("shop", reference.clone()).resources("orders", postgres());
-    let production = environment("production").machines(silent_server()).overrides(override_(&shop).resources("orders", Binding::granted(GRANTED)));
+    let production = environment("production").machines(silent_server()).overrides(override_(&shop).resources("orders", granted::database(GRANTED)));
     let document = document(&backend("tools").apps([site("web", reference), shop]).environments(production))?;
     let [web, shop] = document.apps.as_array().cloned().ok_or("the document declares two apps")?;
     let overrides = document.environments.first().map_or_default(|named| named.overrides.clone());
@@ -384,7 +395,7 @@ async fn a_rename_cut_at_any_call_ends_with_every_record_run_and_release_under_t
         checkout.store = ClaimStore::new(memory.clone(), &next.backend, None);
         checkout.update(|state| former.iter().for_each(|former| state.clone_from(former))).await?;
         let journal = Partition { store: Arc::new(memory.clone()), root: ["tools", "production", HostDuty::Workloads.into_str()].into_iter().collect(), .. };
-        journal.claim::<Finished, Value>(Scope::everything(), &holder()).during(async |claim| claim.set(finished.clone(), Some(ended.clone())).await).await?;
+        journal.claim::<Finished, Value>(Scope::everything(), &holder()).await?.during(async |claim| claim.set(finished.clone(), Some(ended.clone())).await).await?;
 
         let renaming = async |store: Memory| {
             let claim = ClaimStore::new(store, &next.backend, None).renaming(&next).open(&checkout.environment, Scope::write(["app:blog"]), &holder()).await?;
@@ -441,7 +452,7 @@ fn an_import_adds_what_is_new_and_a_destination_that_came_later_is_owed_all_of_t
 fn an_apply_forgets_the_releases_whose_images_are_gone_and_leaves_the_others_as_they_were(#[strategy = vec(any::<(bool, bool, bool)>(), 1..8)] steps: Vec<(bool, bool, bool)>) {
     checked(async || {
         let [web, wiki] = [compiled(site("web", unserved("web")))?, compiled(app("wiki", files("public")))?];
-        let (checkout, mut gone) = (emptied()?, BTreeSet::new());
+        let (checkout, mut gone) = (Checkout::with(&environment("production"))?, BTreeSet::new());
         for (&(is_whole, is_first, is_gone), number) in steps.iter().zip(1..) {
             let (named, built) = (if is_first { &web } else { &wiki }, if is_gone { &wiki } else { &web });
             let app = App { id: named.id.clone(), source: built.source.clone(), ..web.clone() };
@@ -481,13 +492,14 @@ async fn a_release_before_the_one_a_rollback_returns_to_stays_for(
     #[case] want: Option<Consumer>,
     #[values(released, cut_off)] ended: fn(Contents) -> (Address, Request<Infrastructure>),
 ) -> Outcome {
-    let (checkout, mail) = (emptied()?, compiled(site("web", unserved("web")).resources("mail", queue(Unnamed)))?);
+    let (checkout, mail) = (Checkout::with(&environment("production"))?, compiled(site("web", unserved("web")).resources("mail", queue(Unnamed)))?);
     let (process, [first, second]) = (Address::from(&mail.id).child(serve()), [1, 2].map(Uuid::from_u128));
     checkout.deploy(1, [ended(version(&mail, "first")?)]).await?;
     checkout.deploy(2, [released(version(&mail, "second")?)]).await?;
     checkout.deploy(3, [released(version(&mail, "third")?)]).await?;
-    let copied = copy.map(|service| placed("machine:web", 1, Some(member(first, "machine:web", service)?))).transpose()?;
-    checkout.update(|state| state.replicas.extend(copied.map(|copies| (process.clone(), copies)))).await?;
+    let copied = copy.map(|service| Outcome::Ok((process.clone(), Replicas { members: [("web".to_owned(), member(first, "machine:web", service)?)].into(), ..placed(1)? })));
+    let copied = copied.transpose()?;
+    checkout.update(|state| state.replicas.extend(copied)).await?;
 
     let read = |waiting: Option<u64>| {
         let origins = vec![WorkerOrigin { process: process.to_string(), release: first.to_string() }];
@@ -527,11 +539,11 @@ fn a_repair_announces_the_import_of_a_release_that_waits(
 ) -> Outcome {
     served(async |_| {
         let checkout = waiting(image, ran, change).await?;
-        let (before, want) = (checkout.state().await?, on.map(|on| json!(["app:shop", [on], "awaited"])).into_iter().collect::<Value>());
+        let (before, want) = (checkout.state().await?, on.map(|on| json!(["app:shop", [on], true])).into_iter().collect::<Value>());
         for round in ["first", "second"] {
             let ended = checkout.operate("repair", async |operator| operator.repair(Uuid::from_u128(1)).await).await;
             let published = checkout.published().await?.unwrap_or_default();
-            let uses = published["uses"].as_array().into_iter().flatten().map(|used| json!([used[0][0], used[1]["on"], used[1]["holding"]]));
+            let uses = published["uses"].as_array().into_iter().flatten().map(|used| json!([used[0][0], used[1]["on"], used[1].get("taken").map(Value::is_null)]));
             assert_eq!(uses.collect::<Value>(), want, "after the {round} repair: {ended:?}");
         }
         assert_eq!(checkout.state().await?.waiting, before.waiting, "the release that waits");
@@ -559,7 +571,7 @@ async fn what_runs_keeps_its_size_and_its_count_and_a_new_rule_only_says_where()
     let app = running.apps.first().ok_or("no app is declared")?;
     let mut state = Snapshot::default();
     deploy(&mut state, &identity(1)?, &Apps::new(), [released(Contents { place: rules(&running), ..version(app, "first")? })])?;
-    state.replicas.insert(Address::from(&app.id).child(serve()), placed("machine:web", 2, None)?);
+    state.replicas.insert(Address::from(&app.id).child(serve()), placed(2)?);
 
     let edited = Checkout::of(placing(|rule, on| rule.on(on).replicas(5).memory("1GiB"))?)?;
     let standing = edited.operate("inspect", async |operator| operator.recorded_document(&state)).await?;
@@ -615,8 +627,8 @@ fn a_saved_plan_names_a_later_change_and_else_finishes_its_run_wherever_that_sto
 
 #[test]
 fn a_saved_removal_is_refused_over_a_target_recorded_again_and_holds_through_the_release_of_an_app() -> Outcome {
-    let (checkout, target, wiki) = (emptied()?, "zone:example.com".parse::<Address>()?, compiled(site("wiki", unserved("wiki")))?);
-    let ordered = declared(environment("production").zone(cloudflare::zone("example.com")))?.zone.ok_or("no zone is declared")?;
+    let (checkout, target, wiki) = (Checkout::with(&environment("production"))?, "zone:example.com".parse::<Address>()?, compiled(site("wiki", unserved("wiki")))?);
+    let ordered = declared(&environment("production").zone(cloudflare::zone("example.com")))?.zone.ok_or("no zone is declared")?;
     let recorded = || (target.clone(), Request::completed(ordered.clone(), bought(object::<Zone>(None, "shop"), ())));
     let reviewing = async || checkout.removal(RemovalSelection::default()).await;
     let applying = async |saved: &Retirement| checkout.operate("destroy", async |operator| saved.apply(operator).await).await;
@@ -704,8 +716,11 @@ async fn a_rollback_returns_to_a_release(#[case] to: u128, #[case(opt)] next: Op
     checkout.deploy(1, [(release_of(&app.id), Request::completed(version(&app, "first")?, Running { last_runs, .. }))]).await?;
     let purpose = Purpose::Release { contents: Fingerprint::of(&ran)?, data: Fingerprint::of(&"data")? };
     let run = TaskRun { purpose, target: None, id: ran.to_owned(), at: Timestamp::UNIX_EPOCH, timeout: None, exit: Some(Exit { status, cause: None }) };
+    let record: Record<Infrastructure> = Record { current: Some(Request { receipt: Some(Attempt::Started(run).into()), ..Request::completed((), ()) }), .. };
     let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
-    claim.write(&task, Record { current: Some(Request { receipt: Some(Attempt::Started(run).into()), ..Request::completed((), ()) }), .. }).await?;
+    for task in ["app:wiki/process:migrate".parse()?, task] {
+        claim.write(&task, record.clone()).await?;
+    }
     claim.release().await?;
     if let Some(action) = next {
         let (address, second) = released(version(&app, "second")?);

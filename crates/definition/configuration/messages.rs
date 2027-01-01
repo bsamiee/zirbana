@@ -25,9 +25,9 @@ impl Messages {
 
 impl From<&App> for Messages {
     fn from(app: &App) -> Self {
-        let requests = app.resources.iter().filter_map(|(key, request)| {
-            let direction = if request.capabilities().contains(&Capability::Sender) { Direction::Sent } else { Direction::Received };
-            Some((request.address(&app.id, key), (direction, request.message()?)))
+        let requests = app.connections().filter_map(|connection| {
+            let direction = if connection.request.capabilities().contains(&Capability::Sender) { Direction::Sent } else { Direction::Received };
+            Some((connection.address(), (direction, connection.request.message()?)))
         });
         let messages = requests.into_grouping_map().min_by_key(|_, (direction, _)| *direction).into_iter().collect::<BTreeMap<_, _>>();
         let mut taken = BTreeSet::new();

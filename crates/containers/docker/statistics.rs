@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::time::{Instant, sleep_until};
-use zirbana_machine::facts;
+use zirbana_machine::facts::Fact;
 
 use crate::client::{Docker, within};
 use crate::containers::{Container, Exit, State, instant, recorded_exit};
@@ -28,21 +28,17 @@ mod metrics;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ContainerUsage {
-    #[serde(serialize_with = "facts::outcome")]
-    #[schemars(with = "facts::Reading<ContainerState>")]
-    pub container: Result<ContainerState, DockerError>,
-    #[serde(serialize_with = "facts::outcome")]
-    #[schemars(with = "facts::Reading<Option<Measurements>>")]
-    pub sample: Result<Option<Measurements>, DockerError>,
+    pub container: Fact<ContainerState, DockerError>,
+    pub sample: Fact<Option<Measurements>, DockerError>,
 }
 
 impl fmt::Display for ContainerUsage {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.container {
+        match &self.container.0 {
             Ok(container) => write!(out, "{container}"),
             Err(error) => writeln!(out, "  Container inspection failed: {}", Report::new(error)),
         }?;
-        match &self.sample {
+        match &self.sample.0 {
             Ok(sample) => sample.iter().try_for_each(|sample| write!(out, "{sample}")),
             Err(error) => writeln!(out, "  Container sample failed: {}", Report::new(error)),
         }
@@ -130,8 +126,7 @@ pub struct Measurements {
 
 impl Measurements {
     pub fn new(frame: ContainerStatsResponse, container: Option<&ContainerState>, previous: Option<&Self>) -> Result<Option<Self>, DockerError> {
-        let moment = |text: Option<&str>| instant(text).map_err(|source| DockerError::malformed("time of a container sample", source));
-        let (read, before) = (moment(frame.read.as_deref())?, moment(frame.preread.as_deref())?);
+        let [read, before] = [&frame.read, &frame.preread].try_map(|at| instant("a container sample", at.as_deref()))?;
         let before = before.zip(frame.precpu_stats.and_then(|processor| processor.cpu_usage));
         Ok(read.map(|time| {
             let processor = frame.cpu_stats.unwrap_or_default();
@@ -245,7 +240,7 @@ impl Docker {
         let sampling = async { within(left(), id, self.sample(id, one_shot)).await?.ok_or_else(|| DockerError::missing(format!("statistics of container {id}"))) };
         let (container, frame) = future::join(inspecting, sampling).await;
         let sample = frame.and_then(|frame| Measurements::new(frame, container.as_ref().ok(), previous));
-        ContainerUsage { container, sample }
+        ContainerUsage { container: Fact(container), sample: Fact(sample) }
     }
 
     pub async fn memory(&self, id: &str) -> Result<Option<Memory>, DockerError> {
@@ -257,7 +252,7 @@ impl Docker {
         sleep_until(due).await;
         let next = Instant::now() + every;
         let usage = self.statistics(id, previous.as_ref(), next).await;
-        let latest = usage.sample.as_ref().ok().and_then(Option::as_ref).cloned().or(previous);
+        let latest = usage.sample.0.as_ref().ok().and_then(Option::as_ref).cloned().or(previous);
         Some((usage, (next, latest)))
     }
 

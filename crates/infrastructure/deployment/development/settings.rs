@@ -14,9 +14,9 @@ use zirbana_provisioning::outputs::Exposed;
 
 use crate::DeploymentError;
 use crate::accounts::Secrets;
-use crate::accounts::requirements::application_names;
 use crate::host::paths::{EngineHome, Location};
 use crate::operator::Context;
+use crate::plan::requirements::application_names;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,7 +52,7 @@ impl Settings {
     pub(super) async fn settle(context: &Context<'_>, shell: &Secrets) -> Result<Secrets, DeploymentError> {
         let recorded = Self::read(context.home(), &context.project.name).await?;
         let former = serde_json::to_vec(&recorded)?;
-        let (settings, secrets) = recorded.resolve(context.document, shell, context.host.started);
+        let (settings, secrets) = recorded.resolve(context.document, shell, context.run.started);
         let (path, contents) = (Self::path(context.home(), &context.project.name), serde_json::to_vec(&settings)?);
         if shell.is_ambient() && contents != former {
             task::spawn_blocking(move || zirbana_filesystem::replace(&path, Some(0o600), contents.as_slice())).await.map_err(io::Error::from)??;

@@ -46,11 +46,7 @@ pub(crate) async fn listed(root: &Machine, tables: &BTreeSet<String>, declared: 
         command -v nft >/dev/null || exit 0
         tables=$(nft list tables) || exit
         for table do
-            case "
-$tables
-" in *"
-table $table
-"*) nft --stateless list table ${table%% *} "${table#* }" || exit;; esac
+            ! printf '%s\n' "$tables" | grep -qxF "table $table" || nft --stateless list table $table || exit
         done"#;
     let alone = declared.into_iter().flat_map(|_| ["unshare", "--net"].map(OsString::from).into_iter().chain(shell(LOAD)));
     let listing = root.open(alone.chain(shell(LIST).args(tables))).await?.success(declared.unwrap_or_default().as_bytes()).await?;

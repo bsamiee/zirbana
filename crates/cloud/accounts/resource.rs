@@ -22,7 +22,6 @@ pub trait Resource: Debug + Send + Serialize + Sync + Sized + 'static {
     type Capabilities: Copy + Debug + Default + Send + Sync + 'static = ();
 
     const KIND: &'static str;
-    const MANAGED: &'static [&'static str] = &[];
 
     fn native_account(&self) -> Option<&str> { None }
     fn name<'input>(_: &Self::Request<'input>) -> Option<&'input str> { None }
@@ -30,13 +29,7 @@ pub trait Resource: Debug + Send + Serialize + Sync + Sized + 'static {
     fn completion<'input>(_: &Self::Request<'input>) -> Option<Self::Change<'input>> { None }
     fn compare(_: &Observation<Self>, _: &Self::Change<'_>, _: Self::Capabilities) -> Comparison { Comparison::default() }
 
-    fn removal(found: &Observation<Self>) -> SyncStatus {
-        match found.condition {
-            Condition::Leaving => SyncStatus::Progressing,
-            Condition::Ready | Condition::Pending | Condition::Failed(_) => SyncStatus::OutOfSync,
-        }
-    }
-
+    fn removal(found: &Observation<Self>) -> SyncStatus { found.condition.removal() }
     fn remainder(_: &Observation<Self>) -> Value { Value::Bool(true) }
 }
 
@@ -157,41 +150,6 @@ pub enum Ownership {
     Unrecorded,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Holder {
-    #[display("this project")]
-    Project,
-    #[display("another project through request {_0}")]
-    Another(Uuid),
-    #[display("{_0:?}")]
-    Other(String),
-    #[display("nobody")]
-    Nobody,
-    #[display("an owner the provider does not record")]
-    Unrecorded,
-}
-
-impl Holder {
-    pub const fn adoption(&self) -> SyncStatus {
-        match self {
-            Self::Project | Self::Unrecorded => SyncStatus::Synced,
-            Self::Nobody => SyncStatus::OutOfSync,
-            Self::Another(_) | Self::Other(_) => SyncStatus::Refused(Refusal::Foreign),
-        }
-    }
-
-    pub(crate) fn of(owner: Option<&Owner>, ownership: Ownership, recorded: impl FnOnce(Option<Uuid>) -> bool) -> Self {
-        match owner {
-            Some(Owner::Other(mark)) => Self::Other(mark.clone()),
-            None if ownership == Ownership::Writable => Self::Nobody,
-            _ if recorded(owner.and_then(Owner::request)) => Self::Project,
-            Some(Owner::Request(request)) => Self::Another(*request),
-            None => Self::Unrecorded,
-        }
-    }
-}
-
 // --- [LOOKUPS]
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
@@ -239,6 +197,15 @@ pub enum Condition {
     Leaving,
     #[display("failed: {_0}")]
     Failed(String),
+}
+
+impl Condition {
+    pub const fn removal(&self) -> SyncStatus {
+        match self {
+            Self::Leaving => SyncStatus::Progressing,
+            Self::Ready | Self::Pending | Self::Failed(_) => SyncStatus::OutOfSync,
+        }
+    }
 }
 
 impl From<bool> for Condition {

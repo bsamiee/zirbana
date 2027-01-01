@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
 use aws_smithy_types::error::ErrorMetadata;
-use futures::{TryStreamExt, future::OptionFuture};
+use futures::future::OptionFuture;
 use reqwest::{Method, StatusCode, redirect::Policy};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 use tokio::time::{Instant, advance};
-use zirbana_accounts::http::{Client, Grant};
-use zirbana_accounts::{Provider, ProviderError, Scope, aws_sdk::write_error, cloudflare, digitalocean, fail_fast, neon};
+use zirbana_accounts::http::{Client, Grant, Protocol, Response};
+use zirbana_accounts::{Provider, ProviderError, aws_sdk::write_error, fail_fast};
 use zirbana_accounts_tests::Outcome;
 
-use crate::fixtures::{answer, serve, unreachable};
+use crate::fixtures::{answer, serve};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,10 +26,6 @@ const WHOLE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r
 const DONE: (&str, &str) = ("200 OK", "{}");
 const FOUND: (&str, &str) = ("200 OK", r#"{"id":7}"#);
 const SIGNED_OUT: (&str, &str) = ("401 Unauthorized", "{}");
-const ORGANIZATIONS: (&str, &str) = ("200 OK", r#"{"organizations":[{"id":"org-1","name":"Shop","plan":"launch"},{"id":"org-2","name":"Lab","plan":"free"}]}"#);
-
-const REFUSED: (&str, &str) =
-    ("400 Bad Request", r#"{"success":false,"errors":[{"code":1004,"message":"DNS Validation Error","error_chain":[{"code":9021,"message":"Invalid TTL"}]}],"messages":[],"result":null}"#);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,6 +53,8 @@ impl TokenIssuer {
 const fn turned_down(kind: ErrorKind) -> Result<Value, (ErrorKind, bool)> { Err((kind, true)) }
 const fn left_open(kind: ErrorKind) -> Result<Value, (ErrorKind, bool)> { Err((kind, false)) }
 
+fn unreachable() -> Result<Client, ProviderError> { Client::hosted(Provider::Netbird, "https://127.0.0.1:0/api/") }
+
 async fn read(client: &Client) -> Result<Value, ProviderError> { client.get(["droplets", "7"], &[]).await }
 async fn change(client: &Client) -> Result<Value, ProviderError> { client.submit(Method::POST, ["droplets"], Some(&json!({ "name": "web-1" }))).await.map(|_| Value::Null) }
 
@@ -77,22 +75,6 @@ fn logins_of_three_changes(between: Duration) -> impl AsyncFn(&Client) -> Result
     }
 }
 
-fn rows_at_neon(limit: Option<&'static str>) -> impl AsyncFn(&Client) -> Result<Value, ProviderError> {
-    async move |client: &Client| {
-        let rows = |page: Value| page.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
-        let listed = neon::Account::from(client.clone()).client.pages(["projects"], limit.map(|limit| ("limit", limit)), rows).try_collect::<Vec<_>>().await?;
-        Ok(json!(listed.len()))
-    }
-}
-
-fn organizations(declared: Option<&'static str>) -> impl AsyncFn(&Client) -> Result<Value, ProviderError> {
-    async move |client: &Client| {
-        let account = neon::Account { id: declared.map(str::to_owned), ..client.clone().into() };
-        let ordered = account.account().await.ok().flatten();
-        Ok(json!([ordered, account.reaches("org-1").await?, account.reaches("org-2").await?, account.reaches("org-3").await?]))
-    }
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [REQUESTS]
@@ -103,12 +85,14 @@ fn organizations(declared: Option<&'static str>) -> impl AsyncFn(&Client) -> Res
     async |client: &Client| client.ask::<Value>(["query"], &json!({ "type": "ActualCost" })).await,
     Ok(json!({ "id": 7 }))
 )]
-#[case::a_read_of_what_was_renamed(&[("301 Moved Permanently\r\nlocation: /repositories/7", ""), FOUND], read, Ok(json!({ "id": 7 })))]
 #[case::a_read_led_to_another_host(&[("301 Moved Permanently\r\nlocation: http://192.0.2.1/repositories/7", "")], read, turned_down(ErrorKind::InvalidInput))]
 #[case::a_change_of_what_was_renamed(&[("301 Moved Permanently\r\nlocation: /repositories/7", "")], change, turned_down(ErrorKind::InvalidInput))]
 #[case::a_listing_that_repeats_a_page(
-    &[("200 OK", r#"{"droplets":[1],"links":{"pages":{"next":"/v2/droplets?page=2"}}}"#), ("200 OK", r#"{"droplets":[1],"links":{"pages":{"next":"/v2/droplets?per_page=200"}}}"#)],
-    async |client: &Client| digitalocean::Team::from(client.clone()).client.list::<Value>(["droplets"], []).await.map(Value::Array),
+    &[("200 OK", "[1]"), ("200 OK", "[2]")],
+    async |client: &Client| {
+        let open = |answer: Response| Ok(Response { next: Some("?page=2".to_owned()), ..answer });
+        client.clone().with_protocol(Protocol { open, .. }).list::<Value>(["droplets"], []).await.map(Value::Array)
+    },
     turned_down(ErrorKind::Other)
 )]
 #[case::a_pause_in_seconds(&[("429 Too Many Requests\r\nretry-after: 7", ""), FOUND], read, Ok(json!({ "id": 7 })), Some(Duration::from_secs(7)))]
@@ -120,6 +104,7 @@ fn organizations(declared: Option<&'static str>) -> impl AsyncFn(&Client) -> Res
     Some(Duration::from_secs(45))
 )]
 #[case::a_pause_longer_than_a_request_may_wait(&[("429 Too Many Requests\r\nretry-after: 61", "")], read, turned_down(ErrorKind::ResourceBusy), Some(Duration::ZERO))]
+#[case::a_change_locked_for_longer_than_it_may_wait(&[("423 Locked\r\nretry-after: 241", "")], change, turned_down(ErrorKind::ResourceBusy), Some(Duration::ZERO))]
 #[case::a_change_that_met_no_host(&[], async |_: &Client| change(&unreachable()?).await, turned_down(ErrorKind::HostUnreachable))]
 #[case::a_change_over_plain_http_to_a_hosted_api(
     &[],
@@ -136,18 +121,8 @@ fn organizations(declared: Option<&'static str>) -> impl AsyncFn(&Client) -> Res
 )]
 #[case::a_change_out_of_time(&[("408 Request Timeout", "")], change, left_open(ErrorKind::TimedOut))]
 #[case::a_change_in_conflict(&[("409 Conflict", "")], change, turned_down(ErrorKind::ResourceBusy))]
-#[case::a_change_the_plan_of_neon_lacks(
-    &[("412 Precondition Failed", "")],
-    async |client: &Client| change(&neon::Account::from(client.clone()).client).await,
-    turned_down(ErrorKind::Unsupported)
-)]
 #[case::a_change_that_broke_its_server(&[("500 Internal Server Error", "")], change, left_open(ErrorKind::Other))]
 #[case::a_change_by_an_unknown_method(&[("501 Not Implemented", "")], change, turned_down(ErrorKind::Unsupported))]
-#[case::a_refusal_of_cloudflare_with_the_codes_of_its_causes(
-    &[REFUSED],
-    async |client: &Client| change(&cloudflare::Account::from(client.clone()).client).await.or_else(|refused| Ok(json!(refused.codes()))),
-    Ok(json!([1_004, 9_021]))
-)]
 #[case::a_path_with_a_slash_in_a_name(&[], async |client: &Client| client.url(["images", "web/1"]).map(|url| json!(url.path())), Ok(json!("/v2/images/web%2F1")))]
 #[case::a_path_to_the_parent(&[], async |client: &Client| client.url(["droplets", "..", "account"]).map(|url| json!(url.path())), turned_down(ErrorKind::InvalidInput))]
 #[case::a_link_to_another_host(&[], async |client: &Client| client.to(Method::GET, "http://192.0.2.1/v2/droplets").map(|_| Value::Null), turned_down(ErrorKind::InvalidInput))]
@@ -162,24 +137,6 @@ fn organizations(declared: Option<&'static str>) -> impl AsyncFn(&Client) -> Res
 #[case::a_login_refused_for_good(&[SIGNED_OUT; 6], logins_of_three_changes(Duration::ZERO), Ok(json!(4)))]
 #[case::a_lookup_without_a_token_server(&[("404 Not Found", "")], look_up_with_a_login_from, turned_down(ErrorKind::HostUnreachable))]
 #[case::a_lookup_the_token_server_refuses(&[SIGNED_OUT], look_up_with_a_login_from, turned_down(ErrorKind::PermissionDenied))]
-#[case::projects_of_neon_with_a_cursor_on_the_last_page(
-    &[("200 OK", r#"{"rows":[1,2],"pagination":{"cursor":"a"}}"#), ("200 OK", r#"{"rows":[3],"pagination":{"cursor":"b"}}"#)],
-    rows_at_neon(Some("2")),
-    Ok(json!(3))
-)]
-#[case::projects_of_neon_without_a_limit(
-    &[("200 OK", r#"{"rows":[1,2],"pagination":{"cursor":"a"}}"#), ("200 OK", r#"{"rows":[3],"pagination":{"cursor":"b"}}"#), ("200 OK", r#"{"rows":[],"pagination":{"cursor":"b"}}"#)],
-    rows_at_neon(None),
-    Ok(json!(3))
-)]
-#[case::branches_of_neon(
-    &[("200 OK", r#"{"rows":[1],"pagination":{"next":"a"}}"#), ("200 OK", r#"{"rows":[2],"pagination":{"sort_by":"updated_at"}}"#)],
-    rows_at_neon(Some("2")),
-    Ok(json!(2))
-)]
-#[case::several_organizations_of_a_neon_key(&[ORGANIZATIONS], organizations(None), Ok(json!([null, true, true, false])))]
-#[case::a_declared_organization_of_a_neon_key(&[ORGANIZATIONS], organizations(Some("org-2")), Ok(json!(["org-2", false, true, false])))]
-#[case::a_declared_organization_out_of_reach(&[ORGANIZATIONS], organizations(Some("org-3")), Ok(json!([null, false, false, false])))]
 #[tokio::test(start_paused = true)]
 async fn a_request_ends_by_what_answers_it(
     #[case] answers: &'static [(&'static str, &'static str)],

@@ -1,14 +1,10 @@
 use core::{num::NonZero, ops::Deref};
-use std::borrow::Cow;
 
 use ipnet::IpNet;
-use schemars::JsonSchema;
 use serde::Serialize;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
-use crate::errors::InvalidValue;
-use crate::names::{Endpoint, HttpsEndpoint, UserName, VariableName, redacted_url, text};
+use crate::names::{DatabaseUrl, Endpoint, HttpsEndpoint, VariableName, text};
 use crate::reference::{Kind, Origin, ResourceOptions, ZoneId};
 use crate::schema::{builder, record};
 
@@ -40,7 +36,7 @@ impl Deref for ProviderName {
 
 // --- [OFFERINGS]
 
-#[record(Copy, PartialOrd, Ord, derive_more::Display, derive_more::From)]
+#[record(Copy, PartialOrd, Ord, strum::EnumTryAs, derive_more::Display, derive_more::From)]
 #[serde(expecting = "expected an IPv4 range or `runner`")]
 #[schemars(description = "An IPv4 range, or `runner` for the public address of the computer that applies.")]
 pub enum Admission {
@@ -56,72 +52,24 @@ pub enum Admission {
 pub(crate) struct Offering<'machine> {
     pub(crate) scope: ProviderScope<'machine>,
     pub(crate) launch: Option<LaunchTerms<'machine>>,
-    pub(crate) boot: BootDiskOption,
     pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
     pub(crate) options: &'static [AssetOption] = &[],
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LaunchTerms<'machine> {
-    pub(crate) lacks: Option<&'static str> = None,
-    pub(crate) login: Login = Login::Any,
-    pub(crate) attachment: Attachment<'machine> = Attachment::Default,
+    pub(crate) needs_login: bool = false,
+    pub(crate) network: Option<&'machine str> = None,
     pub(crate) private: Option<bool> = Some(false),
     pub(crate) withheld: Option<&'static str> = None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumTryAs)]
-pub(crate) enum Attachment<'machine> {
-    Default,
-    Interface,
-    Missing,
-    Network(&'machine str),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-pub(crate) enum BootDiskOption {
-    #[display("the provider fixes the boot disk from the machine size")]
-    Nothing,
-    #[display("the Incus storage pool fixes the boot disk type")]
-    Size,
-    #[display("Azure fixes the IOPS and throughput of a boot disk from its type")]
-    Kind,
-    Speed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Login {
-    Any,
-    Root,
-    Stated,
-    Unprivileged,
-}
-
-impl Login {
-    pub(crate) fn refused(self, user: Option<&UserName>) -> Option<Cow<'static, str>> {
-        let is_root = user.is_none_or(|user| *user == UserName::default());
-        match self {
-            Self::Root => (!is_root).then_some("launches with `root` alone. Another login needs a post-install script in the order that creates it".into()),
-            Self::Stated if user.is_none() => Some("needs the login its image or launch supplies, such as `ubuntu`".into()),
-            Self::Unprivileged if is_root => Some("needs a login other than `root`, such as `deploy`, as a new server of this provider accepts no `root`".into()),
-            Self::Any | Self::Stated | Self::Unprivileged => match user? {
-                user if !user.is_portable() => Some("needs a login that `useradd` of every distribution creates: up to 32 ASCII letters, digits, `.`, `_` and `-`, with no `-` first".into()),
-                user if user.is_service_account() =>
-                    Some(format!("takes no login as `{user}`, an account that images have for a service. State a name of your own in its place, such as `deploy`").into()),
-                _ => None,
-            },
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub(crate) enum AssetOption {
-    #[display("a resource group")]
-    ResourceGroup,
+    #[display("a resource group or storage pool")]
+    Placement,
     #[display("a disk kind")]
     DiskKind,
-    #[display("a storage pool")]
-    StoragePool,
     #[display("a device name")]
     Device,
     #[display("a LUN")]
@@ -215,7 +163,7 @@ pub enum Store {
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
     #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]
-    #[display("PostgreSQL database `{}`", redacted_url(_0.url.as_ref()))]
+    #[display("PostgreSQL database `{}`", _0.url)]
     #[from]
     Postgres(PostgresStore),
 }
@@ -305,33 +253,10 @@ pub struct AccountBucket {
 
 #[record]
 pub struct PostgresStore {
+    #[schemars(description = "PostgreSQL connection URI without a password, such as `postgresql://zirbana@state.internal/deployments?sslmode=verify-full`.")]
     pub url: DatabaseUrl,
     #[schemars(description = "Credential variable prefix for the login's password.")]
     pub credential: Option<VariableName> = None,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
-#[schemars(with = "String", description = "PostgreSQL connection URI without a password, such as `postgresql://zirbana@state.internal/deployments?sslmode=verify-full`.")]
-pub struct DatabaseUrl(Url);
-
-impl DatabaseUrl {
-    pub fn database(&self) -> &str { self.0.path().trim_start_matches('/') }
-}
-
-impl AsRef<Url> for DatabaseUrl {
-    fn as_ref(&self) -> &Url { &self.0 }
-}
-
-impl core::str::FromStr for DatabaseUrl {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        const EXPECTED: &str = "a PostgreSQL URI such as `postgresql://zirbana@state.internal/deployments`, with its password in the variable `PGPASSWORD`";
-        let url = Self(Url::parse(text).map_err(|reason| InvalidValue::withheld(format!("{EXPECTED} ({reason})")))?);
-        let is_open = url.0.password().is_none() && url.0.query_pairs().all(|(name, _)| !["pass", "secret", "scram"].iter().any(|word| name.to_ascii_lowercase().contains(word)));
-        let is_located = matches!(url.0.scheme(), "postgres" | "postgresql") && url.0.has_host() && !url.database().is_empty();
-        (is_open && is_located).then_some(url).ok_or_else(|| InvalidValue::withheld(EXPECTED))
-    }
 }
 
 #[record(PartialOrd, Ord)]

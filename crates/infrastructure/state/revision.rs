@@ -4,6 +4,7 @@ use futures::future::OptionFuture;
 use jiff::Timestamp;
 use tokio::time::sleep;
 
+use crate::claim::Attempt;
 use crate::errors::StateFailure;
 use crate::head::{Clearing, Head, Stage};
 use crate::lease::{Term, left, since};
@@ -26,7 +27,7 @@ impl Partition {
     }
 
     pub(crate) async fn erase(&self, is_spent: impl AsyncFn(&Head) -> Result<bool, StateFailure>) -> Result<bool, StateFailure> {
-        let (object, clock, mut is_marked) = (self.head(), self.clock(), false);
+        let (object, attempt, mut is_marked) = (self.head(), Attempt::new(self, &[]), false);
         loop {
             let marking = object.revise(async |found: Option<(Timestamp, Head)>| {
                 let Some((modified, head)) = found.filter(|(_, head)| !is_marked || head.is_removed()) else { return Ok(Revision::Keep(ControlFlow::Break(true))) };
@@ -46,7 +47,7 @@ impl Partition {
             };
             is_marked = true;
             let clearing = async {
-                let unused = self.unused(&former, None, self.list(&OBJECTS).await?, &clock).await;
+                let unused = attempt.unused(&former, None, self.list(&OBJECTS).await?).await;
                 self.remove_all(unused).await?;
                 Ok::<_, StateFailure>(self.store.remove(&self.folder(HEAD)).await?)
             };

@@ -105,36 +105,6 @@ pub struct DuplicateDetection {
     pub failed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Route {
-    #[serde(rename(deserialize = "dst"))]
-    pub destination: IpAddr,
-    pub gateway: Option<IpAddr>,
-    #[serde(rename(deserialize = "dev"))]
-    pub interface: String,
-    #[serde(rename(deserialize = "prefsrc"))]
-    pub source: Option<IpAddr>,
-}
-
-impl Route {
-    pub async fn to(machine: &Machine, destination: IpAddr) -> Result<Self, MachineError> {
-        #[derive(Deserialize)]
-        struct Via {
-            host: IpAddr,
-        }
-        #[derive(Deserialize)]
-        struct Reply {
-            #[serde(flatten)]
-            route: Route,
-            via: Option<Via>,
-        }
-        let target = destination.to_string();
-        let [Reply { route, via }] = machine.json(&format!("kernel route to {target}"), ["ip", "-json", "route", "get", &target]).await?;
-        Ok(Self { gateway: route.gateway.or(via.map(|via| via.host)), ..route })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 pub struct Program {
     pub pid: u32,

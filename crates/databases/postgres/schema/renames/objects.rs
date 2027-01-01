@@ -37,7 +37,7 @@ impl Move<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn current_path<'schema>(moves: &[Move<'schema>], id: &'schema Id) -> &'schema str { moves.iter().find(|moved| moved.former == id).map_or(id, |moved| moved.current).path.as_str() }
+pub(super) fn current_id<'schema>(moves: &[Move<'schema>], id: &'schema Id) -> &'schema Id { moves.iter().find(|moved| moved.former == id).map_or(id, |moved| moved.current) }
 
 impl<'schema> Transition<'schema> {
     pub(super) fn returning(&self) -> Vec<(String, String)> {
@@ -46,7 +46,7 @@ impl<'schema> Transition<'schema> {
             is_led && self.declared.get(base).is_none() && self.declared.held(base.kind, &id.path).is_some()
         });
         let entries = returning.flat_map(|FormerView { id, view, base }| {
-            let is_declared = |name: &str| self.declared.held_column(&id.path, name).is_some();
+            let is_declared = |name: &str| self.declared.held_column(id, name).is_some();
             let shown = view.columns.iter().filter_map(|column| Some((column.base.as_deref()?, column.name.as_str())));
             let columns = shown.filter(move |(held, shown)| is_declared(shown) && !is_declared(held)).map(|(held, shown)| (format!("{}.{held}", base.path), shown.to_owned()));
             columns.chain([(base.path.clone(), id.path.clone())]).collect_vec()
@@ -97,10 +97,7 @@ impl<'schema> Transition<'schema> {
             self.renaming(moved).chain(view.into_iter().flatten())
         });
 
-        let added = tables.iter().flat_map(|table| {
-            let added = table.links.iter().filter(|link| !link.current.columns.has_left() && !link.is_computed());
-            added.filter_map(|link| self.declared.held_column(table.path, link.current.as_str())).map(|(id, _)| id)
-        });
+        let added = tables.iter().flat_map(|table| table.added().filter_map(|link| self.declared.held_column(table.current, link.current.as_str())).map(|(id, _)| id));
         let is_present = |id: &Id| self.live.get(id).is_some() || moves.iter().any(|moved| moved.current == id);
         let required = self.declared.prerequisites(added, is_present).map_err(conflicting)?;
         let invokers = self.exposed(moves).map(|(view, _)| format!("ALTER VIEW {} SET (security_invoker = true)", view.id.path));
@@ -126,7 +123,7 @@ impl<'schema> Transition<'schema> {
         let columns = chain!(object.view_columns().iter().map(|column| column.name.as_str()), held);
         let columns = columns.map(|name| (name, table.and_then(|table| table.in_place.get(name).copied()).unwrap_or(name))).collect_vec();
         let shown = columns.iter().format_with(", ", |(name, held), out| if held == name { out(held) } else { out(&format_args!("{held} AS {name}")) });
-        let rights = if self.is_protected(former, &current.path) { " WITH (security_invoker = true)" } else { "" };
+        let rights = if self.is_protected(former, current) { " WITH (security_invoker = true)" } else { "" };
         [format!("CREATE VIEW {}{rights} AS SELECT {shown} FROM {}", former.path, current.path), copied_privileges(&current.path, &former.path, &columns)]
     }
 
@@ -137,19 +134,18 @@ impl<'schema> Transition<'schema> {
             let former = || moved.former.clone();
             let current = || moved.current.path.clone();
             chain!(
-                (moved.former.kind == Kind::Table).then(|| Limitation::View { former: former(), current: current() }),
-                (moved.former.kind == Kind::MaterializedView).then(|| Limitation::Materialized { former: former(), current: current() }),
-                self.is_protected(moved.former, &moved.current.path).then(|| Limitation::RowSecurity { former: former(), current: current() }),
+                (!moved.is_copied()).then(|| Limitation::View { former: former(), current: current() }),
+                self.is_protected(moved.former, moved.current).then(|| Limitation::RowSecurity { former: former(), current: current() }),
             )
         });
-        lost.chain(self.exposed(moves).map(|(view, path)| Limitation::RowSecurity { former: view.id.clone(), current: path.to_owned() }))
+        lost.chain(self.exposed(moves).map(|(view, current)| Limitation::RowSecurity { former: view.id.clone(), current: current.path.clone() }))
     }
 
-    fn exposed(&self, moves: &[Move<'schema>]) -> impl Iterator<Item = (FormerView<'schema>, &'schema str)> {
+    fn exposed(&self, moves: &[Move<'schema>]) -> impl Iterator<Item = (FormerView<'schema>, &'schema Id)> {
         let has_own_rights = move |view: &FormerView<'_>| self.live.get(view.id).is_some_and(|object| object.rights == Some(Rights::Owner));
         let kept = self.former_views().filter(move |view| !moves.iter().any(|moved| moved.replaced == Some(view.id)) && has_own_rights(view));
-        kept.map(move |view| (view, current_path(moves, view.base))).filter(move |(view, path)| self.is_protected(view.base, path))
+        kept.map(move |view| (view, current_id(moves, view.base))).filter(move |(view, current)| self.is_protected(view.base, current))
     }
 
-    fn is_protected(&self, table: &Id, path: &str) -> bool { self.live.held(Kind::RowSecurity, &table.path).is_some() || self.declared.held(Kind::RowSecurity, path).is_some() }
+    fn is_protected(&self, table: &Id, current: &Id) -> bool { self.live.held(Kind::RowSecurity, &table.path).is_some() || self.declared.held(Kind::RowSecurity, &current.path).is_some() }
 }

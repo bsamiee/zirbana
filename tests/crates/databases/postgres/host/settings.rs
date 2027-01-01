@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::iter;
 use core::time::Duration;
@@ -17,7 +18,8 @@ use zirbana_postgres::docker::{Configuration, ServerTls};
 use zirbana_postgres::installation::{ADMINISTRATOR, Installation, POOLER_PORT, PORT, RoleNames};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
 use zirbana_postgres::roles::LoginSpec;
-use zirbana_postgres::statistics::{DatabaseSample, Reading, Sample, ServerSample};
+use zirbana_postgres::schema::execution::{Limits, Session};
+use zirbana_postgres::statistics::{DatabaseSample, Problem, Sample, ServerSample};
 use zirbana_postgres::{DatabaseSpec, Demand, PostgresError, ServerSpec};
 use zirbana_postgres_tests::{OwnServer, SharedServer, eventually, sqlstate, stated, unique};
 
@@ -138,7 +140,7 @@ async fn each_role_gets_its_share_and_a_login_learns_who_waits_or_is_at_its_limi
     let ([shop, blog], bounded) = (["shop", "blog"].map(RoleNames::derived), stated(&[("temp_file_limit", "1GB")]));
     let acquisition = Acquisition::Create(Contents { settings: &bounded, .. });
     let databases = [(&shop, 2), (&blog, 0)].map(|(roles, replicas)| DatabaseSpec { name: &roles.writer, roles, acquisition, demand: Demand { replicas, .. }, .. }).into();
-    let logins = vec![LoginSpec { role: COURIER, direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into(), .. }];
+    let logins = vec![LoginSpec { role: COURIER, databases: ["blog", "shop"].into(), .. }];
     let [credentials, next] = [&own.password, &changed].map(|password| shop.iter().chain(blog.iter()).chain([COURIER]).map(|role| (role, password)).collect());
     let spec = ServerSpec { databases, logins, credentials, .. };
     let plan = planned(&server, &spec).await?;
@@ -149,10 +151,16 @@ async fn each_role_gets_its_share_and_a_login_learns_who_waits_or_is_at_its_limi
     assert_eq!(left(&server, &spec).await?, None, "a plan of the applied limits");
     own.execute("shop", &[&format!("GRANT CONNECT ON DATABASE blog, shop TO \"{COURIER}\"; CREATE TABLE stock (); ALTER TABLE stock OWNER TO shop")]).await?;
 
+    let through = Access::Transaction.name("shop");
+    let (mut owner, mut companion) = (own.login(pooler.port, "shop", &through).await?, own.login(pooler.port, "shop", &through).await?);
+    let pooled = Session::open(&mut owner, &mut companion, Limits { .. }, &|_| ()).await.map(drop);
+    assert_matches!(pooled, Err(PostgresError::Refused { reason, .. }) if reason.contains("pooler"), "a schema change whose two connections share one session of the server");
+    drop((owner, companion));
+
     let mut sessions = BTreeMap::<&str, Vec<PgConnection>>::new();
     for (role, homes) in [("shop", ["shop"; 2]), ("shop_read", ["shop"; 2]), ("blog", ["blog"; 2]), ("blog_read", ["blog"; 2]), (COURIER, ["blog", "shop"])] {
         let (total, through) = (usize::try_from(plan.limits.roles[role])?, usize::try_from(limits.users.get(role).map_or(0, |user| user.pool_size))?);
-        let ways = iter::chain(iter::repeat_n((pooler.console.port, Access::Transaction, "BEGIN"), through), iter::repeat((own.port, Access::Session, "SELECT 1")));
+        let ways = iter::chain(iter::repeat_n((pooler.port, Access::Transaction, "BEGIN"), through), iter::repeat((own.port, Access::Session, "SELECT 1")));
         let held = sessions.entry(role).or_default();
         for (index, ((port, access, statement), home)) in ways.zip(homes.iter().cycle()).take(total).enumerate() {
             let mut client = own.login(port, role, &access.name(home)).await?;
@@ -168,9 +176,11 @@ async fn each_role_gets_its_share_and_a_login_learns_who_waits_or_is_at_its_limi
     sqlx::raw_sql("BEGIN; LOCK TABLE stock").execute(&mut *holder).await?;
     let watching = async {
         own.until("shop", BLOCKED).await?;
-        let ServerSample { exhausted_roles, oldest_lock_wait, .. } = ServerSample::observe(observer).await?;
+        let ServerSample { problems, .. } = ServerSample::observe(observer).await?;
         sqlx::raw_sql("ROLLBACK").execute(holder).await?;
-        Ok::<_, Box<dyn Error>>((exhausted_roles.into_keys().collect::<Vec<_>>(), oldest_lock_wait.map(|wait| (wait.blockers, wait.blocker.is_some()))))
+        let exhausted = problems.iter().filter_map(|problem| if let Problem::RoleConnectionLimit { role, .. } = problem { Some(role.clone()) } else { None }).collect::<Vec<_>>();
+        let waiting = problems.iter().find_map(|problem| if let Problem::LockWait { blockers, blocker, .. } = problem { Some((*blockers, blocker.is_some())) } else { None });
+        Ok::<_, Box<dyn Error>>((exhausted, waiting))
     };
     let (read, sampled) = timeout(PATIENCE, join(sqlx::raw_sql("TABLE stock").execute(blocked), watching)).await?;
     read?;
@@ -197,13 +207,12 @@ async fn a_database_and_its_server_count_the_same_things_under_the_same_names() 
     let database = SharedServer::of_this_run()?.database("sampled").await?;
     let mut connection = database.pool.acquire().await?;
     let (own, server) = (DatabaseSample::observe(&mut connection).await?, ServerSample::observe(&mut connection).await?);
-    let names = |readings: Vec<Reading>| {
-        let of_database = readings.into_iter().filter(|reading| reading.attributes.get("db.namespace") == Some(&database.name));
+    let [own, server] = [own.readings, server.readings].map(|readings| {
+        let of_database = readings.into_iter().filter(|reading| reading.attributes.get("db.namespace").is_some_and(|name| *name == database.name));
         of_database.map(|reading| reading.name).collect::<BTreeSet<_>>()
-    };
-    let (own, server) = (names(own.readings), names(server.readings));
+    });
     let alone = [&own - &server, &server - &own].map(|names| names.into_iter().collect::<Vec<_>>().join(" "));
-    assert_eq!(alone, ["postgresql.database.connections postgresql.db_size", "postgresql.database.multixact_age postgresql.database.transaction_age"], "what one of both samples reads alone");
+    assert_eq!(alone, ["postgresql.db_size", "postgresql.backend.waits postgresql.backends"], "what one of both samples reads alone");
     Ok(())
 }
 
@@ -220,7 +229,7 @@ async fn a_certificate_comes_changes_and_leaves_without_ending_a_session_and_kee
     };
     configured(None).await?;
     let distant = DistantClient::of(&own)?;
-    let mut sessions = [own.login(own.port, ADMINISTRATOR, ADMINISTRATOR).await?, own.login(pooler.console.port, ADMINISTRATOR, ADMINISTRATOR).await?];
+    let mut sessions = [own.login(own.port, ADMINISTRATOR, ADMINISTRATOR).await?, own.login(pooler.port, ADMINISTRATOR, ADMINISTRATOR).await?];
     distant.reaches(password, None, [true; 2]).await?;
     for _ in ["the first certificate", "the next one"] {
         let issued = generate_simple_self_signed(["127.0.0.1", "postgres", "postgres-pgbouncer"].map(str::to_owned))?;

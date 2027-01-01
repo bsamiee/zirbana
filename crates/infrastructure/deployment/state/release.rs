@@ -1,5 +1,6 @@
 use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -21,14 +22,13 @@ use zirbana::reference::{Address, ComputeTarget, Id, Kind, RecordedAddress, Reso
 use zirbana::registry::ImageRepository;
 use zirbana::resource::connection::Property;
 use zirbana::route::{Addressed, Route, Target};
-use zirbana_build::Sources;
+use zirbana_build::BuildInputs;
 use zirbana_docker::DockerError;
-use zirbana_placement::placement::Placement;
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::procedure::{Cause, Undo, Withdrawal};
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::procedure::{Cause, Stage, Undo, Withdrawal};
+use zirbana_provisioning::record::Request;
 use zirbana_rollouts::copies::{Split, Versions, Weight};
-use zirbana_rollouts::rollout::{Rollback, Rollout, Strategy};
+use zirbana_rollouts::rollout::{self, Rollout, Strategy};
 use zirbana_state::exchange::Receipt;
 use zirbana_state::records::Fingerprint;
 
@@ -59,22 +59,20 @@ pub struct Contents {
 impl Contents {
     pub(crate) fn new(
         app: &App,
-        named: &Environment,
-        placement: &Placement,
+        values: Values<'_>,
         schemas: &BTreeMap<Address, String>,
         built: Vec<Value>,
-        (values, imports): (Values<'_>, BTreeMap<RecordedAddress, Receipt>),
+        (credentials, imports): (BTreeSet<Generation>, BTreeMap<RecordedAddress, Receipt>),
         (state, key): (&Snapshot, &SecretString),
     ) -> Result<Self, DeploymentError> {
-        let credentials = state.app_generations(values, app, &placement.resources.instances);
-        let id = Address::from(&app.id);
+        let (id, named) = (Address::from(&app.id), values.view.environment);
         let schemas = schemas.iter().filter(|(owner, _)| id.contains(owner)).map(|(owner, digest)| (owner.clone(), digest.clone())).collect::<BTreeMap<_, _>>();
         let is_own = |target: &Address| id.contains(target);
         let place = named.place.iter().filter(|rule| matches!(&rule.workload, Workload::Declared(address) if is_own(address))).filter_map(sizes).collect::<Vec<_>>();
         let overrides = named.overrides.iter().filter(|stated| stated.app == app.id).cloned().collect::<Vec<_>>();
         let routes = values.routes().map(|routed| &routed.route).filter(|route| matches!(&route.target, Target::Declared(address) if is_own(address)));
         let routes = routes.map(|route| Route { options: ResourceOptions::default(), ..route.clone() }).collect::<Vec<_>>();
-        let environments = app.processes().map(|(name, _)| Ok((name, values.process(app, name).specification(key)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
+        let environments = app.processes().map(|process| Ok((process.name, values.process(app, process.name).specification(key)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
         let [arguments, _] = values.build(app);
         let (arguments, app) = (arguments.specification(key)?, app.stated());
         let (program, stated) = (app.without_documents(), overrides.iter().filter_map(Override::without_rollout).collect::<Vec<_>>());
@@ -101,8 +99,6 @@ impl Contents {
                 Either::Right(digests.into_iter().filter_map(|digest| self.repository.as_deref().map(|repository| repository.as_ref().clone_with_digest(digest.to_string())))),
         }
     }
-
-    pub(crate) fn supplied(&self, credentials: BTreeSet<Generation>, imports: BTreeMap<RecordedAddress, Receipt>) -> Self { Self { credentials, imports, ..self.clone() } }
 }
 
 #[stored(PartialOrd, Ord, schemars::JsonSchema)]
@@ -134,13 +130,6 @@ impl fmt::Display for Replica {
     }
 }
 
-#[stored]
-pub struct BuildInputs {
-    pub capture: Digest,
-    #[serde(default, skip_serializing_if = "Sources::is_empty")]
-    pub sources: Sources,
-}
-
 #[stored(Default)]
 pub struct Running {
     pub images: BTreeMap<ComputeTarget, Digest> = BTreeMap::new(),
@@ -160,8 +149,6 @@ pub(crate) struct Release {
 
 impl Release {
     pub(crate) fn read(request: &Request<Infrastructure>) -> Option<Self> { Some(Self { contents: request.work_of::<Contents>()?.clone(), running: Running::read(request)?.clone() }) }
-
-    pub(crate) fn published(&self) -> impl Iterator<Item = Reference> { self.contents.registry_images(self.running.images.values()) }
 }
 
 #[stored(schemars::JsonSchema)]
@@ -190,11 +177,12 @@ impl WaitingVersion {
 
 // --- [ROLLOUTS]
 
-#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Rewrite)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RolloutStage {
-    pub rollout: Option<Rollout>,
+    pub rollout: Rollout = Rollout::Beginning,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obstacles: Vec<String> = Vec::new(),
     pub strategy: Strategy<Duration>,
     pub running: Running,
     pub parts: BTreeMap<Address, Request<Infrastructure>>,
@@ -207,7 +195,7 @@ pub struct RolloutStage {
 }
 
 impl RolloutStage {
-    pub(crate) fn split(&self) -> Split { if self.is_replaced { Split::Both(Weight::WHOLE) } else { self.rollout.as_ref().map_or(Split::Stable, Rollout::split) } }
+    pub(crate) const fn split(&self) -> Split { if self.is_replaced { Split::Both(Weight::WHOLE) } else { self.rollout.split() } }
 
     pub(crate) fn renewed(self, next: Self) -> Self {
         let running = Running { images: self.running.images.into_iter().chain(next.running.images).collect(), inputs: self.running.inputs.or(next.running.inputs), .. };
@@ -215,31 +203,31 @@ impl RolloutStage {
         Self { running, parts: next.parts, placed: next.placed, former, ..self }
     }
 
-    pub(crate) fn with_rollback(self, rollback: Rollback) -> Self { Self { rollout: self.rollout.map(|rollout| rollout.with_rollback(rollback)), ..self } }
-
-    pub(crate) fn undo(self, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
-        let is_superseded = matches!(cause, Cause::Withdrawn(Withdrawal::Superseded));
-        match self.rollout {
-            _ if self.is_replaced => Undo::Stage(self),
-            None => Undo::Nothing,
-            Some(rollout) if is_superseded && matches!(rollout.rollback(), Some(Rollback::Blocked(_))) => Undo::Stage(Self { rollout: Some(rollout), is_replaced: true, ..self }),
-            Some(rollout) => match rollout.undo_step(cause) {
-                Undo::Stage(rollout) => {
-                    let placed = if self.former.is_empty() { self.placed } else { self.former };
-                    Undo::Stage(Self { rollout: Some(rollout), placed, former: BTreeMap::new(), ..self })
-                }
-                Undo::Nothing => Undo::Nothing,
-                Undo::Irreversible => Undo::Irreversible,
-            },
-        }
-    }
-
     pub(super) const fn stage(&self) -> &'static str {
         match &self.rollout {
             _ if self.is_replaced => "replaced",
-            None => "beginning",
-            Some(rollout) if rollout.since().is_some() => "comparing",
-            Some(_) => "shifting",
+            Rollout::Beginning => "beginning",
+            rollout if rollout.since().is_some() => "comparing",
+            Rollout::Advancing { .. } | Rollout::Returning(_) => "shifting",
+        }
+    }
+}
+
+impl Stage<Infrastructure> for RolloutStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+        let is_blocked = matches!(self.rollout, Rollout::Advancing { .. }) && !self.obstacles.is_empty();
+        let cause = match cause {
+            _ if self.is_replaced => return Undo::Stage(self),
+            _ if self.rollout == Rollout::Beginning => return Undo::Nothing,
+            Cause::Withdrawn(Withdrawal::Superseded) if is_blocked => return Undo::Stage(Self { is_replaced: true, ..self }),
+            Cause::Withdrawn(Withdrawal::Superseded) => return Undo::Nothing,
+            Cause::Withdrawn(Withdrawal::Requested(reason)) => rollout::Cause::Requested(reason.clone()),
+            Cause::Failed(failure) => rollout::Cause::Failed(Report::new(failure).to_string()),
+        };
+        let placed = if self.former.is_empty() { self.placed } else { self.former };
+        match self.rollout.undo(cause, &self.obstacles) {
+            Some(rollout) => Undo::Stage(Self { rollout, placed, former: BTreeMap::new(), ..self }),
+            None => Undo::Irreversible,
         }
     }
 }
@@ -260,21 +248,18 @@ impl<'state> ReleaseVersion<'state> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-zirbana::Rewrite! { Infrastructure: Rollout, Sources }
+zirbana::Rewrite! { Infrastructure: BuildInputs, Rollout }
 
 impl Snapshot {
     pub(crate) fn versions(&self, app: &Id<{ Kind::App }>) -> (Split, Versions<Option<ReleaseVersion<'_>>>) {
-        let record = self.record(&Address::from(app).child(Segment::Release));
-        let stable = record.and_then(|record| ReleaseVersion::read(record.current.as_ref()?));
-        let open = record.and_then(Record::open).and_then(|request| Some((request.receipt_of::<Contents>()?.split(), ReleaseVersion::read(request))));
-        open.map_or((Split::Stable, Versions { candidate: None, stable }), |(split, candidate)| (split, Versions { candidate, stable }))
+        let release = Address::from(app).child(Segment::Release);
+        let open = self.open(&release).and_then(|request| Some((request.receipt_of::<Contents>()?.split(), ReleaseVersion::read(request))));
+        let (split, candidate) = open.unwrap_or((Split::Stable, None));
+        (split, Versions { candidate, stable: self.current(&release).and_then(ReleaseVersion::read) })
     }
 
     pub(crate) fn rollouts(&self) -> impl Iterator<Item = (Id<{ Kind::App }>, &Request<Infrastructure>, &RolloutStage)> {
-        self.apps().filter_map(|(app, record)| {
-            let request = record.open()?;
-            Some((app, request, request.receipt_of::<Contents>()?))
-        })
+        self.apps().filter_map(|(app, record)| record.open().and_then(|request| Some((app, request, request.receipt_of::<Contents>()?))))
     }
 
     pub(crate) fn rolling_apps(&self) -> impl Iterator<Item = Id<{ Kind::App }>> { self.rollouts().map(|(app, ..)| app) }

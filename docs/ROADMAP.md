@@ -271,7 +271,7 @@ Producers track consumers across interrupted updates and retained releases and k
 
 Apps, processes, release, scheduled and on-demand tasks, containers and host daemons declare [`files`](design/processes.md#012-files) using the same value expressions as `env`, with optional `owner`, octal `mode` (`0600` default for private contents, `0644` for public) and `change` (`restart`, `reload` or `none`). Plans name each file source, which files changed and other readers of a shared host file, and keep private contents out of plans, reports, images and build inputs. `exec` runs on the host without container files and skips dependencies needed by files alone.
 
-Containers and daemons start with their files in place. When contents change with `change: 'reload'` or `'none'`, the engine replaces container and host daemon files atomically without rebuilding images and reloads readers by signal, command or systemd `notify` (`keep.reload`). Failed reloads or readiness probes restore former contents.
+Containers and daemons start with their files in place. When contents change with `change: 'reload'` or `'none'`, the engine replaces container and host daemon files atomically without rebuilding images and reloads readers by signal or command (`keep.reload`), or by systemd `notify`. Failed reloads or readiness probes restore former contents.
 
 Host daemons share file paths when contents, mode and owner match, and the service manager tracks shared-host file ownership and deletes managed files when the last consumer leaves. Servers with private certificate authorities deliver their CA file to connected apps, containers and daemons at a managed path exposed as `authority`. Certificate changes restart readers, and plans refuse declared files at that path.
 

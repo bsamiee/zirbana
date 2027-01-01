@@ -2,9 +2,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
@@ -18,17 +15,18 @@ use zirbana_state::Holder;
 
 use super::Snapshot;
 use super::work::continuity::Data;
-use super::work::lifecycle::{MachineChange, MachineLoss, MachineOperation, MachineStage, OpenOperation, Successor};
+use super::work::lifecycle::{ChangeKind, MachineChange, MachineLoss, MachineOperation, MachineStage, OpenOperation, Successor};
 use super::work::machines::MachineOrder;
-use super::work::{Infrastructure, Rewrite, Work};
+use super::work::{Infrastructure, Rewrite, Work, stored};
 use crate::definition::disclosure::Withheld;
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq, derive_more::Display)]
+#[serde(tag = "state")]
 pub enum Availability {
     #[display("absent")]
     Absent,
@@ -41,7 +39,12 @@ pub enum Availability {
     Active,
     #[display("cordoned for its {cause} since {since}")]
     Cordoned {
-        cause: Cause,
+        cause: ChangeKind,
+        #[schemars(with = "String")]
+        since: Timestamp,
+    },
+    #[display("cordoned for its return since {since}")]
+    Returning {
         #[schemars(with = "String")]
         since: Timestamp,
     },
@@ -60,40 +63,16 @@ pub enum Availability {
 
 impl Availability {
     pub const fn accepts_work(&self) -> bool { matches!(self, Self::Active) }
-    pub const fn retains_work(&self) -> bool { matches!(self, Self::Active | Self::Cordoned { .. }) }
-    pub const fn returning_since(&self) -> Option<Timestamp> { if let Self::Cordoned { cause: Cause::Return, since } = self { Some(*since) } else { None } }
+    pub const fn retains_work(&self) -> bool { matches!(self, Self::Active | Self::Cordoned { .. } | Self::Returning { .. }) }
+    pub const fn returning_since(&self) -> Option<Timestamp> { if let Self::Returning { since } = self { Some(*since) } else { None } }
     pub const fn is_returning(&self) -> bool { self.returning_since().is_some() }
     pub const fn is_lost(&self) -> bool { matches!(self, Self::Lost { .. }) }
     pub const fn is_down(&self) -> bool { matches!(self, Self::Lost { .. } | Self::Off { .. }) }
     pub const fn is_out_of_service(&self) -> bool { self.is_down() || self.is_returning() || matches!(self, Self::Ordered { .. }) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-#[display(rename_all = "lowercase")]
-pub enum Cause {
-    Drain,
-    Replacement,
-    Resize,
-    Retirement,
-    Return,
-    Update,
-}
-
-impl From<MachineChange> for Cause {
-    fn from(change: MachineChange) -> Self {
-        match change {
-            MachineChange::Drain { .. } => Self::Drain,
-            MachineChange::Replacement { .. } => Self::Replacement,
-            MachineChange::Resize => Self::Resize,
-            MachineChange::Retirement => Self::Retirement,
-            MachineChange::Update => Self::Update,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
-#[serde(tag = "by", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq, derive_more::Display, Rewrite)]
+#[serde(tag = "by")]
 pub enum Confirmation {
     #[display("confirmed by its supplier ({reason})")]
     Supplier { reason: String },
@@ -152,25 +131,18 @@ impl<'state> Target<'state> {
 
 // --- [CONDITIONS]
 
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Condition {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub fences: BTreeMap<Address, Fenced>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    #[serde_as(as = "Vec<(_, _)>")]
+    pub fences: BTreeMap<Address, Fenced> = BTreeMap::new(),
     #[schemars(with = "Vec<(Data, AwaitedArchive)>")]
-    pub awaiting: BTreeMap<Data, AwaitedArchive>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated: Option<HostUpdate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub awaiting: BTreeMap<Data, AwaitedArchive> = BTreeMap::new(),
+    pub updated: Option<HostUpdate> = None,
     #[schemars(with = "Option<String>")]
-    pub idle_since: Option<Timestamp>,
+    pub idle_since: Option<Timestamp> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(derive_more::Display, schemars::JsonSchema)]
 #[display("{outcome} at {at}")]
 pub struct HostUpdate {
     pub host_key: String,
@@ -179,8 +151,8 @@ pub struct HostUpdate {
     pub outcome: UpdateOutcome,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq, derive_more::Display, Rewrite)]
+#[serde(tag = "kind")]
 pub enum UpdateOutcome {
     #[display("updated")]
     Completed,
@@ -194,8 +166,7 @@ pub enum UpdateOutcome {
     Stopped { reason: String, repeats: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct AwaitedArchive {
     pub reservation: Uuid,
     #[schemars(with = "Store")]
@@ -204,31 +175,21 @@ pub struct AwaitedArchive {
     pub owners: BTreeSet<Address>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, Rewrite, strum::EnumTryAs)]
 pub enum AwaitedSource {
     Archive(zirbana_backup::Archive),
-    Continuous {
-        recovery: Recovery,
-        #[schemars(with = "String")]
-        until: Timestamp,
-    },
+    Continuous { recovery: Recovery },
 }
 
-impl AwaitedSource {
-    pub(crate) const fn archive(&self) -> Option<&zirbana_backup::Archive> { if let Self::Archive(archive) = self { Some(archive) } else { None } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(schemars::JsonSchema)]
 pub struct Fenced {
     pub evidence: Evidence,
     #[schemars(with = "String")]
     pub at: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq, derive_more::Display, Rewrite)]
+#[serde(tag = "kind")]
 pub enum Evidence {
     #[display("its writers ended on the running host and stay ended")]
     Halted,
@@ -285,6 +246,11 @@ impl Snapshot {
     pub(crate) fn server(&self, machine: &Id<{ Kind::Machine }>) -> Option<&ObjectReference> { self.object(&machine.into()) }
     pub(crate) fn capacity<'held>(&'held self, machine: &'held Machine) -> &'held Capacity { self.work_of::<MachineOrder>(&(&machine.id).into()).map_or(&machine.capacity, |order| &order.capacity) }
 
+    pub(crate) fn recorded_capacity(&self, machine: &Address) -> Option<&Capacity> {
+        let order = self.work_of::<MachineOrder>(machine).or_else(|| self.lone_order(machine)?.work_of::<MachineOrder>())?;
+        Some(&order.capacity)
+    }
+
     pub(crate) fn is_departing(&self, machine: &Name) -> bool {
         match self.machine_operation(machine).map(|open| open.stage) {
             Some(MachineStage::Removing { .. }) => true,
@@ -307,8 +273,8 @@ impl OpenOperation<'_> {
         match (self.operation, self.stage) {
             (MachineOperation::Change(MachineChange::Replacement { drained: false }), MachineStage::Ordering | MachineStage::Connecting(_) | MachineStage::Dismissing { next: None, .. }) => None,
             (_, MachineStage::Serving { .. }) => Some(Availability::Active),
-            (_, &MachineStage::Returning { since, .. }) => Some(Availability::Cordoned { cause: Cause::Return, since }),
-            (_, MachineStage::Removing { .. }) => Some(Availability::Cordoned { cause: Cause::Retirement, since }),
+            (_, &MachineStage::Returning { since, .. }) => Some(Availability::Returning { since }),
+            (_, MachineStage::Removing { .. }) => Some(Availability::Cordoned { cause: ChangeKind::Retirement, since }),
             (MachineOperation::Addition(_), _) | (_, MachineStage::Replacing { .. }) => Some(Availability::Ordered { since }),
             (MachineOperation::Loss(MachineLoss { since, confirmation, .. }), _) => Some(Availability::Lost { since: *since, confirmation: confirmation.clone() }),
             (MachineOperation::Change(MachineChange::Drain { off: true }), MachineStage::Drained) => Some(Availability::Off { since }),

@@ -16,15 +16,12 @@ mod commands;
 pub(crate) mod containers;
 #[cfg(target_os = "linux")]
 pub(crate) mod deployment;
-pub(crate) mod endpoint;
-pub(crate) mod examples;
 pub(crate) mod fixtures;
 #[cfg(target_os = "linux")]
 pub(crate) mod machines;
 #[cfg(target_os = "linux")]
 pub(crate) mod names;
 pub(crate) mod programs;
-pub(crate) mod services;
 pub(crate) mod stores;
 #[cfg(target_os = "linux")]
 pub(crate) mod suppliers;

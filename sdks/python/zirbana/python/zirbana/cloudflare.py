@@ -2,18 +2,16 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["ObjectStorage", "R2", "Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
+__all__ = ["Tunnel", "object_storage", "r2", "tunnel", "zone"]
 
 
 class Tunnel(_values.Declaration):
     """Publish the route through a Cloudflare tunnel."""
-
-    __slots__ = ()
 
 
 
@@ -53,39 +51,21 @@ def tunnel(
     )
 
 
-class ObjectStorage(_values.Declaration):
+
+def object_storage() -> zirbana.HostedService:
     """Cloudflare R2 for app object storage. Provisioning is unavailable."""
-
-    __slots__ = ()
-
-
-
-def object_storage() -> ObjectStorage:
-    """Cloudflare R2 for app object storage. Provisioning is unavailable."""
-    return _values.build(ObjectStorage, {}, tag="cloudflare.objectStorage")
-
-
-class R2(_values.Declaration):
-    """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials."""
-
-    __slots__ = ()
+    return _values.build(zirbana.HostedService, {}, tag="cloudflare.objectStorage")
 
 
 
-def r2(bucket: str, /, *, credential: str | None = None) -> R2:
+def r2(bucket: str, /, *, credential: str | None = None) -> zirbana.Store:
     """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.
 
     Args:
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return _values.build(R2, {"bucket": bucket, "credential": credential}, tag="cloudflare.r2")
-
-
-class Zone(_values.Declaration):
-    """Cloudflare zone located by exact domain and optional account."""
-
-    __slots__ = ()
+    return _values.build(zirbana.Store, {"bucket": bucket, "credential": credential}, tag="cloudflare.r2")
 
 
 
@@ -100,7 +80,7 @@ def zone(
     existing: str | None = None,
     mark: str | None = None,
     protect: bool | None = None,
-) -> Zone:
+) -> zirbana.Zone:
     """Cloudflare zone located by exact domain and optional account.
 
     Args:
@@ -113,7 +93,7 @@ def zone(
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return _values.build(
-        Zone,
+        zirbana.Zone,
         {
             "id": f"zone:{domain}",
             "account": account,

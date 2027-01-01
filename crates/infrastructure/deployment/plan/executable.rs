@@ -8,20 +8,21 @@ use serde_with::{base64::Base64, serde_as};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{errors::grouped, names::Name};
+use zirbana_build::BuildInputs;
 use zirbana_placement::services::ShareKind;
 use zirbana_postgres::schema::execution::Review;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Reason};
 use zirbana_provisioning::outputs::Exposed;
+use zirbana_registry::PinnedImage;
 use zirbana_state::Scope;
 use zirbana_state::records::{Fingerprint, Revision};
 
 use super::{Deployment, ReleaseRequest};
 use crate::DeploymentError;
-use crate::application::artifacts::ImagePlan;
+use crate::application::image::ImagePlan;
 use crate::operator::Operator;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::plans::{PlannedImage, SavedPlan};
-use crate::state::release::BuildInputs;
 use crate::state::work::databases::{Endpoint, Share};
 use crate::state::work::observed::{Observed, Schema};
 use crate::state::work::steps::StepKind;
@@ -35,7 +36,6 @@ use crate::state::{Basis, Progress, ReviewedRelease, Snapshot, differing, sealed
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Executable {
-    backend: Name,
     pub(crate) environment: Name,
     pub(crate) request: ReleaseRequest,
     engine: String,
@@ -53,30 +53,31 @@ pub struct Executable {
 }
 
 impl Executable {
-    pub(super) async fn capture(Deployment { assignment, graph, artifacts, basis, key, .. }: &Deployment<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
+    pub(super) async fn capture(Deployment { assignment, graph, basis, key, .. }: &Deployment<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
         graph.changes().find(|change| is_unresolved(change)).map_or(Ok(()), |change| Err(DeploymentError::stale(assignment.name(), format!("{} has no reviewed schema changes", change.address))))?;
         let placed = assignment.placement.allocations.iter().map(|held| (held.workload.clone(), [(held.machine.clone(), held.copies)]));
         let repository = assignment.repository();
-        let images = artifacts.builds.artifacts.iter().filter_map(|(app, artifact)| {
-            let image = match &artifact.image {
-                ImagePlan::Build { .. } => None,
-                ImagePlan::Finished(image, _) => Some(image.digest.clone()),
-                ImagePlan::Copy(..) | ImagePlan::Open { .. } | ImagePlan::Supplied(_) => return None,
+        let images = assignment.artifacts.builds.artifacts.iter().filter_map(|(app, artifact)| {
+            let (repository, capture, image) = match &artifact.image {
+                ImagePlan::Build { capture, .. } => (repository?.clone(), capture.digest(), None),
+                ImagePlan::Finished(image, inputs) => (repository?.clone(), inputs.capture.clone(), Some(image.digest.clone())),
+                ImagePlan::Copy { from: PinnedImage { reference, digest }, inputs, .. } =>
+                    (format!("{}/{}", reference.registry(), reference.repository()).parse().ok()?, inputs.capture.clone(), Some(digest.clone())),
+                ImagePlan::Open { .. } | ImagePlan::Supplied(_) => return None,
             };
-            Some((app.clone(), PlannedImage { repository: repository?.clone(), capture: artifact.capture()?, image }))
+            Some((app.clone(), PlannedImage { repository, capture, image }))
         });
         Ok(Self {
-            backend: assignment.document.backend.clone(),
             environment: assignment.name().clone(),
             request: ReleaseRequest { apps: assignment.apps.clone(), basis: None, ..assignment.intended.request.clone() },
             engine: assignment.host.engine.release_identity().await?,
             definition: definition(key, assignment.document)?,
-            revision: Revision::new(assignment.host.started),
+            revision: Revision::new(assignment.run.started),
             basis: basis.clone(),
             placed: grouped(placed),
             key: state.key().is_none().then(|| key.clone()),
             graph: Graph::new(graph.iter().cloned(), [])?,
-            sql: artifacts.schemas.folders(),
+            sql: assignment.artifacts.schemas.folders(),
             images: images.collect(),
         })
     }
@@ -101,20 +102,15 @@ impl Executable {
     }
 
     pub(crate) async fn record(&self, operator: &Operator<'_>) -> Result<(), DeploymentError> {
-        let saved = operator.host.claimant(format_args!("save a plan for {}", operator.name()));
-        let copied = self.graph.iter().filter_map(|change| match &change.work {
-            Work::Artifacts(Artifacts::Copy { from, inputs }) => Some((change.address.root().try_as_app_ref()?.clone(), PlannedImage::copied(from, inputs)?)),
-            _ => None,
-        });
-        let images = self.images.clone().into_iter().chain(copied).collect();
+        let saved = operator.run.claimant(format_args!("save a plan for {}", operator.name()));
         let releases = self.request.provenance.apps.values().filter_map(|change| change.to).collect();
-        let plan = SavedPlan { saved, revision: self.revision, fingerprint: self.review_basis()?.fingerprint, basis: self.basis.clone(), images, releases };
+        let plan = SavedPlan { saved, revision: self.revision, fingerprint: self.review_basis()?.fingerprint, basis: self.basis.clone(), images: self.images.clone(), releases };
         operator.run.bounded(async || Box::pin(plan.save(&operator.partition().await?, &operator.state().await?, operator.run.interrupted())).await).await
     }
 
     pub(super) async fn admit(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
         let definition = state.key().or_else(|| self.key.clone()).map(|key| definition(&key, operator.document)).transpose()?;
-        ((&self.backend, &self.environment) == (&operator.document.backend, operator.name()) && definition == Some(self.definition)).ok_or_else(|| self.stale("the backend definition changed"))?;
+        (self.environment == *operator.name() && definition == Some(self.definition)).ok_or_else(|| self.stale("the backend definition changed"))?;
         (self.engine == operator.host.engine.release_identity().await?).ok_or_else(|| self.stale("the engine release changed"))
     }
 

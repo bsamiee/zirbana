@@ -53,31 +53,21 @@ pub(crate) trait Content: Sync {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum StandIn {
-    Mirror,
-    Copy,
-}
-
-impl StandIn {
-    const fn follows(self, refusal: ErrorKind) -> bool {
-        match self {
-            Self::Mirror => !matches!(refusal, ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported),
-            Self::Copy => true,
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn all<T>(pending: impl IntoIterator<Item = impl Future<Output = Result<T, RegistryError>>>) -> Result<Vec<T>, RegistryError> { future::join_all(pending).await.into_iter().collect() }
 
-pub(crate) async fn first_of<P, T, E: Display, F: Future<Output = Result<T, E>>>(origin: P, others: Vec<(StandIn, P)>, kind: impl Fn(&E) -> ErrorKind, ask: impl Fn(P) -> F) -> Result<T, E> {
+pub(crate) async fn first_of<P, T, E: Display, F: Future<Output = Result<T, E>>>(
+    origin: P,
+    others: Vec<(fn(ErrorKind) -> bool, P)>,
+    kind: impl Fn(&E) -> ErrorKind,
+    ask: impl Fn(P) -> F,
+) -> Result<T, E> {
     let mut answer = ask(origin).await;
-    for (place, other) in others {
+    for (follows, other) in others {
         answer = match answer {
-            Err(refused) if place.follows(kind(&refused)) => ask(other).await.map_err(|failure| {
-                tracing::debug!(?place, error = %failure, "another place has not answered with it either");
+            Err(refused) if follows(kind(&refused)) => ask(other).await.map_err(|failure| {
+                tracing::debug!(error = %failure, "another place has not answered with it either");
                 refused
             }),
             settled => settled,

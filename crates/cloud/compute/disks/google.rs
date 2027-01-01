@@ -4,7 +4,7 @@ use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, Reg
 use uuid::Uuid;
 use zirbana_accounts::google::compute_engine::{self, Native, Path, last, marks, resource_path};
 use zirbana_accounts::google::{Mutation, PROVIDER, Project};
-use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Refusal, Submission, gone};
+use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Refusal, gone};
 
 use super::{Capabilities, Change, Disk, Image, ImageRequest, Snapshot, bytes};
 use crate::attachments::Change::{Attach, Detach};
@@ -43,7 +43,7 @@ impl Kind<Project> for Disk {
         native.observation(native.condition(), Self { bytes: bytes(native.size_gb), kind, attached: attached.collect(), default_interface: native.name.clone() })
     }
 
-    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn order(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<model::Disk>, ProviderError> {
         let (kind, iops, throughput) = performance(project.zone()?, request.kind);
         let disk = model::Disk::new()
             .set_size_gb(PROVIDER.gibibytes::<i64>(request.bytes)?)
@@ -52,7 +52,7 @@ impl Kind<Project> for Disk {
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput)
             .set_labels(marks(owner));
-        project.insert::<Self, _>(&request, owner, disk).await
+        Ok(Some(disk))
     }
 
     async fn apply(project: &Project, disk: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
@@ -105,9 +105,8 @@ impl Kind<Project> for Snapshot {
         native.observation(native.condition(), observed)
     }
 
-    async fn create(project: &Project, disk: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let snapshot = model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner));
-        project.insert::<Self, _>(&disk, owner, snapshot).await
+    fn order(project: &Project, disk: &Self::Request<'_>, owner: Uuid) -> Result<Option<model::Snapshot>, ProviderError> {
+        Ok(Some(model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner))))
     }
 }
 
@@ -126,11 +125,9 @@ impl Kind<Project> for Image {
         native.observation(native.condition(), observed)
     }
 
-    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let ImageRequest { machine, .. } = request;
+    fn order(project: &Project, ImageRequest { machine, .. }: &Self::Request<'_>, owner: Uuid) -> Result<Option<model::Image>, ProviderError> {
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
-        let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
-        project.insert::<Self, _>(&request, owner, image).await
+        Ok(Some(model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner))))
     }
 }

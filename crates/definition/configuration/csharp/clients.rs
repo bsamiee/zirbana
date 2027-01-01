@@ -1,5 +1,4 @@
 use core::iter;
-use std::path::Path;
 
 use genco::lang::csharp;
 use genco::quote;
@@ -8,24 +7,17 @@ use itertools::Itertools;
 use validated::Validated;
 use zirbana::names::DOTNET_MEMBERS;
 use zirbana_bindings::csharp::{Annotation, JSON, Spelling, documentation, identifier, literal};
-use zirbana_bindings::types::{self, Type};
+use zirbana_bindings::types::Type;
 use zirbana_bindings::{pascal, unique_names};
 
-use super::{constant, file, namespace, serialized, template};
+use super::{CLIENTS, constant, file, namespace, serialized, template};
 use crate::access::{self, Access};
 use crate::descriptions::Calls;
 use crate::errors::RenderError;
-use crate::openapi::{self, Argument, Body, Case, Client, Content, Described, Description, Field, FormEncoding, Items, Key, Operation, Parameter, RequestContent, Results, Status};
+use crate::openapi::{self, Case, Client, Content, Description, Encoding, Key, Location, Operation, Parameter, Status, Stream};
 use crate::reader::Files;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-struct Subject {
-    parameters: &'static str,
-    key: &'static str,
-    content: &'static str,
-    member: &'static str,
-}
 
 struct Api {
     client: Client,
@@ -35,15 +27,13 @@ struct Api {
 impl Api {
     const STREAM: &str = "System.IO.Stream";
 
-    const ANSWER: Subject = Subject { parameters: "ApiAnswer answer", key: "(int)answer.Status", content: "answer", member: "Body" };
-
     // --- [CALLS]
 
     fn render(mut self, access: &Access<'_>, name: &str, access::Client { key, process, .. }: &access::Client<'_>, description: &Description) -> csharp::Tokens {
         let (client, json) = (&format!("{name}Client"), &format!("{name}Json"));
         let names = unique_names([], description.operations.iter().map(|operation| pascal(&operation.name)));
         let methods = iter::zip(&names, &description.operations).map(|(name, operation)| self.method(name, operation)).collect_vec();
-        let resource = access.entries.iter().find(|entry| entry.key == *key).map(constant);
+        let resource = constant(key);
         quote! {
             namespace $(namespace(access)).$(name)Api;
             $['\n']
@@ -74,7 +64,7 @@ impl Api {
             }
             $(for union in self.unions => $['\n']$union)
             $['\n']
-            $(serialized(&self.client.types, json, &[JSON, "string"]))
+            $(serialized(&self.client.types, json, &[JSON, "string", "IReadOnlyList<string>"]))
         }
     }
 
@@ -82,29 +72,28 @@ impl Api {
         const ARGUMENTS: openapi::Spelling = openapi::Spelling {
             taken: &["cancellationToken", "configure"],
             name: |word| identifier(AsLowerCamelCase(word).to_string()),
-            body: Api::STREAM,
-            field: "string",
-            file: "FilePart",
-            has_flat_forms: true,
-            ..
+            bytes: |location| match location {
+                Location::Form => "string",
+                Location::Multipart => "FilePart",
+                Location::Path | Location::Query | Location::Header | Location::Cookie | Location::Body => Api::STREAM,
+            },
         };
-        let Operation { description, is_deprecated, method, path, body, accept, results, failures, .. } = operation;
+        let Operation { description, is_deprecated, method, path, required_form, failures, .. } = operation;
         let arguments = self.client.arguments(operation, &ARGUMENTS);
-        let failure = (!failures.is_empty()).then(|| self.union(&format!("{name}Failure"), &format!("Failures that the description of `{name}Async` states."), &Self::ANSWER, failures));
-        let (returns, reading) = self.reading(name, results);
+        let failure = (!failures.is_empty()).then(|| self.union(&format!("{name}Failure"), &format!("Failures that the description of `{name}Async` states."), failures));
+        let (returns, reading) = self.reading(name, operation);
 
-        let form = body.iter().filter_map(|body| if let Body { is_required: true, content: RequestContent::Form(encoding, _), .. } = body { Some(encoding.into_str()) } else { None });
-        let form = form.map(|encoding| format!(".{}()", AsUpperCamelCase(encoding)));
-        let steps = arguments.iter().map(step).chain(form).chain(accept.iter().map(|media_types| format!(".Accept({})", literal(media_types))));
+        let form = required_form.map(|form| format!(".{}()", AsUpperCamelCase(form.into_str())));
+        let steps = arguments.iter().map(step).chain(form).chain(operation.accept().map(|media_types| format!(".Accept({})", literal(&media_types))));
         let steps = steps.chain(failure.iter().map(|failure| format!(".OnFailure({failure}.Read)"))).chain([reading]);
         let expression = iter::once(format!("Request({}, {})", literal(method.as_str()), literal(path))).chain(steps).collect::<String>();
 
-        let described = arguments.iter().filter_map(|Argument { field, .. }| Some(documentation(&format!("param name=\"{}\"", field.key.trim_start_matches('@')), field.description.as_deref()?)));
+        let described = arguments.iter().filter_map(|(key, _, parameter)| Some(documentation(&format!("param name=\"{}\"", key.trim_start_matches('@')), parameter.description.as_deref()?)));
         let refused = failure.iter().map(|failure| format!("/// <exception cref=\"ApiException{{TFailure}}\">Holds a <see cref=\"{failure}\"/>.</exception>"));
         let lines = iter::once(documentation("summary", description)).chain(described).chain(refused);
-        let declared = arguments.iter().sorted_by_key(|argument| !argument.field.is_required).map(|Argument { field: types::Field { key, annotation, is_required, .. }, .. }| {
+        let declared = arguments.iter().sorted_by_key(|(.., parameter)| !parameter.is_required).map(|(key, annotation, parameter)| {
             let annotation = self.annotation(annotation);
-            if *is_required { format!("{annotation} {key}") } else { format!("{}? {key} = null", annotation.name) }
+            if parameter.is_required { format!("{annotation} {key}") } else { format!("{}? {key} = null", annotation.name) }
         });
         let signature = declared.chain(["Action<HttpRequestMessage>? configure = null", "CancellationToken cancellationToken = default"].map(str::to_owned)).join(", ");
         quote! {
@@ -117,59 +106,48 @@ impl Api {
 
     // --- [ANSWERS]
 
-    fn reading(&mut self, name: &str, results: &Results) -> (String, String) {
+    fn reading(&mut self, name: &str, Operation { stream, results, .. }: &Operation) -> (String, String) {
         const TASK: &str = "System.Threading.Tasks.Task";
         const OPTIONS: &str = "configure, cancellationToken";
-        const EVENT: Subject = Subject { parameters: "string name, ApiContent data", key: "name", content: "data", member: "Data" };
-        match results {
-            Results::One(Case { key, content, .. }) => {
-                let (returns, step) = match content {
-                    None => (TASK.to_owned(), format!(".SendAsync({OPTIONS})")),
-                    Some(Content::Bytes) => (format!("Task<{}>", Self::STREAM), format!(".OpenAsync({OPTIONS})")),
-                    Some(content) => {
-                        let (annotation, read) = self.content(content);
-                        (format!("Task<{annotation}>"), format!(".ReadAsync(static answer => answer.{read}, {OPTIONS})"))
-                    }
-                };
-                (returns, format!("{}{step}", success(key)))
+        let success = match (stream, results.as_slice()) {
+            (Some(Stream { status: Status::Code(code), .. }), _) | (None, [Case { key: Key::Status(Status::Code(code)), .. }]) => format!(".Success({})", code.as_str()),
+            _ => String::new(),
+        };
+        let (annotation, read) = match results.as_slice() {
+            [Case { content: None, .. }] => return (TASK.to_owned(), format!("{success}.SendAsync({OPTIONS})")),
+            [Case { content: Some(Content::Bytes), .. }] => return (format!("Task<{}>", Self::STREAM), format!("{success}.OpenAsync({OPTIONS})")),
+            [Case { content: Some(content), .. }] => {
+                let (annotation, read) = self.content(content);
+                (annotation, format!("static answer => answer.{read}"))
             }
-            Results::Several(cases) => {
-                let union = self.union(&format!("{name}Result"), &format!("Results that the description of `{name}Async` states."), &Self::ANSWER, cases);
-                (format!("Task<{union}>"), format!(".ReadAsync({union}.Read, {OPTIONS})"))
+            cases => {
+                let kind = if stream.is_some() { "Event" } else { "Result" };
+                let union = self.union(&format!("{name}{kind}"), &format!("{kind}s that the description of `{name}Async` states."), cases);
+                (union.clone(), format!("{union}.Read"))
             }
-            Results::Stream { key, media_type, items } => {
-                let (item, step, read) = match items {
-                    Items::Lines(schema) => {
-                        let line = self.annotation(self.client.annotation(schema));
-                        (line.to_string(), "LinesAsync", format!("static line => line.{}", json(&line)))
-                    }
-                    Items::Events(content) => {
-                        let (annotation, read) = self.content(content);
-                        (format!("SseItem<{annotation}>"), "EventsAsync", format!("static (_, data) => data.{read}"))
-                    }
-                    Items::Cases(cases) => {
-                        let union = self.union(&format!("{name}Event"), &format!("Events that the description of `{name}Async` states."), &EVENT, cases);
-                        (format!("SseItem<{union}>"), "EventsAsync", format!("{union}.Read"))
-                    }
-                };
-                (format!("IAsyncEnumerable<{item}>"), format!("{}.{step}({}, {read}, {OPTIONS})", success(key), literal(media_type)))
-            }
+        };
+        match (stream, results.as_slice()) {
+            (None, _) => (format!("Task<{annotation}>"), format!("{success}.ReadAsync({read}, {OPTIONS})")),
+            (Some(Stream { media_type, .. }), [Case { key: Key::Line, .. }]) =>
+                (format!("IAsyncEnumerable<{annotation}>"), format!("{success}.LinesAsync({}, {read}, {OPTIONS})", literal(media_type))),
+            (Some(Stream { media_type, .. }), _) => (format!("IAsyncEnumerable<SseItem<{annotation}>>"), format!("{success}.EventsAsync({}, {read}, {OPTIONS})", literal(media_type))),
         }
     }
 
-    fn union(&mut self, name: &str, summary: &str, Subject { parameters, key: subject, content: source, member }: &Subject, cases: &[Case]) -> String {
+    fn union(&mut self, name: &str, summary: &str, cases: &[Case]) -> String {
         let name = self.client.name(name);
-        let words = cases.iter().map(Case::name).map(|word| if self.client.types.declarations.contains_key(&word) { format!("{word}Case") } else { word });
+        let (subject, member) = if cases.iter().any(|case| matches!(case.key, Key::Status(_))) { ("(int)answer.Status", "Body") } else { ("answer.Name", "Data") };
+        let words = cases.iter().map(|case| case.key.name()).map(|word| if self.client.types.declarations.contains_key(&word) { format!("{word}Case") } else { word });
         let names = unique_names(DOTNET_MEMBERS.iter().copied().chain([name.as_str(), "Body", "Data", "Name", "Read", "Status"]), words);
-        let cases = iter::zip(names, cases).map(|(case, Case { key, description, content })| {
+        let cases = iter::zip(names, cases).map(|(case, Case { key, description, content, .. })| {
             let (pattern, told) = match key {
                 Key::Status(Status::Code(code)) => (code.as_str().to_owned(), None),
                 Key::Status(Status::Class(class)) => (format!(">= {class}00 and < {}00", class + 1), Some(("HttpStatusCode Status", "answer.Status"))),
                 Key::Status(Status::Default) => ("_".to_owned(), Some(("HttpStatusCode Status", "answer.Status"))),
                 Key::Event(word) => (literal(word), None),
-                Key::OtherEvent | Key::UnrecognizedEvent => ("_".to_owned(), Some(("string Name", "name"))),
+                Key::Line | Key::OtherEvent | Key::UnrecognizedEvent => ("_".to_owned(), Some(("string Name", "answer.Name"))),
             };
-            let content = content.as_ref().map(|content| self.content(content)).map(|(annotation, read)| (format!("{annotation} {member}"), format!("{source}.{read}")));
+            let content = content.as_ref().map(|content| self.content(content)).map(|(annotation, read)| (format!("{annotation} {member}"), format!("answer.{read}")));
             let (members, values): (Vec<_>, Vec<_>) = told.map(|(member, value)| (member.to_owned(), value.to_owned())).into_iter().chain(content).unzip();
             let declared = (documentation("summary", description), format!("public sealed record {case}({}) : {name};", members.join(", ")));
             (declared, (pattern, format!("new {case}({})", values.join(", "))))
@@ -177,7 +155,7 @@ impl Api {
         let (declared, arms): (Vec<_>, Vec<_>) = cases.unzip();
         let undocumented = arms.iter().all(|(pattern, _)| pattern != "_").then(|| ("_".to_owned(), "throw answer.Undocumented()".to_owned()));
         let arms = arms.into_iter().chain(undocumented).map(|(pattern, value)| format!("{pattern} => {value},"));
-        let (own, read) = (name.as_str(), format!("{name} Read({parameters}) => {subject}"));
+        let (own, read) = (name.as_str(), format!("{name} Read(ApiAnswer answer) => {subject}"));
         self.unions.push(quote! {
             $(documentation("summary", summary))
             public abstract record $own
@@ -195,10 +173,10 @@ impl Api {
     }
 
     fn content(&self, content: &Content) -> (String, String) {
-        let annotation = self.annotation(&self.client.value(content, "byte[]"));
+        let annotation = self.annotation(&self.client.answer(content, "byte[]"));
         let read = match content {
             Content::Json(_) => json(&annotation),
-            Content::Text(_) | Content::Bytes => AsUpperCamelCase(content.into_str()).to_string(),
+            Content::Text | Content::Bytes => AsUpperCamelCase(content.into_str()).to_string(),
         };
         (annotation.to_string(), read)
     }
@@ -208,11 +186,10 @@ impl Api {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client<'_>]) -> Files {
-    const RESERVED: [&str; 14] = [
+pub(super) fn render(access: &Access<'_>, clients: &[access::Client<'_>]) -> Files {
+    const RESERVED: [&str; 13] = [
         "ApiAnswer",
         "ApiClientBase",
-        "ApiContent",
         "ApiException",
         "ApiStyle",
         "CancellationToken",
@@ -225,7 +202,7 @@ pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client
         "Resources",
         "System",
     ];
-    let own = |name: &str, heading: &str, body: &csharp::Tokens| (path.with_file_name(name), file(&access.heading(heading), body));
+    let own = |name: &str, heading: &str, body: &csharp::Tokens| access.beside(name, file(&access.heading(heading), body));
     let described = clients.iter().filter_map(|client| if let Calls::OpenApi(description) = client.calls { Some((client, description)) } else { None });
     let apis = described.map(|(client, description)| {
         let name = AsUpperCamelCase(client.key.as_ref()).to_string();
@@ -234,7 +211,7 @@ pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client
         own(&format!("{name}Api.g.cs"), &format!("Client `{}`", client.key), &api.render(access, &name, client, description))
     });
     let apis = apis.collect_vec();
-    let runtime = apis.first().map(|_| (path.to_owned(), file(&access.heading("Clients"), &quote!($(template(include_str!("Clients.cs"), access))))));
+    let runtime = apis.first().map(|_| own(CLIENTS, "Clients", &quote!($(template(include_str!("Clients.cs"), access)))));
     let channels = clients.iter().find(|client| matches!(client.calls, Calls::Grpc(_)));
     let channels = channels.map(|_| own("Channels.g.cs", "Channels", &quote!($(template(include_str!("Channels.cs"), access)))));
 
@@ -242,7 +219,7 @@ pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client
     let stubs = stubs.into_iter().sorted_by(|(file, _), (other, _)| file.cmp(other)).filter_map(|(file, stated)| {
         let conflict = stated.iter().tuple_windows().find(|((_, text), (_, other))| text != other);
         let conflict = conflict.map(|((client, _), (other, _))| RenderError::Redefined { file: file.clone(), process: client.process.clone(), other: other.process.clone() });
-        let text = stated.first().map(|(_, text)| (path.with_file_name(file), format!("// <auto-generated/>\n// {}\n{text}", access.heading("gRPC client"))));
+        let text = stated.first().map(|(_, text)| access.beside(file, format!("// <auto-generated/>\n// {}\n{text}", access.heading("gRPC client"))));
         conflict.map(Err).or(text.map(Ok))
     });
     let stubs = stubs.collect::<Validated<Vec<_>, _>>().ok()?;
@@ -251,26 +228,15 @@ pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client
 
 fn json(annotation: &Annotation) -> String { format!("Json<{annotation}>({})", if annotation.is_nullable { "isNullable: true" } else { "" }) }
 
-fn step(Argument { field: types::Field { key: value, .. }, described }: &Argument<'_>) -> String {
-    match described {
-        Described::Parameter(Parameter { name, location, encoding, .. }) =>
-            format!(".{}({}, {value}, ApiStyle.{})", AsUpperCamelCase(location.into_str()), literal(name), AsUpperCamelCase(encoding.into_str())),
-        Described::Body(Body { is_required, media_type, content, .. }) => {
-            let RequestContent::Whole(content) = content else { return String::new() };
-            let omission = if *is_required || !matches!(content, Content::Json(_)) { String::new() } else { format!(", isOmitted: {value} is null") };
-            format!(".{}({value}, {}{omission})", AsUpperCamelCase(content.into_str()), literal(media_type))
-        }
-        Described::Field(encoding, Field { name, is_repeated, media_type, content, .. }) => {
-            let values = if *is_repeated { value.clone() } else { format!("[{value}]") };
-            let style = if matches!(content, Content::Json(_)) { "ApiStyle.Json" } else { "ApiStyle.Delimited" };
-            let media_type = media_type.as_deref().map_or_default(|media_type| format!(", {}", literal(media_type)));
-            match (encoding, content) {
-                (FormEncoding::Form, _) => format!(".Fields({}, {values}, {style})", literal(name)),
-                (FormEncoding::Multipart, Content::Bytes) => format!(".Files({}, {values}{media_type})", literal(name)),
-                (FormEncoding::Multipart, Content::Json(_) | Content::Text(_)) => format!(".Parts({}, {values}, {style}{media_type})", literal(name)),
-            }
-        }
+fn step((value, _, Parameter { name, location, is_required, encoding, media_type, .. }): &(String, Type, &Parameter)) -> String {
+    let media_type = media_type.as_deref().map_or_default(|media_type| format!(", {}", literal(media_type)));
+    match (location, encoding) {
+        (Location::Body, Encoding::Json(_)) if !is_required => format!(".Json({value}{media_type}, isOmitted: {value} is null)"),
+        (Location::Body, Encoding::Json(_)) => format!(".Json({value}{media_type})"),
+        (Location::Body, Encoding::Bytes { .. }) => format!(".Bytes({value}{media_type})"),
+        (Location::Body, _) => format!(".Text({value}{media_type})"),
+        (Location::Multipart, Encoding::Bytes { is_repeated: true }) => format!(".Files({}, {value}{media_type})", literal(name)),
+        (Location::Multipart, Encoding::Bytes { is_repeated: false }) => format!(".Files({}, [{value}]{media_type})", literal(name)),
+        (location, encoding) => format!(".{}({}, {value}, ApiStyle.{}{media_type})", AsUpperCamelCase(location.into_str()), literal(name), AsUpperCamelCase(encoding.into_str())),
     }
 }
-
-fn success(key: &Key) -> String { if let Key::Status(Status::Code(code)) = key { format!(".Success({})", code.as_str()) } else { String::new() } }

@@ -11,8 +11,5 @@ export type TransportOptions = Omit<GrpcTransportOptions, "baseUrl">;
 
 /** Client of a gRPC service by its generated description. `options` are those of the transport of Connect. */
 export const createStub: <Service extends DescService>(service: Service, connection: Address, options?: TransportOptions) => Client<Service> =
-    (service, { authority, url }, options) => {
-        const trust = authority !== null && url.startsWith("https:") ? { ca: readFileSync(authority) } : {};
-        const nodeOptions = { ...trust, ...options?.nodeOptions };
-        return createClient(service, createGrpcTransport({ ...options, baseUrl: url, nodeOptions }));
-    };
+    (service, connection, options) =>
+        createClient(service, createGrpcTransport({ ...options, baseUrl: connection.url, nodeOptions: { ca: readAuthority(connection), ...options?.nodeOptions } }));

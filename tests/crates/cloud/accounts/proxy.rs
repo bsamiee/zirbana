@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use core::time::Duration;
 use core::{error::Error, fmt::Debug, future::ready, net::Ipv4Addr};
 use std::ffi::OsString;
@@ -86,15 +86,13 @@ pub struct Internet {
     fault: Mutex<Option<Interposition>>,
     connections: AtomicUsize,
     written: AtomicUsize,
-    #[debug(skip)]
-    standing: Mutex<Vec<Bytes>>,
+    standing: AtomicIsize,
     pub address: String,
     pub socket: PathBuf,
 }
 
 impl Internet {
     pub fn connections(&self) -> usize { self.connections.load(Ordering::Relaxed) }
-    pub fn standing(&self) -> usize { self.standing.lock().len() }
 
     pub async fn losing<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |_, _| true, work).await }
     pub async fn losing_writes<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |cloud, request| cloud.writes(request), work).await }
@@ -116,7 +114,7 @@ impl Internet {
     }
 
     pub fn written(&self) -> usize {
-        self.standing.lock().clear();
+        self.standing.store(0, Ordering::Relaxed);
         self.written.swap(0, Ordering::Relaxed)
     }
 
@@ -126,19 +124,13 @@ impl Internet {
         Ok(())
     }
 
+    pub(crate) fn leaves_something(&self) -> bool { self.standing.load(Ordering::Relaxed) > 0 }
+
     async fn inject<T>(&self, point: &Arc<Failpoint>, loss: Loss, selects: impl Fn(&dyn Cloud, &Request<Bytes>) -> bool + Send + Sync + 'static, work: impl Future<Output = T>) -> T {
         *self.fault.lock() = Some(Interposition { point: Arc::clone(point), loss, selects: Box::new(selects) });
         let answer = work.await;
         *self.fault.lock() = None;
         answer
-    }
-
-    fn note(&self, removed: Option<&str>, answer: &Reply) {
-        let mut standing = self.standing.lock();
-        let made = removed.filter(|_| answer.status().is_success()).and_then(|id| standing.iter().position(|made| String::from_utf8_lossy(made).contains(id)));
-        if made.and_then(|made| standing.try_remove(made)).is_none() {
-            standing.push(answer.body().clone());
-        }
     }
 
     fn serve(self: Arc<Self>, stream: impl rt::Read + rt::Write + Send + Unpin + 'static) -> BoxFuture<'static, ()> {
@@ -161,13 +153,13 @@ impl Internet {
         }
         let (head, body) = request.into_parts();
         let whole = Request::from_parts(head, body.collect().await.map_err(io::Error::other)?.to_bytes());
-        let (is_write, removed) = (self.cloud.writes(&whole), removal(&whole));
+        let (is_write, is_removal) = (self.cloud.writes(&whole), is_removal(&whole));
         let fault = self.fault.lock().as_ref().filter(|fault| (fault.selects)(&*self.cloud, &whole)).map(|fault| (Arc::clone(&fault.point), fault.loss));
         let answering = async {
             self.written.fetch_add(usize::from(is_write), Ordering::Relaxed);
             let answer = self.cloud.answer(whole).await;
             if is_write {
-                self.note(removed.as_deref(), &answer);
+                self.standing.fetch_add(if is_removal && answer.status().is_success() { -1 } else { 1 }, Ordering::Relaxed);
             }
             Ok::<_, Option<Reply>>(answer)
         };
@@ -295,7 +287,7 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Reply {
     answer
 }
 
-pub async fn swept(fault: Fault, run: impl AsyncFn(&Arc<Failpoint>) -> Outcome) -> Outcome { sweep(fault, 1, run).await.map_err(|broken| broken.to_string().into()) }
+pub async fn swept(fault: Fault, run: impl AsyncFn(&Arc<Failpoint>) -> Outcome) -> Outcome { Ok(sweep(fault, 1, run).await?) }
 
 pub fn online(cloud: impl Cloud + 'static, run: impl AsyncFnOnce(&Internet) -> Outcome) -> Outcome { connected(cloud, |internet, runtime| runtime.block_on(run(internet))) }
 
@@ -313,8 +305,7 @@ pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runti
     let variables =
         [("https_proxy", Some(OsString::from(&address))), ("HTTPS_PROXY", Some(OsString::from(&address))), ("SSL_CERT_FILE", Some(trusted.path().into())), ("NO_PROXY", None), ("no_proxy", None)];
     let is_near = cloud.is_near();
-    let internet =
-        Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: AtomicUsize::new(0), written: AtomicUsize::new(0), standing: Mutex::default(), address, socket });
+    let internet = Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: 0.into(), written: 0.into(), standing: 0.into(), address, socket });
     temp_env::with_vars(variables, || {
         let runtime = Builder::new_current_thread().enable_all().start_paused(is_near).build()?;
         runtime.block_on(async {
@@ -345,10 +336,4 @@ pub(crate) fn is_read(request: &Request<Bytes>) -> bool {
     request.method() == Method::GET || request.method() == Method::POST && is_action || is_query || operation.is_some_and(|operation| ["Get", "List"].iter().any(|verb| operation.starts_with(verb)))
 }
 
-fn removal(request: &Request<Bytes>) -> Option<String> {
-    let body = String::from_utf8_lossy(request.body());
-    let is_query = ["Action=Delete", "Action=Release"].iter().any(|action| body.starts_with(action));
-    let named = || body.split('&').filter_map(|field| field.split_once('=')).find_map(|(name, id)| name.ends_with("Id").then_some(id));
-    let target = if is_query { named() } else { request.uri().path().rsplit('/').next().filter(|_| *request.method() == Method::DELETE) };
-    target.filter(|id| !id.is_empty()).map(str::to_owned)
-}
+fn is_removal(request: &Request<Bytes>) -> bool { *request.method() == Method::DELETE || ["Action=Delete", "Action=Release"].iter().any(|action| request.body().starts_with(action.as_bytes())) }

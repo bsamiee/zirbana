@@ -8,7 +8,7 @@ use crate::declaration::Body;
 
 crate::declaration::types! {
     /// Image and network of an EC2 instance to create.
-    Launch from serde_json::Value;
+    Launch;
     /// Throughput mode of a shared filesystem.
     Throughput;
     Ec2 by ec2;
@@ -18,7 +18,7 @@ crate::declaration::types! {
     Vpc by vpc;
     SecretsManager by secrets_manager;
     S3 by s3;
-    Route53 by route53;
+    Route53 by route53 at fixed;
 }
 
 impl Launch {
@@ -100,8 +100,6 @@ impl S3 {
 }
 
 impl Route53 {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", credential)) }

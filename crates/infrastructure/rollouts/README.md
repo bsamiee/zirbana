@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use zirbana_rollouts::copies::{Action, Versions, Weight, Workload};
-use zirbana_rollouts::rollout::{Next, Rollback, Rollout, Strategy, Until, Verdict};
+use zirbana_rollouts::rollout::{Next, Rollout, Strategy, Until, Verdict};
 
 pub fn release(
     strategy: &Strategy,
@@ -29,7 +29,7 @@ pub fn release(
     compare: impl Fn(Timestamp) -> Verdict,
     store: impl Fn(&Rollout),
 ) -> Result<(), Box<dyn Error>> {
-    let Some(mut rollout) = Rollout::begin(strategy, Rollback::Possible, &read()) else { return Ok(()) };
+    let mut rollout = Rollout::Beginning;
     loop {
         store(&rollout);
         for workload in read() {
@@ -38,7 +38,7 @@ pub fn release(
         }
         let (fleet, now) = (read(), Timestamp::now());
         let verdict = rollout.since().map(&compare);
-        rollout = match rollout.next(strategy, &fleet, None, verdict, now) {
+        rollout = match rollout.next(strategy, &fleet, &[], None, verdict, now) {
             Next::Stage(stage) => stage,
             Next::Wait { stage, until: Until::Person } => return Err(stage.to_string().into()),
             Next::Wait { stage, until: Until::Time(left) } => {
@@ -114,7 +114,7 @@ What to pass:
 
 Copies can need a successor although their version stays, such as after a moved volume or address. Pass them as `Standing::Outdated`, and the next rounds replace them within the `surge`. Where no place has room for one more, or the copies exclude each other, they serve on. To replace a copy all the same, pass it as `Standing::Superseded`.
 
-With an open release, its copies are the `candidate`, and everything else that serves is `stable`. A newer release can begin at any moment, whatever the stage of the open one. Drop that stage, pass its copies among the stable ones as `Superseded`, and call `Rollout::begin`. They serve until enough others do, and are never started or resumed again.
+With an open release, its copies are the `candidate`, and everything else that serves is `stable`. A newer release can begin at any moment, whatever the stage of the open one. Drop that stage, pass its copies among the stable ones as `Superseded`, and go on from `Rollout::Beginning`. They serve until enough others do, and are never started or resumed again.
 
 Between releases, the current version is `stable`, everything else is the `candidate`, and the split is `Split::Stable`. A count that changes at any time, as with [autoscaling](#06-autoscaling), goes into `desired`.
 
@@ -122,6 +122,7 @@ Between releases, the current version is `stable`, everything else is the `candi
 
 `Strategy` holds the growing `steps`, the `surge` as a part of the desired copies, and `bake`.
 
+- Releases start at `Rollout::Beginning`, with all visitors at the former version. Its `next` is the first step, or `Complete` without one
 - By default every former copy stays until the last step has passed, so a return starts nothing
 - `Strategy::surge` gives the number for `Workload::surge`
 - Steps that change neither copies nor visitors are skipped. A first release goes to the whole at once, without an analysis
@@ -160,11 +161,9 @@ Pass a `Hold` for what the counts do not show. `Starting` lets a comparison go o
 
 `Rollout::undo` takes a new version back after a failure or on request. Visitors return in the first round, before a copy starts or ends, as far as the former copies can carry them. The return is done when no copy of the new version serves. A copy without another place keeps it waiting until there is room, or until a newer release takes over.
 
-- `Rollback::Blocked` says that the former version cannot serve any more, such as after a change of the database, with what prevents it
-- While a return is blocked, `undo` answers `None`, and the step stays as it is
-- `Rollout::rollback` says for a stage that goes forward whether the former version can return
-- Ask it before you replace an open release by a newer one
-- Whether it can return changes while a step lasts. `Rollout::with_rollback` gives the stage the present answer before the next `next` or `undo`
+- Pass as `obstacles` what keeps the former version from serving, such as a change of the database, and nothing while it can return
+- With an obstacle, `undo` answers `None` for a step that goes forward, and the step stays as it is
+- Obstacles come and go while a step lasts, so look for them each time, and also before you replace an open release by a newer one
 - Stages that already return answer `undo` with themselves, and `promote` with `None`, as the shift to the whole does
 - After the last step there is no stage to undo. Release the former version again as a new one
 
@@ -172,7 +171,7 @@ Pass a `Hold` for what the counts do not show. `Starting` lets a comparison go o
 
 ## [05]-[RECORDED_PROCEDURES]
 
-With the feature `provisioning`, a rollout runs as a step of [`zirbana-provisioning`](../provisioning/README.md). Record the stage beside what else your procedure keeps, and answer `Until::Change` with a wait for what holds the copies. `Rollout::undo_step` is the function that `Step::proceed` and `Record::withdraw` ask. A change that a newer one supersedes ends without an undo, as the newer release takes over from all copies.
+Rollouts can run as a procedure of [`zirbana-provisioning`](../provisioning/README.md). Record the stage beside what else your procedure keeps, and answer `Until::Change` with a wait for what holds the copies. When the procedure asks for its undo, answer with `Rollout::undo`, whose `None` is `Undo::Irreversible`. Releases that a newer one supersedes have nothing to undo, as the newer one takes over from all copies.
 
 ## [06]-[AUTOSCALING]
 

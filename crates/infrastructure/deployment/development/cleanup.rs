@@ -7,23 +7,22 @@ use std::path::{Path, PathBuf};
 use std::sync::nonpoison::Mutex;
 
 use backon::{ConstantBuilder, Retryable};
-use futures::future::{OptionFuture, join_all};
+use futures::future::{OptionFuture, join, join_all};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
-use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio::time::Instant;
 use zirbana::names::Name;
 use zirbana_build::Archives;
 use zirbana_docker::containers::files::Contents;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::projects::plan::{Desired, at_once};
+use zirbana_docker::projects::plan::Desired;
 use zirbana_docker::{Docker, DockerError, Project, ProjectClient};
-use zirbana_filesystem::Cache;
 use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_filesystem::replacement::{Content, place};
+use zirbana_filesystem::{Cache, existing};
 use zirbana_service_manager::{ServiceGroup, ServiceId};
 
 use super::checkouts::unlisted;
@@ -31,6 +30,7 @@ use super::sessions::{SessionScope, members};
 use crate::DeploymentError;
 use crate::application::workloads::revisions;
 use crate::errors::both;
+use crate::errors::failure::report;
 use crate::host::docker::LocalEngine;
 use crate::host::ownership::{NAMESPACE, home_identity};
 use crate::host::paths::{EngineHome, Location};
@@ -41,7 +41,7 @@ use crate::state::checkouts::{Records, recorded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[report(Default)]
 pub struct Removed {
     pub engines: BTreeSet<String>,
     pub checkouts: Vec<PathBuf>,
@@ -70,25 +70,20 @@ struct Collection<'home> {
 }
 
 impl Collection<'_> {
-    async fn engines(&self) {
-        let (engines, failures) = self.settle(prune(self.home).await);
+    async fn files(&self) {
+        let pruning = [Location::Readings, Location::Descriptions].map(|location| Cache::prune(self.home.path(location)));
+        let (pruned, readings) = join(prune(self.home), join_all(pruning)).await;
+        let ((engines, failures), readings) = (self.settle(pruned), readings.into_iter().map(|pruned| self.settle(pruned)).sum());
         let mut removed = self.removed.lock();
-        removed.engines = engines;
+        (removed.engines, removed.readings) = (engines, readings);
         removed.failures.extend(failures);
-    }
-
-    async fn readings(&self) {
-        for location in [Location::Readings, Location::Descriptions] {
-            let readings = self.settle(Cache::prune(self.home.path(location)).await);
-            self.removed.lock().readings += readings;
-        }
     }
 
     async fn objects(&self) {
         let (&Self { home, now, .. }, bound) = (self, processors());
         let selected = self.while_reconnecting(async || {
-            let asking = LocalEngine::find(home)?.running().await?.map(async |docker| Ok::<_, DockerError>((docker.daemon_id().await?, docker)));
-            Ok(OptionFuture::from(asking).await.transpose()?)
+            let Some(docker) = LocalEngine::find(home)?.running().await? else { return Ok(None) };
+            Ok(Some((docker.daemon_id().await?, docker)))
         });
         let selected = self.settle(selected.await);
         let (records, unread) = self.settle(Records::read(home).await);
@@ -132,9 +127,9 @@ impl Collection<'_> {
         let records = home.path(Location::Checkout { project: &project.name });
         if let Some((docker, inventory)) = observed {
             let expired = inventory.volumes.iter().filter(|volume| is_expired && project.owns(Some(&volume.labels)));
-            let desired = Desired { removed_volumes: expired.map(|volume| volume.name.clone()).collect(), .. };
             let removing = async {
-                docker.apply(docker.plan(&desired, &inventory)?, at_once).await.into_result()?;
+                docker.apply(docker.plan(&Desired { .. }, &inventory)?).await?;
+                DeploymentError::settled::<(), ()>(expired.map(async |volume| Ok(docker.remove_observed_volume(volume).await?))).await?;
                 discard_builds(docker, home).await
             };
             removing.await.map_err(incomplete)?;
@@ -185,11 +180,11 @@ pub async fn collect(home: EngineHome<'_>, stop: impl Future<Output = Deployment
         EngineHome::User(_) => Duration::ZERO,
     };
     let collection = Collection { home, now: Timestamp::now(), deadline: Instant::now() + patience, removed: Mutex::default() };
-    let collecting = async { tokio::join!(collection.engines(), collection.readings(), Box::pin(collection.objects())) };
+    let collecting = join(collection.files(), Box::pin(collection.objects()));
     tokio::select! {
         biased;
         stopped = stop => collection.settle(Err(stopped)),
-        ((), (), ()) = collecting => (),
+        ((), ()) = collecting => (),
     }
     Ok(collection.removed.into_inner())
 }
@@ -212,7 +207,8 @@ pub(crate) async fn collect_if_due(folder: &Path) {
 pub(super) async fn reach(home: EngineHome<'_>, records: &Records, selected: Option<(String, Docker)>) -> io::Result<(BTreeMap<String, Docker>, BTreeMap<PathBuf, DockerError>)> {
     let current = selected.as_ref().and_then(|(_, docker)| docker.host().local_socket());
     let bound = records.projects.iter().filter_map(|(_, checkout)| Some(checkout.docker.as_ref()?.socket.clone()));
-    let mut sockets = SessionScope::docker_sockets(home).await?;
+    let reading = SessionScope::recorded(home).await?.into_iter().map(async |scope| existing(fs_err::tokio::read_link(scope.path("docker")).await));
+    let mut sockets = join_all(reading).await.into_iter().filter_map(Result::transpose).collect::<io::Result<BTreeSet<_>>>()?;
     sockets.extend(bound);
     sockets.retain(|socket| Some(socket.as_path()) != current);
     let reaching = sockets.into_iter().map(async |socket| {
@@ -232,7 +228,7 @@ pub(super) async fn reach(home: EngineHome<'_>, records: &Records, selected: Opt
 
 pub(super) async fn discard_builds(docker: &ProjectClient, home: EngineHome<'_>) -> Result<(), DeploymentError> {
     let project = &docker.project;
-    let archives = Archives::new(home.path(Location::Revisions { project: &project.name }));
+    let archives = Archives { folder: home.path(Location::Revisions { project: &project.name }) };
     let (folder, released) = (format!("{NAMESPACE}/{}/", project.name), Mutex::new(Vec::new()));
     let is_built = |name: &str| name.parse::<Reference>().ok().filter(|image| image.tag().is_some() && image.repository().strip_prefix(&*folder).is_some_and(|app| app.parse::<Name>().is_ok()));
     let is_held = |image: Reference| match archives.release_image(&image) {

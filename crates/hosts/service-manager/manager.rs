@@ -9,8 +9,8 @@ use nonempty_collections::NEVec;
 use zirbana_machine::{Machine, files::Content};
 
 use crate::errors::ServiceError;
-use crate::service::{Activation, FileKind, Service, ServiceId};
-use crate::supervision::{Field, Manager, Scope};
+use crate::service::{FileKind, Service, ServiceId};
+use crate::supervision::{Field, Manager, Scope, Start};
 use crate::units::{self, UnitName, UnitType};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,6 +21,13 @@ pub struct Folders {
     pub state: PathBuf,
     pub programs: PathBuf,
     pub logs: PathBuf,
+}
+
+impl From<PathBuf> for Folders {
+    fn from(working: PathBuf) -> Self {
+        let [state, programs, logs] = ["services", "programs", "logs"].map(|folder| working.join(folder));
+        Self { working, state, programs, logs }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -40,8 +47,6 @@ impl ServiceManager {
 
     pub const fn group<'run>(&'run self, prefix: &'run str) -> ServiceGroup<'run> { ServiceGroup { manager: self, prefix, is_selected: &|_| true, bound: const { NonZero::new(4).unwrap() } } }
 
-    // --- [FILES]
-
     pub const fn folders(&self, scope: Scope) -> &Folders {
         match scope {
             Scope::User => &self.user,
@@ -53,7 +58,7 @@ impl ServiceManager {
         let (programs, record) = ((self.program_directory(id), FileKind::Programs), (self.record_path(id), FileKind::Record));
         match self.manager {
             Manager::Launchd => {
-                let lists = [Activation::Automatic, Activation::OnRequest].map(|start| (self.unit_path(id, start), FileKind::Plist));
+                let lists = [Start::Automatic, Start::Manual].map(|start| (self.unit_path(id, Some(start)), FileKind::Plist));
                 lists.into_iter().chain([programs, record, (self.state_path(id, "logs"), FileKind::Logs)]).collect()
             }
             Manager::Systemd => {
@@ -90,10 +95,10 @@ impl ServiceManager {
         }
     }
 
-    pub(crate) fn unit_path(&self, id: &ServiceId, start: Activation) -> PathBuf {
+    pub(crate) fn unit_path(&self, id: &ServiceId, start: Option<Start>) -> PathBuf {
         match (self.manager, start) {
-            (Manager::Launchd, Activation::OnRequest | Activation::Stopped) => self.state_path(id, "plist"),
-            (Manager::Launchd, Activation::Automatic) => self.unit_folder(id.scope).join(format!("{}.plist", id.name)),
+            (Manager::Launchd, Some(Start::Manual) | None) => self.state_path(id, "plist"),
+            (Manager::Launchd, Some(Start::Automatic)) => self.unit_folder(id.scope).join(format!("{}.plist", id.name)),
             (Manager::Systemd, _) => self.unit_folder(id.scope).join(format!("{}.service", id.name)),
         }
     }
@@ -115,7 +120,7 @@ impl ServiceManager {
 
     pub(crate) fn execution(&self, service: &Service) -> Result<(NEVec<String>, Option<String>), ServiceError> {
         let Service { id, arguments, working_directory, while_exists, trigger, .. } = service;
-        let folder = working_directory.as_ref().or_else(|| trigger.schedule().is_none().then(|| &self.folders(id.scope).working));
+        let folder = working_directory.as_ref().or_else(|| (!trigger.is_scheduled()).then(|| &self.folders(id.scope).working));
         let folder = folder.map(|folder| self.text(&id.name, folder)).transpose()?;
         let command = NEVec::from((self.program_path(service)?, arguments.clone()));
         let Some(anchor) = while_exists else { return Ok((command, folder)) };
@@ -144,7 +149,7 @@ exec "$@""#
 
     pub(crate) fn variables<'service>(&self, Service { environment, trigger, .. }: &'service Service) -> Option<BTreeMap<&'service str, &'service str>> {
         let declared = environment.iter().map(|(key, value)| (key.as_str(), value.as_str()));
-        (trigger.schedule().is_none() || !environment.is_empty()).then(|| iter::chain([("PATH", self.manager.default_path())], declared).collect())
+        (!trigger.is_scheduled() || !environment.is_empty()).then(|| iter::chain([("PATH", self.manager.default_path())], declared).collect())
     }
 
     pub(crate) fn text(&self, name: &str, path: &Path) -> Result<String, ServiceError> {
@@ -152,8 +157,6 @@ exec "$@""#
     }
 
     pub(crate) fn unsupported(&self, name: &str, field: Field, value: String) -> ServiceError { ServiceError::Unsupported { service: name.to_owned(), field, manager: self.manager, value } }
-
-    // --- [HOST]
 
     pub(crate) async fn while_locked<T: 'static, E: From<ServiceError> + 'static>(&self, locks: BTreeMap<Scope, PathBuf>, work: LocalBoxFuture<'_, Result<T, E>>) -> Result<T, E> {
         let locked = locks

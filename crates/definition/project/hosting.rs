@@ -4,7 +4,6 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
@@ -93,7 +92,7 @@ pub enum HostedService {
     AwsRds(aws::Rds),
     #[serde(rename = "azure.flexibleServer")]
     #[schemars(transform = builder(&[]))]
-    #[display("azure.flexibleServer {}/{} in {}/{}", _0.tier, _0.size, _0.subscription, _0.region)]
+    #[display("azure.flexibleServer {} in {}/{}", _0.size, _0.subscription, _0.region)]
     #[from]
     AzurePostgres(azure::FlexibleServer),
     #[serde(rename = "google.cloudSql")]
@@ -131,7 +130,7 @@ impl HostedService {
         let bucket = |scope| Terms { scope, serves: ResourceKind::Bucket.into(), .. };
         match self {
             Self::AwsRds(aws::Rds { region, class, credential, .. }) => database(ProviderAccount::Aws.scope(credential.as_ref(), Some(region)), Cow::Borrowed(&**class), None),
-            Self::AzurePostgres(azure::FlexibleServer { subscription, region, resource_group, size, admits, credential, .. }) => {
+            Self::AzurePostgres(azure::FlexibleServer { subscription, region, resource_group, size, admits, credential }) => {
                 let scope = ProviderAccount::Azure { subscription }.scope(credential.as_ref(), Some(region));
                 database(ProviderScope { placement: Some(resource_group), ..scope }, Cow::Borrowed(&**size), Some(admits.as_slice()))
             }
@@ -149,16 +148,9 @@ impl HostedService {
 
     pub fn provider_scope(&self) -> ProviderScope<'_> { self.terms().scope }
 
-    pub(crate) fn check(&self, root: &Site) -> Vec<Refusal> {
-        let at = root.case(self);
-        let limits = if let Self::NeonPostgres(neon::Postgres { size, .. }) = self { Some(size).filter(|size| size.min > size.max) } else { None };
-        let limits = limits.map(|size| at.keys(&["size", "max"]).refuse(format!("a server that starts with {} compute units cannot end at {}", size.min, size.max)));
-        let refused = at.rows("admits", self.terms().admits.into_iter().flatten()).filter_map(|(at, admission)| match admission {
-            Admission::Range(range @ IpNet::V4(_)) => Some(at.refuse(host_bits(range)?)),
-            Admission::Range(range @ IpNet::V6(_)) => Some(at.refuse(format!("a hosted database admits IPv4 ranges alone, and `{range}` is IPv6"))),
-            Admission::Runner => None,
-        });
-        limits.into_iter().chain(refused).collect()
+    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
+        let admitted = at.case(self).rows("admits", self.terms().admits.into_iter().flatten());
+        admitted.filter_map(|(at, admission)| Some(at.refuse(host_bits(admission.try_as_range_ref()?)?))).collect()
     }
 }
 

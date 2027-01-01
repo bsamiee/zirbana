@@ -26,14 +26,14 @@ impl Interfaces {
     }
 
     pub(super) async fn of(subscription: &Subscription, machine: &Observation<Machine>) -> Result<Self, ProviderError> {
-        Self::read(subscription, machine.observed.interfaces.iter().map(|interface| interface.id.clone()).collect()).await
+        Self::read(subscription, machine.observed.interfaces.iter().cloned().collect()).await
     }
 
     pub(crate) fn public_address(&self, configuration: &InterfaceAddress) -> Option<&Resource<PublicAddress>> { self.addresses.get(configuration.public_ip_address.as_ref()?.id.as_deref()?) }
 
-    pub(super) fn addresses(&self, attached: &[machines::NetworkInterface]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
-        let cards = attached.iter().sorted_by_key(|interface| !interface.primary).filter_map(|interface| self.cards.get(&interface.id));
-        let configurations = cards.flat_map(configurations).sorted_by_key(|configuration| configuration.primary != Some(true)).collect::<Vec<_>>();
+    pub(super) fn addresses(&self, attached: &[String]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
+        let configurations =
+            attached.iter().filter_map(|interface| self.cards.get(interface)).flat_map(configurations).sorted_by_key(|configuration| configuration.primary != Some(true)).collect::<Vec<_>>();
         let public = configurations.iter().filter_map(|configuration| self.public_address(configuration)?.properties.ip_address).collect();
         let private = configurations.iter().filter_map(|configuration| configuration.private_ip_address.as_deref()).filter(|address| !address.contains('/'));
         Ok((public, machines::addresses(PROVIDER, private)?))

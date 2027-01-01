@@ -6,23 +6,25 @@ use itertools::Itertools;
 use strum::VariantArray;
 
 use crate::app::App;
+use crate::app::process::AppProcess;
 use crate::app::source::{Base, Crate, Source};
 use crate::declaration::{Identifies, Lookup};
-use crate::errors::{Refusal, Site, Subject, circular, divided, grouped, repeated};
+use crate::errors::{Refusal, Site, circular, divided, grouped, repeated};
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{DOTNET_MEMBERS, Key, VariableName};
 use crate::project::Document;
-use crate::reference::Address;
-use crate::resource::connection::{Capability, Interface};
+use crate::reference::{Address, Segment};
+use crate::resource::connection::{Connection, Interface};
 use crate::resource::postgres;
-use crate::values::{Derived, Expression, Secret, View};
+use crate::values::{Derived, Expression, Secret};
+use crate::view::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [BACKEND]
 
 pub(super) fn check_backend(document: &Document) -> Vec<Refusal> {
-    let stated = Site::from(Subject::Backend).rows("apps", &document.apps).flat_map(|(at, app)| app.check(&at)).collect_vec();
+    let stated = Site::from(Segment::Backend).rows("apps", &document.apps).flat_map(|(at, app)| app.check(&at)).collect_vec();
     stated.into_iter().chain(check_sharing(&document.apps)).chain(check_folders(&document.apps)).chain(check_contexts(document)).collect()
 }
 
@@ -45,7 +47,7 @@ impl App {
             }
             source => source.is_javascript() && JAVASCRIPT.contains(&key.as_ref()),
         };
-        let requests = self.connections().map(|(key, connection)| (key, self.request_site(key), connection.fields.into_iter().map(|field| field.variable).collect_vec()));
+        let requests = self.connections().map(|connection| (connection.key, connection.site(), connection.fields().map(|field| field.variable).collect_vec()));
         let settings = self.settings.keys().map(|key| (key, self.setting_site(key), vec![VariableName::from(key)]));
         let entries = iter::chain(requests, settings).collect_vec();
 
@@ -58,30 +60,27 @@ impl App {
     }
 
     fn check_requests(&self) -> impl Iterator<Item = Refusal> {
-        self.resources.iter().flat_map(move |(key, request)| {
-            let (at, database) = (self.request_site(key).key(<&str>::from(request)), request.try_as_postgres_ref());
+        self.connections().flat_map(move |connection| {
+            let (at, database) = (connection.site().key(<&str>::from(connection.request)), connection.request.try_as_postgres_ref());
             let is_unread = database.is_some_and(|database| database.queries.is_some()) && !matches!(self.source, Source::Base(_));
             let unread = is_unread.then(|| "named SQL queries need a Node, Python, .NET or Rust app".to_owned());
             let own = database.map_or_default(|database| database.check(&at));
-            own.into_iter().chain(at.faults([(&["queries"], unread), (&["database"], self.message_database(request).err())]))
+            own.into_iter().chain(at.faults([(&["queries"], unread), (&["database"], connection.message_database().err())]))
         })
     }
 }
 
 fn check_sharing(apps: &[App]) -> impl Iterator<Item = Refusal> {
-    let shared = apps.iter().flat_map(App::requests).filter_map(|(app, key, request)| {
-        let terms = request.sharing()?;
-        Some((request.address(&app.id, key), [(app, app.request_site(key), terms, request.capabilities())]))
-    });
+    let shared = apps.iter().flat_map(App::connections).filter_map(|connection| Some((connection.address(), [(connection, connection.request.sharing()?)])));
     grouped::<_, _, Vec<_>>(shared).into_iter().flat_map(|(address, rows)| {
-        let differing = rows.iter().filter_map(|(_, at, sharing, _)| {
-            let (earlier, held, ..) = rows.first().filter(|(_, _, stated, _)| stated != sharing)?;
-            Some(at.clone().refuse(format!("`{}` states other options for `{address}`, which is one object. State the same options in both", earlier.id)).beside(held.clone()))
+        let differing = rows.iter().filter_map(|(connection, sharing)| {
+            let (earlier, _) = rows.first().filter(|(_, stated)| stated != sharing)?;
+            let reason = format!("`{}` states other options for `{address}`, which is one object. State the same options in both", earlier.app.id);
+            Some(connection.site().refuse(reason).beside(earlier.site()))
         });
-        let (receiving, others): (Vec<_>, Vec<_>) = rows.iter().partition(|(.., capabilities)| capabilities.contains(&Capability::Receiver));
-        let unreceived = others.into_iter().find(|(.., capabilities)| receiving.is_empty() && capabilities.contains(&Capability::Sender)).map(|(_, at, ..)| at.clone());
-        let contested = Refusal::among(receiving.into_iter().map(|(_, at, ..)| at.clone()), |_| format!("another request already receives `{address}`, and a queue has one receiver"));
-        differing.chain(contested).chain(unreceived.map(|at| at.refuse(format!("no app of the backend receives `{address}`")))).collect_vec()
+        let receivers = rows.iter().filter(|(connection, _)| connection.receives()).map(|(connection, _)| connection.site());
+        let contested = Refusal::among(receivers, |_| format!("another request already receives `{address}`, and a queue has one receiver"));
+        differing.chain(contested).collect_vec()
     })
 }
 
@@ -130,32 +129,40 @@ fn check_contexts(document: &Document) -> Vec<Refusal> {
 
 pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
     let unknown = view.environment.apps.iter().flatten().filter_map(|app| Some(view.site().key("apps").refuse(view.usable::<App>(app).err()?)));
-    let missing = &received(&view.document.apps) - &received(view.apps());
-    let unreceived = view.apps().flat_map(|app| app.queues().map(move |(key, _, queue)| (app.request_site(key), queue))).filter(|(_, queue)| missing.contains(queue));
-    let unreceived = unreceived.map(|(at, queue)| at.refuse(format!("{} runs no app that receives `{queue}`. Add the receiver to its `apps`", view.site().subject)));
+    let (declared, running) = (received(&view.document.apps), received(view.apps()));
+    let unreceived = view.apps().flat_map(App::connections).filter(|connection| connection.is_queue()).filter_map(|connection| {
+        let (queue, environment) = (connection.address(), &view.environment.id);
+        let reason = match (running.contains(&queue), declared.contains(&queue)) {
+            (true, _) => return None,
+            (false, true) => format!("`{environment}` runs no app that receives `{queue}`. Add the receiver to its `apps`"),
+            (false, false) => format!("no app of the backend receives `{queue}`"),
+        };
+        Some(connection.site().refuse(reason))
+    });
     unknown.chain(unreceived).chain(view.check_calls()).collect()
 }
 
 impl<'document> View<'document> {
     pub fn app(&self, id: &(impl Identifies<App> + ?Sized)) -> Result<&'document App, String> {
         let app = self.usable::<App>(id)?;
-        self.runs(app).then_some(app).ok_or_else(|| format!("{} does not run `{}`", self.site().subject, app.id))
+        self.runs(app).then_some(app).ok_or_else(|| format!("`{}` does not run `{}`", self.environment.id, app.id))
     }
 
     fn check_calls(&self) -> impl Iterator<Item = Refusal> {
-        let calls = self.apps().flat_map(App::requests).filter_map(|(app, key, request)| Some((app, key, request.try_as_process_ref()?)));
-        calls.flat_map(move |(app, key, called)| {
+        let calls = self.apps().flat_map(App::connections).filter_map(|connection| Some((connection, connection.request.try_as_process_ref()?)));
+        calls.flat_map(move |(connection, called)| {
+            let app = connection.app;
             let denied = matches!(app.source, Source::Files(_)).then(|| "static files run no process that could reach it".to_owned());
-            let target = self.usable::<App>(&called.app).and_then(|target| target.served(&called.process).map(|_| target));
-            let apart = target.map(|target| {
-                let is_apart = !self.runs(target) && self.binding(app, key).is_none();
-                is_apart.then(|| format!("{} runs `{}` without `{}`", self.site().subject, app.id, target.id))
+            let target = self.usable::<App>(&called.app).and_then(|target| target.served(&called.process));
+            let apart = target.map(|AppProcess { app: target, .. }| {
+                let is_apart = !self.runs(target) && self.binding(connection).is_none();
+                is_apart.then(|| format!("`{}` runs `{}` without `{}`", self.environment.id, app.id, target.id))
             });
-            iter::chain(denied, apart.unwrap_or_else(Some)).map(move |reason| app.request_site(key).refuse(reason))
+            iter::chain(denied, apart.unwrap_or_else(Some)).map(move |reason| connection.site().refuse(reason))
         })
     }
 }
 
 fn received<'app>(apps: impl IntoIterator<Item = &'app App>) -> BTreeSet<Address> {
-    apps.into_iter().flat_map(App::queues).filter(|(_, capabilities, _)| capabilities.contains(&Capability::Receiver)).map(|(.., queue)| queue).collect()
+    apps.into_iter().flat_map(App::connections).filter(|connection| connection.receives()).map(Connection::address).collect()
 }

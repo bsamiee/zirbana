@@ -1,22 +1,17 @@
-use core::str::FromStr;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
 
 use schemars::{generate::SchemaSettings, transform::RecursiveTransform};
-use semver::VersionReq;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::app::{App, process::Process};
+use crate::app::{App, process::AppProcess};
 use crate::builds::Builds;
 use crate::declaration::Lookup;
 use crate::decoding::read;
 use crate::delivery::Delivery;
 use crate::environment::Environment;
-use crate::errors::InvalidValue;
 use crate::hosting::HostedService;
 use crate::local::{Configuration, Local};
-use crate::names::Name;
+use crate::names::{Name, parsed};
 use crate::network::Mesh;
 use crate::provider::Store;
 use crate::quantities::Duration;
@@ -28,29 +23,18 @@ use crate::telemetry::Telemetry;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display, crate::Rewrite)]
+#[parsed(named format!("an SDK version that engine {} reads: its own, or an earlier one of the same major version, and of the same minor version at major zero", Self::VERSION), derive_more::Display)]
 pub struct Version(Cow<'static, str>);
 
 impl Version {
     pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
-}
 
-impl FromStr for Version {
-    type Err = InvalidValue;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        #[expect(clippy::expect_used, reason = "Cargo supplies a SemVer package version")]
-        static SUPPORTED: LazyLock<VersionReq> = LazyLock::new(|| {
-            let engine = Version::VERSION.parse::<semver::Version>().expect("Cargo package version");
-            let range = match (engine.pre.is_empty(), engine.major) {
-                (false, _) => format!("={engine}"),
-                (true, 0) => format!(">=0.{}.0, <={engine}", engine.minor),
-                (true, major) => format!(">={major}.0.0, <={engine}"),
-            };
-            range.parse().expect("range of versions")
-        });
-        let is_supported = s.parse().is_ok_and(|sdk| SUPPORTED.matches(&sdk));
-        is_supported.then(|| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| InvalidValue::new(format!("an SDK version this engine reads, `{}`", *SUPPORTED), s))
+    fn read(text: &str) -> Option<Self> {
+        let (sdk, engine) = (semver::Version::parse(text).ok()?, semver::Version::parse(Self::VERSION).ok()?);
+        let series = |version: &semver::Version| (version.pre.is_empty(), version.major, (version.major == 0).then_some(version.minor));
+        let order = sdk.cmp_precedence(&engine);
+        let is_earlier = order.is_lt() && engine.pre.is_empty() && series(&sdk) == series(&engine);
+        (is_earlier || order.is_eq()).then(|| Self(Cow::Owned(text.to_owned())))
     }
 }
 
@@ -103,9 +87,8 @@ impl Document {
     }
 
     pub fn built_apps<'document>(&'document self, app: &'document App) -> Vec<&'document App> { self.with_contexts(Vec::new(), app) }
-    pub fn process(&self, reference: &ProcessReference) -> Option<&Process> { self.apps.find(&reference.app)?.process(&reference.process) }
+    pub fn process(&self, reference: &ProcessReference) -> Option<AppProcess<'_>> { self.apps.find(&reference.app)?.process(&reference.process) }
     pub fn callers(&self, process: &ProcessReference) -> impl Iterator<Item = &App> { self.apps.iter().filter(move |app| app.calls(process)) }
-    pub fn write_json(&self, destination: impl std::io::Write) -> serde_json::Result<()> { serde_json::to_writer(destination, self) }
 
     fn with_contexts<'document>(&'document self, built: Vec<&'document App>, app: &'document App) -> Vec<&'document App> {
         if built.iter().any(|known| known.id == app.id) {

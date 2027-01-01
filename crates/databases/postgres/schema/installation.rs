@@ -5,7 +5,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection};
 
-use super::catalog::{Catalog, Id, Kind, Object, Scope, lineage};
+use super::catalog::{Catalog, Id, Kind, Scope, lineage};
 use super::changes::Retention;
 use super::digest;
 use crate::server::{execute, identifier, literal, milliseconds, rolled_back};
@@ -40,10 +40,9 @@ pub enum Privileges {
 pub struct SchemaObjects<'sql> {
     pub name: &'sql str,
     pub declaration: &'sql str,
-    pub rows: &'sql str,
+    pub rows: &'sql str = "",
     pub owner: Option<&'sql str> = None,
     pub privileges: Privileges = Privileges::Default,
-    pub identity_column: Option<IdentityColumn<'sql>> = None,
     pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
@@ -96,10 +95,7 @@ impl SchemaObjects<'_> {
         };
         match settling.await {
             Ok(change) => Ok(transaction.commit().await.map(|()| change)?),
-            Err(failure) => {
-                drop(transaction.rollback().await);
-                Err(failure)
-            }
+            Err(failure) => rolled_back(transaction, Err(failure)).await,
         }
     }
 
@@ -143,31 +139,25 @@ impl SchemaObjects<'_> {
     }
 
     async fn observed(&self, connection: &mut PgConnection) -> Result<Option<Observed>, PostgresError> {
-        let recorded = sqlx::query_as::<_, (Option<String>, Option<String>)>(
-            "SELECT obj_description(oid, 'pg_namespace'), quote_ident(nspname) || '.' || quote_ident($2::text) || '.' || quote_ident($3::text) FROM pg_catalog.pg_namespace WHERE nspname = $1",
-        );
-        let (table, column) = self.identity_column.map(|column| (column.table, column.name)).unzip();
-        let Some((recorded, path)) = recorded.bind(self.name).bind(table).bind(column).fetch_optional(&mut *connection).await? else { return Ok(None) };
-        let live = self.catalog(connection).await?;
-        let identity = self.identity_column.zip(path).map(|(column, path)| (Id { kind: Kind::Column, path }, column.data_type));
-        let is_owned = identity.is_none_or(|(id, data_type)| live.get(&id).and_then(Object::column).is_some_and(|column| column.data_type == data_type));
-        let receipt = recorded.and_then(|text| PostgresError::decode::<Receipt>("comment", serde_json::Deserializer::from_str(&text)).ok()).filter(|receipt| is_owned && receipt.schema == self.name);
+        let recorded = sqlx::query_scalar::<_, Option<String>>("SELECT obj_description(oid, 'pg_namespace') FROM pg_catalog.pg_namespace WHERE nspname = $1");
+        let Some(recorded) = recorded.bind(self.name).fetch_optional(&mut *connection).await? else { return Ok(None) };
+        let receipt = recorded.and_then(|text| PostgresError::decode::<Receipt>("comment", serde_json::Deserializer::from_str(&text)).ok()).filter(|receipt| receipt.schema == self.name);
         let receipt = receipt.ok_or_else(|| PostgresError::UnmanagedSchema { schema: self.name.to_owned() })?;
-        let privileges = self.privileges(connection, &live.foreign(&receipt.objects)).await?;
-        let live = live.installed(&receipt.objects).map_err(foreign)?;
+        let live = self.catalog(&mut *connection).await?;
+        let others = live.foreign(&receipt.objects);
+        let privileges = self.privileges(connection, &others).await?;
+        let live = live.without(&others).map_err(foreign)?;
         let is_current = receipt.signature == self.signature(&live) && privileges.is_none();
         Ok(Some(Observed { receipt, live, privileges, is_current }))
     }
 
-    async fn catalog(&self, connection: &mut PgConnection) -> Result<Catalog, sqlx::Error> { Catalog::read(connection, &Scope { schema: Some(self.name), .. }).await }
+    async fn catalog(&self, connection: &mut PgConnection) -> Result<Catalog, sqlx::Error> { Catalog::read(connection, &Scope { schema: Some(self.name.to_owned()), .. }).await }
 
     async fn privileges(&self, connection: &mut PgConnection, foreign: &BTreeSet<Id>) -> Result<Option<String>, sqlx::Error> {
         let kept = foreign.iter().map(|id| id.path.as_str()).collect::<Vec<_>>();
         let changing = sqlx::query_scalar(include_str!("installation/privileges.sql")).bind(self.name).bind(<&str>::from(self.privileges)).bind(kept);
         Ok(changing.fetch_optional(connection).await?.flatten())
     }
-
-    // --- [DECLARATION]
 
     fn signature(&self, held: &Catalog) -> String { digest(iter::once(self.declaration.to_owned()).chain(held.definitions())) }
 
@@ -178,13 +168,6 @@ impl SchemaObjects<'_> {
         let receipt = serde_json::to_string(&receipt).map_err(|source| sqlx::Error::Encode(source.into()))?;
         Ok((catalog, privileges.into_iter().chain([format!("COMMENT ON SCHEMA {} IS {}", identifier(self.name), literal(&receipt))]).collect()))
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct IdentityColumn<'sql> {
-    pub table: &'sql str,
-    pub name: &'sql str,
-    pub data_type: &'sql str,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -220,8 +203,7 @@ impl Catalog {
         self.objects.keys().filter(|id| id.kind != Kind::External && !is_known(id)).cloned().collect()
     }
 
-    fn installed(self, known: &BTreeSet<Id>) -> Result<Self, Id> {
-        let foreign = self.foreign(known);
+    fn without(self, foreign: &BTreeSet<Id>) -> Result<Self, Id> {
         let callable = foreign.iter().find(|id| id.kind == Kind::Routine && self.objects.get(*id).is_some_and(|object| object.rights.is_some())).cloned();
         callable.map_or_else(|| Ok(Self { objects: self.objects.into_iter().filter(|(id, _)| !foreign.contains(id)).collect(), ..Self::default() }), Err)
     }

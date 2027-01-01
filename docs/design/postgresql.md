@@ -68,7 +68,7 @@ Without `structure`, the writer owns the database, can create tables and normall
 
 After rotation, plans report the issued login separately from the original role. A replacement login needs a direct grant to inherit and assume its role without administering it. The state of a login names a missing grant (`membershipMismatch`) or another password (`drifted`), and a role of somebody else under its name (`foreign`). Plans list the attributes, memberships and databases of a role that nobody declared as separate fields, and say when a login has other session defaults than its role. A login of somebody else under the same name is refused before `apply` changes anything.
 
-`apply` restores managed grants and passwords. Replacement logins receive their role's connection limit and session defaults. The engine removes other memberships, direct grants and obsolete settings from those logins. It asks PgBouncer to reconnect affected sessions.
+`apply` restores managed grants and passwords. What a managed role got from someone beside the owner goes as well. At a supplier, it stays where the administrator may not act for that person. Replacement logins receive their role's connection limit and session defaults. The engine removes other memberships, direct grants and obsolete settings from those logins. It asks PgBouncer to reconnect affected sessions.
 
 On a self-hosted server, the recorded PostgreSQL system identifier binds database inspection, changes, removal and login rotation to that cluster. Queue administration uses the same identity on the session that runs the operation. [Recovery](backup-and-movement.md#051-databases) also identifies the reviewed destination by cluster and database OID. Recreating a database under the same name can invalidate the plan. The archive can come from a different cluster.
 
@@ -98,9 +98,9 @@ Choose `structure` before the app creates objects. Only adoption can bring an ex
 
 ### [03.1]-[FOLDER]
 
-`folder` is relative to the app's source directory. Capture follows links and includes SQL files that Git ignores. Nested SQL files and suffixes such as `.SQL` cause a refusal. Keep declarations at the top level with the suffix `.sql`. A [named run](releases.md#03-interruption) uses the files captured at submission. Submit a new run after fixing a file.
+`folder` is relative to the app's source directory. Capture follows links and includes the SQL files of every folder below it, also those that Git ignores. A [named run](releases.md#03-interruption) uses the files captured at submission. Submit a new run after fixing a file.
 
-Schema evaluation runs files in filename order as the schema owner on a temporary server.
+Schema evaluation runs files in the order of their paths as the schema owner on a temporary server.
 
 - Schema evaluation refuses detected row writes and changes to grants or settings and names the file
 - Files that open a transaction without ending it declare what they hold. The next file starts outside of it
@@ -505,6 +505,7 @@ zirbana database promote production main --apply
 - In a switchover, poolers let go of their connections, the writer stops, and the standby has everything
 - Without a standby that follows the writer, a switchover is refused before anything stops
 - Once it began, the same command finishes it, also after a crash
+- `database promote` finishes a failover that has not ended yet first, and the switchover to `--to` follows in the same command
 - `machine drain` and updates of a machine switch over in the same way first
 - While no standby may take over, the election is held again for 3 minutes
 - After that, nothing is promoted, the alert opens, and the engine tries to start the lost machine or the failed server again
@@ -580,13 +581,13 @@ Repeatable reads that began before the rewrite see the table as empty afterwards
 
 Plans also refuse an order that the supplier cannot carry out, and one whose server name the account already uses without a record of it. The refusal names the ID, for `adopt`.
 
-| [INDEX] | [CHOICE]                                                                    | [SERVER]           | [POOL_URL_REACHES]       |
-| :-----: | :-------------------------------------------------------------------------- | :----------------- | :----------------------- |
-|  [01]   | `digitalocean.postgres({ region, size })`                                   | Managed PostgreSQL | Pool in transaction mode |
-|  [02]   | `aws.rds({ region, class })`                                                | RDS                | Server                   |
-|  [03]   | `google.cloudSql({ project, region, tier })`                                | Cloud SQL          | Server                   |
-|  [04]   | `azure.flexibleServer({ subscription, region, resourceGroup, tier, size })` | Flexible Server    | Server                   |
-|  [05]   | `neon.postgres({ region, size })`                                           | Neon project       | Pooler of the server     |
+| [INDEX] | [CHOICE]                                                              | [SERVER]           | [POOL_URL_REACHES]       |
+| :-----: | :-------------------------------------------------------------------- | :----------------- | :----------------------- |
+|  [01]   | `digitalocean.postgres({ region, size })`                             | Managed PostgreSQL | Pool in transaction mode |
+|  [02]   | `aws.rds({ region, class })`                                          | RDS                | Server                   |
+|  [03]   | `google.cloudSql({ project, region, tier })`                          | Cloud SQL          | Server                   |
+|  [04]   | `azure.flexibleServer({ subscription, region, resourceGroup, size })` | Flexible Server    | Server                   |
+|  [05]   | `neon.postgres({ region, size })`                                     | Neon project       | Pooler of the server     |
 
 Pools of a DigitalOcean cluster share its connections. An `apply` of the whole environment divides them among its apps. An `apply` for one app leaves the pools of the others as they are and refuses a new pool while those hold every connection.
 

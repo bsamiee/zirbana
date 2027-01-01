@@ -12,13 +12,12 @@ use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::resources::Resource;
 
 use super::Enrollment;
-use crate::DeploymentError;
-use crate::accounts::credentials::Secret;
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::Accounts;
 use crate::errors::refused;
 use crate::state::Snapshot;
 use crate::state::work::Infrastructure;
 use crate::state::work::certificates::AuthorityAccount;
+use crate::{DeploymentError, during};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -38,16 +37,16 @@ impl Snapshot {
 // --- [CREDENTIALS]
 
 impl Accounts {
-    pub(crate) async fn external_account(&self, ExternalAccount { id, key }: &ExternalAccount) -> Result<ExternalAccountKey, AccountError> {
-        let missing = || AccountError::MissingCredential { target: format!("the account `{id}` at the certificate authority"), credential: Secret::Named(key.clone()) };
-        Ok(ExternalAccountKey { id: id.to_string(), key: self.credentials().await?.names.get(key.as_ref()).cloned().ok_or_else(missing)? })
+    pub(crate) async fn external_account(&self, ExternalAccount { id, key }: &ExternalAccount) -> Result<ExternalAccountKey, DeploymentError> {
+        let key = self.credentials().await?.require(key).map_err(during(format_args!("use the account `{id}` at the certificate authority")))?;
+        Ok(ExternalAccountKey { id: id.to_string(), key: key.clone() })
     }
 }
 
 // --- [REGISTRATION]
 
 impl Enrollment<'_> {
-    pub(crate) async fn register(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn register(&self, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (wanted, state) = (step.work::<AuthorityAccount>()?, self.claimed.state());
         let AccountCredentials { id, key, .. } = match state.authority_account() {
             Some((account, credentials)) if account.is_same_account(wanted) && account.contact == wanted.contact => credentials,
@@ -79,7 +78,7 @@ impl Enrollment<'_> {
         opening.await
     }
 
-    async fn create(&self, AuthorityAccount { directory, contact, external }: &AuthorityAccount, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<AccountCredentials, DeploymentError> {
+    async fn create(&self, AuthorityAccount { directory, contact, external }: &AuthorityAccount, step: &mut Step<'_, Infrastructure>) -> Result<AccountCredentials, DeploymentError> {
         let binding = OptionFuture::from(external.as_ref().map(|external| self.claimed.accounts.external_account(external))).await.transpose()?;
         let known = step.request.secrets_of::<AuthorityAccount>().cloned();
         let key = known.map_or_else(AccountKey::generate, Ok)?;
@@ -94,7 +93,7 @@ fn mailbox(contact: &Email) -> String { format!("mailto:{contact}") }
 // --- [REMOVAL]
 
 impl Snapshot {
-    pub(crate) async fn deactivate_account(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn deactivate_account(&self, step: &Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         if let Some((_, credentials)) = self.authority_account() {
             step.perform(deactivated(credentials)).await??;
         }

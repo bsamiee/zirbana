@@ -1,4 +1,4 @@
-use core::{future::ready, num::NonZero};
+use core::future::ready;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use futures::{StreamExt, future::OptionFuture, stream};
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use tempfile::{Builder, TempDir};
@@ -15,8 +15,9 @@ use walkdir::WalkDir;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::replacement::{Occupied, create_folder, rename};
+use zirbana_object_storage::transfers::Uploaded;
 
-use super::{Backend, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, occupied};
+use super::{Backend, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -84,23 +85,22 @@ impl Backend for Folder {
         blocking(READ, reading).await
     }
 
-    async fn create(&self, key: &str, Upload { file, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
-        OptionFuture::from(retain_until.map(|until| self.retain_until(key, None, until))).await.transpose()?;
+    async fn create(&self, key: &str, Upload { file, record, .. }: Upload<'_>) -> Result<Uploaded, ProviderError> {
         let (object, stage, file) = (self.object(key, None)?, self.stage(key), file.to_owned());
         let saving = move || {
             let staged = stage()?;
             fs_err::copy(file, staged.path().join(Self::CONTENTS))?;
             fs_err::write(staged.path().join(Self::METADATA), record.unwrap_or_default())?;
             match rename(staged.path(), &object, Occupied::Refuse) {
-                Err(taken) if taken.kind() == ErrorKind::AlreadyExists => Ok(false),
+                Err(taken) if taken.kind() == ErrorKind::AlreadyExists => Ok(Uploaded::PreconditionFailed),
                 renamed => {
                     renamed?;
                     drop(staged.keep());
-                    Ok(true)
+                    Ok(Uploaded::Stored { version: None })
                 }
             }
         };
-        blocking(UPLOAD, saving).await?.ok_or_else(|| occupied(PROVIDER)).map(|()| None)
+        blocking(UPLOAD, saving).await
     }
 
     async fn download(&self, key: &str, version: Option<&str>, mut file: File) -> Result<bool, ProviderError> {
@@ -122,7 +122,7 @@ impl Backend for Folder {
         blocking(DELETE, removing).await
     }
 
-    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> {
+    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync)) -> Result<Vec<ProviderError>, ProviderError> {
         let folder = self.staging(prefix);
         let listing = move || {
             let staged = existing(fs_err::read_dir(folder))?.into_iter().flatten().map(|entry| {
@@ -134,8 +134,8 @@ impl Backend for Folder {
         };
         let staged = blocking("list the unfinished archives", listing).await?;
         let abandoned = staged.into_iter().filter(|(path, received)| path.file_stem().and_then(OsStr::to_str).is_some_and(|name| select(&format!("{prefix}{name}"), *received))).collect::<Vec<_>>();
-        let deletions = stream::iter(abandoned).map(async |(path, _)| blocking("delete an unfinished archive", move || existing(fs_err::remove_dir_all(path)).map(drop)).await.err());
-        Ok(deletions.buffer_unordered(concurrency.get()).filter_map(ready).collect().await)
+        let deletions = stream::iter(abandoned).then(async |(path, _)| blocking("delete an unfinished archive", move || existing(fs_err::remove_dir_all(path)).map(drop)).await.err());
+        Ok(deletions.filter_map(ready).collect().await)
     }
 }
 

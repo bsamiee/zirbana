@@ -253,7 +253,7 @@ Lease an app to test it as a whole: `await using api = await fixture(fixtures.ap
 - `after` states [order alone](definition.md#042-start_order), so a lease starts without the programs it names
 - Settings and secrets come from the shell of the test and the sources of `local`. Only the apps that start need theirs
 - `environment` of an `Engine` sets variables for the app
-- All other variables are those the test process had at its first fixture, or in Rust at the start of each fixture
+- All other variables are those the test process has when the fixture begins
 - Many leases of one app run at once, also beside `up` in the same checkout
 - Containers, ports, addresses and images belong to one lease, whatever `port` the app declares
 - Fixtures name each process that keeps running. Those with a port have `HOST`, `PORT` and `URL` on `127.0.0.1`
@@ -287,7 +287,7 @@ Address and logins stay the same. Resources on one server go away together, as a
 
 On a new computer, the first fixture starts Docker and downloads images, and says so on standard error while the test waits. When Docker does not start, the fixture is refused with the cause, and the next one tries again.
 
-Leases end with their scope or with the test process, also when that was killed. Give a process you fork a fixture of its own, as a lease stays with the process that took it. Processes of a leased app get one second to end after `TERM`, then their containers go before their data. The engine finishes what a cancelled test asked for and then releases it. If a release fails, the test gets the reason and the engine tries once more.
+Each fixture has an engine process of its own, which holds its lease. Leases end with their scope or with the test process, also when that was killed. Give a process you fork a fixture of its own, as a lease stays with the process that took it. Processes of a leased app get one second to end after `TERM`, then their containers go before their data. When a test is cancelled while it waits, its engine ends, and what was leased until then goes back. If a release fails, the test gets the reason and the engine tries once more.
 
 Refused requests name the path of an invalid field, or the [class](releases.md#031-results) of the failure. With `retry` and `unavailable`, the same request can succeed later.
 

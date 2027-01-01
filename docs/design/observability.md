@@ -130,7 +130,7 @@ Declare an external `telemetry` destination on `backend` or replace it for one e
 ```ts
 import { environment, machine, otlp, scrape, ssh, telemetry } from 'zirbana';
 
-const host = machine('web', ssh({ host: '203.0.113.7' }));
+const host = machine('web', ssh('203.0.113.7'));
 export const production = environment(
     'production',
     host,
@@ -209,6 +209,7 @@ collection(observationStore(east, '10.20.0.4:4318', 'http://10.20.0.4:4318'), ob
 - Apps send to the store on their own machine, else to the first one, which passes their signals on to the others
 - While that store is away, the exporter of the app decides what is kept
 - `telemetry` gets each batch from one store: the first that was in service when the batch was sent
+- Collecting machines that become a store leave to the former one what it took, and send what it hands back
 - When no store answered for a time, those that come back together can each pass on what waited, so `telemetry` gets it twice
 - Declared Prometheus endpoints are read by the first store in service
 - If the port of a store is taken, it tries again every five seconds. Its machine collects, evaluates and delivers alerts meanwhile
@@ -218,7 +219,7 @@ Collectors read project container output and supervised service logs from the sy
 
 Set `collection.keep` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. Stores refuse individual batches larger than the limit. After removing expired batches, each store enforces `size` by dropping batches in order of receipt. Lower batch sequences expire first on a tie.
 
-`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When the queue for an external receiver exceeds that limit, it drops deliveries in the order they entered the queue. Outages can leave gaps downstream. For a shared store, those batches move from the queue to the history it is still to get. Dropped batches remain queryable until history limits remove them.
+`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When the queue for an external receiver exceeds that limit, it drops the deliveries of the oldest batches first. Outages can leave gaps downstream. For a shared store, those batches move from the queue to the history it is still to get. Dropped batches remain queryable until history limits remove them.
 
 Each store has an ID and names it in every answer. A collector that meets a store for the first time sends new batches first, then its retained history from the newest batch backwards. This covers a new shared receiver, a store that moves to another host, and a machine that was replaced under its name and answers with an empty store. Changing only the URL on the same host leaves completed deliveries alone.
 
@@ -228,7 +229,7 @@ Keep the former receiver running as a collector so it can send its history and p
 
 On the former host, use `telemetry query exports --history <path>` with the project's `observations.sqlite3` to see batches still waiting there. The new receiver has everything once no sender has any pending. Its `--shared` report covers its own queues.
 
-What waits for a shared store that left the declaration goes to the first one declared in its place, which passes it on. While none is declared, it goes to the external receiver, or to the former store where there is neither. Removing `telemetry` abandons outstanding exports to it. Machines learn a new declaration one after another. A batch that reaches a new shared store before that store knows of its role stays there and does not reach the external receiver. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
+What waits for a shared store that left the declaration goes to the first one declared in its place, which passes it on. While none is declared, it goes to the external receiver, or to the former store where there is neither. Removing `telemetry` abandons outstanding exports to it. Machines learn a new declaration one after another. A new store listens only once it knows its role and the external receiver, so batches wait with their senders until then. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
 
 ## [04]-[PROBES_AND_ALERTS]
 
@@ -312,7 +313,7 @@ Default metric rules accept samples up to 3 collection periods old, or with a pe
 
 | [INDEX] | [RULE]                 | [CONDITION]                                                                                               |
 | :-----: | :--------------------- | :-------------------------------------------------------------------------------------------------------- |
-|  [01]   | `disk-full`            | Writable filesystem above 90% for one period                                                              |
+|  [01]   | `disk-full`            | Writable filesystem above 90% of what programs without `root` can use, for one period                     |
 |  [02]   | `restart-loop`         | More than 2 restarts of a program in five periods                                                         |
 |  [03]   | `database-unreachable` | `postgres.up` reports a failed connection or stopped server                                               |
 |  [04]   | `relay-stuck`          | Oldest pending outbox message older than five periods                                                     |
@@ -370,7 +371,7 @@ Controllers track each source from the first scheduled start at or after enrollm
 
 If the listing is incomplete, the controller waits for a complete reading before judging the affected source. The controller skips intervals that pruning could have emptied. Changing the schedule starts a new review period. Deployment state carries the last review that a monitor accepted, so a missed run is reported again until one has it.
 
-Set `monitoring.rehearsals` to restore the newest available archive into a disposable instance on the first machine that evaluates alerts, or on `rehearsals.on`. With [`continuous`](backup-and-movement.md#021-continuous_archives), each PostgreSQL server is also replayed to its newest instant, and `rehearsal-late` names the server where that no longer works. A long rehearsal holds up no review of backups. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately, with the time that restore took. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
+Set `rehearsals` of `backup` to restore the newest available archive into a disposable instance on the first machine that evaluates alerts, or on `rehearsals.on`. With [`continuous`](backup-and-movement.md#021-continuous_archives), each PostgreSQL server is also replayed to its newest instant, and `rehearsal-late` names the server where that no longer works. A long rehearsal holds up no review of backups. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately, with the time that restore took. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
 
 Each controller, leader or not, also probes the other machines over SSH and each public hostname at the recorded addresses of each other entrance, once per heartbeat. For a wildcard, it asks for a name below it. It leaves out hostnames behind an edge and entrances that are taken out of service, except those taken out because they did not serve. A probe has a third of a lease and runs beside the others. Any answer counts, also a refused login. A machine is silent when no controller that reaches something else has reached it for a lease, by the clock of the store. Behind a jump host that does not answer, it is unknown. While a lost machine waits for you, `machine-silent` shows the reason.
 

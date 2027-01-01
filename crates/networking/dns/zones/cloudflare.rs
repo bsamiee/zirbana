@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::PROVIDER;
-use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, ProviderError, Submission, Supplier, cloudflare::Account, http::omit_nulls};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, ProviderError, Submission, Supplier, cloudflare::Account};
 
-use super::{ApexTtls, Content, Record, Visibility, Zone, ZoneProvider, apex, bare_name, check_unused, single_name};
+use super::{Content, Record, Visibility, Zone, ZoneProvider, apex, bare_name, check_unused, single_name};
 use crate::capabilities::{Capabilities, Capacity, RequestLimits, TtlLimits};
 use crate::changes::Write;
 use crate::errors::DnsError;
@@ -218,19 +218,15 @@ impl ZoneProvider for Account {
         })
     }
 
-    async fn apex_ttls(&self, zone: &Observation<Zone>) -> Result<ApexTtls, DnsError> {
-        let Settings { ns_ttl, soa } = self.client.get(["zones", &zone.identity.id, "dns_settings"], &[]).await?;
-        Ok(ApexTtls { name_servers: ns_ttl, start_of_authority: Some(soa.ttl) })
+    async fn authority(&self, zone: &Observation<Zone>) -> Result<Vec<Observation<Record>>, DnsError> {
+        let (apex, Settings { ns_ttl, soa }) = (zone.observed.apex()?, self.client.get(["zones", &zone.identity.id, "dns_settings"], &[]).await?);
+        let row = |(kind, ttl)| Record::observe(None, "", Record { key: RecordKey { name: apex.clone(), kind }, ttl: Some(ttl), content: Content::Managed, native: Value::Null });
+        Ok([(RecordType::NS, ns_ttl), (RecordType::SOA, soa.ttl)].map(row).into())
     }
 
-    async fn set_apex_ttls(&self, zone: &Observation<Zone>, ttls: ApexTtls) -> Result<Operation, DnsError> {
-        let current = self.apex_ttls(zone).await?;
-        let authority = ttls.change(RecordType::SOA, current.start_of_authority.unwrap_or_default());
-        let settings = omit_nulls(json!({ "ns_ttl": ttls.change(RecordType::NS, current.name_servers), "soa": authority.map(|ttl| json!({ "ttl": ttl })) }));
-        if settings == json!({}) {
-            return Ok(Operation::default());
-        }
-        Ok(self.client.submit(Method::PATCH, ["zones", &zone.identity.id, "dns_settings"], Some(&settings)).await?)
+    async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, ttl: u32) -> Result<Operation, ProviderError> {
+        let settings = if row.observed.key.kind == RecordType::NS { json!({ "ns_ttl": ttl }) } else { json!({ "soa": { "ttl": ttl } }) };
+        self.client.submit(Method::PATCH, ["zones", &zone.identity.id, "dns_settings"], Some(&settings)).await
     }
 }
 

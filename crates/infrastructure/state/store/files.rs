@@ -15,7 +15,7 @@ use walkdir::{FileType, WalkDir};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, LockFile};
 
-use super::{Locks, Store, Stored, failed};
+use super::{Store, Stored, failed};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -95,16 +95,12 @@ impl Store for Files {
     }
 
     async fn time(&self) -> Result<Option<Timestamp>> { Ok(Some(Timestamp::now())) }
-    fn locks(&self) -> Option<&dyn Locks> { Some(self) }
-}
 
-#[async_trait]
-impl Locks for Files {
-    async fn lock(&self, key: &Path) -> Result<Box<dyn Any + Send + Sync>> {
-        self.with_locked_file(key, |_, file| LockFile::new(file).lock(Access::Exclusive).map(|lock| -> Box<dyn Any + Send + Sync> { Box::new(lock) })).await
+    async fn lock(&self, key: &Path) -> Result<Option<Box<dyn Any + Send + Sync>>> {
+        self.with_locked_file(key, |_, file| LockFile::new(file).lock(Access::Exclusive).map(|lock| -> Option<Box<dyn Any + Send + Sync>> { Some(Box::new(lock)) })).await
     }
 
-    async fn is_locked(&self, key: &Path) -> Result<bool> { self.with_locked_file(key, |_, file| LockFile::new(file).is_locked()).await }
+    async fn is_locked(&self, key: &Path) -> Result<Option<bool>> { self.with_locked_file(key, |_, file| LockFile::new(file).is_locked().map(Some)).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

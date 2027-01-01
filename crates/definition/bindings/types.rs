@@ -1,7 +1,6 @@
 use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
 use petgraph::algo::has_path_connecting;
 use petgraph::graphmap::DiGraphMap;
 use serde_json::Value;
@@ -12,65 +11,61 @@ use zirbana::resource::message::{Integer, JsonTypeSet, Scalar};
 // --- [ANNOTATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Shape<Item, Name = String> {
+pub enum Shape<Item> {
     Any,
     Scalar(Scalar),
     Formatted(String),
     Constants(Vec<Value>),
-    Word { name: Name, word: Word },
+    Word { name: String, word: Word },
     List { item: Item, is_filled: bool },
     OneOrMany(Item),
-    Tuple { name: Name, items: Vec<Item> },
-    Map { names: Option<Name>, values: Item },
+    Tuple { name: String, items: Vec<Item> },
+    Map { names: Option<String>, values: Item },
     Nullable(Item),
-    Named(Name),
-    Applied { name: Name, argument: Item },
+    Named(String),
+    Applied { name: String, argument: Item },
     Parameter,
 }
 
-impl<Item, Name> Shape<Item, Name> {
-    pub(crate) fn map<Output, Renamed>(&self, rename: impl Fn(&Name) -> Renamed, mut each: impl FnMut(&Item) -> Output) -> Shape<Output, Renamed> {
-        match self {
-            Self::Any => Shape::Any,
-            Self::Scalar(scalar) => Shape::Scalar(*scalar),
-            Self::Formatted(format) => Shape::Formatted(format.clone()),
-            Self::Constants(values) => Shape::Constants(values.clone()),
-            Self::Word { name, word } => Shape::Word { name: rename(name), word: word.clone() },
-            Self::List { item, is_filled } => Shape::List { item: each(item), is_filled: *is_filled },
-            Self::OneOrMany(item) => Shape::OneOrMany(each(item)),
-            Self::Tuple { name, items } => Shape::Tuple { name: rename(name), items: items.iter().map(each).collect() },
-            Self::Map { names, values } => Shape::Map { names: names.as_ref().map(rename), values: each(values) },
-            Self::Nullable(value) => Shape::Nullable(each(value)),
-            Self::Named(name) => Shape::Named(rename(name)),
-            Self::Applied { name, argument } => Shape::Applied { name: rename(name), argument: each(argument) },
-            Self::Parameter => Shape::Parameter,
-        }
-    }
-
-    fn parts(&self) -> &[Item] {
-        match self {
-            Self::List { item: part, .. } | Self::OneOrMany(part) | Self::Map { values: part, .. } | Self::Nullable(part) | Self::Applied { argument: part, .. } => slice::from_ref(part),
-            Self::Tuple { items, .. } => items,
-            Self::Any | Self::Scalar(_) | Self::Formatted(_) | Self::Constants(_) | Self::Word { .. } | Self::Named(_) | Self::Parameter => &[],
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Type<Name = String>(pub Shape<Box<Self>, Name>);
+pub struct Type(pub Shape<Box<Self>>);
 
-impl<Name> Type<Name> {
-    pub fn parts(&self) -> Vec<&Self> { iter::once(self).chain(self.0.parts().iter().flat_map(|part| part.parts())).collect() }
-    pub const fn declared(&self) -> Option<&Name> { if let Shape::Named(name) | Shape::Applied { name, .. } = &self.0 { Some(name) } else { None } }
+impl Type {
+    pub fn parts(&self) -> Vec<&Self> {
+        let parts: &[Box<Self>] = match &self.0 {
+            Shape::List { item: part, .. } | Shape::OneOrMany(part) | Shape::Map { values: part, .. } | Shape::Nullable(part) | Shape::Applied { argument: part, .. } => slice::from_ref(part),
+            Shape::Tuple { items, .. } => items,
+            Shape::Any | Shape::Scalar(_) | Shape::Formatted(_) | Shape::Constants(_) | Shape::Word { .. } | Shape::Named(_) | Shape::Parameter => &[],
+        };
+        iter::once(self).chain(parts.iter().flat_map(|part| part.parts())).collect()
+    }
 
-    pub fn names(&self) -> impl Iterator<Item = &Name> {
+    pub const fn declared(&self) -> Option<&String> { if let Shape::Named(name) | Shape::Applied { name, .. } = &self.0 { Some(name) } else { None } }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
         let names = self.parts().into_iter();
         names.filter_map(|part| if let Shape::Named(name) | Shape::Applied { name, .. } | Shape::Map { names: Some(name), .. } = &part.0 { Some(name) } else { None })
     }
 
-    pub(crate) fn is_generic(&self) -> bool { self.parts().into_iter().any(|part| matches!(part.0, Shape::Parameter)) }
+    pub fn render<Output>(&self, spell: &impl Fn(Shape<Output>) -> Output) -> Output {
+        spell(match &self.0 {
+            Shape::Any => Shape::Any,
+            Shape::Scalar(scalar) => Shape::Scalar(*scalar),
+            Shape::Formatted(format) => Shape::Formatted(format.clone()),
+            Shape::Constants(values) => Shape::Constants(values.clone()),
+            Shape::Word { name, word } => Shape::Word { name: name.clone(), word: word.clone() },
+            Shape::List { item, is_filled } => Shape::List { item: item.render(spell), is_filled: *is_filled },
+            Shape::OneOrMany(item) => Shape::OneOrMany(item.render(spell)),
+            Shape::Tuple { name, items } => Shape::Tuple { name: name.clone(), items: items.iter().map(|item| item.render(spell)).collect() },
+            Shape::Map { names, values } => Shape::Map { names: names.clone(), values: values.render(spell) },
+            Shape::Nullable(value) => Shape::Nullable(value.render(spell)),
+            Shape::Named(name) => Shape::Named(name.clone()),
+            Shape::Applied { name, argument } => Shape::Applied { name: name.clone(), argument: argument.render(spell) },
+            Shape::Parameter => Shape::Parameter,
+        })
+    }
 
-    pub(crate) fn named<Renamed>(&self, rename: &impl Fn(&Name) -> Renamed) -> Type<Renamed> { Type(self.0.map(rename, |part| Box::new(part.named(rename)))) }
+    pub(crate) fn is_generic(&self) -> bool { self.parts().into_iter().any(|part| matches!(part.0, Shape::Parameter)) }
 
     pub(crate) fn nullable(self) -> Self {
         match self {
@@ -86,34 +81,29 @@ impl<Name> Type<Name> {
     }
 }
 
-impl Type {
-    pub fn render<Output>(&self, spell: &impl Fn(Shape<Output>) -> Output) -> Output { spell(self.0.map(String::clone, |part| part.render(spell))) }
-}
-
 // --- [DECLARATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Declaration<Name = String> {
+pub struct Declaration {
     pub description: Option<String>,
-    pub is_generic: bool,
-    pub union: Option<String>,
-    pub body: Body<Name>,
+    pub body: Body,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Body<Name = String> {
-    Record { fields: Vec<Field<Name>>, others: Others<Name> },
+pub enum Body {
+    Record { fields: Vec<Field>, others: Others },
     Words { words: Vec<Word>, is_open: bool },
-    Union(Union<Name>),
-    Alias(Type<Name>),
-    Recursive(Type<Name>),
+    Union(Union),
+    Alias(Type),
+    Recursive(Type),
 }
 
-impl<Name> Body<Name> {
-    pub fn cases(&self) -> &[Case<Name>] { if let Self::Union(union) = self { &union.cases } else { &[] } }
-    pub fn fields(&self) -> Option<&[Field<Name>]> { if let Self::Record { fields, .. } = self { Some(fields) } else { None } }
+impl Body {
+    pub fn is_generic(&self) -> bool { self.annotations().into_iter().any(Type::is_generic) }
+    pub fn cases(&self) -> &[Case] { if let Self::Union(union) = self { &union.cases } else { &[] } }
+    pub fn fields(&self) -> Option<&[Field]> { if let Self::Record { fields, .. } = self { Some(fields) } else { None } }
 
-    pub fn annotations(&self) -> Vec<&Type<Name>> {
+    pub fn annotations(&self) -> Vec<&Type> {
         match self {
             Self::Record { fields, others } => fields.iter().map(|field| &field.annotation).chain(others.typed()).collect(),
             Self::Words { .. } => Vec::new(),
@@ -121,51 +111,27 @@ impl<Name> Body<Name> {
             Self::Alias(target) | Self::Recursive(target) => vec![target],
         }
     }
-
-    pub(crate) fn named<Renamed>(self, rename: &impl Fn(&Name) -> Renamed) -> Body<Renamed> {
-        match self {
-            Self::Record { fields, others } => {
-                let fields = fields.into_iter().map(|field| Field { annotation: field.annotation.named(rename), ..field });
-                let others = match others {
-                    Others::Allowed => Others::Allowed,
-                    Others::Refused => Others::Refused,
-                    Others::Typed(value) => Others::Typed(value.named(rename)),
-                };
-                Body::Record { fields: fields.collect(), others }
-            }
-            Self::Words { words, is_open } => Body::Words { words, is_open },
-            Self::Union(union) => Body::Union(Union { cases: union.cases.into_iter().map(|case| Case { annotation: case.annotation.named(rename), ..case }).collect(), ..union }),
-            Self::Alias(target) => Body::Alias(target.named(rename)),
-            Self::Recursive(target) => Body::Recursive(target.named(rename)),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Field<Name = String> {
+pub struct Field {
     pub key: String,
     pub description: Option<String>,
     pub is_required: bool,
     pub is_deprecated: bool,
     pub has_default: bool,
-    pub annotation: Type<Name>,
-}
-
-impl<Name> Field<Name> {
-    pub const fn new(key: String, description: Option<String>, is_required: bool, annotation: Type<Name>) -> Self {
-        Self { key, description, is_required, is_deprecated: false, has_default: false, annotation }
-    }
+    pub annotation: Type,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Others<Name = String> {
+pub enum Others {
     Allowed,
     Refused,
-    Typed(Type<Name>),
+    Typed(Type),
 }
 
-impl<Name> Others<Name> {
-    pub const fn typed(&self) -> Option<&Type<Name>> { if let Self::Typed(value) = self { Some(value) } else { None } }
+impl Others {
+    pub const fn typed(&self) -> Option<&Type> { if let Self::Typed(value) = self { Some(value) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,8 +143,8 @@ pub struct Word {
 // --- [UNIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Union<Name = String> {
-    pub cases: Vec<Case<Name>>,
+pub struct Union {
+    pub cases: Vec<Case>,
     pub reading: Reading,
     pub is_open: bool,
 }
@@ -187,21 +153,21 @@ pub struct Union<Name = String> {
 pub enum Reading {
     Tag(String),
     Key,
-    Type,
     Mark,
     Trial,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Case<Name = String> {
+pub struct Case {
     pub label: String,
-    pub annotation: Type<Name>,
+    pub annotation: Type,
     pub mark: Option<Mark>,
     pub(crate) is_owned: bool,
 }
 
-impl<Name> Case<Name> {
+impl Case {
     pub(crate) const fn key(&self) -> Option<&String> { if let Some(Mark::Constant { key, .. }) = &self.mark { Some(key) } else { None } }
+    pub(crate) const fn types(&self) -> Option<JsonTypeSet> { if let Some(Mark::Types { key: None, types }) = &self.mark { Some(*types) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,9 +187,7 @@ pub struct Types {
 
 impl Types {
     pub(crate) fn new(declarations: BTreeMap<String, Declaration>, roots: Vec<Type>) -> Self {
-        let cases = declarations.iter().flat_map(|(union, declaration)| declaration.body.cases().iter().filter_map(move |case| Some((case.annotation.declared()?, union, case)))).collect_vec();
-        let unions = cases.iter().filter(|(_, _, case)| case.is_owned).map(|&(name, union, _)| (name.clone(), union.clone())).collect::<BTreeMap<_, _>>();
-        let keys = cases.iter().filter_map(|(name, _, case)| Some(((*name).clone(), case.key()?.clone()))).collect::<BTreeMap<_, _>>();
+        let keys = declarations.values().flat_map(|own| own.body.cases()).filter_map(|case| Some((case.annotation.declared()?.clone(), case.key()?.clone()))).collect::<BTreeMap<_, _>>();
 
         let aliases = declarations.iter().filter_map(|(name, declaration)| if let Body::Alias(target) = &declaration.body { Some((name.as_str(), target)) } else { None });
         let aliases = DiGraphMap::<_, ()>::from_edges(aliases.flat_map(|(name, target)| target.names().map(move |next| (name, next.as_str()))));
@@ -231,14 +195,14 @@ impl Types {
         let recursive = recursive.map(str::to_owned).collect::<BTreeSet<_>>();
 
         let declarations = declarations.into_iter().map(|(name, declaration)| {
-            let (key, union) = (keys.get(&name), unions.get(&name).cloned());
+            let key = keys.get(&name);
             let body = match declaration.body {
                 Body::Record { fields, others } =>
                     Body::Record { fields: fields.into_iter().map(|field| Field { is_required: field.is_required || key == Some(&field.key), ..field }).collect(), others },
                 Body::Alias(target) if recursive.contains(&name) => Body::Recursive(target),
                 body @ (Body::Words { .. } | Body::Union(_) | Body::Alias(_) | Body::Recursive(_)) => body,
             };
-            (name, Declaration { union, body, ..declaration })
+            (name, Declaration { body, ..declaration })
         });
         Self { declarations: declarations.collect(), roots }
     }
@@ -248,9 +212,9 @@ impl Types {
         target.map_or(annotation, |target| self.resolved(target))
     }
 
-    pub fn union_of(&self, case: &str) -> Option<(&str, &Union)> {
-        let union = self.declarations.get(case)?.union.as_ref()?;
-        if let Body::Union(body) = &self.declarations.get(union)?.body { Some((union, body)) } else { None }
+    pub(crate) fn union_of(&self, case: &str) -> Option<(&str, &Union)> {
+        let mut unions = self.declarations.iter().filter_map(|(name, own)| if let Body::Union(union) = &own.body { Some((name.as_str(), union)) } else { None });
+        unions.find(|(_, union)| union.cases.iter().any(|own| own.is_owned && own.annotation.declared().is_some_and(|name| name == case)))
     }
 
     pub fn annotations(&self) -> impl Iterator<Item = &Type> { self.declarations.values().flat_map(|declaration| declaration.body.annotations()).chain(&self.roots).flat_map(Type::parts) }
@@ -263,7 +227,7 @@ impl Types {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn constant_type(values: &[Value]) -> Scalar {
+pub(crate) fn constant_type(values: &[Value]) -> Scalar {
     match values {
         [Value::String(_), ..] => Scalar::String,
         [Value::Bool(_), ..] => Scalar::Boolean,

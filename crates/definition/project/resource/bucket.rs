@@ -6,14 +6,14 @@ use crate::names::{Name, text};
 use crate::quantities::Days;
 use crate::reference::ResourceOptions;
 use crate::resource::Copies;
-use crate::schema::{Annotation, record};
+use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record(Default)]
 #[schemars(description = "Object storage bucket with optional sharing, public reads, expiration, and object locks.")]
 pub struct Bucket {
-    #[schemars(description = "Shared bucket name. Omit to create a bucket private to the app.", transform = Annotation::Named("bucket"))]
+    #[schemars(description = "Shared bucket name. Omit to create a bucket private to the app.")]
     pub name: Option<Name> = None,
     #[schemars(description = "Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`.")]
     pub public: bool = false,

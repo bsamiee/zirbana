@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use zbus::fdo;
 use zirbana_machine::MachineError;
 
 use crate::checks::CheckError;
@@ -65,41 +66,24 @@ impl ServiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Machine(source) => source.kind(),
+            Self::Bus { error, .. } => match error.as_ref() {
+                zbus::Error::FDO(source) if matches!(source.as_ref(), fdo::Error::NoReply(_) | fdo::Error::Disconnected(_) | fdo::Error::TimedOut(_) | fdo::Error::Timeout(_)) =>
+                    ErrorKind::ConnectionAborted,
+                zbus::Error::InputOutput(broken) => broken.get_ref().and_then(|cause| cause.downcast_ref()).map_or(ErrorKind::ConnectionAborted, MachineError::kind),
+                _ => ErrorKind::Other,
+            },
+            Self::NotRestored { source, .. } if source.is_connection_lost() => ErrorKind::ConnectionAborted,
+            Self::NotReady { source, .. } if matches!(source.as_ref(), CheckError::Reach(source) if source.is_connection_lost()) => ErrorKind::ConnectionAborted,
             Self::Outdated { .. } => ErrorKind::ResourceBusy,
             Self::Unsupported { .. } => ErrorKind::Unsupported,
             Self::ForeignFile { .. } => ErrorKind::AlreadyExists,
             Self::ContestedFile { .. } | Self::DependencyCycle { .. } | Self::Duplicate { .. } | Self::Overridden { .. } | Self::Unowned { .. } => ErrorKind::InvalidInput,
             Self::Offline { .. } => ErrorKind::NotConnected,
-            Self::Bus { .. } | Self::FailedDependencies { .. } | Self::Job { .. } | Self::NotLoaded { .. } | Self::NotReady { .. } | Self::NotRestored { .. } | Self::ReloadEnded { .. } =>
-                ErrorKind::Other,
+            Self::FailedDependencies { .. } | Self::Job { .. } | Self::NotLoaded { .. } | Self::NotReady { .. } | Self::NotRestored { .. } | Self::ReloadEnded { .. } => ErrorKind::Other,
         }
     }
 
-    pub(crate) fn is_connection_lost(&self) -> bool {
-        match self {
-            Self::Machine(source) => source.is_connection_lost(),
-            Self::Bus { error, .. } => match error.as_ref() {
-                zbus::Error::FDO(source) => matches!(source.as_ref(), zbus::fdo::Error::NoReply(_) | zbus::fdo::Error::Disconnected(_) | zbus::fdo::Error::TimedOut(_) | zbus::fdo::Error::Timeout(_)),
-                zbus::Error::InputOutput(broken) => broken.get_ref().and_then(|cause| cause.downcast_ref()).is_none_or(MachineError::is_connection_lost),
-                _ => false,
-            },
-            Self::NotRestored { source, .. } => source.is_connection_lost(),
-            Self::NotReady { source, .. } => matches!(source.as_ref(), CheckError::Reach(source) if source.is_connection_lost()),
-            Self::Unsupported { .. }
-            | Self::Offline { .. }
-            | Self::Job { .. }
-            | Self::NotLoaded { .. }
-            | Self::Unowned { .. }
-            | Self::Overridden { .. }
-            | Self::ForeignFile { .. }
-            | Self::ContestedFile { .. }
-            | Self::ReloadEnded { .. }
-            | Self::DependencyCycle { .. }
-            | Self::Duplicate { .. }
-            | Self::FailedDependencies { .. }
-            | Self::Outdated { .. } => false,
-        }
-    }
+    pub(crate) fn is_connection_lost(&self) -> bool { self.kind() == ErrorKind::ConnectionAborted }
 }
 
 impl From<io::Error> for ServiceError {

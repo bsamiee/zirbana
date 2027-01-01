@@ -15,7 +15,7 @@ use zirbana_accounts::incus::{Endpoint, Member, MemberStatus, PROVIDER, Project,
 use zirbana_accounts::{Condition, Kind, Location, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use self::devices::{Properties, launched};
-use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request, Size};
+use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, MachineOrder, Power, PowerState, Recovery, Request, Size};
 use crate::accounts::{Compute, Suppliers};
 use crate::disks::{self, Image};
 use crate::hardware::{Hardware, architecture};
@@ -180,7 +180,7 @@ impl Kind<Project> for Machine {
             return Ok(Row { id, etag, native });
         }
         let former_host = former_host(project, &native).await;
-        let is_idle = project.unfinished::<Self>(&id).await?.is_none();
+        let is_idle = project.unfinished(&["instances", &id]).await?.is_none();
         let stays_off = is_idle && project.client.find::<Instance>(["instances", &id]).await?.is_some_and(|current| current.status == Status::Stopped);
         Ok(Row { id, etag, native: Instance { former_host, is_restarting: !stays_off, ..native } })
     }
@@ -216,7 +216,7 @@ impl Kind<Project> for Machine {
                 ..
             },
             disks: disks.collect(),
-            interfaces: cards().map(|(label, _)| NetworkInterface { id: label.clone(), primary: false }).collect(),
+            interfaces: cards().map(|(label, _)| label.clone()).collect(),
             public,
             private,
             ..
@@ -227,13 +227,10 @@ impl Kind<Project> for Machine {
 
     async fn find_order(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { project.ordered::<Self>(request, owner).await }
 
-    fn check(_: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
-        request.order.boot.kind.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the storage pool fixes the kind of a disk")))?;
-        request.launch::<Launch>(PROVIDER).and(limits(&request.order.size)).map(drop)
-    }
+    fn check(_: &Project, request: &Request<'_>) -> Result<(), ProviderError> { request.launch::<Launch>(PROVIDER).and(config(request, Owner::NOBODY)).map(drop) }
 
     async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, limits) = (request.launch::<Launch>(PROVIDER)?, limits(&request.order.size)?);
+        let (launch, config) = (request.launch::<Launch>(PROVIDER)?, config(&request, owner)?);
         let body = async {
             let profiles = project.client.list::<Profile>(["profiles"], [("recursion", "1")]);
             let (found, profiles) = join(launch_source(project, &launch.image, launch.remote.as_ref()), profiles).await;
@@ -246,7 +243,7 @@ impl Kind<Project> for Machine {
                 "description": request.name,
                 "type": InstanceType::VirtualMachine,
                 "source": source,
-                "config": limits.owned(owner).with([("cloud-init.user-data", request.login.user_data(request.port))]),
+                "config": config,
                 "devices": launched(&inherited.into_iter().flatten().collect(), project.pool.as_deref(), &request, owner)?,
                 "profiles": names,
                 "start": true,
@@ -350,6 +347,12 @@ async fn launch_source(project: &Project, image: &str, remote: Option<&Url>) -> 
         return Ok((json!({ "type": "image", "fingerprint": local.fingerprint }), local.profiles));
     };
     Ok((json!({ "type": "image", "alias": image, "server": server.as_str(), "protocol": "simplestreams" }), None))
+}
+
+fn config(request: &Request<'_>, owner: Uuid) -> Result<Properties, ProviderError> {
+    let MachineOrder { size, boot, .. } = request.order;
+    boot.kind.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the storage pool fixes the kind of a disk")))?;
+    Ok(limits(size)?.owned(owner).with([("cloud-init.user-data", request.login.user_data(request.port))]))
 }
 
 fn limits(size: &Size) -> Result<Properties, ProviderError> {

@@ -1,20 +1,37 @@
 """Declarations and source locations from generated builders."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from copy import copy
 from string.templatelib import convert, Template
 import sys
-from typing import Any, ClassVar, NamedTuple, Never, overload, override, Self
+from typing import Any, ClassVar, NamedTuple, Never, overload, override, Protocol, Self, SupportsIndex
 lazy import re
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
 
-class Declaration:
+class ListOf[Item](Collection[Item], Protocol):
+    """An indexed collection with membership tests for arbitrary objects. Strings accept only text."""
+
+    @override
+    def __contains__(self, item: object, /) -> bool: ...
+    def __getitem__(self, index: SupportsIndex, /) -> Item: ...
+
+
+class _Sealed(type):
+    """Classes whose instances take no attribute beside the declared ones, so that `db.structure = "./sql"` fails at once."""
+
+    @classmethod
+    @override
+    def __prepare__(cls, _name: str, _bases: tuple[type, ...], /, **_: Any) -> dict[str, object]:
+        return {"__slots__": ()}
+
+
+class Declaration(metaclass=_Sealed):
     """What a builder returns, for the builders that take it."""
 
     __slots__ = ("_address", "_call", "_children", "_record", "_reference", "_tag")
-    _segment: ClassVar[str]
+    _segment: ClassVar[str | None] = None
 
     def __init__(self, record: Any, reference: str | None = None, tag: str | None = None, call: Any = None, children: Mapping[str, Any] = frozendict(), /) -> None:
         """Store the record, its address, tag, builder call and addressable children. A tagged record has its outputs under the app that holds it."""
@@ -33,8 +50,6 @@ class Declaration:
 class ServiceRequest[Connection](Declaration):
     """Service an app asks for under a key. Tests lease it and get the connection the app would have."""
 
-    __slots__ = ()
-
     @overload
     def __get__(self, instance: None, owner: type, /) -> Self: ...
     @overload
@@ -47,19 +62,13 @@ class ServiceRequest[Connection](Declaration):
 class Recorded(Declaration):
     """Object of another environment, by the address it has there."""
 
-    __slots__ = ()
-
 
 class Owned(Declaration):
     """Rows declared where they stand. Everywhere else a declaration is written as a reference."""
 
-    __slots__ = ()
 
-
-class Marker[Fact]:
+class Marker[Fact](metaclass=_Sealed):
     """What a type checker knows of a value. A member has to return it, since checkers ignore a type argument that no member uses."""
-
-    __slots__ = ()
 
     def _fact(self) -> Fact:
         raise NotImplementedError
@@ -67,8 +76,6 @@ class Marker[Fact]:
 
 class Unresolved[Fact](Marker[Fact]):
     """Value that a program receives and a definition cannot read."""
-
-    __slots__ = ()
 
     @override
     def __format__(self, specification: str, /) -> Never:
@@ -100,17 +107,28 @@ class Field[Encoding](Unresolved[Encoding]):
         return f"{self._producer!r}.{_snake_case(self._name)}"
 
 
+class Output[Encoding]:
+    """Member of a handle that reads one of its fields."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str, /) -> None:
+        """Store the name the field has in a document."""
+        self._name = name
+
+    def __get__(self, producer: Declaration, owner: type, /) -> Field[Encoding]:
+        """Return the field of the handle."""
+        return Field(producer, self._name)
+
+
 class Setting[Value](Unresolved[Value], Declaration):
     """Value an app reads under a key, and what `setting()` returns for other values to use."""
 
-    __slots__ = ()
     _segment = "setting"
 
 
 class Join[Part](Unresolved[Part], Declaration):
     """Text of several values in order, with each of them known to a type checker."""
-
-    __slots__ = ()
 
 
 class Data(NamedTuple):
@@ -249,16 +267,21 @@ def build[Made: Declaration](
     one: Mapping[type[Declaration], str] = frozendict(),
     many: Mapping[type[Declaration], str] = frozendict(),
     tag: str | None = None,
-    reference: str | None = None,
     children: Children | None = None,
 ) -> Made:
-    """Omit absent options and group declarations by field. An untagged record uses its ID as its address."""
+    """Omit absent options and group declarations by field. An untagged record has its ID as its address, and one that an app holds the name it has there."""
     builder, caller = sys._getframe(1).f_code, sys._getframe(2)
     fields = {field: value for field, value in stated.items() if value is not None}
     record = fields | _composed(builder.co_name, declarations, one, many) if declarations else fields
-    address = reference or (fields.get("id") if tag is None else None)
-    parts = {key: children.made(None, f"{address}/{children.kind}:{key}") for key in fields.get(children.field) or (children.implied,)} if children else {}
-    return made(record, address, tag, (caller.f_code, caller.f_lasti, builder, tuple(stated)), parts)
+    match fields:
+        case {"id": str(address)} if tag is None:
+            reference = address
+        case {"name": name} if made._segment is not None:
+            reference = f"{made._segment}:{name}"
+        case _:
+            reference = None
+    parts = {key: children.made(None, f"{reference}/{children.kind}:{key}") for key in fields.get(children.field) or (children.implied,)} if children else {}
+    return made(record, reference, tag, (caller.f_code, caller.f_lasti, builder, tuple(stated)), parts)
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------

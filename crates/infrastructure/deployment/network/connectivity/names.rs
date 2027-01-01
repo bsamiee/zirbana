@@ -1,39 +1,17 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use zirbana::hosting::Workload;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
-use zirbana::route::{Gateway, Ingress, Visibility};
+use zirbana::route::{Gateway, Ingress};
 use zirbana_kubernetes::routes::Listener;
-use zirbana_kubernetes::services::Origin;
-use zirbana_kubernetes::traffic::Traffic;
 
 use super::Connectivity;
 use crate::DeploymentError;
-use crate::clusters::{namespace_name, service_name};
 use crate::errors::refused;
+use crate::host::ownership::{namespace_name, service_name};
 use crate::operator::Operator;
-use crate::state::work::routes::Publication;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Names {
-    pub listeners: BTreeSet<Listener>,
-    pub created: BTreeMap<String, NonZero<u16>>,
-    pub adopted: BTreeSet<String>,
-}
-
-impl From<&Traffic> for Names {
-    fn from(Traffic { routes, services }: &Traffic) -> Self {
-        let (created, adopted) = services.iter().partition_map(|(name, service)| match &service.origin {
-            Origin::Created { port } => Either::Left((name.clone(), *port)),
-            Origin::Adopted { .. } => Either::Right(name.clone()),
-        });
-        Self { listeners: routes.values().map(|route| route.listener.clone()).collect(), created, adopted }
-    }
-}
+use crate::state::work::routes::{Names, Publication};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -41,11 +19,11 @@ impl Connectivity<'_> {
     pub(crate) fn names(&self, workload: &Address) -> BTreeMap<Id<{ Kind::Cluster }>, Names> {
         let run = self.placement.run(workload);
         let named = run.and_then(|run| Some((service_name(&run.process), run.port?)));
-        let calling = self.placement.dependencies.callers(workload).into_iter().flat_map(|caller| self.targets(caller)).filter_map(ComputeTarget::try_as_cluster).collect::<BTreeSet<_>>();
+        let calling = self.placement.dependencies.consumers(workload).into_iter().flat_map(|caller| self.targets(caller)).filter_map(ComputeTarget::try_as_cluster).collect::<BTreeSet<_>>();
         let assigned = self.placement.on(workload);
         let running = assigned.clusters().cloned().collect::<BTreeSet<_>>();
         let service = run.and_then(|run| self.environment.rule(&Workload::from(&run.process))?.service.as_ref());
-        let is_open = self.placement.routes_to(workload).any(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none());
+        let is_open = self.placement.routes_to(workload).any(|routed| routed.route.is_direct());
         let gateways = self.environment.ingress.iter().flat_map(Ingress::gateways).filter(|_| is_open).map(|gateway| &gateway.cluster);
         let known = self.state.publication(workload).map_or_default(Publication::names);
         let leaving = |cluster: &Id<{ Kind::Cluster }>| known.get(cluster).filter(|_| self.state.leads_to_gateway(cluster)).into_iter().flat_map(|names| names.listeners.iter().cloned()).collect_vec();

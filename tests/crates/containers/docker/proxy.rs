@@ -41,37 +41,30 @@ pub enum Call {
 impl Call {
     fn new(method: &Method, uri: &Uri) -> Self {
         let segments = uri.path().split('/').skip_while(|segment| segment.is_empty() || segment.starts_with("v1.")).collect::<Vec<_>>();
-        let path = || format!("/{}", segments.join("/"));
+        let path = format!("/{}", segments.join("/"));
         let field = |name: &str| form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
-        let other = || Self::Other { method: method.clone(), path: path() };
         match (method, segments.as_slice()) {
-            (&(Method::GET | Method::HEAD), _) => Self::Read { path: path() },
+            (&(Method::GET | Method::HEAD), _) => Self::Read { path },
             (&Method::POST, ["containers", "create"]) => Self::Create { name: field("name") },
-            (&Method::PUT, &["containers", container, "archive"]) => Self::Upload { container: container.to_owned(), path: field("path").unwrap_or_default() },
-            (&Method::DELETE, &["containers", container]) => Self::Remove { container: container.to_owned() },
-            (&Method::POST, &["containers", container, operation]) => {
-                let container = container.to_owned();
-                match operation {
-                    "start" => Self::Start { container },
-                    "stop" => Self::Stop { container },
-                    "kill" => Self::Kill { container },
-                    "restart" => Self::Restart { container },
-                    "pause" => Self::Pause { container },
-                    "unpause" => Self::Unpause { container },
-                    "update" => Self::Update { container },
-                    "rename" => Self::Rename { container, name: field("name").unwrap_or_default() },
-                    "wait" => Self::Wait { container, is_removal: field("condition").as_deref() == Some("removed") },
-                    "exec" => Self::Exec { container },
-                    _ => other(),
-                }
-            }
+            (&Method::POST, &["containers", container, "start"]) => Self::Start { container: container.into() },
+            (&Method::POST, &["containers", container, "stop"]) => Self::Stop { container: container.into() },
+            (&Method::POST, &["containers", container, "kill"]) => Self::Kill { container: container.into() },
+            (&Method::POST, &["containers", container, "restart"]) => Self::Restart { container: container.into() },
+            (&Method::POST, &["containers", container, "pause"]) => Self::Pause { container: container.into() },
+            (&Method::POST, &["containers", container, "unpause"]) => Self::Unpause { container: container.into() },
+            (&Method::POST, &["containers", container, "update"]) => Self::Update { container: container.into() },
+            (&Method::DELETE, &["containers", container]) => Self::Remove { container: container.into() },
+            (&Method::POST, &["containers", container, "rename"]) => Self::Rename { container: container.into(), name: field("name").unwrap_or_default() },
+            (&Method::POST, &["containers", container, "wait"]) => Self::Wait { container: container.into(), is_removal: field("condition").as_deref() == Some("removed") },
+            (&Method::PUT, &["containers", container, "archive"]) => Self::Upload { container: container.into(), path: field("path").unwrap_or_default() },
+            (&Method::POST, &["containers", container, "exec"]) => Self::Exec { container: container.into() },
             (&Method::POST, ["networks", "create"]) => Self::CreateNetwork,
-            (&Method::POST, &["networks", network, "connect"]) => Self::Connect { network: network.to_owned() },
-            (&Method::POST, &["networks", network, "disconnect"]) => Self::Disconnect { network: network.to_owned() },
-            (&Method::DELETE, &["networks", network]) => Self::RemoveNetwork { network: network.to_owned() },
+            (&Method::POST, &["networks", network, "connect"]) => Self::Connect { network: network.into() },
+            (&Method::POST, &["networks", network, "disconnect"]) => Self::Disconnect { network: network.into() },
+            (&Method::DELETE, &["networks", network]) => Self::RemoveNetwork { network: network.into() },
             (&Method::POST, ["volumes", "create"]) => Self::CreateVolume,
-            (&Method::DELETE, &["volumes", volume]) => Self::RemoveVolume { volume: volume.to_owned() },
-            _ => other(),
+            (&Method::DELETE, &["volumes", volume]) => Self::RemoveVolume { volume: volume.into() },
+            _ => Self::Other { method: method.clone(), path },
         }
     }
 

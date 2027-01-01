@@ -11,7 +11,7 @@ use sqlx::PgConnection;
 use super::{Lsn, Member, MemberName, Position, Quorum, Role, SWITCHOVER, Standby, control_file, recorded_position};
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
-use crate::server::{execute, milliseconds, poll};
+use crate::server::{Server, execute, milliseconds, poll};
 use crate::statistics::{Sample, WalReceiverStatus};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -35,26 +35,25 @@ pub struct Former<'record> {
 }
 
 impl Former<'_> {
-    fn relatives<'answers, E>(&self, former: &MemberName, answers: &'answers BTreeMap<MemberName, Result<Member, E>>) -> BTreeMap<&'answers MemberName, &'answers Member> {
-        let system = self.last.position().system;
+    fn relatives<'answers, E>(&self, answers: &'answers BTreeMap<MemberName, Result<Member, E>>) -> BTreeMap<&'answers MemberName, &'answers Member> {
         let members = answers.iter().filter_map(|(name, answer)| Some((name, answer.as_ref().ok()?)));
-        members.filter(|(name, member)| *name != former && member.position.system == system).collect()
+        members.filter(|(_, member)| member.position.system == self.last.position.system).collect()
     }
 
-    fn is_decidable<E>(&self, former: &MemberName, answers: &BTreeMap<MemberName, Result<Member, E>>) -> bool {
-        let timeline = self.last.position().timeline;
-        let relatives = self.relatives(former, answers);
+    fn is_decidable<E>(&self, answers: &BTreeMap<MemberName, Result<Member, E>>) -> bool {
+        let timeline = self.last.position.timeline;
+        let relatives = self.relatives(answers);
         relatives.values().flat_map(|member| member.beginnings()).any(|began| began.timeline > timeline) || relatives.values().all(|member| member.is_settled(timeline) && !member.is_held)
     }
 
     fn has_every_commit(&self, relatives: &BTreeMap<&MemberName, &Member>) -> bool {
-        let timeline = self.last.position().timeline;
+        let timeline = self.last.position.timeline;
         let has_voted = |member: &Member| member.is_settled(timeline) && (member.position.timeline == timeline || member.is_writer() && member.fork_of(timeline).is_some());
-        self.quorum.is_some_and(|quorum| quorum.timeline() == timeline && quorum.knows_every_commit(|voter| relatives.get(voter).is_some_and(|member| has_voted(member))))
+        self.quorum.is_some_and(|quorum| quorum.timeline == timeline && quorum.knows_every_commit(|voter| relatives.get(voter).is_some_and(|member| has_voted(member))))
     }
 
     fn promoted<'answers>(&self, relatives: &BTreeMap<&'answers MemberName, &'answers Member>) -> Result<Option<(&'answers MemberName, Position)>, ElectionError> {
-        let last @ Position { timeline, .. } = self.last.position();
+        let last @ Position { timeline, .. } = self.last.position;
         let writing = relatives.iter().map(|(&name, &member)| (name, member)).filter(|(_, member)| member.is_writer() && member.position.timeline >= timeline).collect_vec();
         let (ended, promoted) = match writing.as_slice() {
             &[(name, member)] if let Some(fork) = member.fork_of(timeline) => (member.position.timeline, Some((name, Position { lsn: fork, ..last }))),
@@ -67,8 +66,8 @@ impl Former<'_> {
     }
 
     fn elect<E: Error>(&self, former: &MemberName, answers: &BTreeMap<MemberName, Result<Member, E>>, limit: u64) -> Result<Election, ElectionError> {
-        let last @ Position { system, timeline, .. } = self.last.position();
-        let relatives = self.relatives(former, answers);
+        let last @ Position { system, timeline, .. } = self.last.position;
+        let relatives = self.relatives(answers);
         let promoted = self.promoted(&relatives)?;
         let held = relatives.iter().filter(|(_, member)| member.is_held).map(|(&name, _)| name.clone()).collect::<BTreeSet<_>>();
         (promoted.is_some() || held.is_empty()).ok_or(ElectionError::Held(held))?;
@@ -92,39 +91,35 @@ impl Former<'_> {
             let loss = written.loss(held);
             loss.is_within(limit).ok_or(Objection::Loss(loss)).map(|()| member.position)
         };
-        let (eligible, refused) = answers.iter().filter(|(name, _)| *name != former).partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(name, answer)| {
+        let (eligible, refused) = answers.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(name, answer)| {
             match answer.as_ref().map_err(|failure| Objection::Silent(Report::new(failure).to_string())).and_then(judge) {
                 Ok(position) => Either::Left((name, position)),
                 Err(reason) => Either::Right((name.clone(), reason)),
             }
         });
-        let voters = self.quorum.into_iter().flat_map(|quorum| quorum.policy().voters());
+        let voters = self.quorum.into_iter().flat_map(|quorum| quorum.policy.voters());
         let unasked = voters.filter(|name| *name != former && !answers.contains_key(*name)).map(|name| (name.clone(), Objection::Unasked));
         let ineligible = chain!(refused, unasked).collect();
-        let elected = match promoted {
-            Some((name, position)) => {
+        let (name, position) = match (promoted, eligible.into_iter().max_by_key(|&(name, Position { timeline, lsn, .. })| (lsn, timeline, Reverse(name)))) {
+            (Some((name, position)), _) => {
                 let loss = written.loss(position.lsn);
                 loss.is_within(limit).ok_or_else(|| ElectionError::Promoted { member: name.clone(), loss })?;
-                Some((name, position))
+                (name, position)
             }
-            None => eligible.into_iter().max_by_key(|&(name, Position { timeline, lsn, .. })| (lsn, timeline, Reverse(name))),
+            (None, Some(furthest)) => furthest,
+            (None, None) => return Err(ElectionError::NoCandidate(ineligible)),
         };
-        match elected {
-            Some((name, position)) => Ok(Election { member: name.clone(), position, former: former.clone(), last: written, ineligible }),
-            None => Err(ElectionError::NoCandidate(ineligible)),
-        }
+        Ok(Election { member: name.clone(), position, former: former.clone(), last: written, ineligible })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastPosition {
-    position: Position,
-    observed: Option<Timestamp>,
+    pub position: Position,
+    pub observed: Option<Timestamp>,
 }
 
 impl LastPosition {
-    pub const fn observed(position: Position, at: Timestamp) -> Self { Self { position, observed: Some(at) } }
-
     pub fn of_shutdown(control_data: &str) -> Result<Self, PostgresError> {
         let facts = control_file(control_data);
         let refused = |reason: fmt::Arguments<'_>| PostgresError::refused("control file", reason);
@@ -139,47 +134,32 @@ impl LastPosition {
         positions.max_by_key(|&Self { position: Position { timeline, lsn, .. }, observed }| (timeline, observed.is_none(), lsn, observed))
     }
 
-    pub const fn position(&self) -> Position { self.position }
-    pub const fn observed_at(&self) -> Option<Timestamp> { self.observed }
-
     const fn loss(self, end: Lsn) -> Loss {
         let Self { position: until, observed } = self;
-        match (observed, until.lsn.bytes_since(end)) {
-            (Some(at), bytes) => Loss::AtLeast { bytes, until, at },
-            (None, 0) => Loss::Nothing,
-            (None, bytes) => Loss::Exactly { bytes, until },
-        }
+        Loss { bytes: until.lsn.bytes_since(end), until, observed }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "LostCommits"))]
-#[serde(rename_all = "camelCase")]
-pub enum Loss {
-    #[display("no acknowledged commit")]
-    Nothing,
-    #[display("{} of WAL up to {until}", ByteSize(*bytes))]
-    Exactly {
-        bytes: u64,
-        #[cfg_attr(feature = "schema", schemars(with = "String"))]
-        until: Position,
-    },
-    #[display("{} of WAL up to {until}, and whatever the writer wrote after it was there at {at}", ByteSize(*bytes))]
-    AtLeast {
-        bytes: u64,
-        #[cfg_attr(feature = "schema", schemars(with = "String"))]
-        until: Position,
-        #[cfg_attr(feature = "schema", schemars(with = "String"))]
-        at: Timestamp,
-    },
+pub struct Loss {
+    pub bytes: u64,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub until: Position,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub observed: Option<Timestamp>,
 }
 
 impl Loss {
-    pub const fn is_within(&self, limit: u64) -> bool {
+    pub const fn is_within(&self, limit: u64) -> bool { self.bytes <= limit && (self.observed.is_none() || limit > 0) }
+}
+
+impl fmt::Display for Loss {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Nothing => true,
-            Self::Exactly { bytes, .. } => *bytes <= limit,
-            Self::AtLeast { bytes, .. } => limit > 0 && *bytes <= limit,
+            Self { bytes: 0, observed: None, .. } => out.write_str("no acknowledged commit"),
+            Self { bytes, until, observed: None } => write!(out, "{} of WAL up to {until}", ByteSize(*bytes)),
+            Self { bytes, until, observed: Some(at) } => write!(out, "{} of WAL up to {until}, and whatever the writer wrote after it was there at {at}", ByteSize(*bytes)),
         }
     }
 }
@@ -203,9 +183,14 @@ impl Election {
         within: Duration,
         mut ask: impl AsyncFnMut() -> BTreeMap<MemberName, Result<Member, E>>,
     ) -> Result<Self, PostgresError> {
+        let mut ask = async || {
+            let mut answers = ask().await;
+            drop(answers.remove(fence.member()));
+            answers
+        };
         let settling = poll(within, async || {
             let answers = ask().await;
-            Ok(if former.is_decidable(fence.member(), &answers) { Ok(answers) } else { Err(answers) })
+            Ok(if former.is_decidable(&answers) { Ok(answers) } else { Err(answers) })
         });
         let settled = settling.await?;
         let answers = match settled {
@@ -219,31 +204,12 @@ impl Election {
     pub const fn loss(&self) -> Loss { self.last.loss(self.position.lsn) }
     pub const fn ineligible(&self) -> &BTreeMap<MemberName, Objection> { &self.ineligible }
 
-    pub async fn promote<T, E: From<PostgresError>>(
-        self,
-        fence: &impl Fence,
-        connection: &mut PgConnection,
-        within: Duration,
-        settle: impl AsyncFnOnce(&Promotion) -> Result<T, E>,
-    ) -> Result<(Promotion, T), E> {
-        let promoting = async {
-            let promotion = self.take_over(fence, &mut *connection, within).await?;
-            let settled = settle(&promotion).await?;
-            Ok::<_, E>((promotion, settled))
-        };
-        let outcome = promoting.await;
-        drop(sqlx::query("SELECT pg_advisory_unlock_all()").execute(connection).await);
-        outcome
-    }
-
     async fn take_over(self, fence: &impl Fence, connection: &mut PgConnection, within: Duration) -> Result<Promotion, PostgresError> {
         const HOLD: &str = "SELECT pg_try_advisory_lock(hashtextextended('promotion', 0)) AND pg_try_advisory_lock(hashtextextended('writer', 0))";
         let Self { member, position: elected, former, last, .. } = self;
         let timeline = last.position.timeline;
         let refused = |reason: fmt::Arguments<'_>| PostgresError::refused(format_args!("member `{member}`"), reason);
         (*fence.member() == former).ok_or_else(|| refused(format_args!("cannot take over from `{former}`, as the fence holds `{}`", fence.member())))?;
-        let database = sqlx::query_scalar::<_, String>("SELECT current_database()::text").fetch_one(&mut *connection).await?;
-        (database == ADMINISTRATOR).ok_or_else(|| refused(format_args!("has its locks in database `{ADMINISTRATOR}`, and this session is in `{database}`")))?;
         let is_free = sqlx::query_scalar::<_, bool>(HOLD).fetch_one(&mut *connection).await?;
         is_free.ok_or_else(|| ElectionError::Held(BTreeSet::from([member.clone()])))?;
         execute(&mut *connection, format!("SET LOCAL lock_timeout = {}; SELECT pg_advisory_lock({SWITCHOVER})", milliseconds(within).max(1))).await?;
@@ -342,6 +308,28 @@ pub struct Promotion {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Server<'_> {
+    pub async fn promote<T, E: From<PostgresError>>(
+        &self,
+        election: &Election,
+        fence: &impl Fence,
+        within: Duration,
+        settle: impl AsyncFnOnce(&Promotion) -> Result<T, E>,
+    ) -> Result<(Promotion, T), E> {
+        let promoting = self.with_cluster(ADMINISTRATOR, async |connection| {
+            let settling = async {
+                let promotion = election.clone().take_over(fence, &mut *connection, within).await?;
+                let settled = settle(&promotion).await?;
+                Ok::<_, E>((promotion, settled))
+            };
+            let settled = settling.await;
+            drop(sqlx::query("SELECT pg_advisory_unlock_all()").execute(connection).await);
+            Ok(settled)
+        });
+        promoting.await?
+    }
+}
 
 async fn pass_timelines(connection: &mut PgConnection, member: &MemberName, used: RangeInclusive<u32>, within: Duration) -> Result<(), PostgresError> {
     const RECORD: &str = "COPY (SELECT WHERE false) TO PROGRAM ': >>timelines.passed; sync timelines.passed'";

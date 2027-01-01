@@ -32,18 +32,6 @@ pub(crate) const DOMAIN: &str = ".r2.cloudflarestorage.com";
 
 // --- [ACCOUNT]
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::Display, strum::EnumString, strum::IntoStaticStr)]
-#[strum(serialize_all = "kebab-case")]
-#[non_exhaustive]
-pub enum Jurisdiction {
-    #[default]
-    Default,
-    Eu,
-    Us,
-    Fedramp,
-    FedrampHigh,
-}
-
 #[derive(Debug, Clone)]
 pub struct Buckets {
     pub storage: ObjectStorage,
@@ -54,22 +42,15 @@ pub struct Buckets {
 impl Buckets {
     const PROVIDER: Provider = Provider::Cloudflare;
 
-    pub async fn open(account: Account, jurisdiction: Jurisdiction, key: AccessKey<'_>) -> Result<Self, ProviderError> {
-        let id = account.id().await?;
-        let host = match jurisdiction {
-            Jurisdiction::Default => id.clone(),
-            restricted => format!("{id}.{restricted}"),
-        };
-        let storage = Endpoint::new(&format!("https://{host}{DOMAIN}"), Endpoint::AUTOMATIC_REGION).open(key)?;
-        let account = Account { id: Some(id), ..account };
-        let scope = (HeaderName::from_static("cf-r2-jurisdiction"), HeaderValue::from_static(jurisdiction.into()));
+    pub async fn open(account: Account, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
+        let host = host(endpoint).unwrap_or_default();
+        let unnamed = || Self::PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account"));
+        let name = host.strip_suffix(DOMAIN).ok_or_else(unnamed)?;
+        let (id, jurisdiction) = name.split_once('.').unwrap_or((name, "default"));
+        let scope = (HeaderName::from_static("cf-r2-jurisdiction"), HeaderValue::from_str(jurisdiction).map_err(ProviderError::sdk(Self::PROVIDER, "state the jurisdiction"))?);
+        let storage = Endpoint::new(&format!("https://{host}"), Endpoint::AUTOMATIC_REGION).open(key)?;
+        let account = Account { id: Some(id.to_owned()), ..account };
         Ok(Self { storage, api: account.at(["r2", "buckets"]).await?.with_headers(iter::once(scope).collect()), account })
-    }
-
-    pub async fn at(account: Account, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
-        let (id, jurisdiction) = self::account(endpoint)
-            .ok_or_else(|| Self::PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
-        Self::open(Account { id: Some(id), ..account }, jurisdiction, key).await
     }
 
     async fn observe(&self, name: &str, native: impl Future<Output = Result<BucketRecord, ProviderError>>) -> Result<Option<Observation<Bucket>>, ProviderError> {
@@ -81,8 +62,8 @@ impl Buckets {
         let (lifecycle, cors) = (Lifecycle::read(&self.storage, name), Vec::<CorsRule>::read(&self.storage, name));
         let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, Locks::read(self, name), lifecycle, cors);
         let Some(BucketRecord { creation_date, location, .. }) = present(native)? else { return Ok(None) };
-        let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
-        let access = served.and_then(|served| served.map_or_else(|| managed.map(|managed| PublicAccess::Switch(managed.enabled)), |served| Ok(PublicAccess::Served(served.name))));
+        let is_served = custom.map(|custom| custom.domains.iter().any(|domain| domain.enabled));
+        let access = is_served.and_then(|is_served| if is_served { Ok(PublicAccess::Served) } else { managed.map(|managed| PublicAccess::Switch(managed.enabled)) });
         let lacking = |setting| Self::PROVIDER.refuse(name, Refusal::Unsupported(setting));
         let observed = Bucket {
             access,
@@ -115,7 +96,7 @@ impl Scope for Buckets {
 #[async_trait]
 impl Supplier<Bucket> for Buckets {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::Name } }
-    fn capabilities(&self) -> Capabilities { Capabilities { longest_retention_days: Some(36_500), ..Capabilities::of(Self::PROVIDER) } }
+    fn capabilities(&self) -> Capabilities { Capabilities { longest_retention_days: Capabilities::default().longest_retention_days, ..Capabilities::of(Self::PROVIDER) } }
 
     fn list(&self) -> Discovery<'_, Bucket> {
         #[derive(Deserialize)]
@@ -152,8 +133,6 @@ struct BucketRecord {
 
 #[derive(Deserialize)]
 struct Domain {
-    #[serde(rename = "domain")]
-    name: String,
     enabled: bool,
 }
 
@@ -227,12 +206,4 @@ impl Locks {
 impl Document<Buckets> for Locks {
     async fn read(store: &Buckets, bucket: &str) -> Result<Self, ProviderError> { store.api.get([bucket, "lock"], &[]).await }
     async fn write(self, store: &Buckets, bucket: &str) -> Result<(), ProviderError> { store.api.submit(Method::PUT, [bucket, "lock"], Some(&self)).await.map(drop) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn account(endpoint: &str) -> Option<(String, Jurisdiction)> {
-    let host = host(endpoint)?;
-    let (account, jurisdiction) = host.strip_suffix(DOMAIN).map(|name| name.split_once('.').unwrap_or((name, Jurisdiction::Default.into())))?;
-    Some((account.to_owned(), jurisdiction.parse().ok()?))
 }

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana_accounts::http::{self, Grant};
 use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Scope, present};
 
-use crate::peers::{Change, Peer, Routes};
+use crate::peers::{Change, Peer, Routes, prefixes};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -148,7 +148,7 @@ impl Kind<Tailnet> for Peer {
         let id = peer.identity.id.as_str();
         let (action, body) = match change {
             Change::Approval(approved) => ("authorized", json!({ "authorized": approved })),
-            Change::Routes(edits) => ("routes", json!({ "routes": peer.observed.routed(edits).map_err(|reason| PROVIDER.refuse(id, reason))? })),
+            Change::Routes(ranges) => ("routes", json!({ "routes": prefixes(ranges) })),
         };
         tailnet.api.submit(Method::POST, ["device", id, action], Some(&body)).await
     }

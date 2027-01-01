@@ -13,13 +13,13 @@ use crate::proxy::{Cloud, Outcome, Reply, is_read, reply};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AwsProtocol {
+enum AwsProtocol {
     Ec2,
     Query,
 }
 
 impl AwsProtocol {
-    pub fn failure(self, status: StatusCode, code: &str) -> Reply {
+    fn failure(self, status: StatusCode, code: &str) -> Reply {
         let error = json!({ "Error": { "Code": code, "Message": code } });
         reply(status, match self {
             Self::Ec2 => element("Response", &json!({ "Errors": error })),
@@ -112,6 +112,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
     match (method, path.as_slice(), target) {
         (_, _, Some((_, operation))) => read_document(objects, &call.body, operation),
         (_, ["2015-02-01", path @ ..], None) => manage_files(objects, call, path),
+        ("GET", [_, bundle], None) if bundle.ends_with("-bundle.pem") => Ok(reply(StatusCode::OK, "authorities")),
         ("GET", [""], None) => Ok(reply(StatusCode::OK, format!("{}\n", objects.template("checkip").and_then(Value::as_str).unwrap_or_default()))),
         _ => {
             let protocol = if call.parameter("Version") == Some("2016-11-15") { AwsProtocol::Ec2 } else { AwsProtocol::Query };
@@ -138,6 +139,7 @@ fn read_document(objects: &Objects, body: &Value, operation: &str) -> Answered {
             let listed = products.into_iter().map(ToString::to_string).collect_vec();
             Ok(found(&json!({ "FormatVersion": "aws_v1", "PriceList": listed, "NextToken": next })))
         }
+        "GetSecretValue" => Ok(found(&json!({ "Name": at(body, "/SecretId"), "SecretString": json!({ "password": "secret" }).to_string() }))),
         "ListServiceQuotas" | "ListAWSDefaultServiceQuotas" => Ok(found(&json!({ "Quotas": objects.values(&format!("quotas/{service}")).collect_vec() }))),
         _ => Err(StatusCode::BAD_REQUEST),
     }
@@ -311,16 +313,10 @@ fn manage_files(objects: &mut Objects, call: &Call, path: &[&str]) -> Answered {
             objects.edit(&place, &throughput).map(|held| json_reply(StatusCode::ACCEPTED, held)).ok_or(StatusCode::NOT_FOUND)
         }
         ("PUT", [kind, id, _]) if objects.get(&format!("{kind}/{id}")).is_none() => Err(StatusCode::NOT_FOUND),
-        ("PUT", ["file-systems", id, "policy"]) => {
-            let policy = json!({ "FileSystemId": id, "Policy": call.body["Policy"] });
-            objects.insert(&place, policy.clone());
-            Ok(found(&policy))
-        }
+        ("PUT", ["file-systems", id, "policy"]) => Ok(found(objects.insert(&place, json!({ "FileSystemId": id, "Policy": call.body["Policy"] })))),
         ("PUT", ["file-systems", _, "backup-policy"]) => {
             let status = if at(&call.body, "/BackupPolicy/Status") == "ENABLED" { "ENABLING" } else { "DISABLING" };
-            let policy = json!({ "BackupPolicy": { "Status": status } });
-            objects.insert(&place, policy.clone());
-            Ok(found(&policy))
+            Ok(found(objects.insert(&place, json!({ "BackupPolicy": { "Status": status } }))))
         }
         ("PUT", ["mount-targets", _, "security-groups"]) => {
             objects.insert(&place, call.body.clone());

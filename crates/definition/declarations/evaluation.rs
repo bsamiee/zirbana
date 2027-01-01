@@ -108,7 +108,6 @@ impl Content {
             Self::Json(content) => content.clone().into(),
             Self::List(items) => Part::list(items, place),
             Self::Map(fields) => Part::record(fields, place),
-            Self::Tagged(tag, content) => content.write(&place.at(*tag)).tagged(tag),
             Self::Join(parts) => Part::list(parts, &place.at("join").at("parts")).tagged("parts").tagged("join"),
             Self::Address(address, None) => Value::from(address.as_str()).into(),
             Self::Address(address, Some(site)) => Part::from(Value::from(address.as_str())).located(place, site),
@@ -125,7 +124,7 @@ impl Content {
             Self::Declared(declaration) | Self::Handle(declaration) | Self::Setting(declaration) => own(declaration),
             Self::Address(address, _) => Ok(address.clone()),
             Self::Invalid(reason) => Err(reason.clone()),
-            Self::Json(_) | Self::List(_) | Self::Map(_) | Self::Tagged(..) | Self::Join(_) | Self::Output(..) => Err("a value that has no address".to_owned()),
+            Self::Json(_) | Self::List(_) | Self::Map(_) | Self::Join(_) | Self::Output(..) => Err("a value that has no address".to_owned()),
         }
     }
 }

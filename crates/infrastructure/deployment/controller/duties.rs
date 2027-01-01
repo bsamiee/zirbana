@@ -1,50 +1,39 @@
 use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::path::Path;
 
-use futures::StreamExt;
-use futures::stream::{self, BoxStream};
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use strum::VariantArray;
 use tokio::time::{Instant, sleep};
+use zirbana::decoding::read;
 use zirbana::quantities;
 use zirbana_state::Scope;
 
 use super::leadership::Leader;
 use crate::DeploymentError;
-use crate::host::{Host, Run, boxed, take_turns};
-use crate::observation::ticks;
+use crate::application::workloads::{Command, Local};
+use crate::continuity::ArchiveAccess;
+use crate::continuity::schedule::Scheduled;
+use crate::host::duty::{self, Output};
+use crate::host::{Run, boxed, take_turns};
+use crate::observation::monitoring::Monitor;
+use crate::observation::{supervisor, ticks};
 use crate::operator::Context;
 use crate::releases::machines;
 use crate::releases::runs;
 use crate::releases::runs::source::Deployed;
+use crate::services::members::Attendance;
+use crate::services::poolers::Routing;
+use crate::services::postgres::queues::relays::Relay;
 use crate::state::controllers::{Duty, Failure, Leadership};
 use crate::state::environment_address;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const POLL: Duration = Duration::from_secs(1);
+use crate::state::work::duties::StoreRetention;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Turn {
-    Complete,
-    Waiting,
-    Failed(String),
-}
-
-impl From<Result<(), DeploymentError>> for Turn {
-    fn from(outcome: Result<(), DeploymentError>) -> Self {
-        match outcome {
-            Ok(()) => Self::Complete,
-            Err(error) if error.is_postponed() => Self::Waiting,
-            Err(error) => Self::Failed(error.to_string()),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
@@ -56,7 +45,10 @@ pub struct Schedule {
 impl Schedule {
     pub fn new(lease: Duration, now: Instant) -> Self { Self { lease, due: Duty::VARIANTS.iter().map(|duty| (*duty, now)).collect(), leadership: Leadership::default() } }
 
-    pub fn next(&self) -> HashMap<Duty, (Instant, Duty)> { self.due.iter().map(|(duty, due)| (duty.lane(), (*due, *duty))).into_grouping_map().min() }
+    pub fn due(&self, now: Instant) -> Vec<(Duty, Duty)> {
+        let next = self.due.iter().map(|(duty, due)| (duty.pace(self.lease).0, (*due, *duty))).into_grouping_map().min();
+        next.into_iter().filter(|(_, (due, _))| *due <= now).map(|(lane, (_, duty))| (lane, duty)).collect()
+    }
 
     pub fn overdue(&self, at: Timestamp) -> Leadership {
         let Leadership { failures, unmet } = self.leadership.clone();
@@ -71,14 +63,14 @@ impl Schedule {
         self
     }
 
-    pub fn after(mut self, duty: Duty, turn: Turn, now: Instant, at: Timestamp) -> Self {
+    pub fn after(mut self, duty: Duty, performed: Result<(), DeploymentError>, now: Instant, at: Timestamp) -> Self {
         let former = self.leadership.failures.remove(&duty);
-        let failure = match turn {
-            Turn::Complete => None,
-            Turn::Waiting => former,
-            Turn::Failed(reason) => Some(Failure { since: former.map_or(at, |failure| failure.since), reason }),
+        let failure = match performed {
+            Ok(()) => None,
+            Err(error) if error.is_postponed() => former,
+            Err(error) => Some(Failure { since: former.map_or(at, |failure| failure.since), reason: error.to_string() }),
         };
-        let pause = duty.period(self.lease).min(failure.as_ref().map_or(Duration::MAX, |_| self.lease / 6));
+        let pause = duty.pace(self.lease).1.min(failure.as_ref().map_or(Duration::MAX, |_| self.lease / 6));
         self.due.entry(duty).or_insert(now + pause);
         self.leadership.failures.extend(failure.map(|failure| (duty, failure)));
         self
@@ -90,8 +82,14 @@ impl Schedule {
 // --- [TURNS]
 
 impl Leader<'_> {
+    const POLL: Duration = Duration::from_secs(1);
+
     pub(super) async fn perform_duties(&self, lifetime: &Run) {
-        let mut looks = pin!(ticks(POLL / 4).take_until(lifetime.interrupted()).map(|now| Ok(self.due_turns(lifetime, now))));
+        let turns = |now| {
+            let due = self.controller.leading.borrow().as_ref().map_or_default(|schedule| schedule.due(now));
+            due.into_iter().map(|(lane, duty)| (lane, boxed(|| self.take_turn(lifetime, duty)))).collect::<Vec<_>>()
+        };
+        let mut looks = pin!(ticks(Self::POLL / 4).take_until(lifetime.interrupted()).map(|now| Ok(turns(now))));
         let performing = async {
             while !lifetime.is_interrupted() {
                 self.controller.report("take the turns of the leader", take_turns(looks.as_mut()).await);
@@ -110,34 +108,23 @@ impl Leader<'_> {
         });
     }
 
-    fn due_turns(&self, lifetime: &Run, now: Instant) -> Vec<(Duty, impl Future<Output = Result<(), DeploymentError>>)> {
-        let next = self.controller.leading.borrow().as_ref().map_or_default(Schedule::next);
-        let due = next.into_iter().filter(|(_, (due, _))| *due <= now);
-        due.map(|(lane, (_, duty))| (lane, boxed(|| self.take_turn(lifetime, duty)))).collect()
-    }
-
     async fn take_turn(&self, lifetime: &Run, duty: Duty) -> Result<(), DeploymentError> {
         self.reschedule(|schedule| schedule.begin(duty));
-        let performed = lifetime.renewed().without_waiting().connected(async |run| self.perform(duty, run).await).await;
-        performed.as_ref().err().filter(|error| !error.is_postponed()).into_iter().for_each(|error| {
-            tracing::warn!(environment = %self.controller.configuration.environment, %duty, %error, "a duty of the leader failed");
-        });
-        self.reschedule(|schedule| schedule.after(duty, performed.into(), Instant::now(), Timestamp::now()));
+        let performed = lifetime.renewed().since(Timestamp::now()).without_waiting().connected(async |run| self.perform(duty, run).await).await;
+        self.controller.report(format_args!("carry out the duty `{duty}`"), performed.clone());
+        self.reschedule(|schedule| schedule.after(duty, performed, Instant::now(), Timestamp::now()));
         Ok(())
     }
 
     async fn perform(&self, duty: Duty, run: &Run) -> Result<(), DeploymentError> {
         const REVIEW: quantities::Duration = quantities::Duration::from_secs(const { NonZero::new(15 * 60).unwrap() });
-        let (controller, started) = (self.controller, Timestamp::now());
-        let (environment, fleet) = (&controller.configuration.environment, &controller.fleet);
+        let (controller, fleet) = (self.controller, &self.controller.fleet);
         if duty == Duty::Runs {
-            let host = Host { started, ..controller.host.clone() };
-            return Box::pin(Context::new(run, &host, &controller.document).operator(environment)?.drive_pending_runs(&fleet.main)).await;
+            return Box::pin(controller.operator(run)?.drive_pending_runs(&fleet.main)).await;
         }
         let Some((deployed, state)) = self.deployed(run).await? else { return Ok(()) };
-        let Deployed { document, revision, .. } = &*deployed;
-        let (host, limited) = (Host { started, ..deployed.host.clone() }, run.within(document.timeout));
-        let (operator, reviewing) = (Context::new(&limited, &host, document).operator(environment)?, limited.within(Some(REVIEW)));
+        let (Deployed { document, host, revision, .. }, limited) = (&*deployed, run.within(deployed.document.timeout));
+        let (operator, reviewing) = (Context::new(&limited, host, document).operator(&controller.configuration.environment)?, limited.within(Some(REVIEW)));
         let reviewer = operator.with_run(&reviewing);
         match duty {
             Duty::Runs => Ok(()),
@@ -173,14 +160,14 @@ impl Leader<'_> {
 }
 
 impl Duty {
-    const fn lane(self) -> Self { if let Self::Restores | Self::Rollouts | Self::Grants | Self::Drift | Self::Repair = self { Self::Runs } else { self } }
-
-    fn period(self, lease: Duration) -> Duration {
+    fn pace(self, lease: Duration) -> (Self, Duration) {
         match self {
-            Self::Commands | Self::Scaling => Duration::from_secs(1),
-            Self::Runs | Self::Restores | Self::Rollouts | Self::Machines | Self::Failovers | Self::Entrances | Self::Grants | Self::Controllers => lease / 6,
-            Self::Clusters => Duration::from_hours(12),
-            Self::Drift | Self::Repair | Self::Queues | Self::Backups | Self::SanitizedArchives | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => lease,
+            Self::Commands | Self::Scaling => (self, Duration::from_secs(1)),
+            Self::Runs | Self::Machines | Self::Failovers | Self::Entrances | Self::Controllers => (self, lease / 6),
+            Self::Restores | Self::Rollouts | Self::Grants => (Self::Runs, lease / 6),
+            Self::Drift | Self::Repair => (Self::Runs, lease),
+            Self::Queues | Self::Backups | Self::SanitizedArchives | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => (self, lease),
+            Self::Clusters => (self, Duration::from_hours(12)),
         }
     }
 }
@@ -191,13 +178,17 @@ impl Leader<'_> {
     async fn follow_changes(&self, lifetime: &Run) {
         let main = &self.controller.fleet.main;
         let wake = |duty| self.reschedule(|schedule| Schedule { due: schedule.due.into_iter().chain([(duty, Instant::now())]).collect(), ..schedule });
-        let runs = runs::changes(main, POLL).for_each(async |_| wake(Duty::Runs));
+        let runs = runs::changes(main, Self::POLL).for_each(async |_| wake(Duty::Runs));
         let requests = self.controller.operator(lifetime).ok().map(|operator| machines::requests(main, &operator.environment.machines));
         let machines = stream::iter(requests).flatten().for_each(async |()| wake(Duty::Machines));
         let grants = async {
-            let mut releases = pin!(main.changes(&Scope::write([environment_address()]), POLL));
+            let mut releases = pin!(main.changes(&Scope::write([environment_address()]), Self::POLL));
             while !lifetime.is_interrupted() {
-                match self.grant_changes(lifetime).await {
+                let following = async |run: &Run| match self.deployed(run).await? {
+                    Some((deployed, _)) => Context::new(run, &deployed.host, &deployed.document).operator(&self.controller.configuration.environment)?.grant_changes(Self::POLL).await,
+                    None => Ok(stream::pending().boxed()),
+                };
+                match self.controller.report("follow the grants of other backends", lifetime.renewed().connected(following).await) {
                     Some(changes) => changes.chain(stream::pending()).take_until(releases.next()).for_each(async |()| wake(Duty::Grants)).await,
                     None => sleep(self.controller.period()).await,
                 }
@@ -205,13 +196,20 @@ impl Leader<'_> {
         };
         tokio::join!(runs, machines, grants);
     }
+}
 
-    async fn grant_changes(&self, lifetime: &Run) -> Option<BoxStream<'static, ()>> {
-        let renewed = lifetime.renewed();
-        let following = renewed.connected(async |run| match self.deployed(run).await? {
-            Some((deployed, _)) => Context::new(run, &deployed.host, &deployed.document).operator(&self.controller.configuration.environment)?.grant_changes(POLL).await,
-            None => Ok(stream::pending().boxed()),
-        });
-        self.controller.report("follow the grants of other backends", following.await)
-    }
+// --- [HOSTS]
+
+macro_rules! perform {
+    ($name:ident($settings:expr, $run:expr, $output:expr) { $($duty:ty),+ $(,)? }) => {
+        match $name {
+            $(<$duty as duty::Duty>::NAME => Box::pin(duty::Duty::perform(read::<$duty>($settings)?, $run, $output)).await,)+
+            _ => Err(DeploymentError::refused($name, "is no duty of the engine")),
+        }
+    };
+}
+
+pub async fn maintain(run: &Run, name: &str, settings: &Path, output: &mut Output<'_>) -> Result<(), DeploymentError> {
+    let settings = fs_err::tokio::read(settings).await?;
+    perform!(name(&settings, run, output) { Attendance, Command, Local, Monitor, Relay, Routing, Scheduled, StoreRetention<ArchiveAccess>, supervisor::Settings })
 }

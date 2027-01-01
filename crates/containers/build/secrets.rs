@@ -43,15 +43,7 @@ impl Mask {
         Self { values, matcher }
     }
 
-    pub(crate) fn bytes(&self, printed: &[u8]) -> Vec<u8> {
-        let mut shown = Vec::with_capacity(printed.len());
-        self.matcher.replace_all_with_bytes(printed, &mut shown, |_, _, shown| {
-            shown.extend_from_slice(b"[secret]");
-            true
-        });
-        shown
-    }
-
+    pub(crate) fn bytes(&self, printed: &[u8]) -> Vec<u8> { self.matcher.replace_all_bytes(printed, &vec!["[secret]"; self.values.len()]) }
     pub(crate) fn text(&self, printed: &str) -> String { String::from_utf8_lossy_owned(self.bytes(printed.as_bytes())) }
 
     pub(crate) fn chunk(&self, unprinted: &mut Vec<u8>) -> Vec<u8> {
@@ -62,11 +54,9 @@ impl Mask {
     fn decided(&self, printed: &[u8]) -> usize {
         let longest = self.values.iter().map(Vec::len).max().unwrap_or_default();
         let secrets = self.matcher.find_iter(printed).map(|secret| secret.range()).collect::<Vec<_>>();
-        let may_continue = |&start: &usize| {
-            let (_, rest) = printed.split_at(start);
-            !secrets.iter().any(|secret| secret.start < start && start < secret.end) && self.values.iter().any(|value| value.len() > rest.len() && value.starts_with(rest))
-        };
-        (printed.len().saturating_sub(longest)..printed.len()).find(may_continue).unwrap_or(printed.len())
+        let outside = (printed.len().saturating_sub(longest)..printed.len()).filter(|start| !secrets.iter().any(|secret| secret.start < *start && *start < secret.end));
+        let mut rests = outside.map(|start| (start, printed.split_at(start).1));
+        rests.find(|(_, rest)| self.values.iter().any(|value| value.len() > rest.len() && value.starts_with(rest))).map_or(printed.len(), |(start, _)| start)
     }
 }
 

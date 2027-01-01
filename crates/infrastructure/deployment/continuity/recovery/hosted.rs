@@ -1,16 +1,14 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
-use futures::future::{OptionFuture, join, join_all};
-use futures::{StreamExt, stream};
+use futures::future::{join, join_all};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, EnvironmentAddress, Origin, Segment};
-use zirbana_accounts::{Condition, Identity, ObjectReference, Owner, Provider, Supplier};
+use zirbana_accounts::{Condition, Identity, ObjectReference, Owner, Provider};
 use zirbana_managed_databases::copies::CopyOrder;
-use zirbana_managed_databases::servers::{Backup, CopyMethod, Point, Server};
+use zirbana_managed_databases::servers::{Backup, CopyMethod, Point};
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::{Action, Change, Conflict};
 use zirbana_provisioning::outputs::Outputs;
@@ -18,16 +16,17 @@ use zirbana_provisioning::procedure::{Next, Until};
 use zirbana_provisioning::record::Request;
 use zirbana_state::Scope;
 
+use super::Open;
 use super::queues::partners;
-use super::{Open, Remains, RestoreResult, Withdrawal};
 use crate::accounts::credentials::supplier;
 use crate::changes::execution::Executor;
 use crate::definition::target::Apps;
+use crate::errors::failure::report;
 use crate::errors::{both, refused};
 use crate::operator::Operator;
+use crate::releases::Applied;
 use crate::services::Administration;
 use crate::services::hosted::managed;
-use crate::state::work::continuity::RecoveryStage;
 use crate::state::work::servers::{HostedServer, ReplacementStage, RestoredServer};
 use crate::state::work::{Infrastructure, Supplied};
 use crate::state::{Snapshot, claimed, environment_address};
@@ -35,29 +34,30 @@ use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+// --- [PLANS]
+
+#[report(PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 #[schemars(rename = "HostedRestoration")]
 pub struct Restoration {
-    pub(super) backend: Name,
-    pub(super) environment: Name,
+    environment: Name,
     instance: Name,
     order: RestoredServer,
     databases: BTreeSet<Address>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    borrowers: BTreeSet<EnvironmentAddress>,
+    borrowers: BTreeSet<EnvironmentAddress> = BTreeSet::new(),
 }
 
 impl Restoration {
-    pub(super) async fn apply(self, operator: &Operator<'_>) -> Result<super::Restored, DeploymentError> {
+    pub async fn apply(self, operator: &Operator<'_>) -> Result<Restored, DeploymentError> {
+        operator.require_planned(&self.environment)?;
         let Self { environment, instance, order: work, .. } = &self;
         let address = Address::from(Segment::Instance(instance.clone()));
         let scope = Scope::write([claimed(&address)]).reading([environment_address()]);
         let restoring = operator.reviewed(scope, format!("backup restore {environment} {instance}"), async |review| {
             let state = review.state();
             let [order, runtime] = [Segment::Backup, Segment::Runtime].map(|part| address.child(part));
-            let standing = state.record(&order).filter(|record| record.open().is_none()).and_then(|record| record.current.as_ref());
-            let restored = standing.filter(|request| request.work_of::<RestoredServer>() == Some(work)).and_then(|request| request.outputs_of::<RestoredServer>());
+            let standing = state.record(&order).filter(|record| record.open().is_none() && record.work_of::<RestoredServer>() == Some(work));
+            let restored = standing.and_then(|record| record.outputs_of::<RestoredServer>());
             if let Some(server) = restored.map(|restored| &restored.object).filter(|server| state.object(&runtime) == Some(*server)) {
                 return Ok(server.clone());
             }
@@ -67,7 +67,7 @@ impl Restoration {
             let state = claimed.state();
             let ordering = Change { conflict: Conflict::Amend, ..state.change(order.clone(), Action::Create, work.clone().into()) };
             let performed = Executor { claimed: claimed.context(), .. }.perform(ordering, async |step| Box::pin(claimed.order_restored_server(&state, step)).await).await;
-            match (Open::at(&claimed.state(), &order).and_then(|open| open.moving().cloned()), performed) {
+            match (Open::<RestoredServer>::at(&claimed.state(), &order).and_then(|open| open.moving().cloned()), performed) {
                 (Some(replacement), _) => Ok(replacement),
                 (None, performed) => performed?.values_of::<RestoredServer>().map(|served| served.object.clone()).ok_or_else(|| refused(&order, "recorded no server")),
             }
@@ -80,19 +80,17 @@ impl Restoration {
             tracing::warn!(instance = %self.instance, error = %failure, "could not list the databases that came back although they were deleted");
             BTreeSet::new()
         });
-        let result = RestoreResult::Hosted(Box::new(Restored { instance: self.instance, server, former, returned_databases }));
-        Ok(super::Restored { result, applied: Some(applied), .. })
+        Ok(Restored { instance: self.instance, server, former, returned_databases, applied: Some(applied) })
     }
 }
 
 impl fmt::Display for Restoration {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            environment, instance, order: RestoredServer { offering, region, unsent, copy: CopyOrder { source, point, copying, capacity, network, sources, .. } }, databases, borrowers, ..
-        } = self;
-        let (source, provider) = (&source.identity.id, supplier(offering.provider_scope().account).0);
+        let Self { environment, instance, order: RestoredServer { offering, unsent, copy: CopyOrder { source, point, copying, capacity, network, sources, .. } }, databases, borrowers } = self;
+        let scope = offering.provider_scope();
+        let (source, provider) = (&source.identity.id, supplier(scope.account).0);
         write!(out, "Restore {instance} of {environment} to {point}\n  Order a new server at {provider}")?;
-        region.iter().try_for_each(|region| write!(out, " in {region}"))?;
+        scope.region.iter().try_for_each(|region| write!(out, " in {region}"))?;
         writeln!(out, " from {source}, with the size of {source}: {capacity}")?;
         writeln!(out, "  Make it as {copying}")?;
         network.iter().try_for_each(|network| writeln!(out, "  Use network {}", network.id))?;
@@ -108,29 +106,75 @@ impl fmt::Display for Restoration {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "HostedWithdrawal")]
+pub struct Withdrawal {
+    id: Uuid,
+    environment: Name,
+    instance: Name,
+    point: Point,
+    source: String,
+    replacements: BTreeSet<String>,
+}
+
+impl Withdrawal {
+    pub async fn apply(self, operator: &Operator<'_>) -> Result<Withdrawn, DeploymentError> {
+        operator.require_planned(&self.environment)?;
+        let (Self { environment, instance, .. }, order) = (&self, order(&self.instance));
+        let scope = Scope::write([claimed(&order)]).reading([environment_address()]);
+        let withdrawing = operator.reviewed(scope, format!("backup restore {environment} {instance} --withdraw"), async |review| {
+            let current = operator.hosted_withdrawal(&review.state(), instance)?;
+            (current == self).ok_or_else(|| refused(&order, "went on since the preview. Preview giving it up again"))?;
+            let claimed = review.accept().await?;
+            claimed.record_withdrawal::<RestoredServer>(&order, "an operator gave the restore up".to_owned()).await
+        });
+        withdrawing.await?;
+        operator.remove_replacement(&order).await?;
+        Ok(Withdrawn { instance: self.instance, server: self.source })
+    }
+}
+
+impl fmt::Display for Withdrawal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, instance, point, source, replacements, .. } = self;
+        writeln!(out, "Give up the restore of {instance} of {environment} to {point}\n  {source} goes on serving {instance}")?;
+        if replacements.is_empty() { writeln!(out, "  Delete the replacement, if its supplier made one") } else { writeln!(out, "  Delete {} at its supplier", replacements.iter().format(", ")) }
+    }
+}
+
+// --- [REPORTS]
+
+#[report]
 #[schemars(rename = "HostedRestored")]
 pub struct Restored {
     pub instance: Name,
     pub server: ObjectReference,
     pub former: ObjectReference,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub returned_databases: BTreeSet<String>,
+    pub returned_databases: BTreeSet<String> = BTreeSet::new(),
+    #[serde(skip_deserializing)]
+    pub applied: Option<Applied> = None,
 }
 
 impl fmt::Display for Restored {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { instance, server, former, returned_databases } = self;
+        let Self { instance, server, former, returned_databases, applied } = self;
         writeln!(out, "{instance} is served by {}. {} stands with its data until you delete it at its supplier", server.identity.id, former.identity.id)?;
-        returned_databases
-            .iter()
-            .try_for_each(|database| writeln!(out, "  Database {database} came back with the data of that time, although it was deleted since. No app uses it, so drop it or declare it"))
+        let returned = "came back with the data of that time, although it was deleted since. No app uses it, so drop it or declare it";
+        returned_databases.iter().try_for_each(|database| writeln!(out, "  Database {database} {returned}"))?;
+        applied.iter().try_for_each(|applied| write!(out, "{applied}"))
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(derive_more::Display)]
+#[schemars(rename = "HostedWithdrawn")]
+#[display("Gave up the restore of {instance}. It stays on {server}\n")]
+pub struct Withdrawn {
+    pub instance: Name,
+    pub server: String,
+}
+
+#[report]
 pub struct Restorable {
     pub instance: Name,
     pub provider: Provider,
@@ -154,8 +198,7 @@ impl fmt::Display for Restorable {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<'state> Open<'state, RestoredServer> {
-    fn at(state: &'state Snapshot, order: &Address) -> Option<Self> { Self::all(state).find(|open| open.address == order) }
+impl Open<'_, RestoredServer> {
     const fn moving(&self) -> Option<&ObjectReference> { if let ReplacementStage::Moving(replacement) = &self.stage { Some(replacement) } else { None } }
 }
 
@@ -176,21 +219,37 @@ impl Operator<'_> {
 
     pub(super) async fn restore_hosted(&self, state: &Snapshot, name: &Name, point: Point, unsent: BTreeSet<String>) -> Result<Restoration, DeploymentError> {
         let (configured, address, databases) = self.hosted_server(state, name)?;
-        let (backend, environment) = (self.document.backend.clone(), self.name().clone());
-        let restore = address.child(Segment::Backup);
-        let order = match Open::at(state, &restore).map(|open| open.work) {
+        let (environment, restore) = (self.name().clone(), address.child(Segment::Backup));
+        let order = match Open::<RestoredServer>::at(state, &restore).map(|open| open.work) {
             Some(order) if order.copy.point == point => RestoredServer { unsent: &order.unsent | &unsent, ..order.clone() },
             Some(RestoredServer { copy: CopyOrder { point, .. }, .. }) =>
                 return Err(refused(&restore, format!("restores {name} to {point}. Repeat that restore, or give it up with `backup restore {environment} {name} --withdraw`"))),
             None => {
-                let runtime = address.child(Segment::Runtime);
-                let hosted = self.hosted_client(state, &runtime).await?;
-                let copy = hosted.order_copy(&runtime, point, state).await?;
-                RestoredServer { offering: configured.provider.clone(), region: hosted.client.server.location.region, copy, unsent }
+                let hosted = self.hosted_client(state, &address.child(Segment::Runtime)).await?;
+                RestoredServer { offering: configured.provider.clone(), copy: hosted.order_copy(point, None).await?, unsent }
             }
         };
         let borrowers = state.borrowers(&databases).map(|(backend, _)| backend.clone()).collect();
-        Ok(Restoration { backend, environment, instance: name.clone(), order, databases, borrowers })
+        Ok(Restoration { environment, instance: name.clone(), order, databases, borrowers })
+    }
+
+    pub(super) fn hosted_withdrawal(&self, state: &Snapshot, instance: &Name) -> Result<Withdrawal, DeploymentError> {
+        let order = order(instance);
+        let Open { request, work: RestoredServer { copy: CopyOrder { source, point, .. }, .. }, stage, .. } =
+            Open::<RestoredServer>::at(state, &order).ok_or_else(|| refused(&order, "has no open restore to give up"))?;
+        let source = source.identity.id.clone();
+        let replacements = match stage {
+            ReplacementStage::Moving(replacement) => {
+                let replacement = &replacement.identity.id;
+                return Err(refused(&order, format!("serves {instance} from {replacement} already. Finish it with `apply`. {source} keeps the data from before the restore")));
+            }
+            ReplacementStage::Preparing(replacement) | ReplacementStage::Removing { replacement: Some(replacement), .. } => BTreeSet::from([replacement.identity.id]),
+            ReplacementStage::Ordering | ReplacementStage::Removing { replacement: None, .. } => {
+                let abandoned = state.record(&order).into_iter().flat_map(|record| &record.abandoned);
+                abandoned.filter_map(Request::object).map(|object| object.identity.id.clone()).collect()
+            }
+        };
+        Ok(Withdrawal { id: request.id, environment: self.name().clone(), instance: instance.clone(), point: point.clone(), source, replacements })
     }
 
     fn hosted_server<'state>(&self, state: &'state Snapshot, name: &Name) -> Result<(&'state HostedServer, Address, BTreeSet<Address>), DeploymentError> {
@@ -221,15 +280,15 @@ impl Operator<'_> {
 // --- [PROCEDURE]
 
 impl Operator<'_> {
-    pub(crate) async fn order_restored_server(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn order_restored_server(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = &step.change.address;
-        let RestoredServer { offering, copy, unsent, .. } = step.work::<RestoredServer>()?;
+        let RestoredServer { offering, copy, unsent } = step.work::<RestoredServer>()?;
         let runtime = address.parent().ok_or_else(|| refused(address, "belongs to no database server"))?.child(Segment::Runtime);
-        let account = self.accounts.database_account(address, offering).await?;
-        let (servers, source): (&dyn Supplier<Server>, _) = (&*account, &copy.source.identity.id);
+        let account = self.accounts.database_account(offering).await?;
+        let (servers, source) = (&**account, &copy.source.identity.id);
         let serves =
             || (state.object(&runtime) == Some(&copy.source)).ok_or_else(|| refused(&runtime, format!("is no longer {source}, which the restore reads. Give it up with `backup restore --withdraw`")));
-        let performing = async |step: &mut Step<'_, Infrastructure, DeploymentError>, stage| match stage {
+        let performing = async |step: &mut Step<'_, Infrastructure>, stage| match stage {
             ReplacementStage::Ordering => {
                 serves()?;
                 let left = step.abandoned(servers).await?.into_iter().find(|(_, left)| left.condition != Condition::Leaving);
@@ -246,10 +305,11 @@ impl Operator<'_> {
                 serves()?;
                 let id = &replacement.identity.id;
                 let connecting = async {
-                    let (restored, ..) = self.hosted_copy(state, &runtime, copy, &replacement).await?.complete_copy(&runtime, copy, state, step).await?;
-                    let (roles, clients) = state.valid_clients(restored.configuration.name())?;
-                    let valid = roles.iter().chain(clients.iter().map(|client| &client.login)).map(|login| login.user).collect();
-                    restored.administer(state, Some(&*step), async |server| Ok(server.end_other_logins(&valid).await.map(drop)?)).await?;
+                    let configuration = state.hosted_server(&runtime).ok_or_else(|| refused(&runtime, "has no recorded database"))?.clone();
+                    let (restored, ..) = self.complete_copy(state, configuration, copy, &replacement, step).await?;
+                    let logins = state.valid_clients(restored.configuration.name())?;
+                    let valid = logins.iter().map(|valid| valid.login.user).collect();
+                    restored.administer(Some(&*step), async |server| Ok(server.end_other_logins(&valid).await.map(drop)?)).await?;
                     Ok(restored)
                 };
                 let connected = Box::pin(connecting).await;
@@ -280,7 +340,7 @@ impl Operator<'_> {
                 Ok(Next::Undone { reason })
             }
         };
-        step.proceed(ReplacementStage::FIRST, performing, RecoveryStage::undo).await
+        step.proceed(ReplacementStage::default(), performing).await
     }
 
     pub(crate) async fn leave_former_servers(&self, state: &Snapshot, has_moved: impl Fn(&Address) -> bool) -> (BTreeSet<Address>, Vec<DeploymentError>) {
@@ -300,30 +360,30 @@ impl Operator<'_> {
     pub(super) async fn finish_hosted_restores(&self) -> Result<(), DeploymentError> {
         let state = self.state().await?;
         let removing = Open::<RestoredServer>::all(&state).filter(|open| matches!(open.stage, ReplacementStage::Removing { .. }));
-        let removed = stream::iter(removing).then(async |open| self.remove_replacement(open.address).await).filter_map(async |settled| settled.err()).collect::<Vec<_>>().await;
+        let removed = DeploymentError::in_turn::<(), ()>(removing.map(async |open| self.remove_replacement(open.address).await)).await;
         let moving = Open::<RestoredServer>::all(&state).any(|open| open.moving().is_some());
-        let apps = Apps::new();
-        let moved = OptionFuture::from(moving.then(|| Box::pin(self.apply(&apps)))).await.transpose();
-        let unmoved = moved.map_or_else(|failure| vec![failure], |applied| applied.map_or_default(|applied| applied.outcome.into_errors().collect()));
-        DeploymentError::all(removed.into_iter().chain(unmoved))
+        let moved = if moving { Box::pin(self.apply(&Apps::new())).await.and_then(|applied| DeploymentError::all(applied.outcome.into_errors())) } else { Ok(()) };
+        both(removed, moved).map(drop)
     }
 
     async fn remove_replacement(&self, order: &Address) -> Result<(), DeploymentError> {
         let scope = Scope::write([claimed(order)]).reading([environment_address()]);
         let settling = self.claimed(scope, format!("remove the replacement of {order}"), async |claimed| {
             let state = claimed.state();
-            let Some(open) = Open::at(&state, order) else { return Ok(()) };
+            let Some(open) = Open::<RestoredServer>::at(&state, order) else { return Ok(()) };
             let executor = Executor { claimed: claimed.context(), .. };
             let performed = executor.perform(open.request.resumed(order.clone()), async |step| Box::pin(claimed.order_restored_server(&state, step)).await).await;
-            if Open::at(&claimed.state(), order).is_some() { performed.map(drop) } else { Ok(()) }
+            if Open::<RestoredServer>::at(&claimed.state(), order).is_some() { performed.map(drop) } else { Ok(()) }
         });
         settling.await
     }
 }
 
-pub(crate) fn former<'state>(state: &'state Snapshot, server: &Address, identity: &Identity) -> Option<&'state ObjectReference> {
-    let restored = state.record(&server.child(Segment::Backup))?.requests().filter_map(|request| request.work_of::<RestoredServer>());
-    restored.map(|restored| &restored.copy.source).find(|source| source.identity == *identity)
+impl Snapshot {
+    pub(crate) fn former_server(&self, server: &Address, identity: &Identity) -> Option<&ObjectReference> {
+        let restored = self.record(&server.child(Segment::Backup))?.requests().filter_map(|request| request.work_of::<RestoredServer>());
+        restored.map(|restored| &restored.copy.source).find(|source| source.identity == *identity)
+    }
 }
 
 pub(crate) fn finish(state: &mut Snapshot, left: &BTreeSet<Address>) {
@@ -334,42 +394,6 @@ pub(crate) fn finish(state: &mut Snapshot, left: &BTreeSet<Address>) {
     moving.for_each(|(record, replacement)| record.complete(Outputs::of::<RestoredServer>(replacement)));
 }
 
-pub(crate) fn unfinished(state: &Snapshot) -> Option<&Address> { Open::<RestoredServer>::of(state).map(|open| open.address) }
 pub(super) fn sources(state: &Snapshot) -> BTreeSet<Address> { Open::<RestoredServer>::all(state).filter(|open| open.moving().is_none()).filter_map(|open| open.address.parent()).collect() }
-
-// --- [WITHDRAWAL]
-
-pub(super) fn remains(state: &Snapshot, instance: &Name) -> Result<(Uuid, Remains), DeploymentError> {
-    let order = order(instance);
-    let Open { request, work: RestoredServer { copy: CopyOrder { source, point, .. }, .. }, stage, .. } = Open::at(state, &order).ok_or_else(|| refused(&order, "has no open restore to give up"))?;
-    let source = source.identity.id.clone();
-    let replacements = match stage {
-        ReplacementStage::Moving(replacement) => {
-            let replacement = &replacement.identity.id;
-            return Err(refused(&order, format!("serves {instance} from {replacement} already. Finish it with `apply`. {source} keeps the data from before the restore")));
-        }
-        ReplacementStage::Preparing(replacement) | ReplacementStage::Removing { replacement: Some(replacement), .. } => BTreeSet::from([replacement.identity.id]),
-        ReplacementStage::Ordering | ReplacementStage::Removing { replacement: None, .. } => {
-            let abandoned = state.record(&order).into_iter().flat_map(|record| &record.abandoned);
-            abandoned.filter_map(Request::object).map(|object| object.identity.id.clone()).collect()
-        }
-    };
-    Ok((request.id, Remains::Hosted { instance: instance.clone(), point: point.clone(), source, replacements }))
-}
-
-impl Operator<'_> {
-    pub(super) async fn give_up_replacement(&self, instance: &Name, withdrawal: &Withdrawal) -> Result<(), DeploymentError> {
-        let order = order(instance);
-        let scope = Scope::write([claimed(&order)]).reading([environment_address()]);
-        let withdrawing = self.reviewed(scope, format!("backup restore {} {instance} --withdraw", self.name()), async |review| {
-            let (id, remains) = remains(&review.state(), instance)?;
-            ((id, &remains) == (withdrawal.id, &withdrawal.remains)).ok_or_else(|| refused(&order, "went on since the preview. Preview giving it up again"))?;
-            let claimed = review.accept().await?;
-            claimed.record_withdrawal::<RestoredServer>(&order, "an operator gave the restore up".to_owned()).await
-        });
-        withdrawing.await?;
-        self.remove_replacement(&order).await
-    }
-}
 
 fn order(instance: &Name) -> Address { Address::from(Segment::Instance(instance.clone())).child(Segment::Backup) }

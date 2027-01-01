@@ -1,16 +1,17 @@
 use core::{assert_matches, slice::from_ref};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::json;
 use zirbana_accounts::{Location, Lookup, Provider, ProviderError, Refusal, Supplier, cloudflare};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, accounts, online, orders_once};
-use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
-use zirbana_dns::zones::{ApexTtls, Content, Zone};
+use zirbana_dns::records::{RecordKey, RecordSet, RecordType, Ttl};
+use zirbana_dns::zones::{Content, Zone};
 use zirbana_dns::{DnsError, Publication, RecordChange, ZoneClient, ZoneProvider};
 
-use crate::publications::SHOP;
+use crate::publications::{SHOP, held, restored};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,12 +22,6 @@ const TTL: Ttl = Ttl::Seconds(600);
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn write_records(zone: &ZoneClient, sets: &[RecordSet]) -> Result<(), DnsError> { zone.send(&created(sets), Some(SHOP)).await.map(drop) }
-
-async fn beside(zone: &ZoneClient, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
-    Ok(zone.contents().await?.into_iter().map(|row| row.observed.key).filter(|key| !known.contains(key)).collect())
-}
-
-async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -77,9 +72,7 @@ fn with_provider(provider: Provider, run: impl AsyncFnOnce(&Internet, &Arc<dyn Z
         _ => (
             Shelf::digitalocean(|objects| {
                 objects.stock("domains/example.org", &json!({ "name": OTHER }));
-                objects.stock("domains/example.org/records/7000", &json!({ "id": 7_000, "name": "0/25", "type": "A", "data": "198.51.100.4" }));
-                objects.stock("domains/later.example", &json!({ "name": "later.example" }));
-                objects.stock("domains/later.example/records/7001", &json!({ "id": 7_001, "name": "www", "type": "FUTURE", "ttl": 300, "data": "198.51.100.4" }));
+                objects.stock("domains/example.org/records/7000", &json!({ "id": 7_000, "name": "0/25", "type": "FUTURE", "data": "198.51.100.4" }));
             }),
             || Ok(Arc::new(accounts::digitalocean(None)?)),
         ),
@@ -198,18 +191,17 @@ fn every_set_a_zone_cannot_hold_is_named_before_a_write(#[case] provider: Provid
 #[rstest]
 fn a_zone_names_every_record_beside_ours_or_fails(#[values(Provider::Azure, Provider::Cloudflare, Provider::Digitalocean, Provider::Google)] provider: Provider) -> Outcome {
     with_provider(provider, async |internet, zones| {
-        assert_eq!(beside(&open_zone(zones).await?, &BTreeSet::new()).await?, BTreeSet::new(), "a zone nobody wrote to holds nothing of anybody");
+        assert_eq!(held(&open_zone(zones).await?).await?, BTreeSet::new(), "a zone nobody wrote to holds nothing of anybody");
         let zone = ZoneClient::open(Arc::clone(zones), OTHER, None).await?;
-        let known = (0..200).map(|number| address(&format!("host-{number}.{OTHER}"), TTL, "203.0.113.7")).collect::<Result<Vec<_>, _>>()?;
-        let others = [(OTHER, "TXT", "theirs"), ("team.example.org", "NS", "ns1.example.net"), ("host-7.example.org", "TXT", "theirs")];
-        let others = others.try_map(|(name, kind, value)| RecordSet::parse(name, kind, TTL, [value]))?;
-        write_records(&zone, &[known.as_slice(), &others].concat()).await?;
-        let known = known.iter().map(|set| set.key().clone()).collect::<BTreeSet<_>>();
-        let others = others.iter().map(|set| Ok(set.key().clone())).chain(["0/25.example.org. A".parse::<RecordKey>()]).collect::<Result<BTreeSet<_>, _>>()?;
-        assert_eq!(beside(&zone, &known).await?, others, "{OTHER} beside the records we know");
+        let hosts = (0..200).map(|number| address(&format!("host-{number}.{OTHER}"), TTL, "203.0.113.7"));
+        let beside = [(OTHER, "TXT", "theirs"), ("team.example.org", "NS", "ns1.example.net"), ("host-7.example.org", "TXT", "theirs")];
+        let sets = hosts.chain(beside.map(|(name, kind, value)| RecordSet::parse(name, kind, TTL, [value]))).collect::<Result<Vec<_>, _>>()?;
+        write_records(&zone, &sets).await?;
+        let bound = "0/25.example.org. A".parse::<RecordKey>()?.name;
+        let expected = sets.into_iter().map(|set| (set.key().name.clone(), Some(set))).chain([(bound, None)]).collect::<BTreeSet<_>>();
         let reading = internet.sweep(async |line| {
-            let answer = line.during(beside(&zone, &known)).await;
-            assert_eq!(answer.unwrap_or_else(|_| others.clone()), others, "{line}, and the zone answers without all it holds");
+            let answer = line.during(zone.contents()).await.map(|rows| rows.into_iter().map(|row| (row.observed.key.name.clone(), row.observed.content.set().cloned())).collect());
+            assert_eq!(answer.unwrap_or_else(|_| expected.clone()), expected, "{line}, and the zone answers without all it holds, or with a record that its supplier alone can answer");
             Ok(())
         });
         reading.await
@@ -221,7 +213,7 @@ fn a_zone_names_every_record_beside_ours_or_fails(#[values(Provider::Azure, Prov
 #[case::cloudflare(Provider::Cloudflare, OTHER, None, Content::Managed)]
 #[case::google_policy(Provider::Google, OTHER, None, Content::Routed { policies: vec!["geo".to_owned()] })]
 #[case::google_alias(Provider::Google, "aliased.example", Some("aliased"), Content::Alias { target: "balancer.example.net.".to_owned() })]
-#[case::a_type_nobody_knows_yet(Provider::Digitalocean, "later.example", None, Content::Unreadable { reason: "its type FUTURE is unknown here".to_owned() })]
+#[case::a_type_nobody_knows_yet(Provider::Digitalocean, OTHER, None, Content::Unreadable { reason: "its type FUTURE is unknown here".to_owned() })]
 fn a_record_only_its_supplier_can_answer_says_what_it_is(#[case] provider: Provider, #[case] domain: &str, #[case] id: Option<&str>, #[case] content: Content) -> Outcome {
     with_provider(provider, async |_, zones| {
         let rows = ZoneClient::open(Arc::clone(zones), domain, id).await?.contents().await?;
@@ -262,6 +254,7 @@ fn a_value_is_kept_in_the_form_of_its_supplier_or_refused(#[values(Provider::Azu
             internet.reset().await?;
             let zone = open_zone(zones).await?;
             let set = RecordSet::parse(&format!("{name}.{DOMAIN}"), kind, TTL, [value])?;
+            assert_eq!(restored(&set)?, set, "what is stored of {kind} {value}");
             match zone.check(&set) {
                 Err(DnsError::Unsupported { .. }) if refusing.contains(&provider) => (),
                 accepted => {
@@ -333,13 +326,13 @@ fn the_ttl_of_the_apex_changes_without_its_records(#[values(Provider::Azure, Pro
             Ok(rows.map(|set| (set.key().clone(), set.values().clone())).sorted().collect())
         };
         let (former, servers) = (zone.apex_ttls().await?, name_servers().await?);
-        let desired = ApexTtls { name_servers: 300, start_of_authority: Some(900) };
-        zone.set_apex_ttls(desired).await?;
-        assert_eq!((zone.apex_ttls().await?, name_servers().await?), (desired, servers));
+        let desired = BTreeMap::from([(RecordType::NS, 300), (RecordType::SOA, 900)]);
+        zone.set_apex_ttls(&desired).await?;
+        assert_eq!((zone.apex_ttls().await?, name_servers().await?), (desired.clone(), servers));
         internet.written();
-        zone.set_apex_ttls(desired).await?;
+        zone.set_apex_ttls(&desired).await?;
         assert_eq!(internet.written(), 0, "nothing is left to change");
-        zone.set_apex_ttls(former).await?;
+        zone.set_apex_ttls(&former).await?;
         assert_eq!(zone.apex_ttls().await?, former);
         Ok(())
     })

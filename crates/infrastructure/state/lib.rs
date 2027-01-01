@@ -1,4 +1,4 @@
-#![feature(array_try_map, associated_type_defaults, default_field_values, error_reporter, impl_trait_in_assoc_type, mut_restriction, nonpoison_mutex, sync_nonpoison)]
+#![feature(array_try_map, associated_type_defaults, default_field_values, error_reporter, mut_restriction, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -23,10 +23,10 @@ mod tree;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use attachments::Blob;
-pub use claim::{Claim, ClaimRequest};
+pub use claim::Claim;
 pub use document::Document;
 pub use encryption::{Readers, Sealed, StateKey};
-pub use errors::{KeyFault, StateFailure, Unreleased};
+pub use errors::{KeyFault, StateFailure, Unreleased, unless_held};
 pub use partition::{Inspection, Partition};
 pub use records::{Address, Snapshot, Value};
 pub use scope::{Holder, Scope};

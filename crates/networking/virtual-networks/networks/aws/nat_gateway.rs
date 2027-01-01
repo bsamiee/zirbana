@@ -2,18 +2,17 @@ use core::{future::ready, net::Ipv4Addr};
 use std::{collections::BTreeSet, io::ErrorKind};
 
 use async_trait::async_trait;
-use aws_sdk_ec2::types::{self, Address, AvailabilityMode, AvailabilityZoneAddress, DomainType, Filter, NatGatewayState, ResourceType, TagSpecification};
+use aws_sdk_ec2::types::{self, Address, AvailabilityMode, AvailabilityZoneAddress, DomainType, NatGatewayState, ResourceType, TagSpecification};
 use aws_sdk_ec2::{Client, primitives::DateTime};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{self, Native, filter, made, owner_tags, tag};
 use zirbana_accounts::aws::{Account, PROVIDER, write_error};
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier, gone,
-};
+use zirbana_accounts::{Condition, Discovery, Location, Lookup, Mutations, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission, Supplier, gone};
 
 use super::missing;
+use crate::networks::reserved;
 use crate::resources::{Integrity, NatGateway, NatGatewayRequest, Placement, TimeoutSeconds};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -33,7 +32,6 @@ struct RetainedAddress {
 
 #[async_trait]
 impl Supplier<NatGateway> for Account {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None } }
     fn list(&self) -> Discovery<'_, NatGateway> { gateways(self).try_filter(|found| ready(found.observed.integrity != Integrity::Ended)).boxed() }
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<NatGateway>>, ProviderError> { lookup.select(PROVIDER, gateways(self)).await }
 
@@ -48,7 +46,9 @@ impl Supplier<NatGateway> for Account {
 
     async fn create(&self, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         if !wanted.addresses.is_empty() {
-            let allocations = allocation_ids(self, wanted.addresses).await?;
+            let held = Address::list(&Client::new(self.config()), &[]);
+            let held = held.try_filter_map(|address| ready(Ok(address.public_ip().and_then(|ip| ip.parse::<Ipv4Addr>().ok()).zip(address.allocation_id))));
+            let allocations = reserved(PROVIDER, wanted.addresses, held).await?;
             return create_gateway(self, self.location(), &wanted, allocations, owner, None).await;
         }
         let (key, purpose) = RESERVED;
@@ -130,7 +130,7 @@ fn observed(named: &impl Native, native: Option<&types::NatGateway>, reserved: O
         }
         Some(_) | None => Condition::Pending,
     };
-    let placement = native.and_then(|native| native.vpc_id()).map(|network| Placement { network: network.to_owned(), subnet: None, default_gateway: false });
+    let placement = native.and_then(|native| native.vpc_id()).map(|network| Placement { network: network.to_owned(), subnet: None });
     let addresses = native.into_iter().flat_map(types::NatGateway::nat_gateway_addresses).filter_map(|held| held.public_ip());
     let addresses = addresses.map(str::parse).collect::<Result<BTreeSet<Ipv4Addr>, _>>().map_err(ProviderError::sdk(PROVIDER, "decode the addresses of the NAT gateway"))?;
     let uplink = native.and_then(|native| native.subnet_id()).map(str::to_owned);
@@ -161,13 +161,6 @@ async fn create_gateway(account: &Account, location: &Location, wanted: &NatGate
     };
     let created = creation.send().await.map_err(write_error)?;
     made(created.nat_gateway.and_then(|native| native.nat_gateway_id), owner)
-}
-
-async fn allocation_ids(account: &Account, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<String>, ProviderError> {
-    let stated = Filter::builder().name("public-ip").set_values(Some(addresses.iter().map(ToString::to_string).collect())).build();
-    let held = Address::list(&Client::new(account.config()), &[stated]).try_filter_map(|address| ready(Ok(address.allocation_id))).try_collect::<BTreeSet<_>>().await?;
-    (held.len() == addresses.len()).ok_or_else(|| PROVIDER.refuse(format_args!("the Elastic IPs {}", addresses.iter().format(", ")), Refusal::Absent))?;
-    Ok(held.into_iter().collect())
 }
 
 async fn release(account: &Account, location: &Location, reserved: Option<&str>) -> Result<Operation, ProviderError> {

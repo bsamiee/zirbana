@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Reflection;
 using System.Text;
@@ -14,7 +15,7 @@ internal sealed record Position(ImmutableList<object> Path, Site? Site, Immutabl
 {
     public static Position Root { get; } = new([], null, []);
 
-    public bool Declares(IProducer producer) => !Above.IsEmpty && Above.Peek() is Owned owned && (producer.Address is null || owned.Rows is not IDictionary);
+    public bool Declares(Declaration declaration) => !Above.IsEmpty && Above.Peek() is Owned owned && (declaration.Address is null || owned.Rows is not IDictionary);
 
     public Position At(object step) => this with { Path = Path.Add(step) };
 
@@ -46,6 +47,7 @@ internal sealed class Evaluation
 
     // --- [VALUES]
 
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "The trimmer keeps every field of an enum, and each enum of a definition names its fields")]
     private JsonNode? Write(object? value, Position position) => value switch
     {
         null => null,
@@ -57,7 +59,8 @@ internal sealed class Evaluation
         double number when double.IsFinite(number) => JsonNode.Parse(Fraction(number)),
         Enum word => JsonValue.Create(word.GetType().GetField($"{word}")!.GetCustomAttribute<JsonStringEnumMemberNameAttribute>()!.Name),
         Choice => Write(Choice.Unwrap(value), position),
-        Setting setting when position.Declares(setting) => Write(setting.Value, Record(position.In(setting), setting.Site)),
+        DeclaredSetting { Call.Site: { } site } setting when position.Declares(setting) => Write(setting.Value, Record(position.In(setting), site)),
+        DeclaredSetting setting => Write(new Setting(setting), position),
         Output output => Resolve(output.Producer, output.Name, position, address => new JsonObject { ["output"] = new JsonObject { ["from"] = address, ["field"] = output.Field } }),
         Expression expression => Write(expression.Content, position),
         IRecorded and Declaration { Reference: { } address, Call.Site: { } site } => Write(address, Record(position, site)),
@@ -107,7 +110,7 @@ internal sealed class Evaluation
         var keys => Refuse(position, $"{request}, which {app} declares {Declaration.Under(keys, "State one of these keys")}"),
     };
 
-    private JsonNode? Resolve(IProducer producer, string name, Position position, Func<string, JsonNode?> write)
+    private JsonNode? Resolve(Declaration producer, string name, Position position, Func<string, JsonNode?> write)
     {
         bool Holds(Declaration holder) => holder.Keys(producer) is not [];
         Declaration[] above = [.. Declarations(position)];

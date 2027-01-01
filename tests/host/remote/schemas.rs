@@ -1,76 +1,17 @@
-use core::error::Error;
-use core::time::Duration;
-
+use sysexits::ExitCode;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Partitioning, Process, Ready, Renamed, Structure, app, image, postgres};
 use zirbana_placement::catalog::ServiceEngine;
 
 use crate::support::deployment::Deployment;
-use crate::support::machines::Machine;
+use crate::support::machines::DIRECT;
 use crate::support::programs::{idle, kill_on_stop};
+use crate::support::stores::Login;
 use crate::support::{Invocation, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DATABASE: &str = "till_db";
-const ROWS: u32 = 300_000;
-const CENTS: u32 = 100;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-struct Release {
-    seller: &'static str,
-    price: &'static str,
-    unit: u32,
-    former: Option<&'static str>,
-}
-
-impl Release {
-    const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-
-    fn worth(&self) -> String { format!("{} * {}", self.price, CENTS / self.unit) }
-
-    fn declarations(&self) -> String {
-        format!(
-            "CREATE TABLE sale (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, {} integer NOT NULL, receipt integer NOT NULL, seller text NOT NULL);
-             CREATE TABLE complaint (seller text NOT NULL, reason text NOT NULL);",
-            self.price
-        )
-    }
-
-    fn structure(&self) -> Structure {
-        let structure = Structure::new("sql").lock_timeout(format!("{}s", Self::LOCK_TIMEOUT.as_secs()));
-        self.former
-            .iter()
-            .fold(structure, |structure, former| structure.renames(format!("public.sale.{former}"), Renamed::converted(self.price, format!("{former} * {CENTS}"), format!("{} / {CENTS}", self.price))))
-    }
-
-    fn sell(&self) -> Process {
-        const SELL: &str = r#"{
-            printf '%s\n' "$0"
-            while turn=$((turn + 1)); do
-                printf '\\set turn %s\n%s\n' "$turn" "$1"
-                sleep 0.1
-            done
-        } | exec psql "$ZIRBANA_DB_URL" -XAtq"#;
-        let Self { seller, price, unit, .. } = self;
-        let stock = format!(
-            "INSERT INTO sale ({price}, receipt, seller) SELECT (n % 500 + 1) * {unit}, (n % 500 + 1) * {CENTS}, '{seller}' FROM generate_series(1, {ROWS}) n WHERE NOT EXISTS (SELECT FROM sale);"
-        );
-        let statements = [
-            format!("INSERT INTO sale ({price}, receipt, seller) VALUES (:turn * {unit}, :turn * {CENTS}, '{seller}')"),
-            format!("UPDATE sale SET {price} = {price} + {unit}, receipt = receipt + {CENTS} WHERE id = :turn * 7919 % {} + 1", ROWS - 1),
-            format!(
-                "INSERT INTO complaint SELECT '{seller}', format('sale %s has the price %s and a receipt of %s', id, {price}, receipt) FROM sale WHERE {} IS DISTINCT FROM receipt LIMIT 1",
-                self.worth()
-            ),
-        ];
-        let checked = statements.map(|statement| format!("{statement};\n\\if :ERROR\nINSERT INTO complaint VALUES ('{seller}', :'LAST_ERROR_MESSAGE');\n\\endif\n"));
-        let (turn, patience) = (format!("{}\\! touch /tmp/sold", checked.concat()), Self::LOCK_TIMEOUT * 3 / 2);
-        let keep = kill_on_stop().ready(Ready::exec(["test", "-e", "/tmp/sold"]));
-        Process::new().entry(["sh", "-c", SELL, &stock, &turn]).env("PGOPTIONS", format!("-c lock_timeout={}", patience.as_millis())).keep(keep)
-    }
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -80,80 +21,43 @@ async fn deploy(shop: &Deployment, declarations: &str, structure: Structure, sel
     shop.deploy(&shop.backend().apps(till).environments(shop.production())).await
 }
 
-async fn release(shop: &Deployment, next: &Release) -> Outcome { deploy(shop, &next.declarations(), next.structure(), next.sell()).await }
-
-async fn as_the_app(web: &Machine, statement: &str) -> Outcome<String> {
-    const ASK: &str = r#"exec psql "$ZIRBANA_DB_URL" -XAtq --set=ON_ERROR_STOP=1 -c "$0""#;
-    let copy = web.copy("app:till/process:sell").await?;
-    Ok(web.exec(&["docker", "exec", &copy, "sh", "-c", ASK, statement])?)
-}
-
-async fn receipts(web: &Machine, reader: &Release) -> Outcome<String> {
-    as_the_app(web, &format!("SELECT seller, bool_and({} IS NOT DISTINCT FROM receipt) FROM sale GROUP BY seller ORDER BY seller", reader.worth())).await
-}
-
-async fn sells_on(web: &Machine) -> Outcome {
-    const LAST: &str = "(SELECT last_value FROM pg_sequences WHERE sequencename = 'sale_id_seq')";
-    let last = web.query(DATABASE, &format!("SELECT {LAST}")).await?;
-    web.until(DATABASE, &format!("{LAST} > {last}")).await
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn two_releases_sell_from_one_large_table_while_its_price_gets_another_name_and_unit() -> Outcome {
-    const FIRST: Release = Release { seller: "first", price: "amount", unit: 1, former: None };
-    const SECOND: Release = Release { seller: "second", price: "cents", unit: CENTS, former: Some("amount") };
-    const THIRD: Release = Release { seller: "third", ..SECOND };
-    const WAITS: &str = "EXISTS (SELECT FROM pg_locks WHERE relation = 'sale'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted)";
-    const IS_OPEN: &str = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'sale'::regclass AND attname = 'cents')";
-    const SELL_AT_ONCE: &str = "max(id) FILTER (WHERE seller = 'first') > min(id) FILTER (WHERE seller = 'second') FROM sale";
+async fn a_column_keeps_its_former_name_until_no_release_returns_to_it_and_one_that_comes_too_late_is_refused() -> Outcome {
+    const SELL: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "$0" && touch /tmp/sold && exec tail -f /dev/null"#;
+    const SOLD: &str = "SELECT count(*), min(cents), max(cents) FROM sale";
     const COLUMNS: &str = "SELECT string_agg(attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'sale'::regclass AND attnum > 0 AND NOT attisdropped";
+    const WAITED: &str = "EXISTS (SELECT FROM pg_locks WHERE relation = 'sale'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted AND clock_timestamp() - waitstart > '4 s')";
     let shop = Deployment::start("renamed").await?;
     let [web] = &shop.machines;
-    release(&shop, &FIRST).await?;
-
-    let mut session = shop.postgres(web, DATABASE).await?;
-    sqlx::raw_sql("SET idle_in_transaction_session_timeout = 0; BEGIN; LOCK TABLE sale IN ACCESS SHARE MODE").execute(&mut session).await?;
-    let is_last_unfilled = format!("(SELECT array_agg(id) FROM sale WHERE cents IS NULL) = ARRAY[{ROWS}::bigint]");
-    let interfering = async {
-        web.until(DATABASE, WAITS).await?;
-        sells_on(web).await.map_err(|error| format!("nobody sells while the change waits for a long read: {error}"))?;
-        sqlx::raw_sql("COMMIT").execute(&mut session).await?;
-
-        shop.until(WITHIN, async || Ok(sqlx::query_scalar::<_, bool>(IS_OPEN).fetch_one(&mut session).await?), |is_open| *is_open).await?;
-        sqlx::raw_sql("BEGIN").execute(&mut session).await?;
-        sqlx::query("SELECT FROM sale WHERE id = $1 FOR UPDATE").bind(i64::from(ROWS)).execute(&mut session).await?;
-        web.until(DATABASE, &is_last_unfilled).await?;
-        sells_on(web).await.map_err(|error| format!("nobody sells while the backfill waits for one row: {error}"))?;
-        web.holds(DATABASE, &is_last_unfilled).await?;
-        sqlx::raw_sql("COMMIT").execute(&mut session).await?;
-        Ok::<_, Box<dyn Error>>(())
+    let release = async |version: &str, [price, worth]: [&str; 2], structure: Structure| {
+        let sale = format!("INSERT INTO sale ({price}) VALUES ({worth})");
+        let sell = Process::new().entry(["sh", "-c", SELL, &sale]).env("VERSION", version).keep(kill_on_stop().ready(Ready::exec(["test", "-e", "/tmp/sold"])));
+        deploy(&shop, &format!("CREATE TABLE sale (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, {price} integer NOT NULL);"), structure, sell).await
     };
-    match tokio::join!(release(&shop, &SECOND), interfering) {
-        (Ok(()), Ok(())) => (),
-        (released, interfered) => return Err(format!("the second release: {released:?}, the sales during it: {interfered:?}").into()),
-    }
-    web.holds(DATABASE, SELL_AT_ONCE).await.map_err(|error| format!("the first release sold nothing beside the second: {error}"))?;
-    assert_eq!(receipts(web, &SECOND).await?, "first|t\nsecond|t", "the second release reads every sale by its own name");
-
+    let renamed = || Structure::new("sql").lock_timeout("20s").renames("public.sale.amount", Renamed::converted("cents", "amount * 100", "cents / 100"));
+    let sold = async || -> Outcome<[String; 2]> { Ok([web.query(DATABASE, SOLD).await?, web.query(DATABASE, COLUMNS).await?]) };
+    release("first", ["amount", "7"], Structure::new("sql")).await?;
+    let first = *shop.last_release().await?.apps.values().next().ok_or("the release has no app")?;
+    let mut reader = Login::administrator(&shop.state().await?, DATABASE, DATABASE)?.through(web).await?.database().await?;
+    sqlx::raw_sql("BEGIN; LOCK TABLE sale IN ACCESS SHARE MODE").execute(&mut reader).await?;
+    let reading = async {
+        let waited = web.until(DATABASE, WAITED).await;
+        sqlx::raw_sql("COMMIT").execute(&mut reader).await?;
+        Outcome::Ok(waited.map_err(|failure| format!("a change that may wait 20 seconds gives up before: {failure}"))?)
+    };
+    let (released, waited) = tokio::join!(release("second", ["cents", "700"], renamed()), reading);
+    waited.and(released)?;
+    assert_eq!(sold().await?, ["2|700|700", "id amount cents"], "the second release reads the sale of the first by its own name and unit");
     shop.engine(&["rollback", "production", "--apply"]).text().await?;
-    let returned = web.query(DATABASE, "SELECT max(id) FROM sale").await?;
-    web.until(DATABASE, &format!("EXISTS (SELECT FROM sale WHERE seller = 'first' AND id > {returned})")).await?;
-    for (names, reader) in [("its own name", &FIRST), ("the name of the second", &SECOND)] {
-        assert_eq!(receipts(web, reader).await?, "first|t\nsecond|t", "every sale by {names} after the first release returned");
-    }
-
-    release(&shop, &SECOND).await?;
-    assert_eq!(receipts(web, &FIRST).await?, "first|t\nsecond|t", "the former name stays while a rollback can return the first release");
-    release(&shop, &THIRD).await?;
+    release("second", ["cents", "700"], renamed()).await?;
+    assert_eq!(sold().await?, ["4|700|700", "id amount cents"], "the first release came back to its own name, and could do so again");
+    release("third", ["cents", "700"], renamed()).await?;
     shop.converge().await?;
-    assert_eq!(web.query(DATABASE, COLUMNS).await?, "id receipt seller cents", "neither the release that serves nor the one before it uses the former name");
-    sells_on(web).await?;
-    assert_eq!(receipts(web, &THIRD).await?, "first|t\nsecond|t\nthird|t", "a sale lost its price with the former name");
-    assert_eq!(as_the_app(web, &format!("SELECT count(*) FROM sale WHERE id <= {ROWS}")).await?, ROWS.to_string(), "sales from before the rename");
-    let complaints = as_the_app(web, "SELECT DISTINCT seller, reason FROM complaint").await?;
-    assert_eq!(complaints, "", "a release waited for a lock beyond the stated time, was refused, or read a price that is not on the receipt");
+    let refusal = shop.engine(&["rollback", "production", "--apply", "--to", &first.to_string()]).refused(ExitCode::DataErr).await?;
+    assert!(refusal.contains("no longer works with the database"), "the first release sells by a name that is gone: {refusal}");
+    assert_eq!(sold().await?, ["5|700|700", "id cents"], "neither the release that serves nor the one before it uses the former name");
     Ok(())
 }
 
@@ -166,7 +70,7 @@ async fn the_controller_adds_partitions_before_a_growing_table_runs_out_of_them(
     let structure = Structure::new("sql").partitions("public.sale", Partitioning::count(SPAN));
     deploy(&shop, "CREATE TABLE sale (number bigint NOT NULL) PARTITION BY RANGE (number);", structure, idle()).await?;
     let end = web.query(DATABASE, END).await?.parse::<u32>()?;
-    let sell = async |number: u32| as_the_app(web, &format!("INSERT INTO sale VALUES ({number})")).await;
+    let sell = async |number: u32| web.psql("app:till/process:sell", DIRECT, &format!("INSERT INTO sale VALUES ({number})")).await;
     sell(end - 1).await?;
 
     shop.install_controller(web).await?;

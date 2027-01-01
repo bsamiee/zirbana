@@ -82,8 +82,7 @@ impl Project {
     }
 }
 
-fn progress<Status>(reading: &'static str, name: &str, found: Result<Result<Status, String>, Error>, done: &Status, underway: &[Status]) -> Result<Progress, ProviderError>
-where Status: Debug + PartialEq {
+fn progress<Status: Debug + PartialEq>(reading: &'static str, name: &str, found: Result<Result<Status, String>, Error>, done: &Status, underway: &[Status]) -> Result<Progress, ProviderError> {
     match optional(found, reading)? {
         None => Ok(Progress::Expired),
         Some(Err(reason)) => Ok(Progress::Failed { reason }),

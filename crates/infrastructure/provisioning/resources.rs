@@ -1,11 +1,13 @@
 use core::fmt::{Debug, Display};
 use core::time::Duration;
 use std::collections::BTreeSet;
+use std::io;
 
 use itertools::Itertools;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+use crate::errors::{Failure, StepError};
 use crate::graph::{Action, Conflict};
 use crate::outputs::Outputs;
 
@@ -24,6 +26,7 @@ pub trait Resources: Clone + Debug + PartialEq + Send + Sync + 'static {
     type Outputs: Default + Recordable = ();
     type Secrets: Default + Recordable = ();
     type Supplied: Recordable = ();
+    type Error: StepError<Self::Address> = Failure<Self::Address, io::Error>;
 
     fn supplied(_: &Outputs<Self>) -> Option<Self::Supplied> { None }
 

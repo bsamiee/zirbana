@@ -117,7 +117,7 @@ impl Workload {
         Self { running: Some(Assignment::from_iter([(on.clone(), 1)])), compute: BTreeMap::from([(on, compute)]), .. }
     }
 
-    pub fn and(self, later: Self) -> Self {
+    fn and(self, later: Self) -> Self {
         let compute = self.compute.into_iter().chain(later.compute).into_grouping_map().reduce(|most, _, next| most.reserve(next));
         Self {
             running: [self.running, later.running].into_iter().flatten().reduce(|one, other| one.0.into_iter().chain(other.0).collect()),

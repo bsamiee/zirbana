@@ -3,8 +3,7 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build } from "#values";
-import type * as values from "#values";
+import * as values from "#values";
 
 /** An Azure image resource ID or a version of a platform image. */
 export type Image = { readonly id: string } | {
@@ -44,12 +43,9 @@ export type VirtualMachineOptions = {
 };
 
 /** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
-export interface VirtualMachine extends values.Declared<"azure.virtualMachine"> {}
-
-/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
-function virtualMachine(options: VirtualMachineOptions): VirtualMachine;
+function virtualMachine(options: VirtualMachineOptions): definition.Capacity;
 function virtualMachine(...stated: unknown[]): unknown {
-    return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
+    return values.build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
 export type FilesOptions = {
@@ -80,12 +76,9 @@ export type FilesOptions = {
 };
 
 /** Azure Files share with NFS in a subscription and location. */
-export interface Files extends values.Declared<"azure.files"> {}
-
-/** Azure Files share with NFS in a subscription and location. */
-function files(options: FilesOptions): Files;
+function files(options: FilesOptions): definition.FilesystemSource;
 function files(...stated: unknown[]): unknown {
-    return build({"builder":"azure.files","kind":"FilesystemSource","tag":"azure.files"}, stated);
+    return values.build({"builder":"azure.files","kind":"FilesystemSource","tag":"azure.files"}, stated);
 }
 
 export type FlexibleServerOptions = {
@@ -95,8 +88,6 @@ export type FlexibleServerOptions = {
     readonly region: string;
     /** Resource group of the server. */
     readonly resourceGroup: string;
-    /** The Flexible Server SKU tier. */
-    readonly tier: string;
     /** The Flexible Server SKU name. */
     readonly size: string;
     /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
@@ -105,23 +96,17 @@ export type FlexibleServerOptions = {
 };
 
 /** Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-export interface FlexibleServer extends values.Declared<"azure.flexibleServer"> {}
-
-/** Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-function flexibleServer(options: FlexibleServerOptions): FlexibleServer;
+function flexibleServer(options: FlexibleServerOptions): definition.HostedService;
 function flexibleServer(...stated: unknown[]): unknown {
-    return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
+    return values.build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
 }
 
 export type VirtualNetworkOptions = { readonly credential?: string };
 
 /** Azure virtual network in one region of a resource group. */
-export interface VirtualNetwork extends values.Declared<"azure.virtualNetwork"> {}
-
-/** Azure virtual network in one region of a resource group. */
-function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: VirtualNetworkOptions): VirtualNetwork;
+function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: VirtualNetworkOptions): definition.NetworkProvider;
 function virtualNetwork(...stated: unknown[]): unknown {
-    return build({"arguments":["subscription","resourceGroup","region"],"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork"}, stated);
+    return values.build({"arguments":["subscription","resourceGroup","region"],"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork"}, stated);
 }
 
 export type KeyVaultOptions = {
@@ -132,12 +117,9 @@ export type KeyVaultOptions = {
 };
 
 /** An Azure Key Vault secret holding a JSON object of string values. */
-export interface KeyVault extends values.Declared<"azure.keyVault"> {}
-
-/** An Azure Key Vault secret holding a JSON object of string values. */
-function keyVault(vault: string, secret: string, options?: KeyVaultOptions): KeyVault;
+function keyVault(vault: string, secret: string, options?: KeyVaultOptions): definition.SecretSource;
 function keyVault(...stated: unknown[]): unknown {
-    return build({"arguments":["vault","secret"],"builder":"azure.keyVault","kind":"SecretSource","tag":"azure.keyVault"}, stated);
+    return values.build({"arguments":["vault","secret"],"builder":"azure.keyVault","kind":"SecretSource","tag":"azure.keyVault"}, stated);
 }
 
 export type BlobOptions = {
@@ -145,17 +127,14 @@ export type BlobOptions = {
     readonly credential?: string;
 };
 
-/** Existing Azure Blob Storage container. */
-export interface Blob extends values.Declared<"azure.blob"> {}
-
 /**
  * Existing Azure Blob Storage container.
  *
  * @param account Storage account name.
  */
-function blob(account: string, container: string, options?: BlobOptions): Blob;
+function blob(account: string, container: string, options?: BlobOptions): definition.Store;
 function blob(...stated: unknown[]): unknown {
-    return build({"arguments":["account","container"],"builder":"azure.blob","kind":"Store","tag":"azure.blob"}, stated);
+    return values.build({"arguments":["account","container"],"builder":"azure.blob","kind":"Store","tag":"azure.blob"}, stated);
 }
 
 export type DnsOptions = {
@@ -174,17 +153,14 @@ export type DnsOptions = {
     readonly protect?: boolean;
 };
 
-/** A public Azure DNS zone in its subscription and resource group. */
-export interface Dns extends values.Declared<"azure.dns"> {}
-
 /**
  * A public Azure DNS zone in its subscription and resource group.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function dns(domain: string, options: DnsOptions): Dns;
+function dns(domain: string, options: DnsOptions): definition.Zone;
 function dns(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"azure.dns","identity":["id","zone"],"kind":"Zone","tag":"azure.dns"}, stated);
+    return values.build({"arguments":["id"],"builder":"azure.dns","converted":{"id":{"address":"zone"}},"kind":"Zone","tag":"azure.dns"}, stated);
 }
 
 export const azure = { virtualMachine, files, flexibleServer, virtualNetwork, keyVault, blob, dns };

@@ -21,16 +21,17 @@ use zirbana_deployment::continuity::Backups;
 use zirbana_deployment::continuity::removal::Removed;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::releases::runs::{RunReport, RunState};
-use zirbana_deployment::state::record::{Engine, Instance, Ownership};
+use zirbana_deployment::state::record::{Instance, Ownership};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_object_storage::{REGION, servers};
+use zirbana_object_storage::{Engine, REGION};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres_tests::{PASSWORD, SharedServer};
 use zirbana_provisioning::record::Request;
 use zirbana_state::{Files, KeyFault, Postgres, StateFailure, StateKey};
 
 use crate::support::checkout::{Checkout, revise};
 use crate::support::stores::{REMOVER, WRITER, bucket_of};
-use crate::support::{BUSYBOX, Invocation, WITHIN, unique, variant};
+use crate::support::{BUSYBOX, Invocation, WITHIN, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -52,9 +53,9 @@ fn record_servers(state: &mut Snapshot) -> Outcome {
     let rows = "instance:rows".parse::<Id<{ Kind::Instance }>>()?;
     let server = |kind, engine, share: &str, owner: &Address| Ownership { category: ServiceKind::Resource(kind), engine, shares: [(share.to_owned(), owner.clone())].into(), .. };
     let servers = [
-        (literal!(Name, "main"), server(ResourceKind::Postgres, Engine::Postgres(None), "web_db", &web)),
-        (literal!(Name, "rows"), Ownership { declared: Some(rows.clone()), ..server(ResourceKind::Postgres, Engine::Postgres(None), "blog_db", &blog) }),
-        (literal!(Name, "kv"), server(ResourceKind::Kv, Engine::KeyValue(zirbana_valkey::Engine::Valkey), "web_cart", &cart)),
+        (literal!(Name, "main"), server(ResourceKind::Postgres, ServiceEngine::Postgres, "web_db", &web)),
+        (literal!(Name, "rows"), Ownership { declared: Some(rows.clone()), ..server(ResourceKind::Postgres, ServiceEngine::Postgres, "blog_db", &blog) }),
+        (literal!(Name, "kv"), server(ResourceKind::Kv, ServiceEngine::KeyValue(zirbana_valkey::Engine::Valkey), "web_cart", &cart)),
     ];
     state.services.instances.extend(servers.map(|(name, ownership)| (name.into(), Instance { ownership: Some(Box::new(ownership)), .. })));
     for protected in [web, (&rows).into(), cart] {
@@ -69,7 +70,7 @@ fn record_servers(state: &mut Snapshot) -> Outcome {
 
 #[tokio::test]
 async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_covers_it() -> Outcome {
-    let (checkout, stored) = (Checkout::new("archives").await?, ArchiveStore::with_object_lock(servers::Engine::Seaweedfs).await?);
+    let (checkout, stored) = (Checkout::new("archives").await?, ArchiveStore::with_object_lock(Engine::Seaweedfs).await?);
     let (bucket, storage) = (ArchiveStore::BUCKET, stored.storage());
     let s3 = storage.s3();
     let declare = |store: S3Compatible| {
@@ -120,7 +121,7 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     let replacement = s3.put_object().bucket(bucket).key(replaced).body(ByteStream::from_static(b"another")).send().await?;
     let version = replacement.version_id().ok_or("the locked bucket did not issue a replacement version")?;
     for (plan, archive, absent) in [("kept.json", kept, false), ("unread.json", unread, false), ("unread.json", unread, true)] {
-        let removed = variant::<Removed>(checkout.engine(&["apply", "--plan", plan, "--json"]).envs(REMOVER).text().await?.as_bytes())?;
+        let removed = checkout.engine(&["apply", "--plan", plan]).envs(REMOVER).recorded::<Removed>().await?;
         assert_eq!((removed.archive.uuid, removed.was_absent), (archive, absent), "{plan}");
     }
     let versions = s3.list_object_versions().bucket(bucket).prefix(replaced).send().await?;

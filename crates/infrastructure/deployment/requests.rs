@@ -37,8 +37,6 @@ pub const PROGRESS_PREFIX: &str = "\u{1e}";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub type At<'at, Input> = <<Input as Operation>::On as Open>::Opened<'at>;
-
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is no operation of the engine",
     note = "an operation takes one row in the `operations!` of its request module, with its arguments, what it opens, the call it makes and its report"
@@ -51,22 +49,12 @@ pub impl(crate) trait Operation: clap::Args + DeserializeOwned + JsonSchema + 's
     const EFFECT: Effect;
     const KIND: Kind = Kind::Single;
 
-    type On: Open;
     type Report<'answer>: Serialize + JsonSchema + Display + Printable;
     type Output: JsonSchema;
 
-    fn on(&self) -> Self::On;
-
-    async fn perform(self, at: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
-}
-
-#[expect(async_fn_in_trait, reason = "What is opened borrows the definition, and work on it stays on the thread that opened it")]
-pub impl(crate) trait Open {
-    type Opened<'run>;
-
     fn project(&self) -> Project { Project::Required }
 
-    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError>;
+    async fn perform(self, folder: Folder<'_>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
 }
 
 pub trait Visitor {
@@ -84,8 +72,8 @@ pub enum Effect {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Folder<'run> {
-    pub run: &'run Run,
-    pub host: &'run Host,
+    pub(crate) run: &'run Run,
+    pub(crate) host: &'run Host,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,29 +94,15 @@ impl Project {
     }
 }
 
-impl Open for Project {
-    type Opened<'run> = Folder<'run>;
-
-    fn project(&self) -> Project { *self }
-
-    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { work(Folder { run, host }).await }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Open for Name {
-    type Opened<'run> = &'run Operator<'run>;
-
-    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        Definition::load(run, host).await?.operate(run, host, self, async |operator| work(operator).await).await
+impl Run {
+    pub async fn open<T>(&self, host: &Host, target: &Target, work: impl AsyncFnOnce(&Context<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        Definition::load(self, host).await?.open(self, host, target, work).await
     }
-}
 
-impl Open for Target {
-    type Opened<'run> = &'run Context<'run>;
-
-    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        Definition::load(run, host).await?.open(run, host, self, async |context| work(context).await).await
+    pub async fn operate<T>(&self, host: &Host, environment: &Name, work: impl AsyncFnOnce(&Operator<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        Definition::load(self, host).await?.operate(self, host, environment, work).await
     }
 }
 
@@ -159,11 +133,7 @@ impl Definition {
     }
 
     pub async fn operate<T>(&self, run: &Run, host: &Host, environment: &Name, work: impl AsyncFnOnce(&Operator<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let opening = async |run: &Run| {
-            let operator = self.context(run, host).operator(environment)?;
-            work(&operator).await.map_err(|error| operator.located(error))
-        };
-        run.within(self.document().timeout).connected(opening).await
+        self.open(run, host, &Target::Named(environment.clone()), async |context| work(&context.operator(environment)?).await).await
     }
 }
 
@@ -173,46 +143,24 @@ macro_rules! operations {
     (@place (subject, $($place:tt)+) () ($(#[$($rule:tt)+])* $subject:ident: $type:ty, $($fields:tt)*) $row:tt) => {
         $crate::requests::operations! { @place ($($place)+) ($(#[$($rule)+])* $subject: $type,) ($($fields)*) $row }
     };
+    (@place ($group:ident: $members:ty, $($place:tt)+) () $after:tt $row:tt) => {
+        $crate::requests::operations! { @place ($($place)+) (#[command(flatten)] #[serde(flatten)] $group: $members,) $after $row }
+    };
     (@place (environment) $($rest:tt)+) => { $crate::requests::operations! { @place (environment, "The environment, such as production") $($rest)+ } };
     (@place (environment, $help:literal) $before:tt $after:tt $row:tt) => {
-        $crate::requests::operations! {
-            @emit [::zirbana::names::Name] [|request| request.environment.clone()] $before (#[arg(help = $help)] environment: ::zirbana::names::Name,) $after $row
-        }
+        $crate::requests::operations! { @emit [] [operate(&environment)] $before (#[arg(help = $help)] environment: ::zirbana::names::Name,) $after $row }
     };
     (@place (target) $before:tt $after:tt $row:tt) => {
         $crate::requests::operations! {
-            @emit [$crate::requests::Target] [|request| request.environment.clone()] $before (
+            @emit [] [open(&environment)] $before (
                 #[arg(default_value = ::zirbana::reference::LOCAL, help = "The environment, such as production")] environment: $crate::requests::Target,
             ) $after $row
         }
     };
-    (@place (review) $($rest:tt)+) => { $crate::requests::operations! { @place (review as environment, "The environment, such as production") $($rest)+ } };
-    (@place (review as $name:ident, $help:literal) $before:tt $after:tt $row:tt) => {
-        $crate::requests::operations! {
-            @emit [(::zirbana::names::Name, $crate::requests::releases::Review)] [|request| (request.$name.clone(), request.review.clone())] $before (
-                #[arg(help = $help)] $name: ::zirbana::names::Name,
-                #[command(flatten)] #[serde(default, rename = "out")] review: $crate::requests::releases::Review,
-            ) $after $row
-        }
-    };
-    (@place (queue) $before:tt $after:tt $row:tt) => {
-        $crate::requests::operations! {
-            @emit [$crate::requests::databases::QueuePlace] [|request| $crate::requests::databases::QueuePlace {
-                address: request.address.clone(),
-                environment: request.environment.clone(),
-                database: request.database.clone(),
-            }] $before (
-                #[arg(help = "Queue or stream address, such as queue:orders or app:shop/stream:events")] address: ::zirbana::reference::Address,
-                #[arg(default_value = ::zirbana::reference::LOCAL, help = "The environment")] environment: $crate::requests::Target,
-                #[arg(long, value_name = "INSTANCE/NAME", help = "One of the databases that hold it, such as main/shop_db")] database: Option<$crate::state::work::continuity::Database>,
-            ) $after $row
-        }
-    };
-    (@place ($place:ident::$chosen:ident) $before:tt $after:tt $row:tt) => {
-        $crate::requests::operations! { @emit [$crate::requests::$place] [|_| $crate::requests::$place::$chosen] $before () $after $row }
-    };
-    (@place ($place:ident, $opens:expr) $before:tt $after:tt $row:tt) => { $crate::requests::operations! { @emit [$crate::requests::$place] [$opens] $before () $after $row } };
-    (@emit [$on:ty] [$opens:expr]
+    (@place (Target::Local) $before:tt $after:tt $row:tt) => { $crate::requests::operations! { @emit [] [open(&$crate::requests::Target::Local)] $before () $after $row } };
+    (@place (Project::$chosen:ident) $($rest:tt)+) => { $crate::requests::operations! { @place (Project, |_| $crate::requests::Project::$chosen) $($rest)+ } };
+    (@place (Project, $project:expr) $before:tt $after:tt $row:tt) => { $crate::requests::operations! { @emit [$project] [] $before () $after $row } };
+    (@emit [$($project:expr)?] $opens:tt
         ($($(#[$($before:tt)+])* $subject:ident: $subject_type:ty,)*) ($($(#[$($given:tt)+])* $part:ident: $part_type:ty,)*) ($($(#[$($rule:tt)+])* $field:ident: $type:ty,)*)
         { [$first:ident $($word:ident)*] $effect:ident $operation:ident |$at:ident $(, $reply:ident)?|
             $call:expr => $report:ty $(as $kind:ident $({ $($detail:tt)+ })?)? $(: $failures:expr)?, $about:literal }
@@ -233,47 +181,45 @@ macro_rules! operations {
             const EFFECT: $crate::requests::Effect = $crate::requests::Effect::$effect;
             $(const KIND: $crate::requests::Kind = $crate::requests::Kind::$kind $({ $($detail)+ })?;)?
 
-            type On = $on;
             type Report<'answer> = $report;
             type Output = $crate::requests::operations!(@output $($kind)?);
 
-            fn on(&self) -> $on {
-                let opens: fn(&Self) -> $on = $opens;
-                opens(self)
-            }
+            $(fn project(&self) -> $crate::requests::Project {
+                let project: fn(&Self) -> $crate::requests::Project = $project;
+                project(self)
+            })?
 
             async fn perform(
                 self,
-                $at: $crate::requests::At<'_, Self>,
+                folder: $crate::requests::Folder<'_>,
                 reply: &mut dyn $crate::requests::Reply<Self>,
             ) -> Result<Result<$crate::requests::ExitStatus, $crate::Cancel>, $crate::DeploymentError> {
-                $(let $subject = self.$subject;)*
-                $(let $field = self.$field;)*
+                let Self { $($subject,)* $($part,)* $($field,)* } = self;
                 $(let $reply = &mut *reply;)?
-                $crate::requests::operations!(@end reply [$($kind)?] $call => $report $(: $failures)?)
+                $crate::requests::operations!(@open folder $opens |$at| $crate::requests::operations!(@end reply [$($kind)?] $call => $report $(: $failures)?))
             }
         }
     };
+    (@open $folder:ident [] |$at:ident| $answer:expr) => {{
+        let $at = $folder;
+        $answer
+    }};
+    (@open $folder:ident [$opens:ident($place:expr)] |$at:ident| $answer:expr) => { $folder.run.$opens($folder.host, $place, async |$at| $answer).await };
     (@output List) => { Vec<Self::Report<'static>> };
     (@output $($kind:ident)?) => { Self::Report<'static> };
     (@end $reply:ident [Process] $call:expr => $report:ty) => { Box::pin($call).await };
     (@end $reply:ident [$kind:ident] $call:expr => $report:ty) => { Box::pin($call).await.map(|()| Ok($crate::requests::ExitStatus::Exited(0))) };
-    (@end $reply:ident [] $call:expr => $report:ty) => {{
-        let answer = Box::pin($call).await?;
-        let sent = $reply.send($crate::requests::Completion::<$report>::report(&answer));
-        let failures = sent.err().into_iter().chain($crate::requests::Completion::<$report>::into_failures(answer));
+    (@end $reply:ident [] $call:expr => $report:ty $(: $failures:expr)?) => {{
+        let $crate::requests::Answer { report, failures } = $crate::requests::Answer::<$report>::from(Box::pin($call).await?);
+        let sent = $reply.send(&report);
+        let failures = sent.err().into_iter().chain(failures)$(.chain($failures(report)))?;
         $crate::DeploymentError::all(failures).map(|()| Ok($crate::requests::ExitStatus::Exited(0)))
     }};
-    (@end $reply:ident [] $call:expr => $report:ty: $failures:expr) => {{
-        let answer = Box::pin($call).await?;
-        let sent = $reply.send(&answer);
-        $crate::DeploymentError::all(sent.err().into_iter().chain($failures(answer))).map(|()| Ok($crate::requests::ExitStatus::Exited(0)))
-    }};
-    ($($first:ident $($word:ident)*: $effect:ident $operation:ident($($place:tt)+) $([$($group:ident: $members:ty),+])? $({ $($fields:tt)* })?
+    ($($first:ident $($word:ident)*: $effect:ident $operation:ident($($place:tt)+) $([$($group:ident $(: $members:ty)? $(= $choice:ty)?),+])? $({ $($fields:tt)* })?
         = |$at:ident $(, $reply:ident)?| $call:expr => $report:ty $(as $kind:ident $({ $($detail:tt)+ })?)? $(: $failures:expr)?, $about:literal;)+
     ) => {
         $($crate::requests::operations! {
-            @place ($($place)+) () ($($(#[command(flatten)] #[serde(flatten)] $group: $members,)+)? $($($fields)*)?) {
+            @place ($($place)+) () ($($($fields)*)? $($(#[command(flatten)] $(#[serde(flatten)] $group: $members)? $(#[serde(default)] $group: $choice)?,)+)?) {
                 [$first $($word)*] $effect $operation |$at $(, $reply)?| $call => $report $(as $kind $({ $($detail)+ })?)? $(: $failures)?, $about
             }
         })+
@@ -297,8 +243,10 @@ pub fn each(visitor: &mut impl Visitor) {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use answers::Completion;
-pub use answers::{CapturedStream, CapturedText, Execution, Interruption, Invocation, Kind, OperationResult, Reply, Surface};
+pub(crate) use answers::Answer;
+pub use answers::{CapturedText, Execution, Invocation, Kind, OperationResult, Reply};
 pub use arguments::{Assignment, Call, Moment, Place, Request};
 pub(crate) use arguments::{choice, describe, exclusive};
 pub(crate) use operations;
+
+pub use crate::errors::Interruption;

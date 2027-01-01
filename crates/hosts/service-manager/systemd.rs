@@ -14,12 +14,12 @@ use zirbana_machine::files::Content;
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
 use crate::schedule::{Recurrence, Timing};
-use crate::service::{Activation, Readiness, Service, ServiceId, Trigger};
+use crate::service::{Readiness, Service, ServiceId, Trigger};
 use crate::status::{LoadState, ServiceStatus};
-use crate::supervision::{Attempts, Field, Limits, Reload, Restart, Scope, ServiceReload};
+use crate::supervision::{Attempts, Field, Limits, Reload, Restart, Scope, ServiceReload, Start};
 use crate::supervisor::{Control, Ending, Supervisor};
 use crate::units::{
-    EnvironmentFile, Exec, IoSchedulingClass, Job, JobMode, Limit, Percent, ServiceType, ServiceUnit, StandardOutput, TimerUnit, Unit, UnitFile, UnitName, UnitOptions, UnitProperties, UnitType,
+    Directive, EnvironmentFile, Exec, IoSchedulingClass, Job, JobMode, Limit, Percent, ServiceType, ServiceUnit, StandardOutput, TimerUnit, Unit, UnitName, UnitOptions, UnitProperties, UnitType,
     Units, bus_error, command_line, ignore_absence,
 };
 
@@ -66,13 +66,13 @@ impl Units {
 
 #[async_trait]
 impl Supervisor for Units {
-    async fn services(&self, prefix: &str) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
+    async fn services(&self, prefix: &str) -> Result<BTreeMap<ServiceId, ServiceStatus>, ServiceError> {
         let patterns = || units(&format!("{prefix}*")).map(|unit| unit.to_string()).into();
         let (loaded, files) = join(self.manager.list_units_by_patterns(Vec::new(), patterns()), self.manager.list_unit_files_by_patterns(Vec::new(), patterns())).await;
         let (loaded, files) = (loaded.map_err(bus_error("list its services"))?, files.map_err(bus_error("list its unit files"))?);
         let files = files.iter().filter_map(|(path, _)| Path::new(path).file_name()?.to_str());
         let names = loaded.iter().map(|(unit, ..)| unit.as_str()).chain(files).filter_map(|unit| Some(unit.rsplit_once('.')?.0)).collect::<BTreeSet<_>>();
-        let reading = names.into_iter().map(async |name| self.read_status(name).await.map(|status| Some((name.to_owned(), status?))));
+        let reading = names.into_iter().map(async |name| self.read_status(name).await.map(|status| Some((ServiceId::new(name.to_owned(), self.scope), status?))));
         join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
     }
 
@@ -97,14 +97,10 @@ impl Supervisor for Units {
         self.observe(name).await
     }
 
-    async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> {
-        let files = self.manager.default_limit_nofile().await.map_err(bus_error("read its limits"))?;
-        Ok(Some(files).filter(|&files| files < u64::MAX))
-    }
-
-    async fn release(&self) -> Result<Option<u32>, ServiceError> {
-        let version = self.manager.version().await.map_err(bus_error("tell its version"))?;
-        Ok(version.split(|character: char| !character.is_ascii_digit()).find_map(|digits| digits.parse().ok()))
+    async fn capabilities(&self) -> Result<(Option<u64>, Option<u32>), ServiceError> {
+        let (files, version) = join(self.manager.default_limit_nofile(), self.manager.version()).await;
+        let (files, version) = (files.map_err(bus_error("read its limits"))?, version.map_err(bus_error("tell its version"))?);
+        Ok((Some(files).filter(|&files| files < u64::MAX), version.split(|character: char| !character.is_ascii_digit()).find_map(|digits| digits.parse().ok())))
     }
 
     async fn reload_units(&self) -> Result<(), ServiceError> { self.manager.reload().await.map_err(bus_error("reload its units")) }
@@ -197,30 +193,28 @@ pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Resul
         ..
     };
     let (program, attempts) = match trigger {
-        Trigger::Continuous { restart, attempts, readiness, watchdog, reload, retain_exit } => {
-            let checker = if let Some(Readiness::Check { runner, .. }) = readiness { NEVec::try_from_vec(runner.clone()) } else { None };
-            let reloader = if let ServiceReload::Program(Reload::Command(words)) = reload { Some(words.clone()) } else { None };
+        Trigger::Continuous { restart, attempts, readiness, watchdog, reload, runtime_limit, retain_exit } => {
+            let runner = if let Some(Readiness::Check { runner, .. }) = readiness { runner.as_slice() } else { &[] };
             let program = ServiceUnit {
                 r#type: match (reload, readiness) {
                     (ServiceReload::Notify, _) => ServiceType::NotifyReload,
                     (ServiceReload::Program(_), Some(Readiness::Notify { .. })) => ServiceType::Notify,
                     (ServiceReload::Program(_), Some(Readiness::Check { .. }) | None) => ServiceType::Exec,
                 },
-                exec_start_post: checker.into_iter().map(Exec::from).collect(),
-                exec_reload: reloader.into_iter().map(Exec::from).collect(),
+                exec_start_post: NEVec::try_from_slice(runner).into_iter().map(Exec::from).collect(),
+                exec_reload: if let ServiceReload::Program(Reload::Command(words)) = reload { vec![words.clone().into()] } else { Vec::new() },
                 remain_after_exit: retain_exit.then_some(true),
                 restart: Some(*restart),
                 timeout_start: Some(bounded(Readiness::start_limit(readiness.as_ref()))),
-                runtime_max: service.runtime_limit.map(bounded),
+                runtime_max: runtime_limit.map(bounded),
                 watchdog: watchdog.map(|silence| silence.max(shortest)),
                 ..program
             };
             (program, *attempts)
         }
-        Trigger::Schedule { schedule, retries } => {
+        Trigger::Schedule { within, retries, .. } => {
             let restart = if *retries { Restart::OnFailure } else { Restart::Never };
-            let within = service.runtime_limit.map_or(schedule.within, |limit| limit.min(schedule.within));
-            (ServiceUnit { r#type: ServiceType::Oneshot, restart: Some(restart), timeout_start: Some(bounded(within)), ..program }, Attempts::Unlimited)
+            (ServiceUnit { r#type: ServiceType::Oneshot, restart: Some(restart), timeout_start: Some(bounded(*within)), ..program }, Attempts::Unlimited)
         }
     };
     let network = (id.scope == Scope::System).then(|| UnitName::new("network-online", UnitType::Target));
@@ -230,11 +224,11 @@ pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Resul
         Attempts::Count(count) => (Some(count), Limit::Infinity),
     };
     let options = UnitOptions { wants: earlier.clone(), after: earlier, start_limit_interval: Some(start_limit_interval), start_limit_burst, .. };
-    let activated = UnitName::new(&id.name, trigger.schedule().map_or(UnitType::Service, |_| UnitType::Timer));
-    let wanted_by = (*start == Activation::Automatic).then(|| activated.install_target(id.scope)).into_iter().collect();
-    let units = match trigger.schedule() {
-        Some(schedule) => vec![Unit { definition: program.into(), options, .. }, Unit { definition: timer_unit(manager, id, &schedule.timing)?.into(), wanted_by, .. }],
-        None => vec![Unit { definition: program.into(), options, wanted_by }],
+    let wanted_by = |unit_type| (*start == Some(Start::Automatic)).then(|| UnitName::new(&id.name, unit_type).install_target(id.scope)).into_iter().collect();
+    let units = match trigger {
+        Trigger::Schedule { timing, .. } =>
+            vec![Unit { definition: program.into(), options, .. }, Unit { definition: timer_unit(manager, id, timing)?.into(), wanted_by: wanted_by(UnitType::Timer), .. }],
+        Trigger::Continuous { .. } => vec![Unit { definition: program.into(), options, wanted_by: wanted_by(UnitType::Service) }],
     };
     let folder = manager.unit_folder(id.scope);
     units.iter().map(|unit| unit.files(&folder)).flatten_ok().chain(environment.map(Ok)).collect()
@@ -272,7 +266,7 @@ fn calendar_event(Recurrence { years, months, days, from_end, weekdays, hours, m
 // --- [DECODING]
 
 pub(crate) fn command_words(unit: &[u8]) -> Option<BTreeSet<String>> {
-    let UnitFile(directives) = str::from_utf8(unit).ok()?.into();
+    let directives = Directive::read(str::from_utf8(unit).ok()?);
     let commands = directives.iter().filter(|directive| directive.name.starts_with("Exec")).map(|directive| {
         let mut reader = serde_json::Deserializer::from_str(directive.value.strip_prefix(':')?);
         let words = iter::from_fn(|| reader.end().is_err().then(|| Some(String::deserialize(&mut reader).ok()?.replace("%%", "%")))).collect::<Option<Vec<_>>>()?;

@@ -1,6 +1,6 @@
-use core::{assert_matches, error::Error, net::SocketAddr, slice};
+use core::{assert_matches, net::SocketAddr, slice};
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -8,7 +8,6 @@ use hyper::Method;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Config, Descriptor, MediaType};
 use rstest::rstest;
-use serde_json::Value;
 use tokio::sync::Barrier;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_docker_tests::Service;
@@ -17,24 +16,14 @@ use zirbana_registry::layout::Layer;
 use zirbana_registry::removal::StoredManifest;
 use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, platforms, sha256, tagged};
 
+use crate::{Outcome, program};
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 const BOTH: [&str; 2] = ["linux/amd64", "linux/arm64"];
 const KIND: &str = "application/x.capture+json";
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome<T> = Result<T, Box<dyn Error>>;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn program(client: &Client, image: &PinnedImage) -> Result<String, RegistryError> {
-    let read = client.unpack(image, |_: &Value, mut layers| {
-        let mut text = String::new();
-        layers.iter_mut().try_for_each(|files| files.entries()?.try_for_each(|entry| entry?.read_to_string(&mut text).map(drop))).map(|()| text)
-    });
-    Ok(read.await?.1)
-}
 
 async fn programs(client: &Client, image: &Reference) -> Result<Vec<String>, RegistryError> {
     let resolved = client.resolve(image).await?;
@@ -43,7 +32,6 @@ async fn programs(client: &Client, image: &Reference) -> Result<Vec<String>, Reg
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn client() -> Client { Client::default() }
 fn named(host: &str, repository: &str, tag: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), tag.to_owned()) }
 
 async fn relayed(server: SocketAddr, point: &Arc<Failpoint>) -> io::Result<(String, AbortOnDropHandle<io::Result<()>>)> {
@@ -80,21 +68,21 @@ async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Faul
     let server = host.parse::<SocketAddr>()?;
     let (old, new) = (packed(&BOTH.map(|platform| (platform, "old"))).await?, packed(&BOTH.map(|platform| (platform, "new"))).await?);
     let run = async |point: &Arc<Failpoint>| {
-        let (direct, tag) = (client(), named(&host, &format!("apps-{}", uuid::Uuid::new_v4().simple()), "current"));
+        let (direct, tag) = (Client::default(), named(&host, &format!("apps-{}", uuid::Uuid::new_v4().simple()), "current"));
         direct.publish(&old, &tag).await?;
         let (relay, _wire) = relayed(server, point).await?;
-        let published = point.run(client().publish(&new, &named(&relay, tag.repository(), "current"))).await;
+        let published = point.run(Client::default().publish(&new, &named(&relay, tag.repository(), "current"))).await;
         assert!(published.as_ref().is_none_or(Result::is_ok), "{published:?} after {point}");
         let content = programs(&direct, &tag).await?;
         assert!(content == ["old"; 2] || content == ["new"; 2], "{content:?} after {point}");
         assert_eq!(direct.publish(&new, &tag).await?.digest, *new.digest(), "the next publish after {point}");
         let finished = Failpoint::off();
         let (counting, _counted) = relayed(server, &finished).await?;
-        client().publish(&new, &named(&counting, tag.repository(), "current")).await?;
+        Client::default().publish(&new, &named(&counting, tag.repository(), "current")).await?;
         assert_eq!(finished.calls(), 1, "a finished publish writes its tag alone");
         Outcome::Ok(())
     };
-    sweep(fault, 4, run).await.map_err(|broken| broken.to_string().into())
+    Ok(sweep(fault, 4, run).await?)
 }
 
 #[rstest]
@@ -102,7 +90,7 @@ async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Faul
 #[case::from_a_registry_without_it(|| Service::registry(None), Service::zot)]
 #[tokio::test]
 async fn copy_preserves_image_digests_and_referrers(#[case] source: fn() -> io::Result<Service>, #[case] destination: fn() -> io::Result<Service>) -> Outcome<()> {
-    let (client, [from, to]) = (client(), [source()?.address, destination()?.address]);
+    let (client, [from, to]) = (Client::default(), [source()?.address, destination()?.address]);
     let layout = packed(&BOTH.map(|platform| (platform, "relay"))).await?;
     let image = client.publish(&layout, &named(&from, "apps/relay", "built")).await?;
     let artifact = artifact(&client, &from).await?;
@@ -133,7 +121,7 @@ async fn copy_preserves_image_digests_and_referrers(#[case] source: fn() -> io::
 async fn concurrent_tag_claims_agree_on_the_published_image() -> Outcome<()> {
     let (host, writers) = (Service::registry(None)?.address, (0..8).map(|writer| writer.to_string()).collect::<Vec<_>>());
     let (shared, together) = (named(&host, "apps", "shared"), Barrier::new(writers.len()));
-    let written = join_all(writers.iter().map(async |writer| client().publish(&packed(&[("linux/arm64", writer)]).await?, &named(&host, "apps", writer)).await))
+    let written = join_all(writers.iter().map(async |writer| Client::default().publish(&packed(&[("linux/arm64", writer)]).await?, &named(&host, "apps", writer)).await))
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
@@ -142,10 +130,10 @@ async fn concurrent_tag_claims_agree_on_the_published_image() -> Outcome<()> {
             together.wait().await;
             Ok::<_, RegistryError>(image.digest.clone())
         };
-        client().claim(&shared, made).await
+        Client::default().claim(&shared, made).await
     });
     let claimed = join_all(claiming).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let held = client().find(&shared).await?;
+    let held = Client::default().find(&shared).await?;
     assert_eq!(claimed.iter().map(|image| &image.digest).collect::<HashSet<_>>(), held.iter().map(|image| &image.digest).collect(), "what each writer was told and what {shared} names");
     Ok(())
 }
@@ -154,7 +142,7 @@ async fn concurrent_tag_claims_agree_on_the_published_image() -> Outcome<()> {
 
 #[tokio::test]
 async fn a_cleanup_leaves_what_the_kept_image_the_filter_and_their_referrers_need() -> Outcome<()> {
-    let (client, host) = (client(), Service::registry(None)?.address);
+    let (client, host) = (Client::default(), Service::registry(None)?.address);
     let (apps, owner) = (named(&host, "apps", "current"), BTreeMap::from([("example.owner".to_owned(), "shop".to_owned())]));
     let published = async |tag: &str, programs: &[(&str, &str)], owner: &BTreeMap<String, String>| client.publish(&packed(programs).await?.annotated(owner.clone()).await?, &tagged(&apps, tag)).await;
     let [former, current, single, foreign] = [
@@ -185,12 +173,12 @@ async fn a_cleanup_leaves_what_the_kept_image_the_filter_and_their_referrers_nee
 
 #[tokio::test]
 async fn an_image_that_somebody_names_after_the_plan_stays_with_all_it_needs() -> Outcome<()> {
-    let (client, apps) = (client(), named(&Service::zot()?.address, "apps", "release"));
+    let (client, apps) = (Client::default(), named(&Service::zot()?.address, "apps", "release"));
     let published = async |tag: &str, platforms: &[&str]| client.publish(&packed(&platforms.iter().map(|platform| (*platform, tag)).collect::<Vec<_>>()).await?, &tagged(&apps, tag)).await;
     let [joined, copied, unneeded] = [published("joined", &["linux/amd64"]).await?, published("copied", &["linux/amd64"]).await?, published("unneeded", &BOTH).await?];
     let removal = client.removal(&apps, &[], |_| true).await?;
     assert_eq!(removal.manifests.len(), 5, "{removal:?}");
-    let index = client.join(&apps, slice::from_ref(&joined.digest), BTreeMap::new()).await?;
+    let index = client.join(&apps, &[(platforms::parse("linux/amd64").unwrap_or_default(), joined.digest.clone())], BTreeMap::new()).await?;
     client.copy(&index, &apps).await?;
     client.copy(&copied, &tagged(&apps, "stable")).await?;
     let removed = client.remove(removal).await?;

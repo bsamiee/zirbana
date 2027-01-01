@@ -14,7 +14,7 @@ C# files name [their package](../../sdks/dotnet/Zirbana.Definition/README.md) th
 
 Rust files name [`zirbana-declarations`](../../crates/definition/declarations/README.md) among their dependencies and return a `Backend` from `main`. Cargo compiles them with the nightly toolchain the engine was built with, which rustup installs on the first run. Compiled code stays in Cargo's cache and the lockfile in `.zirbana`, which belongs in version control. No registry has the crate yet. `ZIRBANA_DEFINITION_CRATE` names the folder that holds it, which is `rust` in the private bundle.
 
-That crate writes definitions alone and depends on `serde_json`. Rust programs that read, check or change a document use the [definition library](../../crates/definition/project/README.md). They construct a `Document` and call `compile()`, or use `Project::from_json`.
+That crate writes definitions alone and depends on `serde_json`. Rust programs that read, check or change a document use the [definition library](../../crates/definition/project/README.md). They construct a `Document` or read one with `Document::decode`, and call `compile()`.
 
 `schema` holds the document's SDK version. A stable engine accepts stable versions of its own major up to its own release. At major zero, minor versions must also match. A prerelease requires the same release and prerelease identifier. Comparison ignores SemVer build metadata.
 
@@ -161,7 +161,7 @@ In an app `override`, the native ID is a database or bucket name on its assigned
 import { app, backend, environment, instance, machine, node, override, postgres, ssh } from 'zirbana';
 
 const orders = app('orders', node('./orders'), { resources: { db: postgres() } });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 const primary = instance('postgres', 'primary', { serves: [orders] });
 const ledger = override(orders, { resources: { db: { existing: 'ledger' } } });
 
@@ -285,7 +285,7 @@ import { aws } from 'zirbana/aws';
 
 const db = postgres({ structure: './sql' });
 const api = app('api', node('./api'), { resources: { db } });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 const orders = grant(api.resource(db), { to: ['shop/production'], access: 'write' });
 
 export default backend('studio', api, environment('production', web, orders), { exchange: aws.s3('grants') });
@@ -354,7 +354,7 @@ Apps, containers and machines in use that leave the definition stay through `app
 
 Apps and containers that stay only for their users still hold data, logins and machines, and no app or container that is leaving too. So a pair ends with one `apply` or repair by a controller after the other.
 
-`grant list` shows both directions: each object with its consumers, their logins and programs, or since when nobody uses it, and what an import here waits for. When another environment cannot be read, the list names it and shows the rest from its last known state.
+`grant list` shows both directions: each object with its consumers, their logins and programs, or since when nobody uses it, and what an import here waits for, or its path. When another environment cannot be read, the list names it and shows the rest from its last known state.
 
 ```sh
 zirbana grant list production
@@ -636,6 +636,8 @@ Clients over gRPC need packages of their language:
 These rules hold in every language:
 - Each process has a module of its own, named by the key of the request
 - Types have the names of the description, and a second process renames none of them
+- Each field of a form is an argument of the call, as a parameter is. Required fields make their form required, unless it states `required: false`
+- Arguments of one name are numbered (`id`, `id2`): first those of the path, then other parameters, then fields of a form
 - Schemas that are equal in requests and answers have one type. Otherwise the caller sends `OrderInput` and receives `Order`
 - Unknown fields and unknown words of an enumeration pass in an answer, and in a type that requests share with it
 - `OrderInput` takes what the description lists

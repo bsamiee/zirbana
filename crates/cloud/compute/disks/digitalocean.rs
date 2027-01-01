@@ -1,17 +1,14 @@
-use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
-use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, PROVIDER, Team, marks, owner_tag};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
 use super::{Capabilities, Change, Disk, Image, ImageRequest, Snapshot, bytes};
 use crate::attachments::Change::{Attach, Detach};
 use crate::attachments::{Attachment, GuestDevice};
 use crate::hardware::DiskKind;
-use crate::machines::Machine;
 use crate::machines::digitalocean::{RegionSlug, droplet_id};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -82,29 +79,15 @@ impl Kind<Team> for Disk {
         Ok(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, owner, Condition::Ready, observed) })
     }
 
-    async fn find_order(team: &Team, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        Ok(ordered(team, owner).await?.filter(|disk| disk.observed.bytes >= Some(request.bytes.get())))
-    }
-
-    async fn create(team: &Team, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let disk = match ordered(team, owner).await? {
-            Some(copy) => copy,
-            None => {
-                let body = json!({
-                    "name": Owner::name("volume", owner),
-                    "region": team.region()?,
-                    "tags": [owner_tag(owner)],
-                    "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
-                    "performance_class": request.kind.map(|kind| &kind.name),
-                    "snapshot_id": request.snapshot.map(|snapshot| &snapshot.identity.id),
-                });
-                Self::observe(team, team.client.write(Method::POST, ["volumes"], &body).await?, &()).map_err(ProviderError::unconfirmed)?
-            }
-        };
-        let change = Change::Grow(request.bytes);
-        let growth = (disk.observed.bytes < Some(request.bytes.get())).then(|| Self::apply(team, &disk, &change, owner));
-        let operation = Mutations::new().then(growth).await.map_err(ProviderError::unconfirmed)?;
-        Ok(Submission::new(&disk.identity.id, operation))
+    fn order(team: &Team, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Value>, ProviderError> {
+        Ok(Some(json!({
+            "name": Owner::name("volume", owner),
+            "region": team.region()?,
+            "tags": [owner_tag(owner)],
+            "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
+            "performance_class": request.kind.map(|kind| &kind.name),
+            "snapshot_id": request.snapshot.map(|snapshot| &snapshot.identity.id),
+        })))
     }
 
     async fn apply(team: &Team, disk: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
@@ -115,13 +98,8 @@ impl Kind<Team> for Disk {
             Change::Attachment(Attach { to, .. }) => json!({ "type": "attach", "droplet_id": droplet_id(&to.machine.identity.id)? }),
             Change::Attachment(Detach { from, .. }) => json!({ "type": "detach", "droplet_id": droplet_id(&from.machine)? }),
         };
-        team.act::<Self>(id, body).await
+        team.act(["volumes", id], body).await
     }
-}
-
-async fn ordered(team: &Team, owner: Uuid) -> Result<Option<Observation<Disk>>, ProviderError> {
-    let named = team.client.rows::<Volume>(["volumes"], [("name", Owner::name("volume", owner).as_str()), ("region", team.region()?)]);
-    Lookup::Owner(owner).select(PROVIDER, named.and_then(async |native| Disk::observe(team, native, &())).boxed()).await
 }
 
 // --- [SNAPSHOTS]
@@ -153,7 +131,7 @@ impl Kind<Team> for Image {
     }
 
     async fn create(team: &Team, ImageRequest { machine, .. }: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let operation = team.act::<Machine>(&machine.identity.id, json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
+        let operation = team.act(["droplets", &machine.identity.id], json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
         Ok(Submission { id: None, operation })
     }
 }

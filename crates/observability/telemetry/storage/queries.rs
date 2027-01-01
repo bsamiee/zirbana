@@ -44,22 +44,23 @@ pub impl(crate) trait Filter: Clone + Serialize + Send + Sync + 'static {
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(unevaluated_default_field_value, reason = "Every filter begins with the same open selection")]
 pub struct Query<F> {
     #[serde(flatten)]
     pub origin: ServiceIdentity,
-    pub route: Option<String>,
-    pub since: Option<Timestamp>,
-    pub until: Option<Timestamp>,
+    pub route: Option<String> = None,
+    pub since: Option<Timestamp> = None,
+    pub until: Option<Timestamp> = None,
     #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
-    pub after: Option<i64>,
+    pub after: Option<i64> = None,
     #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
-    pub limit: Option<NonZero<u32>>,
+    pub limit: Option<NonZero<u32>> = None,
     #[serde(flatten)]
     pub filter: F,
 }
 
 impl<F> From<F> for Query<F> {
-    fn from(filter: F) -> Self { Self { origin: ServiceIdentity::default(), route: None, since: None, until: None, after: None, limit: None, filter } }
+    fn from(filter: F) -> Self { Self { origin: ServiceIdentity::default(), filter, .. } }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -120,18 +121,10 @@ macro_rules! queries {
         }
 
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "TelemetryRecord"))]
-        #[derive(Debug, Serialize)]
+        #[derive(Debug, Serialize, derive_more::Display)]
         #[serde(untagged)]
         pub enum AnyRecord {
             $($kind($record),)+
-        }
-
-        impl fmt::Display for AnyRecord {
-            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    $(Self::$kind(record) => record.fmt(out),)+
-                }
-            }
         }
 
         impl Filter for AnyFilter {
@@ -178,7 +171,7 @@ queries! {
 }
 
 #[derive(Serialize)]
-struct Selection<'query, F> {
+struct Selection<'query> {
     since: UnixNanos,
     until: UnixNanos,
     after: i64,
@@ -187,14 +180,14 @@ struct Selection<'query, F> {
     deployment: Option<&'query str>,
     resources: Vec<i64>,
     #[serde(flatten)]
-    filter: &'query F,
+    filter: serde_json::Value,
     #[serde(skip)]
     latest: i64,
     #[serde(skip)]
     now: Timestamp,
 }
 
-impl<F> Selection<'_, F> {
+impl Selection<'_> {
     fn page<R>(&self, mut records: Vec<R>, total: u64) -> Page<R> {
         let [since, until] = [self.since, self.until].map(Timestamp::from);
         let total = total.max(records.len() as u64);
@@ -207,23 +200,6 @@ impl<F> Selection<'_, F> {
         let total = rows.first().map_or(Ok(0), |row| row.try_get("total"))?;
         Ok(self.page(rows.iter().map(R::from_row).collect::<Result<_, _>>()?, total))
     }
-}
-
-struct Line<'line, 'out>(&'line mut fmt::Formatter<'out>, Result<&'static str, fmt::Error>);
-
-impl<'line, 'out> Line<'line, 'out> {
-    const fn new(out: &'line mut fmt::Formatter<'out>) -> Self { Self(out, Ok("")) }
-
-    fn with(self, parts: impl IntoIterator<Item: fmt::Display>) -> Self {
-        let Self(out, written) = self;
-        let mut parts = parts.into_iter().map(|part| part.to_string()).filter(|part| !part.is_empty());
-        let written = written.and_then(|separator| parts.try_fold(separator, |separator, part| write!(out, "{separator}{part}").map(|()| " · ")));
-        Self(out, written)
-    }
-
-    fn field(self, name: &str, value: Option<impl fmt::Display>) -> Self { self.with(value.map(|value| format!("{name} {value}"))) }
-
-    fn end(self) -> fmt::Result { self.1.map(drop) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -257,10 +233,11 @@ impl TelemetryStore {
         Ok(())
     }
 
-    async fn select<'query, F: Filter>(&self, query: &'query Query<F>, now: Timestamp, after: Option<i64>) -> Result<(Transaction<'static, Sqlite>, Selection<'query, F>), StoreError> {
+    async fn select<'query, F: Filter>(&self, query: &'query Query<F>, now: Timestamp, after: Option<i64>) -> Result<(Transaction<'static, Sqlite>, Selection<'query>), StoreError> {
         let mut snapshot = self.snapshot().await?;
+        let stated = ServiceIdentity { deployment: None, ..query.origin.clone() };
         let matching = sqlx::query_as::<_, (Json<Vec<i64>>, bool, bool)>(include_str!("queries/resources.sql"));
-        let (Json(resources), is_traced, is_comparable) = matching.bind(Json(query)).fetch_one(&mut *snapshot).await?;
+        let (Json(resources), is_traced, is_comparable) = matching.bind(Json(query)).bind(Json(stated.pairs().collect::<BTreeMap<_, _>>())).fetch_one(&mut *snapshot).await?;
         is_comparable.ok_or_else(|| StoreError::Query("a comparison names both deployments".to_owned()))?;
         let recent = query.until.unwrap_or(now).min(now).saturating_sub(SignedDuration::from_hours(1)).unwrap_or(Timestamp::MIN);
         let [first, last] = if is_traced || after.is_some() { [Timestamp::UNIX_EPOCH, Timestamp::MAX] } else { [recent, now] };
@@ -268,7 +245,8 @@ impl TelemetryStore {
         (since <= until).ok_or_else(|| StoreError::Query(format!("start {since} is later than end {until}")))?;
         let [since, until] = [since, until].map(UnixNanos::from);
         let latest = latest_sequence(&mut *snapshot).await?.max(query.after.unwrap_or_default());
-        let (filter, route, deployment) = (&query.filter, query.route.as_deref(), query.origin.deployment.as_deref());
+        let filter = serde_json::to_value(&query.filter).map_err(|error| StoreError::Query(error.to_string()))?;
+        let (route, deployment) = (query.route.as_deref(), query.origin.deployment.as_deref());
         Ok((snapshot, Selection { since, until, after: after.unwrap_or_default(), limit: query.limit.unwrap_or(NonZero::<u32>::MAX), route, deployment, resources, filter, latest, now }))
     }
 }
@@ -277,11 +255,21 @@ impl ServiceIdentity {
     fn program(self) -> Self { Self { session: None, container: None, instance: None, host: None, version: None, ..self } }
 }
 
+impl FromRow<'_, SqliteRow> for ServiceIdentity {
+    fn from_row(row: &SqliteRow) -> sqlx::Result<Self> {
+        let Json(resource) = row.try_get("resource")?;
+        Ok(series::origin(&resource))
+    }
+}
+
 async fn latest_sequence(database: impl SqliteExecutor<'_>) -> sqlx::Result<i64> {
-    let sequence = sqlx::query_scalar::<_, Option<i64>>("SELECT max(seq) FROM sqlite_sequence WHERE name = 'telemetry_batch'");
+    let sequence = sqlx::query_scalar::<_, Option<i64>>("select max(seq) from sqlite_sequence where name = 'telemetry_batch'");
     Ok(sequence.fetch_one(database).await?.unwrap_or_default())
 }
 
+fn phrase(text: &str) -> String { format!("text : \"{}\" *", text.replace('"', "\"\"")) }
+fn line(parts: impl IntoIterator<Item: Into<Option<String>>>) -> String { parts.into_iter().filter_map(Into::<Option<String>>::into).filter(|part| !part.is_empty()).join(" · ") }
+fn field(name: &str, value: Option<impl fmt::Display>) -> Option<String> { Some(format!("{name} {}", value?)) }
 fn label_list(labels: &BTreeMap<String, serde_json::Value>) -> String { labels.iter().map(|(key, value)| format!("{key}={value}")).join(" ") }
 
 fn quantity(value: Option<f64>, unit: &str) -> String {
@@ -308,7 +296,7 @@ fn elapsed(duration: SignedDuration, direction: Direction) -> String {
 pub use self::batches::{BatchFilter, StoredBatch};
 pub use self::errors::{ErrorFilter, ErrorGroup, Exception};
 pub use self::queues::{QueueFilter, QueueStatus};
-pub use self::releases::{ReleaseFilter, ReleaseStatistics, RequestPeriod, RequestSource};
-pub use self::requests::{Latency, RouteFilter, RouteStatistics, ServiceFilter};
+pub use self::releases::{ReleaseFilter, ReleaseStatistics, RequestPeriod, RequestSource, RouteFilter};
+pub use self::requests::{Latency, RouteStatistics, ServiceFilter};
 pub use self::series::{CopyFilter, CopyUsage, Sample, SeriesFilter, StoredSeries};
 pub use self::traces::{Trace, TraceEvent, TraceFilter, TraceSpan};

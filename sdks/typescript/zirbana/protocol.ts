@@ -1,28 +1,20 @@
 // Messages between this package and the engine's worker, written by `cargo xtask generate` from `crates/messaging/jobs/bindings.rs`.
 
-export const PROTOCOL = "efdb8d33";
+export const PROTOCOL = "62f05fc2";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 export type JsonValue = null | boolean | number | bigint | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
-export type Action = ActionOpen | ActionRecord | ActionName;
+export type Action = { readonly open: ActionOpenFields } | { readonly record: ActionRecordFields } | ActionName;
 
 export type ActionName = "prepare" | "read";
 
-export interface ActionOpen { readonly open: ActionOpenFields }
-
 export interface ActionOpenFields { readonly operation: Operation; readonly within?: number | null }
-
-export interface ActionRecord { readonly record: ActionRecordFields }
 
 export interface ActionRecordFields { readonly receipt?: string | null; readonly result?: JsonValue }
 
-export type Answer = AnswerOpened | AnswerRecorded;
-
-export interface AnswerOpened { readonly opened: Reservation }
-
-export interface AnswerRecorded { readonly recorded: JsonValue }
+export type Answer = { readonly opened: Reservation } | { readonly recorded: JsonValue };
 
 export type CancellationReason = "shutdown" | "timeout" | "expired" | "lost" | "suspended";
 
@@ -42,14 +34,8 @@ export interface Failure { readonly code?: string | null; readonly reason?: stri
 export interface Group {
     readonly name: string;
     /** (default: "start") */
-    readonly from?: InitialPosition;
+    readonly from?: string;
 }
-
-export type InitialPosition = InitialPositionAt | InitialPositionName;
-
-export interface InitialPositionAt { readonly at: number | bigint }
-
-export type InitialPositionName = "start" | "end";
 
 export interface Initialize {
     readonly protocol: string;
@@ -61,71 +47,43 @@ export interface Initialize {
 
 export type MissedTimes = "newest" | "all" | "skip";
 
-export type Operation = OperationStep | OperationEffect | OperationSleep | OperationWait | "completion";
-
-export interface OperationEffect { readonly effect: OperationEffectFields }
+export type Operation = { readonly step: OperationStepFields } | { readonly effect: OperationEffectFields } | { readonly sleep: OperationSleepFields } | { readonly wait: OperationWaitFields } | "completion";
 
 export interface OperationEffectFields { readonly name: string }
 
-export interface OperationSleep { readonly sleep: OperationSleepFields }
-
 export interface OperationSleepFields { readonly duration: string }
-
-export interface OperationStep { readonly step: OperationStepFields }
 
 export interface OperationStepFields { readonly name: string }
 
-export interface OperationWait { readonly wait: OperationWaitFields }
-
 export interface OperationWaitFields { readonly name: string; readonly timeout: string }
 
-export type Outcome = OutcomeRetry | OutcomeFailed | OutcomeName;
-
-export interface OutcomeFailed { readonly failed: OutcomeFailedFields }
+export type Outcome = { readonly retry: OutcomeRetryFields } | { readonly failed: OutcomeFailedFields } | OutcomeName;
 
 export interface OutcomeFailedFields { readonly reason?: string | null }
 
 export type OutcomeName = "completed" | "diverged";
 
-export interface OutcomeRetry { readonly retry: OutcomeRetryFields }
-
 export interface OutcomeRetryFields { readonly delay?: string | null; readonly reason?: string | null }
 
-export type Request = RequestCall | RequestEnd | RequestComplete | "shutdown";
-
-export interface RequestCall { readonly call: RequestCallFields }
+export type Request = { readonly call: RequestCallFields } | { readonly end: RequestEndFields } | { readonly complete: RequestCompleteFields } | "shutdown";
 
 export interface RequestCallFields { readonly delivery: string; readonly request: number; readonly action: Action }
 
-export interface RequestComplete { readonly complete: RequestCompleteFields }
-
 export interface RequestCompleteFields { readonly delivery: string; readonly outcome: Outcome }
-
-export interface RequestEnd { readonly end: RequestEndFields }
 
 export interface RequestEndFields { readonly delivery: string; readonly request: number; readonly failure?: Failure | null }
 
 export interface Reservation { readonly key: string; readonly unknown: boolean; readonly receipt?: string | null }
 
-export type Response = ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke | "shutdown";
-
-export interface ResponseAnswer { readonly answer: ResponseAnswerFields }
+export type Response = { readonly work: Envelope } | { readonly answer: ResponseAnswerFields } | { readonly refused: ResponseRefusedFields } | { readonly cancel: ResponseCancelFields } | { readonly revoke: ResponseRevokeFields } | "shutdown";
 
 export interface ResponseAnswerFields { readonly delivery: string; readonly request: number; readonly value: Answer }
 
-export interface ResponseCancel { readonly cancel: ResponseCancelFields }
-
 export interface ResponseCancelFields { readonly delivery: string; readonly reason: CancellationReason }
-
-export interface ResponseRefused { readonly refused: ResponseRefusedFields }
 
 export interface ResponseRefusedFields { readonly delivery: string; readonly request: number; readonly reason: string }
 
-export interface ResponseRevoke { readonly revoke: ResponseRevokeFields }
-
 export interface ResponseRevokeFields { readonly delivery: string; readonly reason: CancellationReason }
-
-export interface ResponseWork { readonly work: Envelope }
 
 export interface RetryPolicy {
     /** (default: 5) */

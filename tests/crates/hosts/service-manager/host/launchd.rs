@@ -11,12 +11,12 @@ use nonempty_collections::nev;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use zirbana_machine::{Machine, MachineError};
-use zirbana_service_manager::supervision::{Check, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Stop};
-use zirbana_service_manager::{Activation, Control, File, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing, Trigger};
+use zirbana_service_manager::supervision::{Check, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Start, Stop};
+use zirbana_service_manager::{Control, File, Folders, ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing, Trigger};
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{DEADLINE, NOTHING, pending, settles};
-use crate::fixtures::{first, folders};
+use crate::fixtures::first;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,7 +30,7 @@ impl Session {
     fn new() -> Result<Self, Box<dyn Error>> {
         let home = TempDir::new()?;
         let root = home.path().to_owned();
-        let folders = folders(root.clone());
+        let folders = Folders::from(root.clone());
         Ok(Self { home, prefix: format!("probe.{}.", id()), services: ServiceManager::new(Machine::LOCAL, root, folders.clone(), folders) })
     }
 
@@ -96,7 +96,7 @@ async fn a_job_is_left_alone_returns_after_a_failed_change_and_leaves_nothing() 
 #[tokio::test]
 async fn a_job_started_by_hand_stays_loaded_through_a_change_and_a_stop_outlasts_its_process() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let stubborn = |word: &str| Service { start: Activation::OnRequest, ..session.script(&format!("trap '' TERM; echo {word}; while :; do sleep 1; done")) };
+    let stubborn = |word: &str| Service { start: Some(Start::Manual), ..session.script(&format!("trap '' TERM; echo {word}; while :; do sleep 1; done")) };
     let [job, changed] = ["first", "second"].map(stubborn);
     session.reconcile(from_ref(&job)).await?;
     assert_eq!(session.status(&job).await?, ServiceStatus::default());
@@ -160,8 +160,8 @@ async fn a_schedule_runs_at_its_time_and_on_request_and_repeats_a_run_that_took_
     let due = ZonedDateTime::now().checked_add(75.seconds())?.with().second(0).subsec_nanosecond(0).build()?;
     let clock = format!("{} {}", due.minute(), due.hour());
     let patterns = nev![format!("{clock} 29 2 *").parse::<Cron>()?, format!("{clock} {} {} *", due.day(), due.month()).parse()?];
-    let schedule = Schedule { timing: Timing::Calendar { patterns, zone: None }, within: Duration::from_secs(2) };
-    let job = Service { trigger: Trigger::Schedule { schedule, retries: true }, ..session.script("echo ran; exec sleep 600") };
+    let trigger = Trigger::Schedule { timing: Timing::Calendar { patterns, zone: None }, within: Duration::from_secs(2), retries: true };
+    let job = Service { trigger, ..session.script("echo ran; exec sleep 600") };
     session.reconcile(from_ref(&job)).await?;
     session.ended(&job).await?;
     assert!(!fs_err::exists(session.services.log_path(&job.id))?, "it ran as it was loaded");

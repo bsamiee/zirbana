@@ -1,4 +1,4 @@
-use core::{fmt, ops::Add};
+use core::fmt;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
@@ -9,16 +9,15 @@ use opentelemetry_semantic_conventions::attribute::{
     HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, HTTP_ROUTE, MESSAGING_DESTINATION_NAME, MESSAGING_OPERATION_NAME, NETWORK_PROTOCOL_NAME, RPC_METHOD, RPC_RESPONSE_STATUS_CODE, RPC_SYSTEM_NAME,
     SERVER_ADDRESS,
 };
-use opentelemetry_semantic_conventions::metric::{HTTP_CLIENT_REQUEST_DURATION, HTTP_SERVER_REQUEST_DURATION};
+use opentelemetry_semantic_conventions::metric::HTTP_CLIENT_REQUEST_DURATION;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Transaction, types::Json};
-use sqlx_sqlite::Sqlite;
+use sqlx::types::Json;
 use uuid::Uuid;
 
 use super::errors::{is_failed, nonempty};
 use super::series::{Increase, Measurement, StoredSeries, origin};
-use super::{Filter, Line, Page, Query, Selection, elapsed};
+use super::{Page, Query, elapsed, field, line};
 use crate::signals::attributes::{attribute, text};
 use crate::storage::{StoreError, TelemetryStore};
 use crate::{Estimate, Histogram, Outcomes, ServiceIdentity, Traffic};
@@ -26,34 +25,9 @@ use crate::{Estimate, Histogram, Outcomes, ServiceIdentity, Traffic};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RouteFilter {
-    pub baseline: Option<String>,
-}
-
-impl RouteFilter {
-    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<RouteStatistics>, StoreError> {
-        let (baseline, arrivals) = (query.filter.baseline.as_deref(), query.after.unwrap_or_default());
-        let (mut snapshot, selection) = store.select(query, now, None).await?;
-        let series = selection.request_series(&mut snapshot).await?;
-        let measured = series.iter().map(|series| {
-            let requests = series.requests(selection.since.into()).map(|(_, increase)| increase.amount).reduce(Add::add).unwrap_or_default();
-            (series.endpoint(selection.deployment), (origin(&series.resource).deployment, series.latest_batch(), requests))
-        });
-        let arrived = measured.into_group_map().into_iter().filter(|(_, parts)| parts.iter().any(|(_, batch, _)| *batch > arrivals));
-        let records = arrived.sorted_by(|(left, _), (right, _)| left.cmp(right)).map(|((service, route, method), parts)| {
-            let latency =
-                |release: Option<&str>| parts.iter().filter(|(deployment, ..)| deployment.as_deref() == release).map(|(.., requests)| requests.clone()).reduce(Add::add).and_then(Latency::new);
-            let (latency, baseline) = (latency(service.deployment.as_deref()), baseline.and_then(|baseline| latency(Some(baseline))));
-            RouteStatistics { service, kind: "http".to_owned(), route, method, latency, baseline }
-        });
-        Ok(selection.page(records.collect(), 0))
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServiceFilter {
-    pub trace: Option<Uuid>,
-    pub baseline: Option<String>,
+    pub trace: Option<Uuid> = None,
+    pub baseline: Option<String> = None,
 }
 
 impl ServiceFilter {
@@ -81,15 +55,15 @@ pub struct RouteStatistics {
 impl fmt::Display for RouteStatistics {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ServiceIdentity { deployment, version, .. } = &self.service;
-        Line::new(out)
-            .with([ServiceIdentity { deployment: None, ..self.service.clone() }])
-            .with([[Some(&self.kind), self.method.as_ref(), self.route.as_ref()].into_iter().flatten().join(" ")])
-            .field("deployment", deployment.as_ref())
-            .field("version", version.as_ref())
-            .with([self.latency.map_or_else(|| "no measured requests".to_owned(), |latency| latency.to_string())])
-            .field("baseline", self.baseline)
-            .with(self.latency.zip(self.baseline).map(|(latency, baseline)| latency.change_since(baseline)))
-            .end()
+        out.write_str(&line([
+            Some(ServiceIdentity { deployment: None, ..self.service.clone() }.to_string()),
+            Some([Some(&self.kind), self.method.as_ref(), self.route.as_ref()].into_iter().flatten().join(" ")),
+            field("deployment", deployment.as_ref()),
+            field("version", version.as_ref()),
+            Some(self.latency.map_or_else(|| "no measured requests".to_owned(), |latency| latency.to_string())),
+            field("baseline", self.baseline),
+            self.latency.zip(self.baseline).map(|(latency, baseline)| latency.change_since(baseline)),
+        ]))
     }
 }
 
@@ -104,7 +78,7 @@ pub struct Latency {
 }
 
 impl Latency {
-    fn new(Traffic { outcomes, latencies }: Traffic) -> Option<Self> {
+    pub(super) fn new(Traffic { outcomes, latencies }: Traffic) -> Option<Self> {
         let percentile = |share| latencies.quantile(share).map(|estimate| Estimate { low: estimate.low.or(Some(0.0)), ..estimate });
         (outcomes.total() > 0).then(|| Self { outcomes, p50: percentile(0.50), p95: percentile(0.95), p99: percentile(0.99) })
     }
@@ -122,16 +96,16 @@ impl Latency {
 
 impl fmt::Display for Latency {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let percentiles = self.percentiles().into_iter().filter_map(|(name, estimate)| Some(format!("{name} {}", duration(estimate?))));
-        Line::new(out).with([self.outcomes]).with([percentiles.format(", ")]).end()
+        let percentiles = self.percentiles().into_iter().filter_map(|(name, estimate)| Some(format!("{name} {}", duration(estimate?)))).join(", ");
+        out.write_str(&line([self.outcomes.to_string(), percentiles]))
     }
 }
 
 #[derive(Debug, Serialize)]
 pub(in crate::storage) struct RequestRow<'batch> {
     kind: &'static str,
+    #[serde(skip)]
     pub(in crate::storage) route: Option<&'batch str>,
-    pub(in crate::storage) server: Option<&'batch str>,
     method: Option<&'batch str>,
     failed: bool,
 }
@@ -149,7 +123,7 @@ impl<'batch> RequestRow<'batch> {
             _ => return None,
         };
         let is_timed = span.start_time_unix_nano != 0 && span.start_time_unix_nano <= span.end_time_unix_nano;
-        is_timed.then(|| Self { kind, route, server: read(SERVER_ADDRESS), method, failed: is_failed(span) })
+        is_timed.then(|| Self { kind, route, method, failed: is_failed(span) })
     }
 }
 
@@ -161,7 +135,7 @@ impl StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>> {
     pub(super) fn is_forwarded(&self) -> bool { self.name == HTTP_CLIENT_REQUEST_DURATION }
 
     fn attribute_value(&self, key: &str) -> Option<&Value> { self.attributes.get(key).or_else(|| self.resource.get(key)) }
-    fn text(&self, key: &str) -> Option<&str> { self.attribute_value(key)?.as_str().filter(|value| !value.is_empty()) }
+    pub(super) fn text(&self, key: &str) -> Option<&str> { self.attribute_value(key)?.as_str().filter(|value| !value.is_empty()) }
 
     pub(super) fn requests(&self, from: Timestamp) -> impl Iterator<Item = (Timestamp, Increase<Traffic>)> {
         const SESSIONS: [&str; 2] = ["websocket", "sse"];
@@ -183,7 +157,7 @@ impl StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>> {
         }
     }
 
-    fn endpoint(&self, deployment: Option<&str>) -> (ServiceIdentity, Option<String>, Option<String>) {
+    pub(super) fn endpoint(&self, deployment: Option<&str>) -> (ServiceIdentity, Option<String>, Option<String>) {
         let service = origin(&self.resource).program();
         let service = ServiceIdentity { deployment: deployment.map(str::to_owned).or(service.deployment), ..service };
         let address = [SERVER_ADDRESS, HTTP_ROUTE].map(|key| self.text(key).unwrap_or_default()).concat();
@@ -191,26 +165,9 @@ impl StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>> {
     }
 }
 
-impl<F: Filter> Selection<'_, F> {
-    pub(super) async fn request_series(&self, snapshot: &mut Transaction<'static, Sqlite>) -> Result<Vec<StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>>>, StoreError> {
-        let metrics = [HTTP_CLIENT_REQUEST_DURATION, HTTP_SERVER_REQUEST_DURATION];
-        let (mut series, _) = self.series(snapshot, &metrics, usize::MAX, |point| point.distribution().into_iter().collect()).await?;
-        series.retain(|series| !series.is_forwarded() || self.deployment.is_some() && series.text(HTTP_ROUTE).is_some());
-        for siblings in series.chunk_by_mut(|left, right| left.name == right.name && left.resource == right.resource) {
-            let readings = siblings.iter().flat_map(|series| &series.samples).map(|(at, measurement)| (*at, measurement.receipt)).collect::<BTreeMap<_, _>>();
-            for series in siblings {
-                let appeared = series.samples.first_key_value().map(|(at, _)| *at);
-                let before = appeared.and_then(|appeared| readings.range(..appeared).next_back());
-                series.samples.extend(before.map(|(at, receipt)| (*at, Measurement { receipt: *receipt, start: None, value: Some(Histogram::default()) })));
-            }
-        }
-        Ok(series)
-    }
-}
-
 // --- [TEXT]
 
-pub(super) fn duration(Estimate { value, low, high }: Estimate) -> String {
+fn duration(Estimate { value, low, high }: Estimate) -> String {
     let [value, low, high] = [Some(value), low, high].map(|bound| bound.map_or_default(|bound| elapsed(seconds(bound), Direction::Auto)));
     match (low, high) {
         (low, high) if low == high => value,

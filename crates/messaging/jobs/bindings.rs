@@ -9,6 +9,7 @@ use futures::stream::{self, FuturesUnordered, StreamExt};
 use md5::{Digest, Md5};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_with::{As, DisplayFromStr};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::mpsc;
 use tokio::time;
@@ -19,8 +20,9 @@ use zirbana_resources::DatabaseUrl;
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
 use crate::job::{CancellationReason, Envelope, InitialPosition, Outcome};
-use crate::postgres::Postgres;
-use crate::worker::{Revocation, Worker, delivery::Delivery};
+use crate::resources::open;
+use crate::worker::Worker;
+use crate::worker::delivery::{Cancellation, Delivery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,14 +48,9 @@ pub struct Source {
 
 impl Source {
     pub async fn open(self, config: WorkerConfig) -> Result<Worker, JobsError> {
-        let Self { url, pool_url, name, group } = self;
-        let direct = DatabaseUrl::from(url);
-        let pooled = pool_url.map_or_else(|| direct.clone(), DatabaseUrl::from);
-        let store = Postgres::open(direct.parse()?, pooled.parse()?).await?;
-        Ok(match group {
-            None => store.queue(name, config),
-            Some(Group { name: group, from }) => store.stream(name, group, from, config),
-        })
+        let direct = DatabaseUrl::from(self.url);
+        let pooled = self.pool_url.map_or_else(|| direct.clone(), DatabaseUrl::from);
+        open(&direct, &pooled, self.name, self.group.map(|Group { name, from }| (name, from)), config).await
     }
 }
 
@@ -61,7 +58,8 @@ impl Source {
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "As::<DisplayFromStr>::deserialize")]
+    #[schemars(with = "String")]
     pub from: InitialPosition,
 }
 
@@ -221,11 +219,8 @@ async fn handle_delivery(
     let respond = |response: Response<'_>| drop(lines.send(serde_json::to_vec(&response)));
     drop(starting.send((lease.delivery, handler)));
     respond(Response::Work(delivery.envelope()));
-    let (guard, mut revocation) = (&delivery.guard, delivery.guard.observe());
-    let revoking = DropGuard::new(revocation.clone(), |latest| {
-        let reason = latest.borrow().map_or(CancellationReason::Lost, |latest| latest.reason);
-        respond(Response::Revoke { delivery: lease.delivery, reason });
-    });
+    let (guard, Cancellation(mut revocation)) = (&delivery.guard, delivery.cancellation());
+    let revoking = DropGuard::new(delivery.cancellation(), |latest| respond(Response::Revoke { delivery: lease.delivery, reason: latest.reason().unwrap_or(CancellationReason::Lost) }));
     let mut asked = FuturesUnordered::new();
     loop {
         tokio::select! {
@@ -250,11 +245,11 @@ async fn handle_delivery(
                 Some(Ok(Request::Shutdown)) | None => break ServeError::from(Error::from(ErrorKind::ConnectionAborted)).into(),
             },
             Ok(()) = revocation.changed() => {
-                let Some(Revocation { reason, is_final }) = *revocation.borrow() else { continue };
-                match (reason, is_final) {
-                    (CancellationReason::Timeout | CancellationReason::Expired, false) => respond(Response::Cancel { delivery: lease.delivery, reason }),
-                    (CancellationReason::Lost | CancellationReason::Suspended, _) => break Outcome::Completed,
-                    (CancellationReason::Timeout | CancellationReason::Expired, true) | (CancellationReason::Shutdown, _) => {}
+                let told = *revocation.borrow();
+                match told {
+                    Some(reason @ (CancellationReason::Timeout | CancellationReason::Expired)) => respond(Response::Cancel { delivery: lease.delivery, reason }),
+                    Some(CancellationReason::Lost | CancellationReason::Suspended) => break Outcome::Completed,
+                    Some(CancellationReason::Shutdown) | None => {}
                 }
             }
         }

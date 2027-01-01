@@ -1,4 +1,5 @@
-use core::{mem::DropGuard, num::NonZero, ops::ControlFlow, pin::pin, time::Duration};
+use core::pin::{Pin, pin};
+use core::{mem::DropGuard, num::NonZero, ops::ControlFlow, time::Duration};
 use std::{env, error::Report};
 
 use bollard::container::LogOutput;
@@ -7,14 +8,15 @@ use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ExecConfig, ExecInspectResponse, HostConfig};
 use bollard::query_parameters::ResizeExecOptions;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream::BoxStream};
+use tokio::io::AsyncWrite;
 use tokio::time::timeout;
-use tokio_util::{bytes::Bytes, io::simplex};
+use tokio_util::bytes::Bytes;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::console::{Console, OutputStream};
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, line};
 use zirbana_terminal::raw_mode::Terminal;
 
-use super::{Container, Signal, attachment::Attached, exit_code};
+use super::{Container, Signal, exit_code};
 use crate::client::{Docker, ProjectClient, RESPONSE_LIMIT, pauses, within};
 use crate::errors::DockerError;
 
@@ -82,21 +84,26 @@ impl<'client> Commands<'client> {
     }
 
     pub(super) async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<(String, Process<DockerError>), DockerError> {
-        const BUFFER: usize = 1 << 16;
         let (docker, container, config) = (self.client.docker.clone(), self.container.to_owned(), self.config(words));
         let command = line(config.cmd.iter().flatten());
         let Attached { id, input, output } = docker.attach_exec(&container, config).boxed().await?;
-        let (exec, (sink, stdout)) = (id.clone(), simplex::new(BUFFER));
-        let ended = async move {
+        let exec = id.clone();
+        let receiving = async move |sink| {
             _ = Console::new(sink, &mut diagnostics).relay(frames(output)).await?;
             Ok((ExitStatus::Exited(docker.exit_status(&exec).await?), diagnostics))
         };
-        Ok((id, Process::new(command, input, stdout, ended, move |source| DockerError::Exited { container: container.clone(), source })))
+        Ok((id, Process::new(command, input, receiving, move |source| DockerError::Exited { container: container.clone(), source })))
     }
 
     fn config(self, words: impl IntoIterator<Item: AsRef<str>>) -> ExecConfig {
         ExecConfig { attach_stdin: Some(true), attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(words.into_iter().map(|word| word.as_ref().to_owned()).collect()), ..self.config }
     }
+}
+
+pub(crate) struct Attached {
+    pub(crate) id: String,
+    pub(crate) input: Pin<Box<dyn AsyncWrite + Send>>,
+    pub(crate) output: BoxStream<'static, Result<LogOutput, Error>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

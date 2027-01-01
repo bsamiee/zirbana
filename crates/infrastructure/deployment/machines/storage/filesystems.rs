@@ -23,8 +23,7 @@ use super::AssetWork;
 use super::attachments::Place;
 use crate::DeploymentError;
 use crate::accounts::AssetDetails;
-use crate::changes::comparison::{Field, Reading};
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, Reading, ResourceObservation};
 use crate::errors::refused;
 use crate::host::paths::{EngineHome, Location};
 use crate::operator::Context;
@@ -58,13 +57,7 @@ impl GuestDisk {
         Ok(Some(Self { address: address.clone(), disk: found.identity.clone(), machine: machine.identity.clone(), device, bytes: disk.bytes }))
     }
 
-    pub(crate) async fn prepare(
-        &self,
-        context: &Context<'_>,
-        machine: &Machine,
-        state: &Snapshot,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
-    ) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn prepare(&self, context: &Context<'_>, machine: &Machine, state: &Snapshot, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let &Filesystem { format, size, .. } = step.work::<Filesystem>()?;
         let expected = self.expected(state, format).map_err(|reason| self.refuse(reason))?;
         let bytes = self.bytes.max(size.map(|size| size.0.get()));

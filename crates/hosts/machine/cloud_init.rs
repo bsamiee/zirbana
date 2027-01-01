@@ -22,9 +22,6 @@ pub enum CloudInit {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Stage {
-    #[serde(rename = "not started", alias = "not run")]
-    NotStarted,
-    Running,
     Done,
     Error,
     Disabled,
@@ -56,26 +53,23 @@ fn is_pending(failure: &MachineError) -> bool {
 
 async fn status(machine: &Machine, within: Duration) -> Result<CloudInit, MachineError> {
     const ABSENT: ExitStatus = ExitStatus::Exited(66);
+    const EXPIRED: ExitStatus = ExitStatus::Exited(124);
     const STATUS: &str = r#"
         command -v cloud-init >/dev/null || exit 66
-        timeout "$1" cloud-init status --wait >/dev/null 2>&1
-        exec cloud-init status --format=json"#;
+        exec timeout "$1" cloud-init status --wait --format=json"#;
     let failed = |status, diagnostic| MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status".to_owned(), status, diagnostic } };
     let output = machine.run(shell(STATUS).args([within.as_secs().max(1).to_string()])).await?;
     let status = match output.status {
         ABSENT => return Ok(CloudInit::Absent),
+        EXPIRED => return Err(MachineError::Timeout { host: machine.host().into_owned(), operation: "its first boot".to_owned() }),
         status @ ExitStatus::Exited(0..=2) if !output.stdout.trim_ascii().is_empty() => status,
         status => return Err(failed(status, String::from_utf8_lossy(&output.stderr).into_owned())),
     };
     let Report { status: stage, detail, errors, recoverable_errors } = machine.decode("cloud-init status", &output.stdout)?;
     let warnings = recoverable_errors.iter().flat_map(|(level, messages)| messages.iter().map(move |message| format!("{level}: {message}"))).join("\n");
     match stage {
-        Stage::NotStarted | Stage::Running => Err(MachineError::Timeout { host: machine.host().into_owned(), operation: "its first boot".to_owned() }),
         Stage::Disabled => Ok(CloudInit::Disabled { detail }),
-        Stage::Error => Err(failed(status, match errors.as_slice() {
-            [] => detail,
-            errors => errors.join("\n"),
-        })),
+        Stage::Error => Err(failed(status, Some(errors.join("\n")).filter(|errors| !errors.is_empty()).unwrap_or(detail))),
         Stage::Done if warnings.is_empty() => Ok(CloudInit::Complete),
         Stage::Done => Ok(CloudInit::Degraded { detail: warnings }),
     }

@@ -3,24 +3,19 @@ use std::io;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde_path_to_error::Error;
+use zirbana::Document;
 use zirbana::errors::Refusal;
 use zirbana::project::Version;
-use zirbana::{Document, DocumentError, Project};
 use zirbana_declarations::Backend;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn decode(text: &str) -> Result<Document, DocumentError> { Project::from_json(text.replace("<version>", Version::VERSION).as_bytes()).map(Project::into_document) }
-pub fn document(backend: &Backend) -> io::Result<Document> { decode(&backend.document()?.to_string()).map_err(io::Error::other) }
-
-pub fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
-    match decode(text) {
-        Ok(document) => Ok(Ok(document)),
-        Err(DocumentError::Rules { refusals, .. }) => Ok(Err(refusals)),
-        Err(DocumentError::Shape(source)) => Err(source),
-    }
+pub fn decode(text: &str) -> io::Result<Document> {
+    let stated = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).map_err(io::Error::other)?;
+    stated.compile().map_err(io::Error::other)
 }
+
+pub fn document(backend: &Backend) -> io::Result<Document> { decode(&backend.document()?.to_string()) }
 
 #[track_caller]
 pub fn assert_refused<T>(outcome: Result<T, NEVec<Refusal>>, want: &[&str], context: &str) {

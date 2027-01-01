@@ -1,7 +1,4 @@
-use core::assert_matches;
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{assert_matches, error::Error, num::NonZero, time::Duration};
 use std::io;
 
 use jiff::Timestamp;
@@ -11,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::timeout;
-use zirbana_docker_tests::{AZURITE_ACCOUNT, AZURITE_KEY, Service, azurite, docker};
+use zirbana_docker_tests::{AZURITE_ACCOUNT, AZURITE_KEY, Service, docker};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::{ArchiveClient, Configuration};
 use zirbana_postgres::installation::ADMINISTRATOR;
@@ -40,25 +37,22 @@ pub(super) struct Archived {
 
 impl Archived {
     pub(super) async fn new(start: fn(&str, &str) -> io::Result<Service>, objective: Duration) -> Result<Self, Box<dyn Error>> {
-        const DAY: Duration = Duration::from_hours(24);
         let [id, secret] = ARCHIVER;
         let store = start(id, secret)?;
         put(&store, "", &[])?;
-        let key = Some(AccessKey { id: id.into(), secret: secret.into(), token: None });
-        let service = pgbackrest::Service::S3 { region: "us-east-1".to_owned(), uri_style: UriStyle::Path, key };
         let endpoint = format!("http://{}:{}", store.container, store.port).parse()?;
-        let repository = Repository { endpoint, bucket: BUCKET.to_owned(), service, path: "production".to_owned(), authority: None, passphrase: Some("correct horse".into()) };
-        let policy = Policy { objective, every: DAY, full: 7 * DAY, keep: 14 * DAY };
+        let repository = Repository { endpoint, bucket: BUCKET.to_owned(), service: signed(secret), path: "production".to_owned(), passphrase: Some("correct horse".into()), .. };
+        let policy = Policy { objective, keep: Duration::from_hours(14 * 24), .. };
         Self::of(store, Archiving { stanza: "shop.main".to_owned().try_into()?, repository, policy, .. }).await
     }
 
-    pub(super) fn lock(&self) -> io::Result<LocalLock> { LocalLock::acquire(self.locks.path(), self.archiving.stanza.clone()) }
+    pub(super) fn lock(&self) -> io::Result<LocalLock> { LocalLock::acquire(self.locks.path(), self.archiving.clone()) }
 
     pub(super) async fn back_up(&self, kind: Option<BackupKind>) -> Result<BaseBackup, Box<dyn Error>> {
-        Ok(self.own.server().back_up(&self.archiving, &self.lock()?, kind).await?.ok_or("a base backup was not due or not of a writer")?)
+        Ok(self.own.server().back_up(&self.lock()?, kind).await?.ok_or("a base backup was not due or not of a writer")?)
     }
 
-    pub(super) async fn archive(&self) -> Result<Archive, PostgresError> { self.own.server().archive(&self.archiving.stanza, &Archive::default()).await }
+    pub(super) async fn archive(&self) -> Result<Archive, PostgresError> { self.own.server().archive(&self.archiving.stanza, None).await }
 
     async fn of(store: Service, archiving: Archiving) -> Result<Self, Box<dyn Error>> {
         let own = OwnServer::of(Configuration { image: image("postgres")?, archiving: Some(archiving.clone()), memory: const { NonZero::new(1 << 30) }, .. }).await?;
@@ -91,6 +85,11 @@ async fn archived(own: &OwnServer, segment: &str) -> Result<(), Box<dyn Error>> 
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+fn signed(secret: &str) -> pgbackrest::Service {
+    let key = Some(AccessKey { id: ARCHIVER[0].into(), secret: secret.into(), .. });
+    pgbackrest::Service::S3 { region: "us-east-1".to_owned(), uri_style: UriStyle::Path, key }
+}
 
 fn service_account() -> Result<SecretString, Box<dyn Error>> {
     let CertifiedKey { signing_key, .. } = generate_simple_self_signed(["shop".to_owned()])?;
@@ -138,7 +137,7 @@ async fn a_store_holds_everything_a_server_wrote_and_outlives_it(#[case] start: 
     const SALE: &str = "CREATE TABLE sale (id bigint GENERATED ALWAYS AS IDENTITY, at timestamptz DEFAULT clock_timestamp()); INSERT INTO sale DEFAULT VALUES";
     let (shop, image) = (Archived::new(start, Duration::from_mins(5)).await?, image("postgres")?);
     let Archived { own, archiving, store, .. } = &shop;
-    let (server, stanza, policy, unread) = (own.server(), &archiving.stanza, &archiving.policy, Archive::default());
+    let (server, stanza, policy) = (own.server(), &archiving.stanza, &archiving.policy);
     assert_eq!(shop.archive().await?.clusters, [], "before the first base backup");
 
     let canceled = timeout(Duration::from_millis(700), shop.back_up(None)).await;
@@ -150,29 +149,32 @@ async fn a_store_holds_everything_a_server_wrote_and_outlives_it(#[case] start: 
     own.execute(ADMINISTRATOR, &[&format!("SELECT pg_sleep_until('{}')", full.completed), SALE, "SELECT pg_sleep_until(date_trunc('second', clock_timestamp()) + interval '1 second')"]).await?;
     let written = own.value::<String>(ADMINISTRATOR, "SELECT to_json(max(at)) #>> '{}' FROM sale").await?.parse::<Timestamp>()?;
     let incremental = shop.back_up(Some(BackupKind::Incremental)).await?;
-    assert_eq!((incremental.kind, server.back_up(archiving, &shop.lock()?, None).await?), (BackupKind::Incremental, None), "none is due so soon after the last one");
+    assert_eq!((incremental.kind, server.back_up(&shop.lock()?, None).await?), (BackupKind::Incremental, None), "none is due so soon after the last one");
     let known = shop.archive().await?;
-    let holds = |archive: &Archive, at: &Timestamp| archive.intervals().map(|interval| (interval.is_current, interval.instants.contains(at))).collect::<Vec<_>>();
-    assert_eq!((holds(&known, &written), known.intervals().flat_map(|interval| interval.backups).collect::<Vec<_>>()), (vec![(true, true)], vec![&full, &incremental]), "{written} in {known:?}");
+    let holds = |archive: &Archive, at: &Timestamp| archive.intervals().map(|interval| (interval.is_current, (interval.from..=interval.until).contains(at))).collect::<Vec<_>>();
+    assert_eq!(
+        (holds(&known, &written), known.intervals().flat_map(|interval| interval.backups).collect::<Vec<_>>()),
+        (vec![(true, true)], vec![full.clone(), incremental.clone()]),
+        "{written} in {known:?}"
+    );
 
     archive_with(own, "SET archive_command = 'true'").await?;
     let lost = write_segment(own).await?;
     archived(own, &lost).await?;
-    let archive = server.archive(stanza, &known).await?;
+    let archive = server.archive(stanza, Some(&known)).await?;
     assert_eq!(archive.problems(policy, Timestamp::now()).collect::<Vec<_>>(), [Problem::Elsewhere(lost.parse()?)], "the server counts a segment as archived that went nowhere");
     assert_eq!(holds(&archive, &written), [(false, true)]);
     archive_with(own, "RESET archive_command").await?;
     archived(own, &write_segment(own).await?).await?;
-    let archive = server.archive(stanza, &known).await?;
+    let archive = server.archive(stanza, Some(&known)).await?;
     assert_matches!(archive.problems(policy, Timestamp::now()).collect::<Vec<_>>().as_slice(), [Problem::Gap { after, before }] if after.number + 2 == before.number, "without {lost}");
     archive_again(&mut own.login(own.port, ADMINISTRATOR, ADMINISTRATOR).await?, lost.parse::<Segment>()?.start()).await?;
     own.until(ADMINISTRATOR, "NOT EXISTS (SELECT FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready')").await?;
-    assert_eq!(server.archive(stanza, &known).await?.problems(policy, Timestamp::now()).collect::<Vec<_>>(), []);
+    assert_eq!(server.archive(stanza, Some(&known)).await?.problems(policy, Timestamp::now()).collect::<Vec<_>>(), []);
 
     let started = async || own.value::<String>(ADMINISTRATOR, "SELECT pg_postmaster_start_time()::text").await;
     let (before, with) = (started().await?, |archiving: Archiving| Configuration { archiving: Some(archiving), ..own.configuration.clone() });
-    let another = archiving.repository.clone().try_map(|_| Ok::<_, PostgresError>("another-secret".into()))?;
-    let refused = Archiving { repository: Repository { passphrase: archiving.repository.passphrase.clone(), ..another }, ..archiving.clone() };
+    let refused = Archiving { repository: Repository { service: signed("another-secret"), ..archiving.repository.clone() }, ..archiving.clone() };
     Box::pin(server.run(&with(refused))).await?;
     assert_matches!(shop.archive().await, Err(PostgresError::Archive(ArchiveError { fault: Fault::StoreRefused, .. })));
     let waiting = write_segment(own).await?;
@@ -180,25 +182,25 @@ async fn a_store_holds_everything_a_server_wrote_and_outlives_it(#[case] start: 
     Box::pin(server.run(&with(archiving.clone()))).await?;
     archived(own, &waiting).await?;
     assert_eq!(started().await?, before, "a changed login restarted the server");
-    let known = server.archive(stanza, &known).await?;
+    let known = server.archive(stanza, Some(&known)).await?;
     let confirmed = known.writer.and_then(|writer| writer.archived_through).ok_or("a writer did not say until when it is archived")?;
 
     docker(&["stop", &own.container()], "")?;
     let network = own.docker.project.network().name;
-    let client = ArchiveClient { docker: &own.docker, image: &image, archiving, network_mode: Some(&network) };
+    let client = ArchiveClient { docker: &own.docker, image: &image, network_mode: Some(&network) };
     assert_eq!(client.expire(&shop.lock()?).await?, [], "within `keep`");
     let backups = |clusters: &[Cluster]| clusters.iter().flat_map(|cluster| cluster.backups.clone()).collect::<Vec<_>>();
-    let (alone, reviewed) = (client.archive(&unread).await?, client.archive(&known).await?);
+    let (alone, reviewed) = (client.archive(archiving, None).await?, client.archive(archiving, Some(&known)).await?);
     assert_eq!((backups(&alone.clusters), holds(&alone, &written)), (backups(&known.clusters), vec![(false, true)]), "{written} in {alone:?}");
     assert_eq!(holds(&reviewed, &confirmed), [(false, true)], "what the server had confirmed in {reviewed:?}");
 
-    client.verify(None).await?;
+    client.verify(archiving, None).await?;
     let folder = "archive/shop.main/19-1";
     docker(&["start", &own.container()], "")?;
     let listed = docker(&["exec", "--user=postgres", &own.container(), "pgbackrest", "--stanza=shop.main", "repo-ls", "--recurse", folder], "")?;
     let segment = listed.lines().find(|path| path.contains('/') && path.ends_with("zst")).ok_or("the store lists no segment")?;
     put(store, &format!("/production/{folder}/{segment}"), &["--data-binary", "damaged"])?;
-    assert_matches!(client.verify(None).await, Err(PostgresError::Archive(ArchiveError { fault: Fault::Damaged, .. })));
+    assert_matches!(client.verify(archiving, None).await, Err(PostgresError::Archive(ArchiveError { fault: Fault::Damaged, .. })));
     Ok(())
 }
 
@@ -211,7 +213,8 @@ flock 9
 touch /tmp/held
 sleep 2
 "#;
-    let (service, _blobs) = azurite(BUCKET).await?;
+    let service = Service::azurite()?;
+    drop(service.blobs(BUCKET).await?);
     let key = AzureKey { kind: AzureKeyKind::Shared, secret: AZURITE_KEY.into() };
     let archiving = azure(&format!("http://{}:{}", service.container, service.port), AZURITE_ACCOUNT, Some(key))?;
     let shop = Archived::of(service, archiving).await?;
@@ -221,6 +224,6 @@ sleep 2
     let (full, incremental) = (shop.back_up(None).await?, shop.back_up(Some(BackupKind::Incremental)).await?);
     let archive = shop.archive().await?;
     let intervals = archive.intervals().map(|interval| (interval.is_current, interval.backups)).collect::<Vec<_>>();
-    assert_eq!(intervals, [(true, vec![&full, &incremental])], "{archive:?}");
+    assert_eq!(intervals, [(true, vec![full, incremental])], "{archive:?}");
     Ok(())
 }

@@ -16,7 +16,7 @@
 ## [02]-[PUBLIC_TYPES]
 
 - [`Id<const KIND: Kind>`](../../crates/definition/project/reference.rs) separates app and machine IDs while sharing their parser
-- Use `#[non_exhaustive]` for open enums such as `zirbana_accounts::Provider`. Keep closed enums such as `DocumentError` exhaustive
+- Use `#[non_exhaustive]` for open enums such as `zirbana_accounts::Provider`. Keep closed enums such as `SettingValue` exhaustive
 - Give each operation the state it requires. Consume a handle when the operation ends its lifetime
 - Keep an unknown wire value when a provider can add cases, as `Software::Other(String)` of `managed-databases` does
 - State a default once, as `field: T = value` (`default_field_values`). `#[record]` gives it to the decoder and the schema of a declaration too
@@ -33,7 +33,7 @@
 
 ## [04]-[SUSPENSION]
 
-- Take a coherent snapshot before you await external work. Apply the answer to its original request or lease, as `Input::Leased` holds both
+- Take a coherent snapshot before you await external work. Apply the answer to its original request or lease, as `Input::Updated` holds both
 - In a `select!` loop, keep the partial request or read state that a future dropped by another branch needs to resume
 - Keep the original key on unordered futures. Stop waiting on independent effects only if each can be abandoned or recovered
 - Bound independent work where its resource is held, and keep the permit through the request, stream or payload it limits

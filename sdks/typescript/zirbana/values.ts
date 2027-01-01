@@ -56,9 +56,13 @@ type KindOf<Address extends string> =
     : Address extends `${infer Kind}:${string}` ? Kind
     : never;
 
-/** Encodings of the object at an address, or of any object where the type does not say which one it is. */
-type EncodingsAt<Encodings extends { readonly any: unknown; readonly kinds: unknown }, Address extends string> =
-    [KindOf<Address> & keyof Encodings['kinds']] extends [never] ? Encodings['any'] : Encodings['kinds'][KindOf<Address> & keyof Encodings['kinds']];
+/** Object at an address, or every object where the type does not say which one it is. */
+type ProducerAt<Producers, Address extends string> = Producers[[KindOf<Address> & keyof Producers] extends [never] ? keyof Producers : KindOf<Address> & keyof Producers];
+
+/** Names of the values an object supplies. */
+type FieldOf<Producer> = Producer extends unknown ? { [Key in keyof Producer]: Producer[Key] extends Output<Encoding> ? Key : never }[keyof Producer] : never;
+
+type Supplied<Producer, Field> = Output<Producer extends { readonly [Key in Field & string]: Output<infer Type> } ? Type : never>;
 
 /** Encoding of a value made of others: secret once one of them is, and open while the engine alone knows it. */
 type Combined<Type extends Encoding> = 0 extends Type & 1 ? Type : 'secret' extends Type ? 'secret' : Type;
@@ -103,7 +107,6 @@ interface Declaration {
     readonly record?: unknown;
     readonly reference?: string | undefined;
     readonly address?: string | undefined;
-    readonly isRecorded?: boolean | undefined;
     readonly children?: string | undefined;
     readonly rows?: ReadonlyMap<string | undefined, unknown>;
     readonly outputs?: Outputs | undefined;
@@ -113,7 +116,7 @@ interface Declaration {
     readonly call?: Error;
 }
 
-type Conversion = 'sole' | 'tree' | { readonly linked: string } | { readonly copied: { readonly tag: string; readonly dropped: ReadonlyArray<string> } };
+type Conversion = 'sole' | 'tree' | { readonly address: string } | { readonly linked: string } | { readonly copied: { readonly tag: string; readonly dropped: ReadonlyArray<string> } };
 
 interface Call {
     readonly builder: string;
@@ -121,8 +124,6 @@ interface Call {
     readonly tag?: string;
     readonly arguments?: ReadonlyArray<string>;
     readonly leading?: string;
-    readonly identity?: readonly [field: string, kind: string | null];
-    readonly shared?: readonly [field: string, kind: string];
     readonly isValue?: boolean;
     readonly constants?: Rows<string>;
     readonly declarations?: Rows<string | readonly [string]>;
@@ -201,13 +202,14 @@ const selectRow = (holder: object, value: unknown): object => {
 const linkRow = (row: unknown, tag: string): unknown => {
     const target = selectSole(row);
     const mark = declared(target);
-    return mark?.address !== undefined && (mark.isRecorded || mark.call === undefined) ? { [tag]: target } : target;
+    return mark?.address !== undefined && (mark.record === mark.address || mark.call === undefined) ? { [tag]: target } : target;
 };
 
 const convertField = (value: unknown, conversion: Conversion | undefined): unknown => {
     if (conversion === undefined) return value;
     if (conversion === 'sole') return selectSole(value);
     if (conversion === 'tree') return createHandle({ kind: 'data', name: 'data', data: { content: value } });
+    if ('address' in conversion) return `${conversion.address}:${value as string}`;
     if ('linked' in conversion) return mapped(value, (row) => linkRow(row, conversion.linked));
     const { tag, dropped } = conversion.copied;
     const content = recordOf(value);
@@ -231,28 +233,29 @@ const collectDeclarations = (builder: string, declarations: Rows<string | readon
 };
 
 const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
-    const { builder, kind, tag, leading, identity, shared, isValue, constants, declarations, outputs, children, rows: held = {}, converted = {}, arguments: positional = [] } = call;
+    const { builder, kind, tag, leading, isValue, constants, declarations, outputs, children, rows: held = {}, converted = {}, arguments: positional = [] } = call;
     const names = leading === undefined || isRecord(stated[0]) ? positional : [leading];
     const options = stated.slice(names.length);
     const { rows, fields } = declarations === undefined ? { rows: [], fields: Object.entries(options[0] ?? {}) } : collectDeclarations(builder, declarations, options);
     const argumentsByName = names.slice(0, stated.length).map((name, index) => [name, stated[index]] as const);
     const given: Rows<unknown> = { ...Object.fromEntries([...fields, ...argumentsByName]), ...constants };
-    const address = ([field, prefix]: readonly [string, string | null]): string | undefined => (typeof given[field] === 'string' ? [prefix ?? [], given[field]].flat().join(':') : undefined);
-    const id = identity && address(identity);
-    if (identity && id === undefined) throw new TypeError(`${builder}() takes its ${identity[1] === null ? 'address' : 'name'} as text, and was given ${shown(given[identity[0]])}`);
+    const { id: identity, name } = given;
+    const isIdentified = names.includes('id');
+    const isRecorded = isIdentified && converted['id'] === undefined;
+    if (isIdentified && typeof identity !== 'string') throw new TypeError(`${builder}() takes its ${isRecorded ? 'address' : 'name'} as text, and was given ${shown(identity)}`);
+    const id = isIdentified ? convertField(identity, converted['id']) as string : undefined;
     const childrenOf = (nested: unknown, child: Children): unknown => mapped(nested, (row, key) => (isRecord(row) ? createChild(row, key, child, id) : row));
-    const record = mapped({ ...given, ...identity && { [identity[0]]: id } }, (value, field) => (field === children?.field ? childrenOf(value, children) : convertField(value, converted[field]))) as Rows<unknown>;
+    const record = mapped(given, (value, field) => (field === children?.field ? childrenOf(value, children) : convertField(value, converted[field]))) as Rows<unknown>;
     const entries = [...children ? [{ field: children.field, kind: children.row }] : [], ...Object.values(held)].map(({ field, kind: row }) => [row, record[field] ?? {}] as const);
     const handles = children && record[children.field];
     const addressable = children && { [children.field]: isRecord(handles) && Object.keys(handles).length > 0 ? handles : { [children.implied]: createChild(undefined, children.implied, children, id) } };
-    const reference = tag === undefined ? id : shared && address(shared);
+    const reference = tag === undefined ? id : outputs && typeof name === 'string' ? `${outputs.segment}:${name}` : undefined;
     const handle = createHandle({
         kind,
         name: reference ?? `${builder}(...)`,
-        record: tag === undefined ? record : { [tag]: record },
+        record: isRecorded ? id : tag === undefined ? record : { [tag]: record },
         reference,
         address: tag === undefined ? id : undefined,
-        isRecorded: identity?.[1] === null,
         children: children?.field,
         rows: new Map<string | undefined, unknown>([...rows, ...entries]),
         outputs,
@@ -277,6 +280,6 @@ const join = <const Parts extends ReadonlyArray<Literals[Encoding] | Output<Enco
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 export {
-    addressesOf, build, type Carrying, type Compatible, type Declaration, type Declared, declared, type Derived, type Encoding, type EncodingOf, type EncodingsAt, type Entry, isRecord, join, keysOf, type Literals, mapped, type Output,
-    type Public, type RowsOf, type Setting, setting, shown, type Substitute, type Undeclared, underKeys,
+    addressesOf, build, type Carrying, type Compatible, type Declaration, type Declared, declared, type Derived, type Encoding, type EncodingOf, type Entry, type FieldOf, isRecord, join, keysOf, type Literals, mapped, type Output,
+    type ProducerAt, type Public, type RowsOf, type Setting, setting, shown, type Substitute, type Supplied, type Undeclared, underKeys,
 };

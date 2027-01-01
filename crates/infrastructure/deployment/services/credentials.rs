@@ -1,8 +1,7 @@
 use secrecy::ExposeSecret;
-use zirbana::app::process::Ready;
+use zirbana::app::process::Lifecycle;
 use zirbana::names::Name;
-use zirbana_managed_databases::pools::Pooler;
-use zirbana_managed_databases::servers::Route;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{Instance, Share};
 use zirbana_postgres::Server;
 use zirbana_postgres::roles::{IssuedLogin, OpenTransactions, Principal};
@@ -10,13 +9,12 @@ use zirbana_valkey::Changes;
 
 use super::hosted::Pools;
 use super::postgres::ServerRequest;
-use super::postgres::queues::exchange::MessageExchange;
+use super::postgres::queues::MessageExchange;
 use super::{Administration, ServiceTarget, object_storage, valkey};
 use crate::DeploymentError;
 use crate::errors::refused;
 use crate::operator::{Claimed, Context};
-use crate::state::logins::{Credential, Direction, Login, Renewal};
-use crate::state::record::Engine;
+use crate::state::logins::{Credential, Direction, Login};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,20 +30,21 @@ impl ServiceTarget<'_> {
     pub(crate) async fn change_administrator(self, change: Change) -> Result<(), DeploymentError> {
         let sides = self.stored.instance.administrator.as_ref().and_then(|login| login.sides(change));
         let Some((Credential::Password(active), Credential::Password(other))) = sides else { return Ok(()) };
-        let within = Ready::within().into();
-        match (&self.stored.ownership()?.engine, change) {
-            (Engine::Postgres(_), Change::Issue) => self.postgres()?.issue_administrator(&other.user, active.into()).await?,
-            (Engine::Postgres(_), Change::End) => self.postgres()?.retire_administrator(&other.user).await?,
-            (Engine::KeyValue(_), Change::Issue) => valkey::server(self)?.container().issue_administrator(other.into(), active.into(), within).await?,
-            (Engine::KeyValue(_), Change::End) => valkey::server(self)?.container().retire_administrator(active.into(), &other.user, within).await?,
-            (engine @ (Engine::ObjectStorage(_) | Engine::ReverseProxy), _) => return Err(DeploymentError::refused(self.stored.name, format!("{engine} has no recorded administrator"))),
+        let within = Lifecycle::START_TIMEOUT.into();
+        match (self.stored.ownership()?.engine, change) {
+            (ServiceEngine::Postgres, Change::Issue) => self.postgres()?.issue_administrator(&other.user, active.into()).await?,
+            (ServiceEngine::Postgres, Change::End) => self.postgres()?.retire_administrator(&other.user).await?,
+            (ServiceEngine::KeyValue(_), Change::Issue) => valkey::server(self)?.container().issue_administrator(other.into(), active.into(), within).await?,
+            (ServiceEngine::KeyValue(_), Change::End) => valkey::server(self)?.container().retire_administrator(active.into(), &other.user, within).await?,
+            (engine @ (ServiceEngine::ObjectStorage(_) | ServiceEngine::Traefik | ServiceEngine::Zitadel), _) =>
+                return Err(DeploymentError::refused(self.stored.name, format!("{engine} has no recorded administrator"))),
         }
         Ok(())
     }
 
     pub(crate) async fn change_logins(self, claimed: &Claimed<'_, Context<'_>>, roles: impl IntoIterator<Item: AsRef<str>>, change: Change) -> Result<(), DeploymentError> {
-        let engine = &self.stored.ownership()?.engine;
-        if let Engine::Postgres(_) = engine {
+        let engine = self.stored.ownership()?.engine;
+        if engine == ServiceEngine::Postgres {
             return self.administration()?.change_logins(claimed, self.stored.name, roles, change, None).await;
         }
         let logins = roles.into_iter().filter_map(|role| {
@@ -55,7 +54,7 @@ impl ServiceTarget<'_> {
         for (role, login, next, sides) in logins {
             claimed.claim.admit().await?;
             match (engine, sides) {
-                (Engine::KeyValue(_), (Credential::Password(active), Credential::Password(other))) => {
+                (ServiceEngine::KeyValue(_), (Credential::Password(active), Credential::Password(other))) => {
                     if !next.is_dormant {
                         valkey::issue(self, role.as_ref(), active.into()).await?;
                     }
@@ -63,12 +62,11 @@ impl ServiceTarget<'_> {
                         valkey::change(self, &Changes { users: [(other.user.as_str(), None)].into(), .. }).await?;
                     }
                 }
-                (Engine::ObjectStorage(_), (Credential::Key(active), Credential::Key(other))) => {
+                (ServiceEngine::ObjectStorage(_), (Credential::Key(active), Credential::Key(other))) => {
                     let former = (change == Change::Issue).then(|| other.id.expose_secret());
                     object_storage::rotate(self, (role.as_ref(), &login.object), active.access(), former, next.is_dormant).await?;
                 }
-                (Engine::KeyValue(_) | Engine::ObjectStorage(_) | Engine::Postgres(_) | Engine::ReverseProxy, _) =>
-                    return Err(DeploymentError::refused(self.stored.name, format!("{engine} takes no login of the recorded kind"))),
+                _ => return Err(DeploymentError::refused(self.stored.name, format!("{engine} takes no login of the recorded kind"))),
             }
         }
         Ok(())
@@ -110,14 +108,25 @@ impl Administration<'_> {
         let server = Server { poolers: &poolers, ..self.server };
         for (login, next, role) in &logins {
             claimed.claim.admit().await?;
-            login.change(next, &server, role.as_ref(), change).await?;
+            let (Credential::Password(former), Credential::Password(issued)) = (&login.credential, &next.credential) else { continue };
+            match (change, next.phase.direction()) {
+                (Change::Issue, _) => {
+                    server.issue(&IssuedLogin { user: &issued.user, principal: Principal::Role(role.as_ref()), password: &issued.password, database: &login.object }).await?;
+                }
+                (Change::End, Direction::Forward) => server.retire_login(role.as_ref(), &former.user, (!next.is_dormant).then_some(&*issued.password)).await?,
+                (Change::End, Direction::Back) if issued.user != former.user => server.remove_login(&issued.user, OpenTransactions::Await).await?,
+                (Change::End, Direction::Back) => (),
+            }
         }
-        let (Some(hosted), Change::End) = (self.hosted, change) else { return Ok(()) };
+        if change == Change::Issue {
+            return Ok(());
+        }
         let sides = logins.iter().filter_map(|(login, ..)| login.sides(change));
-        hosted.close_pools(sides.filter_map(|(active, other)| other.user().filter(|other| active.user() != Some(*other)))).await?;
-        let (Pooler::Logins(_), Some((shares, exchange))) = (hosted.pooler(Route::Public), serving) else { return Ok(()) };
+        self.close_pools(sides.filter_map(|(active, other)| other.user().filter(|other| active.user() != Some(*other)))).await?;
+        let has_pools = self.hosted.is_some_and(|hosted| hosted.service.pools(&hosted.server).is_some());
+        let Some((shares, exchange)) = serving.filter(|_| has_pools) else { return Ok(()) };
         let request = ServerRequest::retaining(stored, &state, exchange, shares);
-        request.limits(self, |limits| Pools::new(hosted, &request, limits)).await?.settle().await
+        request.limits(self, async |limits| Pools::divide(self, &request, limits, &[]).await.map(drop)).await
     }
 }
 
@@ -128,12 +137,12 @@ impl Claimed<'_, Context<'_>> {
         if ended.is_empty() {
             return Ok(());
         }
-        match &state.services.stored(name)?.ownership()?.engine {
-            Engine::Postgres(_) => {
+        match state.services.stored(name)?.ownership()?.engine {
+            ServiceEngine::Postgres => {
                 let changing = async |server: Administration<'_>| server.change_logins(self, name, &ended, Change::End, Some((instance.shares.as_slice(), exchange))).await;
                 Box::pin(self.administer(self.claim.into(), name, changing)).await?;
             }
-            Engine::KeyValue(_) | Engine::ObjectStorage(_) | Engine::ReverseProxy => self.serve(self.claim.into(), name, async |target| target.change_logins(self, &ended, Change::End).await).await?,
+            _ => self.serve(self.claim.into(), name, async |target| target.change_logins(self, &ended, Change::End).await).await?,
         }
         Ok(self.claim.settle_logins(name, &ended).await?)
     }
@@ -145,18 +154,5 @@ impl Login {
             Change::Issue => Direction::Forward,
             Change::End => self.next.as_ref()?.phase.direction(),
         })
-    }
-
-    async fn change(&self, Renewal { credential, phase, is_dormant, .. }: &Renewal, server: &Server<'_>, role: &str, change: Change) -> Result<(), DeploymentError> {
-        let (Credential::Password(former), Credential::Password(next)) = (&self.credential, credential) else { return Ok(()) };
-        match (change, phase.direction()) {
-            (Change::Issue, _) => {
-                server.issue(&IssuedLogin { user: &next.user, principal: Principal::Role(role), password: &next.password, database: &self.object }).await?;
-            }
-            (Change::End, Direction::Forward) => server.retire_login(role, &former.user, (!is_dormant).then_some(&*next.password)).await?,
-            (Change::End, Direction::Back) if next.user != former.user => server.remove_login(&next.user, OpenTransactions::Await).await?,
-            (Change::End, Direction::Back) => (),
-        }
-        Ok(())
     }
 }

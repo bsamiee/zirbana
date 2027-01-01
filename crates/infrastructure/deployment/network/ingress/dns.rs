@@ -4,7 +4,7 @@ use std::error::Report;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::{Either, Itertools, izip};
+use itertools::{Itertools, izip};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use zirbana::environment::Environment;
@@ -12,7 +12,7 @@ use zirbana::errors::grouped;
 use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana::route::{Addressed, Edge, Ingress, Issuance, Visibility};
+use zirbana::route::{Addressed, Ingress, Issuance, Visibility};
 use zirbana_accounts::{Identity, ObjectReference, Observation, Provider};
 use zirbana_certificates::Domain;
 use zirbana_dns::records::{RecordSet, Ttl};
@@ -24,9 +24,9 @@ use zirbana_provisioning::errors::StepError;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::{Action, Change, Conflict, DataEffect, Interruption};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::procedure::{self, Next, Undo, Until};
+use zirbana_provisioning::procedure::{self, Next, Until};
 use zirbana_provisioning::record::Record;
-use zirbana_provisioning::resources::Resource;
+use zirbana_provisioning::resources::{Resource, Resources};
 use zirbana_reverse_proxy::traefik::RouteError;
 
 use super::moves::{Authority, is_elsewhere};
@@ -34,10 +34,9 @@ use super::{Entrances, LedRoute, edge};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::providers::ServedRecords;
-use crate::changes::comparison::{Field, Reading};
 use crate::changes::execution::Executor;
 use crate::changes::objects::acquired;
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, Reading, ResourceObservation};
 use crate::errors::refused;
 use crate::host::ownership;
 use crate::operator::{Claimed, Operator};
@@ -54,23 +53,6 @@ pub(super) const TURN: Duration = Duration::from_mins(1);
 const PAUSE: Duration = Duration::from_secs(5);
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-struct Answers {
-    addresses: BTreeSet<IpAddr>,
-    hostnames: BTreeSet<String>,
-}
-
-impl Answers {
-    fn records(&self, host: &Hostname, ttl: Ttl) -> Result<Option<BTreeSet<RecordSet>>, DnsError> {
-        match self.hostnames.first() {
-            Some(hostname) if self.addresses.is_empty() => Ok(Some(BTreeSet::from([RecordSet::parse(host.as_ref(), "CNAME", ttl, [hostname.as_str()])?]))),
-            Some(_) | None => {
-                let records = RecordSet::addresses(host.as_ref(), ttl, self.addresses.iter().copied())?;
-                Ok((!records.is_empty()).then(|| records.into_iter().collect()))
-            }
-        }
-    }
-}
 
 struct Served {
     zone: ZoneClient,
@@ -93,7 +75,7 @@ impl Name<'_> {
     fn state(&self) -> ObservedState {
         let Some(known) = self.known else { return ObservedState::Absent };
         let records = &known.publication.records;
-        let is_led = self.routed.is_none_or(|Addressed { route, .. }| route.visibility == known.visibility && records.iter().all(|records| records.is_proxied() == route.edge.is_some()));
+        let is_led = self.routed.is_none_or(|Addressed { route, .. }| route.visibility() == known.visibility && records.iter().all(|records| records.is_proxied() == route.tunnel().is_some()));
         let is_answered = self.desired.as_ref().is_none_or(|desired| desired == records);
         let due = [("zone", self.changes_supplier), ("publication", self.is_open), ("addresses", !(is_led && is_answered))];
         due.into_iter().filter(|(_, is_due)| *is_due).map(|(field, _)| field.to_owned()).collect::<BTreeSet<_>>().into()
@@ -123,13 +105,13 @@ impl Name<'_> {
         let moved = next.as_ref().filter(|_| self.changes_supplier).and_then(|next| Field::compared("zone", [identity(next.zone()).into(), now().into(), now().into()]));
         let requested = self.sets().map(RecordSet::key).collect::<BTreeSet<_>>();
         let names = requested.iter().map(|key| &key.name).collect::<BTreeSet<_>>();
-        let beside = records.iter().filter(|(key, sets)| names.contains(&key.name) && sets.as_ref().is_ok_and(|sets| !sets.is_empty())).map(|(key, _)| key);
+        let beside = records.iter().filter(|(key, values)| names.contains(&key.name) && values.as_ref().is_ok_and(|values| !values.is_empty())).map(|(key, _)| key);
         let is_external = zone.zone().observed.provider.is_none();
         let fields = requested.iter().copied().chain(beside).collect::<BTreeSet<_>>().into_iter().flat_map(|key| {
-            let own = |sets: &BTreeSet<RecordSet>| sets.iter().filter(|set| set.key() == key).cloned().collect::<Vec<_>>();
-            let recorded = self.known.map(|known| own(&known.publication.records)).filter(|sets| !sets.is_empty());
-            let observed = records.get(key).and_then(|sets| sets.as_ref().ok()).cloned();
-            let [declared, recorded, observed] = [self.desired.as_ref().map(own), recorded, observed].map(|sets| readings(sets.as_deref(), is_external));
+            let own = |sets: &BTreeSet<RecordSet>| RecordSet::by_value(sets.iter().filter(|set| set.key() == key));
+            let recorded = self.known.map(|known| own(&known.publication.records)).filter(|values| !values.is_empty());
+            let observed = records.get(key).and_then(|values| values.as_ref().ok()).cloned();
+            let [declared, recorded, observed] = [self.desired.as_ref().map(own), recorded, observed].map(|values| readings(values.as_ref(), is_external));
             izip!(["values", "ttl", "proxied"], declared, recorded, observed)
                 .filter_map(move |(field, declared, recorded, observed)| Field::compared(format!("{key}.{field}"), [declared, recorded, observed]))
         });
@@ -189,13 +171,13 @@ impl Snapshot {
         cached.filter(|cached| cached.records.ips().any(|address| addresses.contains(&address))).map(|cached| cached.until).max()
     }
 
-    pub(super) fn outdated_names(&self) -> Result<Vec<&Hostname>, DnsError> {
+    pub(crate) fn outdated_names(&self) -> Result<Vec<&Hostname>, DnsError> {
         let outdated = self.names().map(|(host, known)| Ok(self.desired_records(host, known)?.is_some_and(|desired| self.is_publishing(host) || desired != known.publication.records).then_some(host)));
         outdated.filter_map(Result::transpose).collect()
     }
 
     fn is_publishing(&self, host: &Hostname) -> bool { self.open(&address(host).operation()).is_some() }
-    fn led_at(&self, host: &Hostname, visibility: Visibility) -> Vec<LedRoute<'_>> { self.led_routes().filter(|led| led.hostname == host && led.route.visibility == visibility).collect() }
+    fn led_at(&self, host: &Hostname, visibility: Visibility) -> Vec<LedRoute<'_>> { self.led_routes().filter(|led| led.hostname == host && led.route.visibility() == visibility).collect() }
 
     fn answering(&self, led: &[LedRoute<'_>]) -> impl Iterator<Item = (Id<{ Kind::Machine }>, &Exposure)> {
         let answers = move |(machine, _): &(Id<{ Kind::Machine }>, _)| {
@@ -208,13 +190,22 @@ impl Snapshot {
     fn desired_records(&self, host: &Hostname, known: &HostnameRecords) -> Result<Option<BTreeSet<RecordSet>>, DnsError> {
         let Some(direct) = known.publication.records.iter().find(|records| !records.is_proxied()) else { return Ok(Some(known.publication.records.clone())) };
         let (ingress, led) = (self.declared.as_ref().and_then(|environment| environment.ingress.as_ref()), self.led_at(host, known.visibility));
-        self.answers(ingress, host, known.visibility, self.answering(&led).map(|(_, exposure)| exposure)).records(host, direct.ttl())
+        Ok(self.leading(ingress, (host, known.visibility), direct.ttl(), self.answering(&led).map(|(_, exposure)| exposure))?.next())
     }
 
-    fn answers<'exposure>(&self, ingress: Option<&Ingress>, host: &Hostname, visibility: Visibility, entrances: impl IntoIterator<Item = &'exposure Exposure>) -> Answers {
+    fn leading<'exposure>(
+        &self,
+        ingress: Option<&Ingress>,
+        (host, visibility): (&Hostname, Visibility),
+        ttl: Ttl,
+        entrances: impl IntoIterator<Item = &'exposure Exposure>,
+    ) -> Result<impl Iterator<Item = BTreeSet<RecordSet>>, DnsError> {
         let gateways = self.answering_gateways(ingress, host, visibility).collect_vec();
-        let addresses = entrances.into_iter().flat_map(|exposure| exposure.addresses(visibility)).copied().chain(gateways.iter().flat_map(|gateway| &gateway.exposure.public).copied()).collect();
-        Answers { addresses, hostnames: gateways.iter().flat_map(|gateway| &gateway.hostnames).cloned().collect() }
+        let addresses = entrances.into_iter().flat_map(|exposure| exposure.addresses(visibility)).chain(gateways.iter().flat_map(|gateway| &gateway.exposure.public)).copied();
+        let addresses = RecordSet::addresses(host.as_ref(), ttl, addresses)?.into_iter().collect::<BTreeSet<_>>();
+        let names = gateways.iter().flat_map(|gateway| &gateway.hostnames).collect::<BTreeSet<_>>();
+        let aliases = names.into_iter().map(|name| alias(host, ttl, name)).collect::<Result<Vec<_>, _>>()?;
+        Ok(iter::chain([addresses], aliases).filter(|records| !records.is_empty()))
     }
 }
 
@@ -233,11 +224,10 @@ impl HostnameRecords {
     fn is_withdrawn(&self) -> bool { self.sets().next().is_none() }
     fn sets(&self) -> impl Iterator<Item = &RecordSet> { self.publication.sets().into_iter() }
     fn is_proxied(&self) -> bool { self.publication.records.iter().any(RecordSet::is_proxied) }
-    fn publishes(&self, visibility: Visibility, records: &BTreeSet<RecordSet>) -> bool { self.visibility == visibility && self.publication.records == *records }
     fn leaves(&self, is_proxied: bool) -> bool { self.is_moving || self.publication.records.iter().any(|records| records.is_proxied() != is_proxied) }
 
     fn is_served(&self, served: &ServedRecords) -> bool {
-        self.publication.records.iter().all(|records| served.get(records.key()).is_some_and(|sets| sets.as_ref().is_ok_and(|sets| sets.as_slice() == [records.clone()])))
+        self.publication.records.iter().all(|records| served.get(records.key()).is_some_and(|values| values.as_ref().is_ok_and(|values| *values == RecordSet::by_value([records]))))
     }
 
     async fn advanced(self, zone: &ZoneClient) -> Result<(Self, Progress), DnsError> {
@@ -247,12 +237,11 @@ impl HostnameRecords {
 }
 
 fn lifetime(ingress: Option<&Ingress>) -> Ttl { ingress.and_then(|ingress| ingress.ttl).into() }
-fn behind(host: &Hostname, tunnel: &str) -> Result<BTreeSet<RecordSet>, DnsError> { Ok(BTreeSet::from([RecordSet::parse(host.as_ref(), "CNAME", Ttl::Proxied, [tunnel])?])) }
+fn alias(host: &Hostname, ttl: Ttl, name: &str) -> Result<BTreeSet<RecordSet>, DnsError> { Ok(BTreeSet::from([RecordSet::parse(host.as_ref(), "CNAME", ttl, [name])?])) }
 fn identity(zone: &Observation<Zone>) -> Value { json!({ "identity": zone.identity, "provider": zone.observed.provider, "account": zone.observed.account }) }
 
-fn readings(sets: Option<&[RecordSet]>, is_external: bool) -> [Reading; 3] {
-    let Some(sets) = sets else { return [const { Reading::Unknown }; 3] };
-    let values = RecordSet::by_value(sets);
+fn readings(values: Option<&BTreeMap<String, Ttl>>, is_external: bool) -> [Reading; 3] {
+    let Some(values) = values else { return [const { Reading::Unknown }; 3] };
     if values.is_empty() {
         return [const { Reading::Absent }; 3];
     }
@@ -268,31 +257,34 @@ fn readings(sets: Option<&[RecordSet]>, is_external: bool) -> [Reading; 3] {
 // --- [PUBLICATION]
 
 impl Entrances<'_> {
-    pub(crate) async fn announce(&self, host: &Hostname, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let routed = self.routed().filter(|routed| routed.is_published() && routed.hostname == *host).min_by_key(|routed| routed.route.visibility);
+    pub(crate) async fn announce(&self, host: &Hostname, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let routed = Addressed::published(self.routed()).find(|routed| routed.hostname == *host);
         let routed = routed.ok_or_else(|| refused(&address(host), "is led to no workload by a route whose hostname DNS answers"))?;
         Box::pin(self.move_zone(host, &routed.zone, step)).await?;
         let state = self.claim.current().await?;
         let Authority { declared, zone } = &step.unless_drained(Box::pin(self.zone_authority(&state, &routed.zone))).await??;
-        if let Some(Edge::Tunnel(tunnel)) = &routed.route.edge
+        if let Some(tunnel) = routed.route.tunnel()
             && let Some(edge) = step.unless_drained(self.accounts.edge_zone(declared, zone.zone())).await??
         {
             let project = ownership::owner(&self.project);
             step.perform(async { if tunnel.cache { edge.respect_origin(host.as_ref(), project).await } else { edge.withdraw(host.as_ref(), project).await } }).await??;
         }
         let former = state.name(host);
-        let in_zone = || state.names().filter(|(_, known)| known.declared.id() == routed.zone.id()).flat_map(|(_, known)| &known.publication.records).cloned().collect();
+        let in_zone = || state.named_in(routed.zone.id()).flat_map(|(_, known)| &known.publication.records).cloned().collect();
         let served = step.unless_drained(self.accounts.served_records(zone, in_zone)).await??;
         let desired = self.records(&state, routed)?;
-        let is_led = |known: &HostnameRecords| zone.is(&known.publication.zone) && !is_elsewhere(&known.declared, declared);
-        let is_current = |known: &HostnameRecords| !state.is_publishing(host) && is_led(known) && known.publishes(routed.route.visibility, &desired) && known.is_served(&served);
+        let is_current = |known: &HostnameRecords| {
+            let is_led = zone.is(&known.publication.zone) && !is_elsewhere(&known.declared, declared) && known.visibility == routed.route.visibility();
+            is_led && !state.is_publishing(host) && known.publication.records == desired && known.is_served(&served)
+        };
         let work = Announcement::new(routed, self.environment.ingress.as_ref());
         let is_ordered = self.is_ordered(routed, &state);
         if is_ordered && former.is_some_and(HostnameRecords::is_proxied) {
             let early = self.certify(host, step.remaining()? / 8, step).await?;
             early.unwrap_or_else(|error| tracing::warn!(%host, %error, "no certificate came through the tunnel, so another is ordered once the records lead here"));
         }
-        if !former.is_some_and(is_current) {
+        let is_published = former.is_some_and(is_current);
+        if !is_published {
             let desired = async |state: &Snapshot| {
                 let records = self.records(state, routed)?;
                 Ok((self.zone_authority(state, &routed.zone).await?, records))
@@ -300,7 +292,7 @@ impl Entrances<'_> {
             self.publish_name(host, &work, desired, step).await?;
         }
         if is_ordered && let Err(error) = self.certify(host, step.remaining()? / 2, step).await? {
-            let returned = match former.filter(|known| !known.is_withdrawn()) {
+            let returned = match former.filter(|known| !(is_published || known.is_withdrawn())) {
                 Some(known) => self.publish_name(host, &work, async |state| Ok((self.zone_authority(state, &routed.zone).await?, known.publication.records.clone())), step).await,
                 None => Ok(()),
             };
@@ -310,7 +302,7 @@ impl Entrances<'_> {
     }
 
     pub(super) fn is_ordered(&self, routed: &Addressed, state: &Snapshot) -> bool {
-        let is_answered = routed.route.visibility == Visibility::Public && matches!(self.issuance(&routed.hostname), Some(Issuance::Http(_)));
+        let is_answered = routed.route.visibility() == Visibility::Public && matches!(self.issuance(&routed.hostname), Some(Issuance::Http(_)));
         is_answered && state.certified(&routed.hostname).is_none_or(|(_, certificate)| *certificate.validity.end() <= Timestamp::now())
     }
 
@@ -333,32 +325,34 @@ impl Entrances<'_> {
     }
 
     fn answering<'state>(&self, state: &'state Snapshot, host: &Hostname, visibility: Visibility) -> Vec<(Id<{ Kind::Machine }>, &'state Exposure)> {
-        let led = self.routed().filter(|routed| routed.hostname == *host && routed.route.visibility == visibility).map(LedRoute::from).collect_vec();
-        state.answering(&led).filter(|(machine, _)| self.is_declared(machine)).collect()
+        let led = self.routed().filter(|routed| routed.hostname == *host && routed.route.visibility() == visibility).map(LedRoute::from).collect_vec();
+        state.answering(&led).filter(|(machine, _)| self.is_entrance(machine)).collect()
     }
 
     fn records(&self, state: &Snapshot, Addressed { hostname, zone, route }: &Addressed) -> Result<BTreeSet<RecordSet>, DeploymentError> {
-        if route.edge.is_some() {
+        if route.tunnel().is_some() {
             let tunnel = edge::tunnel_of(zone);
             let object = state.object(&tunnel).ok_or_else(|| refused(&tunnel, format!("does not exist yet, and {hostname} leads through it")))?;
-            return Ok(behind(hostname, &Tunnel::hostname(&object.identity.id))?);
+            return Ok(alias(hostname, Ttl::Proxied, &Tunnel::hostname(&object.identity.id))?);
         }
         let ingress = self.environment.ingress.as_ref();
-        let answering = self.answering(state, hostname, route.visibility);
-        let answers = state.answers(ingress, hostname, route.visibility, answering.into_iter().map(|(_, exposure)| exposure));
-        let rival = answers.hostnames.iter().nth(usize::from(answers.addresses.is_empty()));
-        let shared = |rival: &String| {
-            refused(&address(hostname), format!("leads to {rival}, as a gateway reports it, and to another entrance. DNS holds one such name or addresses, so leave one of the two out of `ingress`"))
-        };
-        rival.map_or(Ok(()), |rival| Err(shared(rival)))?;
+        let answering = self.answering(state, hostname, route.visibility());
+        let mut answers = state.leading(ingress, (hostname, route.visibility()), lifetime(ingress), answering.into_iter().map(|(_, exposure)| exposure))?;
+        let records = answers.next();
+        if let Some(rival) = answers.next() {
+            let named = rival.iter().flat_map(RecordSet::zone_values).join(", ");
+            let rival = named.trim_end_matches('.');
+            let reason = format!("leads to {rival}, as a gateway reports it, and to another entrance. DNS holds one such name or addresses, so leave one of the two out of `ingress`");
+            return Err(refused(&address(hostname), reason));
+        }
         let has_gateway = ingress.is_some_and(|ingress| ingress.gateways().next().is_some());
-        let reason = match route.visibility {
+        let reason = match route.visibility() {
             Visibility::Public if has_gateway =>
                 "has no entrance that carries its routes and shows a public address. A gateway shows its own in its status, which the kubeconfig of its cluster has to be allowed to read",
             Visibility::Public => "has no entrance that carries its routes and shows a public address. State the one that leads to an entrance beside its machine in `ingress`",
             Visibility::Private => "has no entrance that carries its routes and holds an address in a declared subnet or in the mesh",
         };
-        answers.records(hostname, lifetime(ingress))?.ok_or_else(|| refused(&address(hostname), reason))
+        records.ok_or_else(|| refused(&address(hostname), reason))
     }
 
     async fn publish_name(
@@ -366,7 +360,7 @@ impl Entrances<'_> {
         host: &Hostname,
         work: &Announcement,
         desired: impl AsyncFn(&Snapshot) -> Result<(Authority, BTreeSet<RecordSet>), DeploymentError>,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
+        step: &mut Step<'_, Infrastructure>,
     ) -> Result<(), DeploymentError> {
         loop {
             let patience = TURN.min(step.remaining()? / 2);
@@ -382,7 +376,7 @@ impl Entrances<'_> {
         }
     }
 
-    async fn certify(&self, host: &Hostname, within: Duration, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Result<(), RouteError>, DeploymentError> {
+    async fn certify(&self, host: &Hostname, within: Duration, step: &Step<'_, Infrastructure>) -> Result<Result<(), RouteError>, DeploymentError> {
         let domain = &host.as_ref().parse::<Domain>().map_err(|invalid| refused(&address(host), invalid.to_string()))?;
         let state = self.claim.current().await?;
         let group = self.group(self.answering(&state, host, Visibility::Public).into_iter().map(|(machine, _)| Carrier::Entrance(machine)).collect(), &state).await?;
@@ -409,14 +403,18 @@ impl Claimed<'_> {
         K: Clone + Resource<Infrastructure, Outputs = P, Secrets = ()>,
         P: Clone + procedure::Stage<Infrastructure>,
     {
-        let within = Some(operation_timeout(&address.subject()));
+        let within = Infrastructure::within(&address.subject());
         let change = Change { conflict: Conflict::Amend, within, ..self.state().change(address.clone(), Action::Run, work.clone().into()) };
         let executor = Executor { claimed: self.context(), patience: Some(patience), reports: false, .. };
         let performing = executor.perform(change, async |step| {
             step.enter(&first).await?;
-            let advancing = async |step: &mut Step<'_, Infrastructure, DeploymentError>, current: P| {
+            let advancing = async |step: &mut Step<'_, Infrastructure>, current: P| {
                 let (stage, progress) = step.perform(advance(current)).await??;
                 Ok::<_, DeploymentError>(match progress {
+                    Progress::Rejected(reason) => {
+                        step.enter(&stage).await?;
+                        return Err(DeploymentError::from(reason));
+                    }
                     Progress::Stage => Next::Stage(stage),
                     Progress::Done => Next::Complete(stage),
                     Progress::Wait { after, reason, is_blocked } => {
@@ -425,7 +423,7 @@ impl Claimed<'_> {
                     }
                 })
             };
-            Ok(Outputs::of::<K>(step.proceed(first.clone(), advancing, |_, _| Undo::Irreversible).await?))
+            Ok(Outputs::of::<K>(step.proceed(first.clone(), advancing).await?))
         });
         Box::pin(performing).await.map(drop)
     }
@@ -444,10 +442,6 @@ impl Claimed<'_> {
                 HostnameRecords { declared: Box::new(declared.clone()), visibility: work.visibility, is_moving: false, publication }
             }
         };
-        let is_published = !state.is_publishing(host) && !is_elsewhere(&current.declared, declared) && current.publishes(work.visibility, &records);
-        if is_published && zone.is_current(&current.publication).await? {
-            return Ok(());
-        }
         let is_moving = current.leaves(records.iter().any(RecordSet::is_proxied));
         let revised = HostnameRecords { declared: Box::new(declared.clone()), visibility: work.visibility, is_moving, publication: current.publication.revised(records) };
         let first = if revised.publication.stage == Stage::Unsent { revised.advanced(zone).await?.0 } else { revised };
@@ -458,14 +452,11 @@ impl Claimed<'_> {
 // --- [MOVES]
 
 pub(crate) fn former<'routes>(routes: impl Iterator<Item = &'routes Addressed>, state: &Snapshot) -> BTreeSet<&'routes Hostname> {
-    let published = routes.filter(|routed| routed.is_published()).collect_vec();
-    let visibilities = Addressed::published(published.iter().copied());
-    let leading = published.into_iter().filter(|routed| visibilities.get(&routed.hostname) == Some(&routed.route.visibility));
-    let leaving = leading.filter(|Addressed { hostname, route, .. }| state.name(hostname).is_some_and(|known| known.leaves(route.edge.is_some())));
+    let leaving = Addressed::published(routes).filter(|Addressed { hostname, route, .. }| state.name(hostname).is_some_and(|known| known.leaves(route.tunnel().is_some())));
     leaving.map(|routed| &routed.hostname).collect()
 }
 
-pub(crate) async fn await_expiry(step: &mut Step<'_, Infrastructure, DeploymentError>, state: &Snapshot, concerns: impl Fn(&Hostname) -> bool) -> Result<(), DeploymentError> {
+pub(crate) async fn await_expiry(step: &mut Step<'_, Infrastructure>, state: &Snapshot, concerns: impl Fn(&Hostname) -> bool) -> Result<(), DeploymentError> {
     let latest = state.announced_records().filter(|(host, _)| concerns(host)).filter_map(|(_, known)| known.publication.cached_until()).max();
     let left = latest.and_then(|latest| Duration::try_from(latest.duration_since(Timestamp::now())).ok());
     let waiting = left.map(|left| step.pause(left, "resolvers may still lead visitors to its former addresses"));
@@ -478,23 +469,24 @@ impl Entrances<'_> {
         let left = former.iter().filter_map(|host| state.name(host)).filter(|known| known.is_moving && !known.is_proxied());
         let zones = left.map(|known| (edge::tunnel_of(&known.declared), &known.declared)).collect::<BTreeMap<_, _>>();
         DeploymentError::settled::<(), ()>(zones.into_values().map(|zone| self.leave_tunnel(zone))).await?;
-        DeploymentError::settled(former.iter().map(async |&host| self.beside([address(host).operation()], async |claimed| claimed.settle_move(host).await).await)).await
-    }
-}
-
-impl Claimed<'_> {
-    async fn settle_move(&self, host: &Hostname) -> Result<(), DeploymentError> {
-        let state = self.state();
-        let Some(known) = state.name(host).filter(|known| known.is_moving && !state.is_publishing(host)) else { return Ok(()) };
-        if !known.is_proxied()
-            && let Some(Authority { declared, zone }) = Box::pin(known.authority(&self.accounts)).await?
-        {
-            self.claim.admit().await?;
-            if let Some(edge) = self.accounts.edge_zone(&declared, zone.zone()).await? {
-                edge.withdraw(host.as_ref(), ownership::owner(&self.project)).await?;
-            }
-        }
-        Ok(self.claim.record(&address(host).operation(), |record| record.revise_outputs::<Announcement>(|known| HostnameRecords { is_moving: false, ..known })).await?)
+        let settling = former.iter().map(async |&host| {
+            let address = address(host).operation();
+            let settling = async |claimed: &Claimed<'_>| {
+                let state = claimed.state();
+                let Some(known) = state.name(host).filter(|known| known.is_moving && !state.is_publishing(host)) else { return Ok(()) };
+                if !known.is_proxied()
+                    && let Some(Authority { declared, zone }) = Box::pin(known.authority(&self.accounts)).await?
+                {
+                    claimed.claim.admit().await?;
+                    if let Some(edge) = self.accounts.edge_zone(&declared, zone.zone()).await? {
+                        edge.withdraw(host.as_ref(), ownership::owner(&self.project)).await?;
+                    }
+                }
+                Ok(claimed.claim.record(&address, |record| record.revise_outputs::<Announcement>(|known| HostnameRecords { is_moving: false, ..known })).await?)
+            };
+            self.beside([&address], settling).await
+        });
+        DeploymentError::settled(settling).await
     }
 }
 
@@ -509,10 +501,20 @@ impl Operator<'_> {
         tunnels: &BTreeMap<Address, Option<Observation<Tunnel>>>,
         reads: bool,
     ) -> Vec<(Address, Result<ResourceObservation, DeploymentError>)> {
-        let (names, invalid): (Vec<_>, Vec<_>) = hosts.into_iter().partition_map(|(host, routed)| match self.compared_name(state, host, routed, exposure, tunnels) {
-            Ok(name) => Either::Left(name),
-            Err(error) => Either::Right((address(host), Err(error.into()))),
+        let ingress = self.environment.ingress.as_ref();
+        let names = hosts.into_iter().map(|(host, routed)| {
+            let known = state.name(host).filter(|known| !known.is_withdrawn());
+            let kept = routed.filter(|routed| known.is_none_or(|known| known.declared.id() == routed.zone.id()));
+            let desired = match kept {
+                None => Ok(Some(BTreeSet::new())),
+                Some(Addressed { route, zone, .. }) if route.tunnel().is_some() =>
+                    tunnels.get(&edge::tunnel_of(zone)).and_then(Option::as_ref).map(|tunnel| alias(host, Ttl::Proxied, &Tunnel::hostname(&tunnel.identity.id))).transpose(),
+                Some(Addressed { route, .. }) => exposure.map_or(Ok(None), |exposure| Ok(state.leading(ingress, (host, route.visibility()), lifetime(ingress), [exposure])?.next())),
+            };
+            let changes_supplier = known.and(kept).is_some_and(|routed| state.is_moving(&routed.zone));
+            desired.map(|desired| Name { host, routed, known, is_open: state.is_publishing(host), changes_supplier, desired }).map_err(|error: DnsError| (address(host), DeploymentError::from(error)))
         });
+        let (names, invalid): (Vec<_>, Vec<_>) = names.partition_result();
         let zones = grouped::<_, _, Vec<_>>(names.into_iter().filter_map(|name| {
             let id = name.known.map(|known| known.declared.id()).or_else(|| Some(name.routed?.zone.id()))?;
             let declared = self.environment.zones().map(|(_, zone)| zone).find(|zone| zone.id() == id);
@@ -533,30 +535,7 @@ impl Operator<'_> {
             let served = served.await;
             names.iter().map(|name| (address(name.host), Ok(name.observation(served.as_ref())))).collect::<Vec<_>>()
         });
-        reading.buffered(self.run.parallel.get()).collect::<Vec<_>>().await.into_iter().flatten().chain(invalid).collect()
-    }
-
-    fn compared_name<'plan>(
-        &self,
-        state: &'plan Snapshot,
-        host: &'plan Hostname,
-        routed: Option<&'plan Addressed>,
-        exposure: Option<&Exposure>,
-        tunnels: &BTreeMap<Address, Option<Observation<Tunnel>>>,
-    ) -> Result<Name<'plan>, DnsError> {
-        let known = state.name(host).filter(|known| !known.is_withdrawn());
-        let is_kept = |routed: &Addressed| known.is_none_or(|known| known.declared.id() == routed.zone.id());
-        let desired = match routed.filter(|routed| is_kept(routed)) {
-            None => Some(BTreeSet::new()),
-            Some(Addressed { route, zone, .. }) if route.edge.is_some() =>
-                tunnels.get(&edge::tunnel_of(zone)).and_then(Option::as_ref).map(|tunnel| behind(host, &Tunnel::hostname(&tunnel.identity.id))).transpose()?,
-            Some(Addressed { route, .. }) => {
-                let ingress = self.environment.ingress.as_ref();
-                exposure.map(|exposure| state.answers(ingress, host, route.visibility, [exposure]).records(host, lifetime(ingress))).transpose()?.flatten()
-            }
-        };
-        let changes_supplier = known.zip(routed).is_some_and(|(_, routed)| is_kept(routed) && state.is_moving(&routed.zone));
-        Ok(Name { host, routed, known, is_open: state.is_publishing(host), changes_supplier, desired })
+        reading.buffered(self.run.parallel.get()).collect::<Vec<_>>().await.into_iter().flatten().chain(invalid.into_iter().map(|(name, error)| (name, Err(error)))).collect()
     }
 }
 
@@ -578,13 +557,12 @@ impl Operator<'_> {
         Ok(changes.iter().flat_map(|change| &change.previous).filter_map(|row| row.observed.content.set().cloned()).collect())
     }
 
-    pub(crate) async fn confirm_records(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn confirm_records(&self, step: &Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = step.change.address.subject();
         let sent = step.request.receipt_of::<Announcement>().ok_or_else(|| refused(&address, "has no recorded publication"))?;
         let authority = self.recorded_authority(&self.state().await?, sent).await?;
         let Authority { zone, .. } = authority.ok_or_else(|| refused(&address, format!("has records in {}, which is gone at its supplier", sent.publication.zone.observed)))?;
-        let is_written = zone.zone().observed.provider.is_none() || zone.is_current(&sent.publication).await?;
-        is_written.ok_or_else(|| refused(&address, "is between two publications. Run `apply` to continue it"))?;
+        zone.changes(&sent.publication).await?.is_empty().ok_or_else(|| refused(&address, "is between two publications. Run `apply` to continue it"))?;
         let confirming = zone.publish(sent.publication.clone(), operation_timeout(&address), async |_| Ok::<_, DeploymentError>(()));
         let publication = Box::pin(step.unless_drained(confirming)).await??;
         Ok(Outputs::of::<Announcement>(HostnameRecords { publication, ..sent.clone() }))
@@ -592,7 +570,7 @@ impl Operator<'_> {
 }
 
 impl Entrances<'_> {
-    pub(crate) async fn withdraw_name(&self, host: &Hostname, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn withdraw_name(&self, host: &Hostname, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (state, address) = (self.claim.current().await?, address(host).operation());
         let Some(known) = state.name(host) else { return Ok(Outputs::default()) };
         let zone = &known.publication.zone;
@@ -616,14 +594,8 @@ impl Entrances<'_> {
 
 // --- [ZONES]
 
-pub(crate) fn declared(environment: &Environment) -> impl Iterator<Item = (Address, &DnsZone, &Origin)> {
-    environment.zones().filter_map(|(_, zone)| Some((zone.id().into(), zone, zone.managed()?.0)))
-}
-
-pub(crate) fn adopted(environment: &Environment) -> impl Iterator<Item = (Address, &DnsZone, &Origin)> { declared(environment).filter(|(_, _, origin)| matches!(origin, Origin::Adopt { .. })) }
-
-pub(crate) fn followed<'named>(environment: &'named Environment, state: &Snapshot) -> impl Iterator<Item = (Address, &'named DnsZone, &'named Origin)> {
-    declared(environment).filter(|(address, _, origin)| matches!(origin, Origin::Adopt { .. }) || !state.is_vacant(address))
+pub(crate) fn declared(environment: &Environment) -> BTreeMap<Address, (&DnsZone, &Origin)> {
+    environment.zones().filter_map(|(_, zone)| Some((zone.id().into(), (zone, zone.managed()?.0)))).collect()
 }
 
 impl Snapshot {
@@ -654,13 +626,13 @@ impl Snapshot {
 }
 
 impl Operator<'_> {
-    pub(crate) async fn acquire_zone(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, state: &Snapshot) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn acquire_zone(&self, step: &mut Step<'_, Infrastructure>, state: &Snapshot) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let change = step.change;
         let declared = step.work::<DnsZone>()?;
         let (origin, _) = declared.managed().ok_or_else(|| refused(&change.address, "is served outside the selected providers"))?;
         let zone = self.accounts.zone_client(declared).await?;
         let origin = &selected(origin, &zone.zone().identity);
-        let created = async |_: &mut Step<'_, Infrastructure, DeploymentError>| Err(refused(&change.address, "is found by its domain, and nothing adopts it"));
+        let created = async |_: &mut Step<'_, Infrastructure>| Err(refused(&change.address, "is found by its domain, and nothing adopts it"));
         let (object, _) = state.obtain::<Zone>(zone.managed()?, origin, step, created, |_| Ok(None)).await?;
         Ok(acquired::<DnsZone, _>(step, object, origin, ()))
     }

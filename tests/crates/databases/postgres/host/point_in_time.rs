@@ -14,7 +14,7 @@ use zirbana_postgres::docker::{Container, Instance, IsolatedServer, Reached, Rec
 use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres::pgbackrest::{BackupKind, Recovery, Segment, Target, Unrecoverable};
 use zirbana_postgres::replication::Position;
-use zirbana_postgres::roles::{Login, ValidLogins};
+use zirbana_postgres::roles::{Login, ValidLogin, ValidLogins};
 use zirbana_postgres_tests::{eventually, image, login, sqlstate};
 
 use super::archiving::Archived;
@@ -38,7 +38,7 @@ impl Shop {
         const NOW: &str = "SELECT to_json(clock_timestamp()) #>> '{}'";
         const POSITION: &str = "SELECT concat_ws('-', system_identifier, timeline_id, pg_current_wal_insert_lsn()) FROM pg_control_system(), pg_control_checkpoint()";
         const ROLES: &str = "CREATE ROLE writer LOGIN PASSWORD 'former'; CREATE ROLE visitor LOGIN PASSWORD 'former'; CREATE ROLE retired LOGIN PASSWORD 'former'";
-        let archived = Archived::new(Service::rustfs, Duration::from_secs(2)).await?;
+        let archived = Archived::new(Service::rustfs, Duration::from_secs(1)).await?;
         let own = &archived.own;
         own.execute("postgres", &[ROLES, "CREATE DATABASE shop OWNER writer", "CREATE DATABASE large", "CREATE DATABASE staged"]).await?;
         own.execute("large", &["CREATE TABLE measure AS SELECT generate_series(1, 100000) AS id"]).await?;
@@ -66,7 +66,11 @@ impl Shop {
     // --- [SUCCESSOR]
 
     fn logins(&self) -> ValidLogins<'_> {
-        ValidLogins { administrator: Login { user: ADMINISTRATOR, password: &self.archived.own.password }, roles: vec![Login { user: "writer", password: &self.current }], .. }
+        ValidLogins {
+            administrator: Login { user: ADMINISTRATOR, password: &self.archived.own.password },
+            logins: vec![ValidLogin { login: Login { user: "writer", password: &self.current }, .. }],
+            ..
+        }
     }
 
     async fn prepare(&self, server: &Instance<'_>, successor: &Successor, unarchived: UnarchivedWal) -> Result<RecoveredServer, PostgresError> {

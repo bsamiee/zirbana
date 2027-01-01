@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 
-use super::{Directive, UnitName, command_line, is_executable, quoted};
+use super::{Directive, UnitName, command_line, directives, is_executable, quoted};
 use crate::schedule::duration;
 use crate::supervision::{Restart, Signal};
 
@@ -116,19 +116,15 @@ displayed!(FileProtection, IoSchedulingClass, KillMode, NotifyAccess, Percent, S
 // --- [SECTIONS]
 
 macro_rules! sections {
-    ($($unit:ident $(($name:ident))? holds $section:ident { $($field:ident: $value:ty $(= $default:expr)? => $directive:ident,)+ })+) => { $(
+    ($($unit:ident $(($name:ident))? holds $section:ident { $($field:ident: $value:ty $(= $default:expr)? => $directive:ident,)* })+) => { $(
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct $unit {
             $(pub $name: String,)?
-            $(pub $field: $value $(= $default)?,)+
+            $(pub $field: $value $(= $default)?,)*
         }
 
         impl $unit {
-            pub(super) fn directives(&self) -> Result<Vec<Directive>, String> {
-                let settings = [$((stringify!($directive), self.$field.encode())),+];
-                let directive = |name: &str, value| Directive { section: stringify!($section).to_owned(), name: name.to_owned(), value };
-                settings.into_iter().map(|(name, values)| Ok(values?.into_iter().map(move |value| directive(name, value)))).flatten_ok().collect()
-            }
+            pub(super) fn directives(&self) -> Result<Vec<Directive>, String> { directives(stringify!($section), [$((stringify!($directive), self.$field.encode())),*]) }
         }
     )+ };
 }
@@ -224,6 +220,8 @@ sections! {
         cpu_quota: Option<Percent> = None => CPUQuota,
         tasks_max: Option<Limit<NonZero<u64>>> = None => TasksMax,
     }
+
+    TargetUnit(name) holds Target {}
 
     TimerUnit(name) holds Timer {
         on_active: Option<Duration> = None => OnActiveSec,

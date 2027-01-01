@@ -23,12 +23,11 @@ use std::path::PathBuf;
 use nonempty_collections::NEVec;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::{Check, Restart, Scope};
-use zirbana_service_manager::{Folders, Readiness, Service, ServiceError, ServiceId, ServiceManager, Trigger};
+use zirbana_service_manager::{Readiness, Service, ServiceError, ServiceId, ServiceManager, Trigger};
 
 async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
     let home = machine.home().await.map_err(ServiceError::from)?;
-    let folders = |root: PathBuf| Folders { state: root.join("state"), programs: root.join("programs"), logs: root.join("logs"), working: root };
-    let manager = ServiceManager::new(machine, home.clone(), folders(home.join(".example")), folders(PathBuf::from("/var/lib/example")));
+    let manager = ServiceManager::new(machine, home.clone(), home.join(".example").into(), PathBuf::from("/var/lib/example").into());
 
     let check = Check::Http { port: const { NonZero::new(8080).unwrap() }, path: "/health".to_owned() };
     let relay = Service {
@@ -58,7 +57,7 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
 - `services` reads every service under a prefix, in both scopes, and passes over a scope whose manager does not run
 - `statuses` reads one scope through one supervisor connection and accepts a login for Linux user services
 
-Pass `Machine::LOCAL` for this computer, or `Machine::from` with an SSH client that `Client::open` returned. Create the `working` folder yourself. Services run in it unless they state another.
+Pass `Machine::LOCAL` for this computer, or `Machine::from` with an SSH client that `Client::open` returned. `Folders::from` keeps records, programs and logs in folders of their own below the one you name, and a literal places each elsewhere. Create the `working` folder yourself. Services run in it unless they state another.
 
 Your list is complete: `plan` removes every service under the prefix that the list lacks, in user and system scope, with its unit, variables and uploaded program. An empty list removes all of them. Give each prefix to one caller. Whoever uses `example.` also removes a service that somebody else installed as `example.relay`.
 
@@ -70,7 +69,7 @@ Your list is complete: `plan` removes every service under the prefix that the li
 - Without a user manager for `home` at planning time, `reconcile` installs files and warns
 - If a planned start loses its manager, or system scope has none, `reconcile` changes nothing and reports `ServiceError::Offline`
 - `ServiceError::kind` returns an `ErrorKind` of `std::io`. `InvalidInput` and `Unsupported` ask for another declaration
-- `ResourceBusy` asks for another try, and `Other` for a look at the service
+- `ResourceBusy` asks for another try, `ConnectionAborted` for another connection, and `Other` for a look at the service
 - `upload` sends a file of this computer. Without it, `program` is a path on the host, whose updates no plan notices
 - `trigger` is `Continuous` by default, or runs the program at the times of a [schedule](#05-timers)
 - Settings that only one kind of `trigger` can have are fields of that case
@@ -78,8 +77,8 @@ Your list is complete: `plan` removes every service under the prefix that the li
 - `after` names services of your list, or units of the host such as `postgresql`, that start first
 - `environment` adds variables to a default `PATH`
 - On systemd, `environment_file` names an absolute path on the host. Its values take precedence and the file stays in place
-- `start` is `Automatic` by default. `OnRequest` waits for `control` and leaves a running copy alone, and `Stopped` also stops it
-- `runtime_limit` bounds each run
+- `start` is `Start::Automatic` by default. `Start::Manual` waits for `control` and leaves a running copy alone, and `None` also stops it
+- `runtime_limit` bounds each run of a continuous service, and `within` that of a scheduled one
 - `while_exists` names a path the service depends on. Once it is gone, the next start removes the service with its unit, variables and program
 - On systemd, `retain_exit` keeps a successful command and its result active after exit until you stop it
 
@@ -87,7 +86,7 @@ State `readiness` for each continuous service that matters. Without it, a progra
 
 State `watchdog` for a program that can hang. It is the longest time from one `WATCHDOG=1` to the next that the program sends to systemd. After a longer silence, systemd ends the program, and `restart` decides what follows. Send it at the end of each finished turn of the program's main loop: a timer beside the loop would hide a loop that hangs. launchd has no such thing, and `plan` refuses it there.
 
-`reconcile` checks once. A program that hangs later is restarted only with a `watchdog` or by a [supervisor](#021-liveness) of yours, and its start after a crash or a boot is not checked. To check each start under systemd, name a command of yours as `runner` that calls `readiness::wait`.
+`reconcile` checks once. A program that hangs later is restarted only with a `watchdog` or by a [supervisor](#021-liveness) of yours, and its start after a crash or a boot is not checked. To check each start under systemd, name a command of yours as `runner` that calls `Readiness::wait`.
 
 ### [02.1]-[LIVENESS]
 
@@ -121,7 +120,7 @@ async fn supervise(manager: ServiceManager, name: String, port: NonZero<u16>, fa
 - `Question::Response` takes any answer on a port and passes over a port that refuses connections
 - `Watchdog::records` tells each change of what it knows. Store that, and begin with it after a restart of the watchdog
 
-Implement `Programs` for other kinds of programs. `Check::ask` asks a single check over a connection of yours.
+Implement `Programs` for other kinds of programs. `Check::ask` asks a single check over connections of yours, at the address you name or at both loopback addresses.
 
 ## [03]-[CHANGES_AND_FAILURES]
 
@@ -135,7 +134,7 @@ On systemd, each field value includes its section. Moving `MemoryMax` from `[Ser
 
 `Comparison::enabled` accounts for the link that starts the installed service or timer at boot or login. Declaring a new schedule leaves this reading unchanged until you apply it. A unit enabled elsewhere can still lack the link in its target. `status` has the supervisor’s own reading.
 
-When its program, arguments, variables or settings change, a service is stopped and started again. [Program files](#04-program_files) can change without that. No second copy runs beside it, so it is away until the new process is ready. One that was stopped by hand or failed starts again, unless its `start` is `OnRequest` or `Stopped`. launchd leaves a failed one with `Restart::Never` stopped.
+When its program, arguments, variables or settings change, a service is stopped and started again. [Program files](#04-program_files) can change without that. No second copy runs beside it, so it is away until the new process is ready. One that was stopped by hand or failed starts again, unless its `start` is `Start::Manual` or `None`. launchd leaves a failed one with `Restart::Never` stopped.
 
 After you update a program without `upload`, call `control` with `Control::Restart`. A program that watches others takes `Control::TryRestart`: it leaves a service alone that is down, and fails when somebody else has just asked systemd to stop it.
 
@@ -234,15 +233,15 @@ use core::time::Duration;
 use croner::Cron;
 use nonempty_collections::nev;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Schedule, Service, ServiceId, Timing, Trigger};
+use zirbana_service_manager::{Service, ServiceId, Timing, Trigger};
 
 fn export() -> Result<Service, Box<dyn std::error::Error>> {
-    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["30 3 * * *".parse::<Cron>()?], zone: None }, within: Duration::from_hours(1) };
-    Ok(Service { id: ServiceId::new("example.export".to_owned(), Scope::System), program: "/opt/example/export".to_owned(), trigger: Trigger::Schedule { schedule, .. }, .. })
+    let trigger = Trigger::Schedule { timing: Timing::Calendar { patterns: nev!["30 3 * * *".parse::<Cron>()?], zone: None }, within: Duration::from_hours(1), .. };
+    Ok(Service { id: ServiceId::new("example.export".to_owned(), Scope::System), program: "/opt/example/export".to_owned(), trigger, .. })
 }
 ```
 
-- Scheduled runs use the shorter of `within` and `runtime_limit` and skip triggers while running
+- Scheduled runs skip triggers while running
 - `retries` starts a run again that failed. Without it, the next time decides
 - Without a `zone`, the clock of the host counts, and times that it skips in spring are skipped
 - Missed calendar times are made up by one run, under systemd at the next boot, under launchd after sleep alone
@@ -270,7 +269,7 @@ For a systemd timer, `Control::Start` and `Control::Restart` run its command imm
 
 `ServiceStatus::needs_stop` includes both active units and running commands. A command can still be running after its timer stops. `Control::Stop`, `Enable` and `Disable` fail for a name that neither the manager nor an installed file knows, so a misspelled one does not pass unnoticed. `stop` answers it with an empty status.
 
-`ServiceManager::restart` restarts a service only as it was installed. It fails with `ServiceError::Overridden` when other files override the unit, and with `ServiceError::Outdated` when its files changed since the manager read them. System-wide defaults in `service.d` or `timer.d` count as neither.
+`Control::Restart` restarts a service only as it was installed. It fails with `ServiceError::Overridden` when other files override the unit, and with `ServiceError::Outdated` when its files changed since the manager read them. System-wide defaults in `service.d` or `timer.d` count as neither.
 
 `logs` streams what a set of services wrote and what systemd says about them, or the journal entries with fields of your choice. This function continues after a saved position and reads a further field.
 

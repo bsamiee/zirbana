@@ -1,4 +1,4 @@
-use core::{fmt, num::NonZero, time::Duration};
+use core::fmt;
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -48,21 +48,16 @@ pub enum CopyMethod {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Billing {
     pub includes_creation: bool = false,
-    pub minimum_seconds: u64 = 0,
-    pub increment_seconds: NonZero<u64> = NonZero::<u64>::MIN,
-}
-
-impl Billing {
-    pub fn billed(&self, creation: Duration, service: Duration) -> Duration {
-        let used = service + creation * u32::from(self.includes_creation);
-        Duration::from_secs(used.as_secs().max(self.minimum_seconds).next_multiple_of(self.increment_seconds.get()))
-    }
+    #[schemars(with = "String")]
+    pub minimum: SignedDuration = SignedDuration::ZERO,
+    #[schemars(with = "String")]
+    pub increment: SignedDuration = SignedDuration::from_secs(1),
 }
 
 impl fmt::Display for Billing {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [minimum, increment] = [self.minimum_seconds, self.increment_seconds.get()].map(Duration::from_secs).map(|duration| SignedDuration::try_from(duration).unwrap_or(SignedDuration::MAX));
-        write!(formatter, "each started {increment:#} from {}", if self.includes_creation { "its order" } else { "the time it runs" })?;
+        let Self { includes_creation, minimum, increment } = self;
+        write!(formatter, "each started {increment:#} from {}", if *includes_creation { "its order" } else { "the time it runs" })?;
         if minimum > increment { write!(formatter, ", at least {minimum:#}") } else { Ok(()) }
     }
 }

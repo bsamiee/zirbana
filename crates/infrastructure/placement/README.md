@@ -9,29 +9,26 @@ use std::fs;
 use nonempty_collections::nebts;
 use zirbana::declaration::Lookup;
 use zirbana::names::Name;
-use zirbana::Project;
 use zirbana::reference::{Address, Id};
-use zirbana::values::View;
+use zirbana::{Document, View};
 use zirbana_placement::PlanError;
 use zirbana_placement::inventory::{Availability, Evidence, Limits};
 use zirbana_placement::placement::Intent;
 use zirbana_placement::scheduling::SearchLimits;
-use zirbana_placement::selection::Change;
 use zirbana_placement::services::NativeNames;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let project = Project::from_json(&fs::read("shop.json")?)?;
-    let document = project.document();
-    let production = document.environments.find(&Name::try_new("production")?).ok_or("no environment has this name")?;
+    let document = Document::decode(&fs::read("shop.json")?)?.compile()?;
+    let production = document.environments.find(&"production".parse::<Name>()?).ok_or("no environment has this name")?;
 
     let limits = |mebibytes: u64| Limits { availability: Availability::Active, cpus: Some(4), memory_bytes: Some(mebibytes << 20), disk_bytes: Some(40 << 30), ..Limits::default() };
     let machines = [(Id::parse_name("web")?, limits(8192)), (Id::parse_name("edge")?, limits(460))].into();
     let evidence = Evidence { machines, ..Evidence::default() };
 
-    let view = View::new(document, production);
+    let view = View::new(&document, production);
     let intent = Intent::named(&view, &NativeNames::default()).map_err(PlanError::Refused)?;
-    let change = Change { chosen: Some(nebts!["app:shop".parse::<Address>()?]), removed: false };
-    let placement = intent.schedule(&view, change, evidence).solve(SearchLimits::default())?;
+    let chosen = nebts!["app:shop".parse::<Address>()?];
+    let placement = intent.schedule(&view, Some(chosen), evidence).solve(SearchLimits::default())?;
 
     print!("{}", placement.selection);
     placement.choices.iter().for_each(|(workload, choice)| print!("{workload} {choice}"));
@@ -48,7 +45,7 @@ included app:shop/database:db: app:shop needs app:shop/database:db
 required machine:web: app:shop/process:web runs on machine:web, instance:main runs on machine:web
 included instance:main: app:shop/database:db needs instance:main
 app:shop/process:web on machine:web (1)
-  not machine:edge: no open path joins app:shop/process:web on edge and instance:main
+  not machine:edge: edge has no open path between app:shop/process:web and instance:main
 instance:main on machine:web (1)
   not machine:edge: edge is short of memory: 512.0 MiB (536870912 bytes) needed (instance:main 512.0 MiB), 0 B (0 bytes) held by its other workloads, 460.0 MiB (482344960 bytes) observed
 ```
@@ -59,7 +56,7 @@ instance:main on machine:web (1)
 - `on` returns the copies of a process, container, daemon, server, volume or whole app by machine and cluster
 - `places` goes through all of them
 - `run`, `container`, `daemon` and `instance` find a declaration by its address
-- `programs` returns the programs that use a server, and `deferred` those that run on a schedule or on request
+- `deferred` returns the programs that run on a schedule or on request
 
 ## [01]-[EVIDENCE]
 
@@ -132,32 +129,31 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 
 ## [02]-[CHANGES]
 
-`Change::chosen` names what you want to change, and `None` covers the whole environment. An app brings its processes, tasks and routes, and the resources no other app uses. What it needs and `Evidence` does not list becomes part of the change as well.
-
-With `removed`, an app loses its processes, tasks, routes and caches and keeps its stored data. A database you name beside the app loses its data as well.
+Pass `schedule` the addresses you want to change, and `None` for the whole environment. An app brings its processes, tasks and routes, and the resources no other app uses. What it needs and `Evidence` does not list becomes part of the change as well.
 
 `Placement::dependencies` holds a `Link` for each use, and its `Relation` says what follows from it:
 
-| [INDEX] | [RELATION]   | [EXAMPLE]                                    | [WAITS] | [KEEPS] | [PRIVATE_PATH] |
-| :-----: | :----------- | :------------------------------------------- | :-----: | :-----: | :------------: |
-|  [01]   | `Needs`      | App and its database, process and its volume |   Yes   |   Yes   |      Yes       |
-|  [02]   | `Uses`       | Login of another request, called process     |   Yes   |   Yes   |      Yes       |
-|  [03]   | `Calls`      | `host`, `port` or `url` of a program         |   No    |   Yes   |      Yes       |
-|  [04]   | `References` | `publicUrl` of a program, `url` of a route   |   No    |   Yes   |       No       |
-|  [05]   | `Follows`    | `after`, and release tasks before a process  |   Yes   |   No    |       No       |
-|  [06]   | `Configures` | Bucket server and the proxy in front of it   |   No    |   Yes   |       No       |
-|  [07]   | `Serves`     | Process and the route that leads to it       |   No    |   No    |       No       |
-|  [08]   | `Runs`       | App and its process                          |   No    |   No    |       No       |
-|  [09]   | `RunsOn`     | Shared filesystem and the machine serving it |   No    |   Yes   |       No       |
+| [INDEX] | [RELATION]   | [EXAMPLE]                                    | [WAITS] | [PRIVATE_PATH] |
+| :-----: | :----------- | :------------------------------------------- | :-----: | :------------: |
+|  [01]   | `Needs`      | App and its database, process and its volume |   Yes   |      Yes       |
+|  [02]   | `Uses`       | Login of another request, called process     |   Yes   |      Yes       |
+|  [03]   | `Reads`      | `existing` request and the one that owns it  |   No    |       No       |
+|  [04]   | `Calls`      | `host`, `port` or `url` of a program         |   No    |      Yes       |
+|  [05]   | `References` | `publicUrl` of a program, `url` of a route   |   No    |       No       |
+|  [06]   | `Follows`    | `after`, and release tasks before a process  |   Yes   |       No       |
+|  [07]   | `Configures` | Bucket server and the proxy in front of it   |   No    |       No       |
+|  [08]   | `Serves`     | Process and the route that leads to it       |   No    |       No       |
+|  [09]   | `Runs`       | App and its process                          |   No    |       No       |
+|  [10]   | `RunsOn`     | Shared filesystem and the machine serving it |   No    |       No       |
 
-- Shared filesystems stay when the apps with a volume on them are removed
 - `Dependencies::awaited` returns what must be ready before a program starts, and `references` what it names without waiting
-- `Dependencies::readers` returns the owner and each reader of a database or bucket. Each `existing` request is a reader, also before it is deployed
+- `Dependencies::consumers` returns who depends on an address: the programs that connect to it or to what stands on it
+- Ask it before you remove or restart something. A process has its callers, and a server, volume or shared filesystem the users of the data there
 
-Readers can write data without owning it. Use these pairs to pause consumers during recovery.
+Programs behind a `Reads` can write data without owning it. `consumers` of the owner includes them, also before they are deployed, so that you can pause them during a recovery.
 
 Read `Placement::selection` before you act. It gives each address one role, with the reasons:
-- `Included` is created, changed or removed
+- `Included` is created or changed
 - `Required` has to be there and stays as it is
 - `Affected` stays as well, but uses something that changes, such as another app on a server that restarts
 
@@ -189,7 +185,7 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 - Servers with data on a lost machine stay in their instance, reserve nothing and get no other place. Those that never had data still get a machine
 - Processes with `each` leave out a lost machine, and a cordoned one on which they have no copy. At least one copy has to run
 - Releases count one set of copies. `Placement::surge` says how many of the next one fit beside it, by the placement's evidence or by newer evidence
-- When `Placement::surge` answers `None`, one copy has to stop first
+- When `Placement::surge` answers without a place, one copy has to stop first
 - Prices decide only among machines on which nothing else runs, and only when all of them have one in the same currency
 - Each machine in service where a caller of another process may run gets a proxy, and has to hold its 64 MiB also without a copy
 - Bucket servers and callers share one proxy per machine, which `Placement::allocations` lists like any other workload
@@ -204,13 +200,13 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 - `Placement::memory` has the budget of each server, by machine and address
 - `Placement::reserved` has the CPU and memory of all that runs on a machine beside the pods of its cluster, for the scheduler there to hold back
 - Ranges count there at their most copies, spread evenly over their machines, so copies that move change nothing. A member of a cluster takes no more
-- `Reserved::unstated` names the workloads whose CPU or memory nobody states and no machine shows, as they count as nothing
 - `Unmet` and `PlacementConflict` are records you can store and read elsewhere, and `Display` gives their sentence
-- `PlacementConflict::Unsuitable` has an `UnsuitableReason`, such as `Cordoned`, or `Stored` with the machines that have the data
+- `PlacementConflict::Machine` names a machine, and its `MachineConflict` what stands against it, such as `Capacity`
+- `MachineConflict::Unsuitable` has an `UnsuitableReason`, such as `Cordoned`, or `Stored` with the machines that have the data
 
 ## [04]-[BEFORE_YOU_ACT]
 
-Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If `Admission::result` is an error, a workload no longer fits or cannot reach what it uses, so solve again. Otherwise `Admission::memory` has the budget of each server by machine and address. `Topology::joined` of [`zirbana-reachability`](../../networking/reachability/README.md) tells from `Evidence::hosts` which machines reach each other now.
+Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. It returns the budget of each server by machine and address. `PlanError::Conflicts` means that a workload no longer fits or cannot reach what it uses, so solve again. `Topology::joined` of [`zirbana-reachability`](../../networking/reachability/README.md) tells from `Evidence::hosts` which machines reach each other now.
 
 - Name a machine to admit it alone, as when you prepare one after another
 - Admission of a single machine leaves out conflicts elsewhere and paths to machines that the evidence does not have yet
@@ -234,14 +230,13 @@ Tell it in `Servers` what the program reaches:
 - `workloads` has the processes and containers the program can call
 - `authorities` is the folder where the program finds certificate authorities. `Servers::certificates` returns the files it needs there, by path
 
-`DatabaseEndpoint::alike` picks an endpoint for each server so that one `Tls` fits all, for clients that take a single one, such as a standby with more than one writer to follow.
+`DatabaseEndpoint::alike` picks an endpoint for each server so that one `Transport` fits all, for clients that take a single one, such as a standby with more than one writer to follow.
 
 `Instance::listener` says where a server you run answers for a `Binding`, with a name for each port. `Endpoint::new` takes these ports from `Listener::endpoints`, or from a `Path` of [`zirbana-reachability`](../../networking/reachability/README.md) to another machine.
 
 - `Bindings::field` returns one field for a process, container or daemon. `None` is a field without a value, such as an unused certificate path
 - `Bindings::get` returns the `Binding` of one request. `Endpoint` and `Granted` lead to servers elsewhere, and get no variables from here
 - `ServiceBinding::login` is the login to rotate, and `principal` the address it belongs to
-- `Bindings::home` returns the server and database that hold the messages of a queue or stream
 - `Serving::values` returns the fields you name for one login, without a definition
 - `PlanError::Unissued` names the server and what it has yet to issue, its endpoint or a login. What a name decides resolves before that
 - `Placement::runs_on` returns the processes on a machine with their copies, and `servers_on` its servers
@@ -252,9 +247,10 @@ Tell it in `Servers` what the program reaches:
 - `Placement::relays` has no machine for a database when all these processes run in a cluster
 - Each machine with a relay needs a path to the servers of the receivers
 - `Placement::relays_to` returns the machines whose relays deliver messages to a server
-- `Dependencies::callers` returns the programs that call a process, and `called_by` the processes a program calls
+- `Dependencies::called_by` returns the processes a program calls, and `consumers` the programs that call a process
 - Each machine of a caller gets a service proxy once the environment has a second machine or a cluster
-- `scheduling::proxy` returns the address of such a proxy, and `Placement::fronted` the processes behind it
+- `scheduling::proxy` returns the address of such a proxy and `Placement::fronted` the processes behind it
+- `Placement::dialed` returns those of them that daemons of the machine call
 
 Direct queue senders have a login of their own on the receiving database. Senders with an outbox keep the login of their publishing database.
 
@@ -264,8 +260,11 @@ Direct queue senders have a login of their own on the receiving database. Sender
 - `Hosting::Unserved` is an engine that no deployment can run, as Zitadel for `identity()`
 - `Hosting::outside` has the servers that stay when the failure domain of one machine is lost
 - `Hosting::exposed` lists the machines whose loss leaves fewer servers than you need
+- `Placement::failure_domain` answers what both ask about a machine
 
 Unserved engines get no machine, memory or port. Nothing that needs one is refused, so hold back the apps that use it.
+
+`catalog::ServiceEngine` is the program of a server. `KeyValue` and `ObjectStorage` hold the engine type of [`zirbana-valkey`](../../databases/valkey) and [`zirbana-object-storage`](../../storage/object-storage). It has the image, major version, memory, port and administrator of each program.
 
 Self-hosted servers run the images pinned in [`images.toml`](images.toml). `Instance::postgres_installation` collects the requested extensions. `catalog::postgres_image` picks its image, and `Installation::parameters` derives the required settings.
 
@@ -280,7 +279,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 
-use zirbana::Project;
+use zirbana::Document;
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::Intent;
 use zirbana_placement::selection::Target;
@@ -288,8 +287,8 @@ use zirbana_placement::services::NativeNames;
 use zirbana_service_manager::supervision::Manager;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let project = Project::from_json(&fs::read("shop.json")?)?;
-    let whole = Intent::local(project.document(), Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let document = Document::decode(&fs::read("shop.json")?)?.compile()?;
+    let whole = Intent::local(&document, Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?;
     let selected = whole.select(&BTreeSet::from([Target::Component("app:shop/process:web".parse()?)]))?;
 
     selected.processes.iter().for_each(|run| println!("{}", run.process));

@@ -2,7 +2,7 @@ use core::future::ready;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
@@ -15,7 +15,7 @@ use zirbana_accounts::{
 
 use super::{NAME, Networks, named};
 use crate::resources::{ExplicitRoutes, FirewallEffects, Integrity, Network, NetworkCapabilities, NetworkRanges, NextHop, Occupant, Peering, PeeringRequest, Reach, Subnet, SubnetRequest};
-use crate::topology::{NetworkSpec, Origin};
+use crate::topology::{NetworkSpec, Origin, Part};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,7 +25,7 @@ mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const UNPLACED: Refusal = Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28");
+const UNPLACED: Refusal = Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28, outside 10.229/16, 10.244/15 and 10.246.0/24");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,6 +87,21 @@ impl Networks for Team {
         };
         Ok(members.into_iter().flatten().map(occupant).collect())
     }
+
+    fn refusals(&self, spec: &NetworkSpec) -> Vec<(Part, Refusal)> {
+        let (is_new, first) = (spec.origin == Origin::Create, default_range(spec));
+        let subnets = spec.subnets.iter().flat_map(|(&range, subnet)| {
+            let is_small = is_new && subnet.origin == Origin::Create && range.prefix_len() > 24 && Some(range) != first;
+            let is_numbered = subnet.routes.keys().any(|to| to.addr().is_ipv6());
+            let is_unsized = subnet.nat.as_ref().is_some_and(|nat| nat.origin == Origin::Create && (nat.size.is_none() || nat.addresses.len() > 1));
+            [
+                is_small.then_some((Part::Subnet(range), Refusal::Unsupported("each subnet beside the first one of a new network needs a range between /16 and /24"))),
+                is_numbered.then_some((Part::RouteTable(range), Refusal::Unsupported("a route leads to an IPv4 range"))),
+                is_unsized.then_some((Part::NatGateway(range), Refusal::Invalid("a new one needs a size and takes one fixed address"))),
+            ]
+        });
+        subnets.chain([(is_new && first.is_none()).then_some((Part::Network, UNPLACED))]).flatten().collect()
+    }
 }
 
 fn observed<T>(id: &str, name: String, region: Option<String>, condition: Condition, resource: T) -> Observation<T> {
@@ -112,26 +127,12 @@ impl Kind<Team> for Network {
     fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn capabilities() -> NetworkCapabilities {
-        let firewall = FirewallEffects { denies_unlisted: true, .. };
-        NetworkCapabilities { ranges: NetworkRanges::Single, explicit_routes: ExplicitRoutes::NatGateways, exempts_next_hops: true, admits: Reach::Nothing, firewall, separates_parts: true, .. }
+        let (ranges, explicit_routes) = (NetworkRanges::Single, ExplicitRoutes::NatGateways);
+        NetworkCapabilities { ranges, explicit_routes, exempts_next_hops: true, admits: Reach::Nothing, firewall: FirewallEffects { denies_unlisted: true, .. }, separates_parts: true, .. }
     }
 
     fn observe(_: &Team, Vpc { id, name, region, ip_range, default }: Vpc, (): &()) -> Result<Observation<Self>, ProviderError> {
         Ok(observed(&id, name, Some(region.clone()), Condition::Ready, Self { prefixes: [ip_range].into(), region: Some(region), default, ..Self::default() }))
-    }
-
-    fn check(_: &Team, spec: &&NetworkSpec) -> Result<(), ProviderError> {
-        let mut gateways = spec.subnets.values().filter_map(|subnet| subnet.nat.as_ref()).filter(|nat| nat.origin == Origin::Create);
-        let first = default_range(spec);
-        let has_small_subnet = spec.subnets.iter().any(|(range, subnet)| subnet.origin == Origin::Create && range.prefix_len() > 24 && Some(*range) != first);
-        let refusal = match spec.subnets.values().flat_map(|subnet| subnet.routes.keys()).find(|range| range.addr().is_ipv6()) {
-            _ if spec.origin == Origin::Create && first.is_none() => UNPLACED,
-            _ if spec.origin == Origin::Create && has_small_subnet => Refusal::Unsupported("each subnet beside the first one of a new network needs a range between /16 and /24"),
-            Some(_) => Refusal::Unsupported("a route leads to an IPv4 range"),
-            None if gateways.any(|nat| nat.size.is_none() || nat.addresses.len() > 1) => Refusal::Invalid("a new NAT gateway needs a size and takes one fixed address"),
-            None => return Ok(()),
-        };
-        Err(PROVIDER.refuse("the network", refusal))
     }
 
     async fn create(team: &Team, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -183,7 +184,10 @@ fn default_range(spec: &NetworkSpec) -> Option<IpNet> {
     made.chain(&spec.prefixes).copied().find(is_private)
 }
 
-fn is_private(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private()) }
+fn is_private(range: &IpNet) -> bool {
+    let is_reserved = |prefix: &Ipv4Net| matches!(prefix.network().octets(), [10, 229 | 244 | 245, ..] | [10, 246, 0, _]);
+    matches!(range, IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private() && !is_reserved(prefix))
+}
 
 // --- [PEERINGS]
 

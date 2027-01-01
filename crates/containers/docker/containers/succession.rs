@@ -39,7 +39,18 @@ pub(crate) struct Occupancy<'container> {
     devices: Vec<String>,
 }
 
-impl Occupancy<'_> {
+impl<'container> Occupancy<'container> {
+    fn new(
+        host: Option<&'container HostConfig>,
+        environment: Option<&[String]>,
+        networks: Option<&'container HashMap<String, EndpointSettings>>,
+        ports: impl Iterator<Item = PublishedPort>,
+        mounts: impl Iterator<Item = Mounted<'container>>,
+    ) -> Self {
+        let (nodes, devices) = (host.into_iter().flat_map(mapped).collect(), host.map_or_default(|host| requested(host, environment)));
+        Self { ports: ports.collect(), addresses: addresses(networks), mounts: mounts.collect(), nodes, devices }
+    }
+
     pub(crate) fn shares_address(&self, current: &Self) -> bool { !self.addresses.is_disjoint(&current.addresses) }
 
     pub(crate) fn conflicts(&self, current: &Self) -> bool {
@@ -60,13 +71,7 @@ impl<'container> From<&'container ContainerCreateBody> for Occupancy<'container>
         let mounts = host.into_iter().flat_map(|host| host.mounts.iter().flatten());
         let mounts = mounts.filter_map(|mount| Some(Mounted::new(mount_source(mount)?, mount.read_only == Some(true), Some(mount))));
         let binds = host.into_iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| Mounted::bind(bind));
-        Self {
-            ports: ports::requested(host).collect(),
-            addresses: addresses(networks),
-            mounts: mounts.chain(binds).collect(),
-            nodes: host.into_iter().flat_map(mapped).collect(),
-            devices: host.map_or_default(|host| requested(host, body.env.as_deref())),
-        }
+        Self::new(host, body.env.as_deref(), networks, ports::requested(host), mounts.chain(binds))
     }
 }
 
@@ -80,13 +85,7 @@ impl<'container> From<&'container Container> for Occupancy<'container> {
             host.and_then(|host| host.mounts.as_deref()).unwrap_or_default().iter().find(|mount| mount.target.as_deref().map(Path::new) == destination)
         };
         let mounts = inspection.mounts.iter().flatten().flat_map(|mounted| mount_sources(mounted).map(move |source| Mounted::new(source, mounted.rw == Some(false), stated(mounted))));
-        Self {
-            ports: container.occupied().collect(),
-            addresses: addresses(networks),
-            mounts: mounts.collect(),
-            nodes: host.into_iter().flat_map(mapped).collect(),
-            devices: host.map_or_default(|host| requested(host, environment)),
-        }
+        Self::new(host, environment, networks, container.occupied(), mounts)
     }
 }
 

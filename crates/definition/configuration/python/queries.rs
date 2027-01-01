@@ -1,18 +1,16 @@
 use core::iter;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use genco::{lang::python, quote, tokens::quoted};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde_json::json;
-use zirbana_bindings::pascal;
 use zirbana_bindings::python::{blocks, documentation, identifier};
 use zirbana_postgres::statements::BuiltIn;
 
 use super::{class, document, module};
 use crate::access::Access;
-use crate::errors::RenderError;
 use crate::queries::{Database, Driver, Function, Items, Place, Query, Scalar, Value, resolve};
+use crate::reader::Files;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,9 +55,7 @@ impl Psycopg {
 impl Driver for Psycopg {
     type Codec = Adapter;
 
-    fn name(&self, file: &str) -> String { pascal(file) }
-
-    fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Adapter, Vec<&'static str>> { Ok(scalar.into()) }
+    fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Adapter, Vec<&'static str>> { Ok(if let Scalar::BuiltIn(built_in) = scalar { *built_in } else { BuiltIn::Text }.into()) }
 }
 
 struct Adapter {
@@ -69,70 +65,46 @@ struct Adapter {
     loader: &'static str,
 }
 
-impl From<&Scalar<'_>> for Adapter {
-    fn from(scalar: &Scalar<'_>) -> Self {
-        match scalar {
-            Scalar::BuiltIn(built_in) => (*built_in).into(),
-            Scalar::Enumeration(_) | Scalar::Range { .. } | Scalar::Extension(_) | Scalar::Unmapped => BuiltIn::Text.into(),
-        }
-    }
-}
-
 impl From<BuiltIn> for Adapter {
     fn from(built_in: BuiltIn) -> Self {
+        use BuiltIn::{
+            Bit, Bool, Box, Bpchar, Bytea, Char, Cidr, Circle, Date, Float4, Float8, Inet, Int2, Int4, Int8, Interval, Json, Jsonb, Jsonpath, Line, Lseg, Macaddr, Macaddr8, Money, Name, Numeric, Oid,
+            Path, Point, Polygon, Text, Time, Timestamp, Timestamptz, Timetz, Tsquery, Tsvector, Uuid, Varbit, Varchar, Xml,
+        };
         let typed = |accepted, returned, kind| Self { accepted, returned, kind, loader: built_in.into() };
         let native = |classes| typed(classes, classes, None);
         match built_in {
-            BuiltIn::Bool => native(&["bool"]),
-            BuiltIn::Int2 => typed(&["int"], &["int"], Some("psycopg.types.numeric.Int2")),
-            BuiltIn::Int4 => typed(&["int"], &["int"], Some("psycopg.types.numeric.Int4")),
-            BuiltIn::Int8 => typed(&["int"], &["int"], Some("psycopg.types.numeric.Int8")),
-            BuiltIn::Oid => typed(&["int"], &["int"], Some("psycopg.types.numeric.Oid")),
-            BuiltIn::Float4 => typed(&["float"], &["float"], Some("psycopg.types.numeric.Float4")),
-            BuiltIn::Float8 => typed(&["float"], &["float"], Some("psycopg.types.numeric.Float8")),
-            BuiltIn::Numeric(_) => typed(&["decimal.Decimal", "int"], &["decimal.Decimal"], Some("decimal.Decimal")),
-            BuiltIn::Bytea => native(&["bytes"]),
-            BuiltIn::Date => native(&["datetime.date"]),
-            BuiltIn::Timestamp => typed(&["datetime.datetime"], &["datetime.datetime"], Some("._queries.unzoned")),
-            BuiltIn::Timestamptz => native(&["datetime.datetime"]),
-            BuiltIn::Time | BuiltIn::Timetz => native(&["datetime.time"]),
-            BuiltIn::Interval => native(&["datetime.timedelta"]),
-            BuiltIn::Uuid => native(&["uuid.UUID"]),
-            BuiltIn::Inet => native(&["ipaddress.IPv4Address", "ipaddress.IPv6Address", "ipaddress.IPv4Interface", "ipaddress.IPv6Interface"]),
-            BuiltIn::Cidr => native(&["ipaddress.IPv4Network", "ipaddress.IPv6Network"]),
-            BuiltIn::Json => typed(&["._queries.Document"], &["typing.Any"], Some("psycopg.types.json.Json")),
-            BuiltIn::Jsonb => typed(&["._queries.Document"], &["typing.Any"], Some("psycopg.types.json.Jsonb")),
-            BuiltIn::Text
-            | BuiltIn::Varchar
-            | BuiltIn::Bpchar
-            | BuiltIn::Char
-            | BuiltIn::Name
-            | BuiltIn::Money
-            | BuiltIn::Bit
-            | BuiltIn::Varbit
-            | BuiltIn::Macaddr
-            | BuiltIn::Macaddr8
-            | BuiltIn::Jsonpath
-            | BuiltIn::Xml
-            | BuiltIn::Tsvector
-            | BuiltIn::Tsquery
-            | BuiltIn::Point
-            | BuiltIn::Line
-            | BuiltIn::Lseg
-            | BuiltIn::Box
-            | BuiltIn::Path
-            | BuiltIn::Polygon
-            | BuiltIn::Circle => Self { accepted: &["str"], returned: &["str"], kind: None, loader: "text" },
+            Bool => native(&["bool"]),
+            Int2 => typed(&["int"], &["int"], Some("psycopg.types.numeric.Int2")),
+            Int4 => typed(&["int"], &["int"], Some("psycopg.types.numeric.Int4")),
+            Int8 => typed(&["int"], &["int"], Some("psycopg.types.numeric.Int8")),
+            Oid => typed(&["int"], &["int"], Some("psycopg.types.numeric.Oid")),
+            Float4 => typed(&["float"], &["float"], Some("psycopg.types.numeric.Float4")),
+            Float8 => typed(&["float"], &["float"], Some("psycopg.types.numeric.Float8")),
+            Numeric(_) => typed(&["decimal.Decimal", "int"], &["decimal.Decimal"], Some("decimal.Decimal")),
+            Bytea => native(&["bytes"]),
+            Date => native(&["datetime.date"]),
+            Timestamp => typed(&["datetime.datetime"], &["datetime.datetime"], Some("._queries.unzoned")),
+            Timestamptz => native(&["datetime.datetime"]),
+            Time | Timetz => native(&["datetime.time"]),
+            Interval => native(&["datetime.timedelta"]),
+            Uuid => native(&["uuid.UUID"]),
+            Inet => native(&["ipaddress.IPv4Address", "ipaddress.IPv6Address", "ipaddress.IPv4Interface", "ipaddress.IPv6Interface"]),
+            Cidr => native(&["ipaddress.IPv4Network", "ipaddress.IPv6Network"]),
+            Json => typed(&["._queries.Document"], &["typing.Any"], Some("psycopg.types.json.Json")),
+            Jsonb => typed(&["._queries.Document"], &["typing.Any"], Some("psycopg.types.json.Jsonb")),
+            Text | Varchar | Bpchar | Char | Name | Money | Bit | Varbit | Macaddr | Macaddr8 | Jsonpath | Xml | Tsvector | Tsquery | Point | Line | Lseg | Box | Path | Polygon | Circle =>
+                Self { accepted: &["str"], returned: &["str"], kind: None, loader: "text" },
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(access: &Access<'_>, queries: &[Query<'_>]) -> Result<[(&'static str, String); 2], NEVec<RenderError>> {
-    let members = queries.iter().flat_map(|query| [query.resource, query.description.name.as_str()]).map(identifier).collect();
+pub(super) fn render(access: &Access<'_>, queries: &BTreeMap<&str, Vec<&Query<'_>>>) -> Files {
+    let members = queries.iter().flat_map(|(resource, queries)| iter::once(*resource).chain(queries.iter().map(|query| query.description.name.as_str()))).map(identifier).collect();
     let driver = &Psycopg { members };
-    let databases = resolve(driver, queries).ok()?.into_iter().map(|Database { resource, functions, .. }| -> python::Tokens {
+    let databases = resolve(driver, queries)?.into_iter().map(|Database { resource, functions, .. }| -> python::Tokens {
         quote! {
             class $(identifier(resource)):
                 $(documentation(&format!("Named SQL queries of `{resource}`.")))
@@ -140,7 +112,8 @@ pub(super) fn render(access: &Access<'_>, queries: &[Query<'_>]) -> Result<[(&'s
                 $(for function in &functions join ($['\n']) => $(definition(driver, function)))
         }
     });
-    Ok([("_queries.py", document(&access.heading("Queries"), include_str!("queries.py"))), ("queries.py", module(access, "Queries", &blocks(databases)))])
+    let runtime = document(&access.heading("Queries"), include_str!("queries.py"));
+    Ok(vec![access.beside("_queries.py", runtime), access.beside("queries.py", module(access, "Queries", &blocks(databases)))])
 }
 
 fn optional(annotation: python::Tokens) -> python::Tokens { quote!($annotation | None) }

@@ -3,7 +3,7 @@ use std::{ffi::OsString, path::PathBuf, process::ExitCode, sync::LazyLock};
 use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint, error::ErrorKind};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use futures::future::LocalBoxFuture;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -83,16 +83,6 @@ pub(crate) enum Command {
     Service(ServiceCommand),
 }
 
-impl Command {
-    pub(crate) const fn reads_requests(&self) -> bool {
-        match self {
-            Self::Mcp | Self::Service(ServiceCommand::AlertRequest { .. } | ServiceCommand::Hold | ServiceCommand::Operation { .. } | ServiceCommand::Work) => true,
-            Self::Registered(_)
-            | Self::Service(ServiceCommand::Controller { .. } | ServiceCommand::Leases { .. } | ServiceCommand::Maintain { .. } | ServiceCommand::Ready { .. } | ServiceCommand::Run { .. }) => false,
-        }
-    }
-}
-
 pub(crate) struct RegisteredCommand(pub(crate) Box<dyn FnOnce(&ProjectOptions, EnvFilter) -> Result<ExitCode, DeploymentError>>);
 
 impl RegisteredCommand {
@@ -101,23 +91,32 @@ impl RegisteredCommand {
             Some(registration) => (registration.invoke)(project).await,
             None => Err(DeploymentError::reported(FailureClass::Refused, format!("no operation `{id}`"))),
         };
-        invoked.unwrap_or_else(|error| Invocation::from(error).result)
+        invoked.unwrap_or_else(|error| Invocation::from(error).into_result())
     }
 }
 
 impl Subcommand for RegisteredCommand {
-    fn augment_subcommands(command: clap::Command) -> clap::Command { command.subcommands(subcommands(REGISTRATIONS.0.iter().map(|registration| (registration.name, registration)))) }
+    fn augment_subcommands(command: clap::Command) -> clap::Command {
+        let grouped = REGISTRATIONS.0.iter().unique_by(|registration| registration.name.split(' ').next()).map(|first| match first.name.split_once(' ') {
+            None => (first.arguments)(clap::Command::new(first.name)),
+            Some((group, _)) => {
+                let members = REGISTRATIONS.0.iter().filter_map(|member| Some((member.name.strip_prefix(group)?.strip_prefix(' ')?, member))).collect_vec();
+                let about = members.iter().map(|(word, _)| word).join(", ");
+                let members = members.into_iter().map(|(word, member)| (member.arguments)(clap::Command::new(word)));
+                clap::Command::new(group).about(about).subcommand_required(true).arg_required_else_help(true).subcommands(members)
+            }
+        });
+        command.subcommands(grouped)
+    }
+
     fn augment_subcommands_for_update(command: clap::Command) -> clap::Command { Self::augment_subcommands(command) }
     fn has_subcommand(name: &str) -> bool { REGISTRATIONS.0.iter().any(|registration| registration.name.split(' ').next() == Some(name)) }
 }
 
 impl FromArgMatches for RegisteredCommand {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
-        let selected = REGISTRATIONS.0.iter().filter_map(|registration| {
-            let words = registration.name.split(' ');
-            Some((words.clone().count(), registration, words.clone().try_fold(matches, ArgMatches::subcommand_matches)?))
-        });
-        let (_, registration, matches) = selected.max_by_key(|(depth, ..)| *depth).ok_or_else(|| clap::Error::new(ErrorKind::MissingSubcommand))?;
+        let selected = REGISTRATIONS.0.iter().find_map(|registration| Some((registration, registration.name.split(' ').try_fold(matches, ArgMatches::subcommand_matches)?)));
+        let (registration, matches) = selected.ok_or_else(|| clap::Error::new(ErrorKind::MissingSubcommand))?;
         (registration.parse)(matches)
     }
 
@@ -151,26 +150,6 @@ impl Visitor for Registrations {
             invoke: |project| Box::pin(project.invoke::<O>()),
         });
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn subcommands<'held>(registered: impl IntoIterator<Item = (&'static str, &'held Registration)>) -> Vec<clap::Command> {
-    let words = registered.into_iter().enumerate().map(|(position, (path, registration))| {
-        let (word, rest) = path.split_once(' ').map_or((path, None), |(word, rest)| (word, Some(rest)));
-        (word, (position, rest, registration))
-    });
-    let ordered = words.into_group_map().into_iter().sorted_unstable_by_key(|(_, held)| held.first().map(|(position, ..)| *position));
-    ordered
-        .map(|(word, held)| {
-            let (own, nested): (Vec<_>, Vec<_>) = held.into_iter().partition_map(|(_, rest, registration)| rest.map_or(Either::Left(registration), |rest| Either::Right((rest, registration))));
-            let (command, nested) = (clap::Command::new(word), subcommands(nested));
-            match own.as_slice() {
-                [registration, ..] => (registration.arguments)(command).subcommands(nested),
-                [] => command.about(nested.iter().map(clap::Command::get_name).join(", ")).subcommand_required(true).arg_required_else_help(true).subcommands(nested),
-            }
-        })
-        .collect()
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

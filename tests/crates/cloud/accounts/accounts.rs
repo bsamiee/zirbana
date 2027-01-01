@@ -9,8 +9,8 @@ use crate::proxy::{Internet, Outcome};
 
 pub async fn aws(internet: &Internet, region: &str) -> aws::Account {
     let key = AccessKey { id: "testing", secret: "testing", session_token: None };
-    let config = aws::connect(aws::Credential::Key(key), Some(region)).await.into_builder().endpoint_url(&internet.address).build();
-    aws::Account::new(&config, Location { region: Some(region.to_owned()), zone: None })
+    let account = aws::Account::connect(aws::Credential::Key(key), Some(region)).await;
+    aws::Account::new(&account.config().to_builder().endpoint_url(&internet.address).build(), Location { region: Some(region.to_owned()), zone: None })
 }
 
 pub fn azure(group: Option<&str>, region: Option<&str>) -> Result<azure::Subscription, ProviderError> {

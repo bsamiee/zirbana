@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 
 use futures::future::{OptionFuture, join_all};
 use uuid::Uuid;
-use zirbana::declaration::Lookup;
 use zirbana::names::Name;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind, ResourceOptions, Segment};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use zirbana::volume::Volume;
 use zirbana_docker::{ProjectClient, volumes};
 use zirbana_machine::Machine;
@@ -17,13 +16,14 @@ use zirbana_provisioning::desired::Desired;
 use zirbana_volumes::Data;
 use zirbana_volumes::mounts::Mount;
 
-use super::records::{Directory, Receipt};
+use super::{Directory, Receipt};
 use crate::errors::refused;
 use crate::operator::{Claimed, Operator};
-use crate::state::Snapshot;
 use crate::state::volumes::{StoredVolume, VolumeEntry, VolumeKey};
+use crate::state::work::continuity::PausedWriters;
 use crate::state::work::steps::{StepKind, operation_timeout};
 use crate::state::work::{Infrastructure, storage};
+use crate::state::{Snapshot, writing_program};
 use crate::{DeploymentError, FailureClass};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -63,8 +63,7 @@ impl<'run> SharedVolume<'run> {
 
 // --- [CHANGES]
 
-pub(crate) fn changes(volume: &Volume<Assignment>) -> Vec<Desired<Infrastructure>> {
-    let Some(filesystem) = volume.shared_filesystem() else { return Vec::new() };
+pub(crate) fn changes(volume: &Volume<Assignment>, filesystem: &Id<{ Kind::SharedFilesystem }>) -> Vec<Desired<Infrastructure>> {
     let address = Address::from(&volume.id);
     let declared = Volume { size: None, owner: None, mode: None, options: ResourceOptions::default(), on: (), ..volume.clone() };
     let placed = volume.on.machines().map(|on| {
@@ -73,14 +72,6 @@ pub(crate) fn changes(volume: &Volume<Assignment>) -> Vec<Desired<Infrastructure
         Desired::recorded(StepKind::VolumeMount(volume.id.name(), on.name()).into(), work.into()).needing(needed)
     });
     placed.collect()
-}
-
-impl Snapshot {
-    pub(crate) fn withdrawn_mounts(&self, machines: &[zirbana::machine::Machine], stated: &[Desired<Infrastructure>]) -> Vec<Desired<Infrastructure>> {
-        let is_present = |address: &Address| matches!(StepKind::of(address), Some(StepKind::VolumeMount(_, on)) if self.target(on).retains_work() && machines.find(on).is_some());
-        let left = self.occupied().filter(|recorded| is_present(recorded) && stated.iter().all(|change| change.address != **recorded));
-        left.map(|left| Desired::withdrawn(left.clone())).collect()
-    }
 }
 
 // --- [MACHINES]
@@ -111,13 +102,6 @@ impl Directory {
             None => Ok(()),
         }
     }
-
-    async fn connect(&self, machine: &Machine) -> Result<(), DeploymentError> {
-        let (link, files) = (link(self.id), self.path());
-        let at_boot = Content::file(format!("L+ {} - - - - {}\n", link.display(), files.display()), 0o644);
-        machine.root().place([(boot(self.id), at_boot), (link, Content::Link(files))]).await?;
-        Ok(())
-    }
 }
 
 impl Claimed<'_> {
@@ -126,7 +110,9 @@ impl Claimed<'_> {
         let (SharedVolume { id, recorded, filesystem, directory, .. }, on) = self.placed(&state, address)?;
         let directory = &Directory { owner: id.into(), mount: state.shared_mount(filesystem, on.name())?.clone(), id: directory };
         if recorded.takes_several() {
-            directory.connect(machine).await.map_err(|error| error.at(address.clone()))?;
+            let (link, files) = (link(directory.id), directory.path());
+            let at_boot = Content::file(format!("L+ {} - - - - {}\n", link.display(), files.display()), 0o644);
+            machine.root().place([(boot(directory.id), at_boot), (link, Content::Link(files))]).await.map_err(|error| DeploymentError::from(error).at(address.clone()))?;
         } else {
             if let Some(former) = recorded.on.iter().filter_map(ComputeTarget::try_as_machine_ref).find(|former| **former != on) {
                 self.take_volume(recorded, &on, machine, directory, former).await?;
@@ -190,8 +176,65 @@ pub(crate) fn assigned(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> BTreeMap
     directories.map(|directory| (link(directory.id), directory)).collect()
 }
 
-pub(super) fn exclusive<'state>(state: &'state Snapshot, on: &Name) -> impl Iterator<Item = VolumeEntry<'state>> {
+fn exclusive<'state>(state: &'state Snapshot, on: &Name) -> impl Iterator<Item = VolumeEntry<'state>> {
     state.volumes.iter().filter(move |volume| volume.shared_filesystem().is_some() && volume.machine() == Some(on))
+}
+
+// --- [USERS]
+
+pub(crate) fn withheld(state: &Snapshot, process: &ProcessReference) -> BTreeSet<ComputeTarget> {
+    let withheld = state.replicas_of(Address::from(process)).members.values().filter(|member| {
+        let mut mounted = member.volumes.values().filter_map(|source| state.volumes.find(&source.volume));
+        member.on.try_as_machine_ref().is_some_and(|on| mounted.any(|volume| !state.reaches(&volume, on.name())))
+    });
+    withheld.map(|member| member.on.clone()).collect()
+}
+
+fn stored<'state>(state: &'state Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>) -> impl Iterator<Item = VolumeEntry<'state>> {
+    state.volumes.places().filter(move |volume| volume.shared_filesystem() == Some(filesystem))
+}
+
+fn withheld_on(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> BTreeSet<ProcessReference> {
+    let target = ComputeTarget::from(on.clone());
+    state.processes().map(|(process, _)| process).filter(|process| withheld(state, process).contains(&target)).collect()
+}
+
+pub(crate) async fn running(claimed: &Claimed<'_>, filesystem: &Id<{ Kind::SharedFilesystem }>, on: &Id<{ Kind::Machine }>, paused: PausedWriters) -> Result<PausedWriters, DeploymentError> {
+    let state = claimed.claim.current().await?;
+    let used = stored(&state, filesystem).filter(|volume| volume.machines().any(|machine| machine == on.name())).map(|volume| (volume.name().to_owned(), volume.owner()));
+    claimed.observe_users(on, used.collect(), paused).await
+}
+
+pub(crate) async fn stop(claimed: &Claimed<'_>, on: &Id<{ Kind::Machine }>, writers: &PausedWriters) -> Result<(), DeploymentError> {
+    claimed.stop_writers([(on, writers)]).await?;
+    let state = claimed.claim.current().await?;
+    let waiting = claimed.converge_copies(&state, &withheld_on(&state, on)).await?.waiting()?;
+    let state = claimed.claim.current().await?;
+    let left = withheld_on(&state, on).into_iter().map(|process| {
+        let reason = waiting.get(&process).map_or_else(|| format!("still has copies on {on}"), ToString::to_string);
+        DeploymentError::waiting(format_args!("{process} {reason}"))
+    });
+    DeploymentError::all(left)
+}
+
+pub(crate) async fn start(
+    claimed: &Claimed<'_>,
+    machine: &Machine,
+    filesystem: &Id<{ Kind::SharedFilesystem }>,
+    mount: &Mount,
+    on: &Id<{ Kind::Machine }>,
+    writers: &PausedWriters,
+) -> Result<(), DeploymentError> {
+    let state = claimed.claim.current().await?;
+    let exclusive = exclusive(&state, on.name()).filter(|volume| volume.shared_filesystem() == Some(filesystem));
+    for (volume, (_, id)) in exclusive.filter_map(|volume| Some((volume, volume.directory()?))) {
+        Directory { owner: volume.owner(), mount: mount.clone(), id }.claim(machine).await.map_err(|error| error.at(volume.owner()))?;
+    }
+    let volumes = stored(&state, filesystem).map(VolumeEntry::owner).collect::<BTreeSet<_>>();
+    let users = state.live().filter(|(_, request)| !request.dependencies.is_disjoint(&volumes)).filter_map(|(address, _)| writing_program(address));
+    let unsettled = claimed.settle_apps(&users.collect()).await?;
+    let resumed = claimed.resume_writers([(on, writers)], |_, _, _| false).await;
+    DeploymentError::all(unsettled.into_iter().chain(resumed.err()))
 }
 
 // --- [REMOVAL]

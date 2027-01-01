@@ -6,6 +6,7 @@ from app_resources.clients.stock.stock.v1.item_pb import Item
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 import pyqwest
+from pytest import raises
 
 
 class Leased:
@@ -20,12 +21,9 @@ async def awaited(stock: StockClient) -> None:
         async for item in stock.watch(Item(id="pen")):
             if item.count == 2:
                 break
-        try:
+        with raises(ConnectError) as missing:
             await stock.get(Item(id="none"))
-        except ConnectError as error:
-            assert (error.code, error.message) == (Code.NOT_FOUND, "none")
-        else:
-            raise AssertionError
+        assert (missing.value.code, missing.value.message) == (Code.NOT_FOUND, "none")
 
 
 def blocking(stock: StockClientSync) -> None:
@@ -50,9 +48,6 @@ for connection in (None, Leased()):
     asyncio.run(awaited(StockClient(connection)))
     blocking(StockClientSync(connection))
 shared(pyqwest.SyncHTTPTransport(http_version=pyqwest.HTTPVersion.HTTP2))
-try:
+with raises(ConnectError) as untrusted:
     StockClientSync(type("Untrusted", (Leased,), {"authority": None})()).get(Item(id="pen"))
-except ConnectError as error:
-    assert error.code is Code.UNAVAILABLE
-else:
-    raise AssertionError
+assert untrusted.value.code is Code.UNAVAILABLE

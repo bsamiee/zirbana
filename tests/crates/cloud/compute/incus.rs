@@ -64,7 +64,7 @@ fn an_instance_that_its_cluster_moved_is_changed_beside_what_somebody_edited_mea
         let machines: &dyn Supplier<Machine> = &accounts::incus(internet)?;
         let web = machines.record(&found(machines, "web").await?, Some(OWNER)).await?;
         let size = Size::Limits { cpus: NonZero::new(2), memory_bytes: None };
-        let resize = async || machines.settle(&web, &Change::Resize(&size), Uuid::new_v4(), machines.limits().step).await;
+        let resize = async || machines.change(&web, &Change::Resize(&size), Uuid::new_v4(), machines.limits().step).await;
         let resized = match resize().await {
             Err(_) => resize().await,
             settled => settled,
@@ -122,7 +122,7 @@ fn a_guest_finds_a_volume_by_the_serials_qemu_gets_for_its_device(#[case] volume
         let devices = [("data", "data"), ("volume-3f2504e04f8911d39a0c0305e82c3301", "archive")];
         let expanded = devices.map(|(label, volume)| (label.to_owned(), json!({ "type": "disk", "pool": "default", "source": volume })));
         objects.stock("instances/web", &json!({ "expanded_devices": Map::from_iter(expanded) }));
-        devices.into_iter().for_each(|(_, volume)| objects.stock(&format!("storage-pools/default/volumes/custom/{volume}"), &json!({ "used_by": ["/1.0/instances/web"] })));
+        devices.into_iter().for_each(|(_, volume)| objects.stock(&format!("storage-pools/default/volumes/custom/{volume}"), &json!({})));
     });
     online(shelf, async |internet| {
         let disk = found::<Disk>(&accounts::incus(internet)?, &format!("default/{volume}")).await?;
@@ -145,10 +145,11 @@ fn a_volume_keeps_its_snapshots_and_the_size_a_running_instance_uses() -> Outcom
     online(used, async |internet| {
         let disks: &dyn Supplier<Disk> = &accounts::incus(internet)?;
         let data = owned(&found(disks, "default/data").await?);
-        let grown = disks.change(&data, &disks::Change::Grow(const { NonZero::new(2 << 30).unwrap() }), Uuid::new_v4()).await;
+        let within = disks.limits().step;
+        let grown = disks.change(&data, &disks::Change::Grow(const { NonZero::new(2 << 30).unwrap() }), Uuid::new_v4(), within).await;
         let sent = internet.written();
-        let removed = disks.remove(&data, Uuid::new_v4()).await;
-        let refusals = [grown, removed].map(|answer| answer.err().and_then(|error| error.refusal()));
+        let removed = disks.remove(&data, Uuid::new_v4(), within).await;
+        let refusals = [grown.map(drop), removed.map(drop)].map(|answer| answer.err().and_then(|error| error.refusal()));
         assert!(matches!(refusals, [Some(Refusal::State(_)), Some(Refusal::State(_))]), "{refusals:?}");
         assert_eq!((sent, internet.written()), (1, 0), "Incus alone knows that the volume is in use, and its removal would take the snapshots along");
         Ok(())

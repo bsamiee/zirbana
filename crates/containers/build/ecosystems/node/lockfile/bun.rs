@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
-use itertools::{Either, Itertools};
 use jsonc_parser::ParseOptions;
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::{Entry, Groups, Package, located, nearest, split_name};
-use crate::ecosystems::node::package_manager::PackageManager;
-use crate::ecosystems::{EcosystemError, Marker};
+use super::{Groups, Package, Source, located, nearest, split_name};
+use crate::ecosystems::{EcosystemError, Project, parse};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -14,7 +13,7 @@ use crate::ecosystems::{EcosystemError, Marker};
 struct Document {
     workspaces: BTreeMap<String, Workspace>,
     #[serde(default)]
-    packages: BTreeMap<String, Vec<Field>>,
+    packages: BTreeMap<String, Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -24,26 +23,16 @@ struct Workspace {
     groups: Groups,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Field {
-    Text(String),
-    Groups(Box<Groups>),
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<BTreeMap<String, Entry>, EcosystemError> {
-    let Document { workspaces, packages } = lock.read(|text| jsonc_parser::parse_to_serde_value(text, &ParseOptions::default()))?;
+pub(super) fn read(Project { root, lockfile, files, .. }: &Project<'_>) -> Result<BTreeMap<String, Package>, EcosystemError> {
+    let Document { workspaces, packages } = parse(lockfile, files, |text| jsonc_parser::parse_to_serde_value(text, &ParseOptions::default()))?;
     let packages = packages.into_iter().map(|(path, fields)| {
-        let (texts, groups): (Vec<_>, Vec<_>) = fields.into_iter().partition_map(|field| match field {
-            Field::Text(text) => Either::Left(text),
-            Field::Groups(groups) => Either::Right(*groups),
-        });
-        let origin = texts.first().and_then(|locator| split_name(locator)).map_or_default(|(_, origin)| origin.to_owned());
-        (path, origin, groups.into_iter().next().unwrap_or_default())
+        let origin = fields.first().and_then(Value::as_str).and_then(split_name).map_or_default(|(_, origin)| origin.to_owned());
+        let groups = fields.into_iter().find(Value::is_object).map_or_else(|| Ok(Groups::default()), Groups::deserialize);
+        Ok((path, origin, groups.map_err(EcosystemError::malformed(*lockfile))?))
     });
-    let packages = packages.collect::<Vec<_>>();
+    let packages = packages.collect::<Result<Vec<_>, EcosystemError>>()?;
 
     let member = |path: &str| format!("workspace:{path}");
     let named = workspaces.iter().filter(|(path, _)| !path.is_empty()).filter_map(|(path, workspace)| Some((workspace.name.clone()?, member(path))));
@@ -64,15 +53,15 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<BTre
             Some(name) if !path.is_empty() => format!("./{name}"),
             Some(_) | None => String::new(),
         };
-        (key, Entry { package: Package::Member { folder: located(root, path), name: name.clone() }, dependencies: dependencies(&from, groups) })
+        (key, Package { source: Source::Member, path: located(root, path), name: name.clone(), dependencies: dependencies(&from, groups) })
     });
     let installed = packages.iter().filter(|(_, origin, _)| !origin.starts_with("workspace:")).map(|(path, origin, groups)| {
-        let package = match origin.split_once(':') {
-            Some(("file", folder)) => Package::Copied(located(root, folder)),
-            None if [".tgz", ".tar.gz"].iter().any(|extension| origin.ends_with(extension)) => Package::Packed(located(&located(root, declaring(origin)), origin)),
-            Some(_) | None => Package::Remote,
+        let (source, place) = match origin.split_once(':') {
+            Some(("file", folder)) => (Source::Copied, located(root, folder)),
+            None if [".tgz", ".tar.gz"].iter().any(|extension| origin.ends_with(extension)) => (Source::Packed, located(&located(root, declaring(origin)), origin)),
+            Some(_) | None => (Source::Registry, String::new()),
         };
-        (path.clone(), Entry { package, dependencies: dependencies(path, groups) })
+        (path.clone(), Package { source, path: place, dependencies: dependencies(path, groups), .. })
     });
     Ok(members.chain(installed).collect())
 }

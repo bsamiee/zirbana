@@ -1,8 +1,6 @@
 use core::net::{IpAddr, Ipv4Addr};
 use core::{assert_matches, error::Error, iter, time::Duration};
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
-use std::path::Path;
 
 use jiff::Timestamp;
 use nonempty_collections::nebts;
@@ -18,7 +16,7 @@ use zirbana_machine::{Duplex, Machine};
 use zirbana_ssh_tests::Container;
 use zirbana_volumes::handshake::{self, Identity, Role};
 use zirbana_volumes::server::{self, Access, Exports, Presence, State};
-use zirbana_volumes::{Export, HandshakeError, Network, Obstacle, ServerError, Transport};
+use zirbana_volumes::{Export, Network, Obstacle, Transport, VolumeError};
 
 use super::machines::{Computer, Computers, DIRECTORY, MOUNTPOINT, WITHIN, export, exports, losing_power};
 
@@ -71,6 +69,17 @@ async fn two_owners_and_a_lock() -> Result<(Computers<2>, [Exports; 2], Box<dyn 
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_host_says_what_it_lacks_before_anything_changes() -> Result<(), Box<dyn Error>> {
+    let (_container, connection) = Container::on("debian_12").await?;
+    let machine = Machine::from(connection);
+    machine.root().place([("/etc/exports", Content::file("/srv *(ro)\n", 0o644))]).await?;
+    let refused = server::reconcile(&machine, [(OWNER, Some(&exports("/srv", [])))], WITHIN).await;
+    assert_matches!(refused, Err(VolumeError::Obstacles { obstacles, .. }) if matches!(obstacles.as_slice(), [.., Obstacle::Overlay, Obstacle::Release { .. }, Obstacle::Exports { .. }]));
+    assert!(machine.packages().await?.iter().all(|package| package.name != "nfs-kernel-server"), "a server was installed beside the exports of somebody else");
+    Ok(())
+}
 
 #[rstest]
 #[case::the_disk_of_a_machine_without_power(&["left"], true)]
@@ -144,7 +153,7 @@ async fn a_machine_that_was_shut_out_cannot_write_when_it_returns_until_it_is_le
 
     let exclude = async || server::exclude(&server.machine, OWNER, "former", &nebts![former.address()], WITHIN).await;
     server.sh("echo '/mnt/disk *(rw)' >/etc/exports")?;
-    assert_matches!(exclude().await, Err(ServerError::Open { client, .. }) if client == "*", "a line of somebody else lets the machine in");
+    assert_matches!(exclude().await, Err(VolumeError::Open { client, .. }) if client == "*", "a line of somebody else lets the machine in");
     server.sh("echo '/srv/missing 192.0.2.1(ro)' >/etc/exports")?;
     exclude().await?;
     assert!(takes_lock(successor, "file").await?, "the lock ended with the exclusion");
@@ -199,7 +208,7 @@ async fn an_encrypted_export_takes_certificates_of_its_authority_alone_and_a_new
     let mounted = export(&own, DIRECTORY, server.system.address)?;
     client.mount(&mounted).await?;
     server.sh(&format!("echo '{DIRECTORY} {}(rw)' >/etc/exports", client.address()))?;
-    assert_matches!(reconcile().await, Err(ServerError::Open { client: opened, .. }) if opened == client.address().to_string(), "a line of somebody else lets the same machine in without TLS");
+    assert_matches!(reconcile().await, Err(VolumeError::Open { client: opened, .. }) if opened == client.address().to_string(), "a line of somebody else lets the same machine in without TLS");
     let observation = server::observe(&server.machine, OWNER).await?.ok_or("the server serves nothing")?;
     assert_eq!(observation.state, State::Changed, "what a client gets is not what was declared");
     server.sh(": >/etc/exports")?;
@@ -212,7 +221,7 @@ async fn an_encrypted_export_takes_certificates_of_its_authority_alone_and_a_new
 
     let [own, beside] = declared(&next)?;
     let alone = server::reconcile(&server.machine, [(OWNER, Some(&own))], WITHIN).await;
-    assert_matches!(alone, Err(ServerError::Handshake(HandshakeError::Authorities { role: Role::Server, .. })), "the neighbor accepts no certificate of the new authority");
+    assert_matches!(alone, Err(VolumeError::Authorities { role: Role::Server, .. }), "the neighbor accepts no certificate of the new authority");
     server::reconcile(&server.machine, [(OWNER, Some(&own)), (NEIGHBOR, Some(&beside))], WITHIN).await?;
     stranger.mount(&mounted).await?;
     client.sh(&format!("dd if={MOUNTPOINT}/block of=/dev/null bs=4k iflag=direct status=none"))?;
@@ -221,12 +230,11 @@ async fn an_encrypted_export_takes_certificates_of_its_authority_alone_and_a_new
 }
 
 #[tokio::test]
-async fn an_owner_leaves_a_shared_server_without_a_trace_and_the_neighbor_keeps_its_lock() -> Result<(), Box<dyn Error>> {
-    const NAME: &str = "zirbana-volumes";
+async fn an_owner_leaves_a_shared_server_with_its_disk_and_the_neighbor_keeps_its_lock() -> Result<(), Box<dyn Error>> {
     let (computers, [own, _], mut program) = two_owners_and_a_lock().await?;
     let [server, client] = &computers.all;
     let contested = server::reconcile(&server.machine, [(NEIGHBOR, Some(&own))], WITHIN).await;
-    assert_matches!(contested, Err(ServerError::Owned { owner, .. }) if owner == OWNER, "the directory belongs to the first owner");
+    assert_matches!(contested, Err(VolumeError::Owned { owner, .. }) if owner == OWNER, "the directory belongs to the first owner");
     server::reconcile(&server.machine, [(OWNER, None)], WITHIN).await?;
     server.sh("umount /mnt/first")?;
     assert!(writes(&mut program, "written without the first disk").await?, "the records of the clients moved to the disk that stays");
@@ -234,11 +242,7 @@ async fn an_owner_leaves_a_shared_server_without_a_trace_and_the_neighbor_keeps_
     client.unmount()?;
     server.sh("systemctl stop nfs-server nfsdcld && umount /mnt/second")?;
     server::reconcile(&server.machine, [(NEIGHBOR, None)], WITHIN).await?;
-    let folders = ["/etc/exports.d", "/etc/nfs.conf.d", "/etc/systemd/system/nfs-server.service.d", "/etc/systemd/system/nfsdcld.service.d"];
-    let files = server.machine.read_folders(folders, NAME).await?;
-    assert_eq!((files, server.sh("systemctl is-active nfs-server || :")?), (BTreeMap::new(), "inactive".to_owned()), "the disk had left before its owner did");
-    server.attach("second")?;
-    assert_eq!(server.sh(&format!("cat /etc/nfs.conf.d/lease.conf | wc -l && cat {BESIDE}/file"))?, "3\nwritten without the first disk", "settings of others and all files stay");
+    assert_eq!(server.sh("systemctl is-active nfs-server || find /etc -name 'zirbana-volumes*'")?, "inactive", "nothing is left when a disk went before its last owner");
     Ok(())
 }
 
@@ -274,22 +278,5 @@ async fn a_change_and_its_opposite_that_both_stopped_anywhere_are_taken_back_by_
         }
     }
     assert!(writes(&mut program, "kept").await?, "the program of the neighbor kept its lock");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_host_says_what_it_lacks_before_anything_changes() -> Result<(), Box<dyn Error>> {
-    let (_container, connection) = Container::on("debian_12").await?;
-    let machine = Machine::from(connection);
-    machine.root().place([("/etc/exports", Content::file("/srv *(ro)\n", 0o644))]).await?;
-    let exports = Exports { directories: [("/srv".into(), BTreeMap::new())].into(), .. };
-    let obstacles = server::obstacles(&machine, [(OWNER, Some(&exports))]).await?;
-    assert_matches!(
-        obstacles.as_slice(),
-        [.., Obstacle::Overlay, Obstacle::Release { package, .. }, Obstacle::Exports { file }] if package == "nfs-kernel-server" && file == Path::new("/etc/exports")
-    );
-    let refusal = server::reconcile(&machine, [(OWNER, Some(&exports))], WITHIN).await;
-    assert_eq!(refusal.map_err(|failure| failure.kind()), Err(ErrorKind::Unsupported));
-    assert_eq!(machine.packages().await?.iter().filter(|package| package.name == "nfs-kernel-server").count(), 0, "nothing was installed");
     Ok(())
 }

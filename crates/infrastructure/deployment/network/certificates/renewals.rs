@@ -2,21 +2,19 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use zirbana::names::Hostname;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::http;
 use zirbana_certificates::Certificate;
-use zirbana_certificates::acme::Account;
+use zirbana_certificates::acme::{self, Account};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::errors::StepError;
 use zirbana_provisioning::graph::{Action, Change, Reason};
-use zirbana_provisioning::record::Waiting;
+use zirbana_provisioning::record::{Request, Waiting};
 use zirbana_state::Scope;
 
 use super::EndEntity;
@@ -24,27 +22,12 @@ use super::accounts::account_address;
 use crate::changes::execution::Executor;
 use crate::errors::refused;
 use crate::network::ingress::running_proxy;
+use crate::notes::RenewalWindow;
 use crate::operator::Operator;
 use crate::state::Snapshot;
-use crate::state::work::certificates::{CertificateRequest, OrderProgress, RenewalSchedule};
+use crate::state::work::certificates::{CertificateRequest, OrderProgress};
 use crate::state::work::steps::StepKind;
 use crate::{DeploymentError, FailureClass};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[display("from {from} until {until}")]
-pub struct RenewalWindow {
-    #[schemars(with = "String")]
-    pub from: Timestamp,
-    #[schemars(with = "String")]
-    pub until: Timestamp,
-}
-
-enum Renewal {
-    Due { requires_action: bool },
-    Refused { reason: String, until: Timestamp },
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -53,7 +36,7 @@ enum Renewal {
 impl Snapshot {
     pub(crate) fn renews_at(&self, address: &Address, certificate: &Certificate) -> Timestamp { self.schedule(address, certificate).map_or_else(|| certificate.renew_at(), |schedule| schedule.at) }
 
-    fn schedule(&self, address: &Address, certificate: &Certificate) -> Option<&RenewalSchedule> { self.renewals.get(address).filter(|schedule| schedule.fingerprint == certificate.fingerprint()) }
+    fn schedule(&self, address: &Address, certificate: &Certificate) -> Option<&acme::Renewal> { self.renewals.get(address).filter(|schedule| schedule.fingerprint == certificate.fingerprint()) }
 }
 
 impl Operator<'_> {
@@ -71,18 +54,20 @@ impl Operator<'_> {
     }
 
     async fn schedule_renewals(&self) -> Result<(), DeploymentError> {
-        const ASKS_AFTER: SignedDuration = SignedDuration::from_hours(1);
         let (state, now) = (self.state().await?, Timestamp::now());
         let is_due = |(address, certificate): &(Address, &Certificate)| state.schedule(address, certificate).is_none_or(|schedule| schedule.ask_again <= now);
         let unscheduled = self.ordered_certificates(&state).filter(is_due).collect_vec();
         let Some((_, credentials)) = state.authority_account().filter(|_| !unscheduled.is_empty()) else { return Ok(()) };
         let asking = self.run.bounded(async || {
             let account = Account::open(http::client()?, credentials).await;
-            let account = account.inspect_err(|error| tracing::warn!(error = %Report::new(error), "the authority does not say when its certificates renew")).ok();
+            let account = account.inspect_err(|error| tracing::warn!(error = %Report::new(error), "the authority does not say when its certificates renew"));
             let asked = unscheduled.iter().map(async |(address, certificate)| {
-                let suggested = OptionFuture::from(account.as_ref().map(|account| account.renewal(certificate))).await;
-                let (at, ask_again) = suggested.map_or_else(|| (certificate.renew_at(), now + ASKS_AFTER), |renewal| (renewal.at, renewal.ask_again));
-                (address.clone(), RenewalSchedule { fingerprint: certificate.fingerprint(), at, ask_again })
+                let former = state.schedule(address, certificate);
+                let renewal = match &account {
+                    Ok(account) => account.renewal(certificate, former).await,
+                    Err(reason) => acme::Renewal::unanswered(certificate, former, reason),
+                };
+                (address.clone(), renewal)
             });
             Ok::<_, DeploymentError>(join_all(asked).await)
         });
@@ -96,26 +81,21 @@ impl Operator<'_> {
 // --- [RENEWAL]
 
 impl Snapshot {
-    fn renewal(&self, address: &Address, entity: &EndEntity, now: Timestamp) -> Option<Renewal> {
+    fn renewal(&self, address: &Address, entity: &EndEntity, now: Timestamp) -> Option<Result<(), DeploymentError>> {
         const PAUSES: i32 = 180;
         let is_paused = entity.issuer.is_public() && self.is_changing_account_key();
         let record = self.record(address).filter(|record| record.current.is_some() && !is_paused)?;
         let validity = &self.certificate(&address.parent()?)?.validity;
-        let pause = validity.end().duration_since(*validity.start()) / PAUSES;
-        let latest = record.latest.as_ref();
         if let Some(open) = record.open() {
             let paused = open.receipt_of::<CertificateRequest>().and_then(|OrderProgress { not_before, .. }| *not_before);
-            let requires_action = open.waiting().as_ref().is_some_and(Waiting::requires_action);
-            return (open.action != Action::Remove && paused.is_none_or(|until| until <= now)).then_some(Renewal::Due { requires_action });
+            return (open.action != Action::Remove && paused.is_none_or(|until| until <= now)).then_some(Ok(()));
         }
         if !self.permits(entity, now) || self.observe_certificate(address, entity, now) == ObservedState::Current {
             return None;
         }
-        let refused = latest.and_then(|request| Some((request.ended()? + pause, request.rejection()?)));
-        Some(match refused.filter(|(until, _)| now < *until) {
-            Some((until, reason)) => Renewal::Refused { reason: reason.to_owned(), until },
-            None => Renewal::Due { requires_action: false },
-        })
+        let pause = validity.end().duration_since(*validity.start()) / PAUSES;
+        let refusal = record.latest.as_ref().and_then(|request| Some((request.ended()? + pause, request.rejection()?))).filter(|(until, _)| now < *until);
+        Some(refusal.map_or(Ok(()), |(until, reason)| Err(refused(address, format!("could not be renewed, and is asked for again at {until}: {reason}")))))
     }
 }
 
@@ -126,17 +106,18 @@ impl Operator<'_> {
             return Ok(());
         }
         let renewals = self.route_certificates().into_iter().filter_map(|(address, entity)| Some((state.renewal(&address, &entity, now)?, address, entity)));
-        let renewing = stream::iter(renewals.collect_vec()).map(async |(renewal, address, entity)| match renewal {
-            Renewal::Refused { reason, until } => Some(refused(&address, format!("could not be renewed, and is asked for again at {until}: {reason}"))),
-            Renewal::Due { requires_action } => match Box::pin(self.renew_certificate(&address, &entity)).await {
-                Err(error) if requires_action && error.awaited().is_some() => Some(refused(&address, format!("cannot be renewed before somebody acts: {error}"))),
-                renewed => renewed.map_err(|error| error.at(address)).err(),
-            },
+        let renewing = stream::iter(renewals.collect_vec()).map(async |(renewal, address, entity)| {
+            renewal?;
+            let requires_action = state.open(&address).and_then(Request::waiting).as_ref().is_some_and(Waiting::requires_action);
+            Box::pin(self.renew_certificate(&address, &entity)).await.map_err(|error| match error.awaited() {
+                Some(_) if requires_action => refused(&address, format!("cannot be renewed before somebody acts: {error}")),
+                Some(_) | None => error.at(address),
+            })
         });
-        let failed = renewing.buffer_unordered(self.run.parallel.get()).collect::<Vec<_>>().await;
+        let renewed = renewing.buffer_unordered(self.run.parallel.get()).collect::<Vec<Result<(), DeploymentError>>>().await;
         let installed = Box::pin(self.install_renewed()).await;
         let scheduled = Box::pin(self.schedule_renewals()).await;
-        DeploymentError::all(failed.into_iter().chain([installed.err(), scheduled.err()]).flatten().filter(|error| !error.is_postponed()))
+        DeploymentError::all(renewed.into_iter().chain([installed, scheduled]).filter_map(Result::err).filter(|error| !error.is_postponed()))
     }
 
     async fn renew_certificate(&self, address: &Address, entity: &EndEntity) -> Result<(), DeploymentError> {
@@ -157,18 +138,12 @@ impl Operator<'_> {
 
 // --- [INSTALLATION]
 
-impl Snapshot {
-    fn has_issued_since(&self, since: Timestamp) -> bool {
-        let mut issued = self.records.values().filter_map(|record| record.current.as_ref()).filter(|request| request.work_of::<CertificateRequest>().is_some());
-        issued.any(|request| request.ended().is_some_and(|ended| since <= ended))
-    }
-}
-
 impl Operator<'_> {
     async fn install_renewed(&self) -> Result<(), DeploymentError> {
         const CATCHES_UP_WITHIN: SignedDuration = SignedDuration::from_hours(24);
-        let state = self.state().await?;
-        if !state.has_issued_since(Timestamp::now() - CATCHES_UP_WITHIN) {
+        let (state, since) = (self.state().await?, Timestamp::now() - CATCHES_UP_WITHIN);
+        let mut issued = state.records.values().filter_map(|record| record.current.as_ref()).filter(|request| request.work_of::<CertificateRequest>().is_some());
+        if !issued.any(|request| request.ended().is_some_and(|ended| since <= ended)) {
             return Ok(());
         }
         let installing = stream::iter(state.serving_machines().collect_vec()).map(async |machine| Box::pin(self.install_renewed_at(&machine, &state)).await.map_err(|error| error.at(&machine)));

@@ -1,6 +1,7 @@
 use core::fmt::Display;
 use core::iter;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use bytesize::ByteSize;
 use futures::future::OptionFuture;
@@ -12,12 +13,12 @@ use zirbana::machine::assets::{self, AddressFamily, Asset, AssetSite, DiskSnapsh
 use zirbana::provider::{ProviderAccount, ProviderScope};
 use zirbana::quantities::Size;
 use zirbana::reference::{self, Id, Kind, Origin};
-use zirbana_accounts::{Location, ObjectReference, Observation, Provider, Supplier, SyncStatus, quotas::Quota};
+use zirbana_accounts::{Location, ObjectReference, Observation, Provider, Resource, Supplier, SyncStatus, quotas::Quota};
 use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Image, ImageRequest, Snapshot};
 use zirbana_compute::hardware::DiskKind;
-use zirbana_compute::machines;
 use zirbana_compute::offers::{CurrentDisk, DiskOrder, Order};
+use zirbana_compute::{Compute, Suppliers, machines};
 use zirbana_costs::{Partial, quotes::Quote};
 use zirbana_provisioning::desired::Desired;
 use zirbana_provisioning::execution::Step;
@@ -29,11 +30,9 @@ use zirbana_volumes::mounts::DiskFilesystem;
 use self::attachments::Place;
 use crate::accounts::AssetDetails;
 use crate::accounts::compute::{family, kind, order, provider};
-use crate::accounts::providers::{Account, ComputeResource};
 use crate::changes::acquisition_action;
-use crate::changes::comparison::Field;
 use crate::changes::objects::{acquired, find_supplied, review, withdraw};
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, ResourceObservation};
 use crate::errors::refused;
 use crate::host::each;
 use crate::operator::Operator;
@@ -49,18 +48,18 @@ pub(crate) mod filesystems;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-trait Ordered: ComputeResource + Into<AssetDetails> {
+trait Ordered: Resource + Into<AssetDetails> {
     async fn order<Sent>(work: &AssetWork<'_>, send: impl AsyncFnOnce(Self::Request<'_>) -> Result<Sent, DeploymentError>) -> Result<Option<Sent>, DeploymentError>;
 
-    fn change<'work>(_: &'work AssetWork<'_>, _: &Self) -> Result<Option<Self::Change<'work>>, String> { Ok(None) }
+    fn change<'work>(_: &'work AssetWork<'_>, _: Self::Capabilities, _: &Self) -> Result<Option<Self::Change<'work>>, String> { Ok(None) }
 }
 
 macro_rules! supplied {
-    ($work:expr, $supplier:ident => $use:expr) => { supplied!($work, $supplier => $use; Disk, Snapshot, Address, Image) };
-    ($work:expr, $supplier:ident => $use:expr; $($kind:ident),+) => {
+    ($work:expr, $supplier:ident => $use:expr) => { supplied!($work, $supplier => $use; Disk in disks, Snapshot in snapshots, Address in addresses, Image in images) };
+    ($work:expr, $supplier:ident => $use:expr; $($kind:ident in $field:ident),+) => {
         match $work.place.asset {
             $(Asset::$kind(_) => {
-                let $supplier = $work.account.storage::<$kind>()?;
+                let $supplier = $work.supplier(|account| account.$field)?;
                 $use
             })+
         }
@@ -71,7 +70,7 @@ pub(crate) struct AssetWork<'definition> {
     place: Place<'definition>,
     site: &'definition Machine,
     operator: Operator<'definition>,
-    account: Account,
+    account: Arc<dyn Compute>,
     source: Option<ObjectReference>,
     object: Option<ObjectReference>,
     follows_server: bool,
@@ -82,7 +81,11 @@ impl AssetWork<'_> {
 
     // --- [OBJECTS]
 
-    pub(crate) fn provider(&self) -> Provider { self.account.machines().provider() }
+    pub(crate) fn provider(&self) -> Provider { self.account.provider() }
+
+    fn supplier<'account, T: Resource>(&'account self, choose: impl FnOnce(Suppliers<'account>) -> Option<&'account dyn Supplier<T>>) -> Result<&'account dyn Supplier<T>, DeploymentError> {
+        choose(self.account.suppliers()).ok_or_else(|| self.refuse(format_args!("{} has no {} that stands apart from a server", self.provider(), T::KIND)))
+    }
 
     pub(crate) async fn recorded(&self, object: &ObjectReference) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         Ok(supplied!(self, supplier => supplier.recorded(object).await?.map(|found| found.map(AssetDetails::from))))
@@ -112,7 +115,7 @@ impl AssetWork<'_> {
     // --- [REVIEW]
 
     fn review<T: Ordered>(&self, supplier: &dyn Supplier<T>, found: &Observation<T>) -> Result<(BTreeSet<String>, Option<T::Change<'_>>), String> {
-        let change = T::change(self, &found.observed)?;
+        let change = T::change(self, supplier.capabilities(), &found.observed)?;
         let differing = change.iter().flat_map(|change| supplier.compare(found, change).differences).map(|difference| difference.field.to_string());
         Ok((review(self.place.asset.origin(), self.object.as_ref(), found, differing)?, change))
     }
@@ -126,7 +129,7 @@ impl AssetWork<'_> {
             }
             (asset, _) => order(asset).filter(|_| self.object.is_none() && asset.origin().id().is_none())?,
         };
-        let quote = self.account.compute().quote(&order, Timestamp::now()).await.unwrap_or_else(|error| Quote::unknown(&error));
+        let quote = self.account.quote(&order, Timestamp::now()).await.unwrap_or_else(|error| Quote::unknown(&error));
         Some(quote.limits.await)
     }
 
@@ -154,7 +157,7 @@ impl AssetWork<'_> {
 
     // --- [CHANGES]
 
-    pub(crate) async fn acquire(self, state: &state::Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn acquire(self, state: &state::Snapshot, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let ordered = if let Asset::Disk(declared) = self.place.asset { step.change.work_of::<storage::Disk>().map(|order| order.disk(declared)) } else { None };
         let asset = ordered.as_ref().map_or(self.place.asset, Asset::Disk);
         let source = asset.dependency().and_then(|source| Identities::of(state, step).object(&source).cloned());
@@ -172,27 +175,22 @@ impl AssetWork<'_> {
         })
     }
 
-    pub(crate) async fn withdraw(&self, object: &ObjectReference, is_adopted: bool, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+    pub(crate) async fn withdraw(&self, object: &ObjectReference, is_adopted: bool, step: &mut Step<'_, Infrastructure>) -> Result<(), DeploymentError> {
         supplied!(self, supplier => withdraw(step, supplier, object, is_adopted).await)
     }
 
-    async fn obtain<T: Ordered>(
-        &self,
-        supplier: &dyn Supplier<T>,
-        state: &state::Snapshot,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
-    ) -> Result<(ObjectReference, AssetDetails), DeploymentError> {
+    async fn obtain<T: Ordered>(&self, supplier: &dyn Supplier<T>, state: &state::Snapshot, step: &mut Step<'_, Infrastructure>) -> Result<(ObjectReference, AssetDetails), DeploymentError> {
         let unready = || self.refuse("what it is made from is not ready");
-        let create = async |step: &mut Step<'_, Infrastructure, DeploymentError>| {
+        let create = async |step: &mut Step<'_, Infrastructure>| {
             (self.source.is_some() || self.place.asset.dependency().is_none()).ok_or_else(unready)?;
-            T::order(self, async |request| Ok(step.create(supplier, request).await?)).await?.ok_or_else(unready)
+            T::order(self, async |request| step.create(supplier, request).await).await?.ok_or_else(unready)
         };
         let change = |found: &Observation<T>| self.review(supplier, found).map(|(_, change)| change).map_err(|reason| self.refuse(reason));
         let (object, found) = state.obtain(supplier, self.place.asset.origin(), step, create, change).await?;
         Ok((object, found.observed.into()))
     }
 
-    fn initialization(&self, object: &ObjectReference, state: &state::Snapshot, step: &Step<'_, Infrastructure, DeploymentError>) -> Option<DiskFilesystem> {
+    fn initialization(&self, object: &ObjectReference, state: &state::Snapshot, step: &Step<'_, Infrastructure>) -> Option<DiskFilesystem> {
         let recorded = step.record.outputs_of::<storage::Disk>().and_then(|disk| disk.details.initialization).filter(|filesystem| Some(filesystem.uuid) == object.owner);
         let ordered = || {
             let mut requests = iter::once(&*step.request).chain(state.record(&self.place.address).into_iter().flat_map(Record::requests));
@@ -262,7 +260,7 @@ pub(crate) fn changes(asset: Asset<'_>, environment: &Environment, state: &state
 
 fn acquisition(asset: Asset<'_>, environment: &Environment, state: &state::Snapshot) -> Result<Desired<Infrastructure>, DeploymentError> {
     let address = asset.address();
-    let AssetSite { machine: site, scope, .. } = environment.asset_site(asset).ok_or_else(|| unlocated(&address))?;
+    let AssetSite { machine: site, scope } = environment.asset_site(asset).ok_or_else(|| unlocated(&address))?;
     let previous = state.current(&address);
     let server = follows_server(asset, scope).then(|| reference::Address::from(&site.id)).filter(|server| previous.is_none_or(|order| order.dependencies.contains(server)));
     Ok(Desired::supplied(address, acquisition_action(asset.origin()), work(asset, json!(scope.without_placement()))).needing(asset.dependency()).needing(server))
@@ -288,18 +286,17 @@ impl storage::Disk {
 impl Ordered for Disk {
     async fn order<Sent>(work: &AssetWork<'_>, send: impl AsyncFnOnce(Self::Request<'_>) -> Result<Sent, DeploymentError>) -> Result<Option<Sent>, DeploymentError> {
         let Asset::Disk(assets::Disk { size: Some(Size(bytes)), kind: declared, .. }) = work.place.asset else { return Ok(None) };
-        let reading = work.source.as_ref().map(async |source| Ok::<_, DeploymentError>(work.account.storage::<Snapshot>()?.require(source).await?));
+        let reading = work.source.as_ref().map(async |source| Ok::<_, DeploymentError>(work.supplier(|account| account.snapshots)?.require(source).await?));
         let (source, kind) = (OptionFuture::from(reading).await.transpose()?, declared.as_ref().map(kind));
         let request = disks::Request { bytes: *bytes, kind: kind.as_ref(), snapshot: source.as_ref() };
         send(request).await.map(Some)
     }
 
-    fn change<'work>(work: &'work AssetWork<'_>, disk: &Self) -> Result<Option<Self::Change<'work>>, String> {
+    fn change<'work>(work: &'work AssetWork<'_>, capabilities: Self::Capabilities, disk: &Self) -> Result<Option<Self::Change<'work>>, String> {
         let Asset::Disk(assets::Disk { kind: declared, size, origin, .. }) = work.place.asset else { return Ok(None) };
         let other = disk.kind.as_ref().filter(|observed| declared.as_ref().is_some_and(|declared| !observed.meets(&kind(declared))));
         other.map_or(Ok(()), |other| Err(format!("is of kind {other}, and a disk keeps its kind. Declare that one, or another disk from a snapshot")))?;
         let Some(Size(bytes)) = *size else { return Ok(None) };
-        let capabilities = work.account.storage::<Self>().map_err(|error| error.to_string())?.capabilities();
         match (disk.growth(bytes, capabilities), disk.bytes) {
             (SyncStatus::Refused(_), Some(_)) if matches!(origin, Origin::Existing(_)) => Ok(None),
             (SyncStatus::Refused(reason), present) => {
@@ -313,7 +310,7 @@ impl Ordered for Disk {
 
 impl Ordered for Snapshot {
     async fn order<Sent>(work: &AssetWork<'_>, send: impl AsyncFnOnce(Self::Request<'_>) -> Result<Sent, DeploymentError>) -> Result<Option<Sent>, DeploymentError> {
-        OptionFuture::from(work.source.as_ref().map(async |source| send(&work.account.storage::<Disk>()?.require(source).await?).await)).await.transpose()
+        OptionFuture::from(work.source.as_ref().map(async |source| send(&work.supplier(|account| account.disks)?.require(source).await?).await)).await.transpose()
     }
 }
 
@@ -338,7 +335,7 @@ impl<'definition> Operator<'definition> {
     pub(crate) async fn asset(&self, address: &reference::Address, identities: Identities<'_>) -> Result<AssetWork<'definition>, DeploymentError> {
         let environment = self.environment;
         let asset = environment.asset(address).ok_or_else(|| refused(address, "is not declared"))?;
-        let AssetSite { machine: site, scope, .. } = environment.asset_site(asset).ok_or_else(|| unlocated(address))?;
+        let AssetSite { machine: site, scope } = environment.asset_site(asset).ok_or_else(|| unlocated(address))?;
         let object = identities.acquired(address, asset.origin(), provider(&site.capacity))?;
         let follows_server = follows_server(asset, scope);
         let unplaced = unplaced(asset, scope).filter(|_| object.is_none() && !follows_server);
@@ -347,7 +344,7 @@ impl<'definition> Operator<'definition> {
         let followed = OptionFuture::from((object.is_none() && follows_server).then(|| self.server(site, identities))).await.transpose()?.flatten();
         let Location { region, zone } = followed.as_ref().map_or(const { &Location { .. } }, |server| &server.location);
         let scope = ProviderScope { region: scope.region.or(region.as_deref()), zone: scope.zone.or(zone.as_deref()), ..scope };
-        let account = self.accounts.account(scope, &site.capacity, site.origin.id()).await?;
+        let account = self.accounts.account(scope, site.origin.id()).await?;
         Ok(AssetWork { place, site, operator: self.clone(), account, source, object, follows_server })
     }
 

@@ -70,7 +70,7 @@
                     }
                 }
             },
-            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["valkey-cli", "-a", "hush", "ping"] }, { "http": "health?token=hush" }, "started", "notify"] } } } }
+            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["valkey-cli", "-a", "hush", "ping"] }, { "http": "health?token=hush" }, "started"] } } } }
         },
         {
             "id": "app:mail",
@@ -96,11 +96,8 @@
         }
     ],
     "local": {
-        "containers": [{ "id": "container:told", "image": { "admitted": "ghcr.io/acme/shop:1.2", "excluded": ["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"] }, "env": { "admitted": { "MODE": "x" }, "excluded": [{ "TOKEN=hush": "" }] }, "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] }, "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "notify": "30s" }, { "every": "30s" }, { "exec": ["true"], "failures": 0 }] } } }],
-        "daemons": [
-            { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[], ["TOKEN=hush /srv/net"]] }, "keep": { "live": { "admitted": { "notify": "30s" }, "excluded": ["notify", { "notify": "30s", "tcp": 7000 }] } } },
-            { "id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"] }
-        ]
+        "containers": [{ "id": "container:told", "image": { "admitted": "ghcr.io/acme/shop:1.2", "excluded": ["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"] }, "env": { "admitted": { "MODE": "x" }, "excluded": [{ "TOKEN=hush": "" }, { "TOKEN": "hush\u0000" }] }, "keep": { "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "every": "30s" }, { "exec": ["true"], "tcp": 7000 }, { "exec": ["true"], "failures": 0 }, { "exec": ["true"], "after": "5s" }] } } }],
+        "daemons": [{ "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[], ["TOKEN=hush /srv/net"]] } }]
     },
     "environments": [
         {

@@ -1,7 +1,6 @@
 use core::fmt::Display;
-use core::num::NonZero;
 use core::pin::Pin;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use http::StatusCode;
 use jiff::{SignedDuration, Timestamp};
+use nonempty_collections::nebts;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
@@ -22,31 +22,34 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::{Identity, ObjectReference, Resource};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, reply};
-use zirbana_declarations::backend;
+use zirbana_certificates::{Authority, Domain, SubjectName};
+use zirbana_declarations::{Backend, backend};
 use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::report::Plan;
+use zirbana_deployment::plan::{Review, drift};
 use zirbana_deployment::releases::Applied;
 use zirbana_deployment::retirement::{self, Retirement};
 use zirbana_deployment::state::availability::Confirmation;
-use zirbana_deployment::state::release::{Contents, RolloutStage, Running};
-use zirbana_deployment::state::replicas::{self, Copies, Replicas, Service};
+use zirbana_deployment::state::release::Contents;
+use zirbana_deployment::state::work::certificates::{CertificateRequest, IssuedCertificate, Issuer, KeyMaterial};
 use zirbana_deployment::state::work::lifecycle::{MachineLoss, MachineOperation, MachineStage};
 use zirbana_deployment::state::work::{Infrastructure, Supplied, Work};
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_deployment::{Context, DeploymentError, FailureClass, Operator, RemovalSelection};
 use zirbana_project_tests::document;
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::graph::{Action, Change};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::{Request, State};
+use zirbana_provisioning::record::{Record, Request, State};
 use zirbana_provisioning::resources;
 use zirbana_registry::sha256;
-use zirbana_rollouts::autoscaling::{Cause, Desired};
-use zirbana_rollouts::rollout;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Claim, Files, Holder, Partition, Scope, StateFailure};
+
+use crate::supplied;
+use crate::suppliers::suppliers;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -80,8 +83,13 @@ pub(crate) struct Checkout {
 }
 
 impl Checkout {
+    pub(crate) fn declaring(backend: &Backend) -> Outcome<Self> { Ok(Self::of(document(backend)?)?) }
     pub(crate) fn of(document: Document) -> io::Result<Self> { Self::within(document, Arc::new(TempDir::new_in("/tmp")?)) }
     pub(crate) fn beside(&self, document: Document) -> io::Result<Self> { Self::within(document, Arc::clone(&self.home)) }
+    pub(crate) fn with(environment: &zirbana_declarations::Environment) -> Outcome<Self> { Ok(Self::of(tools(environment)?)?) }
+    pub(crate) fn next(&self, environment: &zirbana_declarations::Environment) -> Outcome<Self> { Ok(self.beside(tools(environment)?)?) }
+
+    pub(crate) fn with_suppliers(backend: &Backend, run: impl AsyncFnOnce(Self) -> Outcome) -> Outcome { supplied(suppliers(|_| ()), async || run(Self::declaring(backend)?).await) }
 
     pub(crate) async fn holding(document: Document, change: impl FnOnce(&mut Snapshot) -> Outcome) -> Outcome<Self> {
         let checkout = Self::of(document)?;
@@ -92,7 +100,7 @@ impl Checkout {
     fn within(document: Document, home: Arc<TempDir>) -> io::Result<Self> {
         let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Store)), &document.backend, None);
         let host = host(home.path())?;
-        let run = Run::new("plan", host.started);
+        let run = Run::new("plan");
         Ok(Self { document, environment: literal!(Name, "production"), host, store, home, run })
     }
 
@@ -102,9 +110,9 @@ impl Checkout {
         self.partition([".exchange"]).document::<Value>(&format!("{}/{}", self.document.backend, self.environment)).read().await
     }
 
-    pub(crate) fn partition<'part>(&self, path: impl IntoIterator<Item = &'part str>) -> Partition {
+    fn partition<'part>(&self, path: impl IntoIterator<Item = &'part str>) -> Partition {
         let store = Arc::new(Files::new(EngineHome::User(self.home.path()).path(Location::Store)));
-        Partition { store, root: path.into_iter().collect(), key: None, .. }
+        Partition { store, root: path.into_iter().collect(), .. }
     }
 
     pub(crate) fn operator(&self) -> Result<Operator<'_>, DeploymentError> { Context::new(&self.run, &self.host, &self.document).operator(&self.environment) }
@@ -114,12 +122,32 @@ impl Checkout {
     }
 
     pub(crate) async fn operate<T>(&self, command: &'static str, work: impl AsyncFnOnce(&Operator<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let run = Run::new(command, self.host.started);
+        let run = Run::new(command);
         let operator = Context::new(&run, &self.host, &self.document).operator(&self.environment)?;
         boxed(|| work(&operator)).await
     }
 
+    pub(crate) async fn planned(&self, apps: &Apps) -> Result<Plan, DeploymentError> {
+        self.operate("plan", async |operator| Ok(operator.plan(&operator.intended(apps).await?, Review::default()).await?.plan)).await
+    }
+
+    pub(crate) fn local(&self) -> Result<Plan, DeploymentError> {
+        let socket = format!("unix://{}", self.host.home.join("docker.sock").display());
+        let planning = async {
+            let run = Run::new("plan");
+            Context::new(&run, &self.host, &self.document).plan_checkout().await
+        };
+        temp_env::with_vars([("DOCKER_CONTEXT", None), ("DOCKER_HOST", Some(socket))], || runtime()?.block_on(Box::pin(planning)))
+    }
+
+    pub(crate) async fn step(&self, address: &str) -> Outcome<Change<Infrastructure>> {
+        let (plan, address) = (self.inspect().await?, address.parse::<Address>()?);
+        let step = plan.changes.as_ref().and_then(|changes| changes.find(&address)).cloned();
+        Ok(step.ok_or_else(|| plan.to_string())?)
+    }
+
     pub(crate) async fn inspect(&self) -> Result<Plan, DeploymentError> { self.planned(&Apps::new()).await }
+    pub(crate) async fn drift(&self) -> Result<drift::Report, DeploymentError> { self.operate("drift", async |operator| operator.drift().await).await }
     pub(crate) async fn apply(&self) -> Result<Applied, DeploymentError> { self.operate("apply", async |operator| operator.apply(&Apps::new()).await).await }
     pub(crate) async fn converge(&self) -> Result<(), DeploymentError> { DeploymentError::all(self.apply().await?.outcome.into_errors()) }
     pub(crate) async fn removal(&self, selection: RemovalSelection) -> Result<Retirement, DeploymentError> { self.operate("destroy", async |operator| operator.retirement(selection).await).await }
@@ -166,9 +194,8 @@ fn image_index() -> String {
 
 // --- [CHECKOUTS]
 
-pub(crate) fn declared(environment: zirbana_declarations::Environment) -> Outcome<Environment> {
-    Ok(document(&backend("tools").environments(environment))?.environments.pop().ok_or("no environment is declared")?)
-}
+fn tools(environment: &zirbana_declarations::Environment) -> Outcome<Document> { Ok(document(&backend("tools").environments(environment))?) }
+pub(crate) fn declared(environment: &zirbana_declarations::Environment) -> Outcome<Environment> { Ok(tools(environment)?.environments.pop().ok_or("no environment is declared")?) }
 
 pub(crate) fn naming(data: &[&str]) -> Result<RemovalSelection, InvalidValue> { Ok(RemovalSelection::Obsolete { delete: data.iter().map(|address| address.parse()).collect::<Result<_, _>>()? }) }
 pub(crate) fn host(home: &Path) -> io::Result<Host> { Ok(Host::new(home.to_owned(), home.to_owned(), Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?)) }
@@ -198,6 +225,16 @@ pub(crate) fn settled(work: impl Into<Work>) -> Request<Infrastructure> {
     Request { state: State::Completed { at: request.at, outputs: Outputs::default() }, ..request }
 }
 
+pub(crate) fn certified(name: &str) -> Outcome<Record<Infrastructure>> {
+    let (at, names) = (Timestamp::now(), nebts![name.parse::<SubjectName>()?]);
+    let validity = at..=at + SignedDuration::from_hours(90 * 24);
+    let certificate = Authority::new("ca", nebts![zirbana_certificates::Scope::from("example.com".parse::<Domain>()?)], &validity)?.issue(&names, &validity)?;
+    let work = CertificateRequest { issuer: Issuer::Public { directory: "https://ca.example/directory".to_owned(), profile: None } };
+    let issued = IssuedCertificate { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() };
+    let outputs = Outputs::confidential::<CertificateRequest>(issued, KeyMaterial::Issued(certificate));
+    Ok(Record { current: Some(Request { state: State::Completed { at, outputs }, ..request(Action::Create, work) }), .. })
+}
+
 pub(crate) fn lost(stage: MachineStage) -> Request<Infrastructure> {
     let confirmation = Confirmation::Supplier { reason: "terminated".to_owned() };
     Request::open(MachineOperation::from(MachineLoss { since: Timestamp::UNIX_EPOCH, confirmation, abandons: None, resumes: None }), stage)
@@ -225,14 +262,3 @@ pub(crate) fn deploy(
 }
 
 pub(crate) fn contents(app: &App, identity: Fingerprint) -> Contents { Contents { app: app.clone(), identity, .. } }
-pub(crate) fn stage() -> RolloutStage { RolloutStage { rollout: None, strategy: rollout::Strategy::default(), running: Running::default(), parts: BTreeMap::new(), .. } }
-
-pub(crate) fn member(release: Uuid, on: &str, service: Service) -> Result<replicas::Member, InvalidValue> {
-    let (fits, copies) = (BTreeSet::from([release]), Copies { number: Some(NonZero::<usize>::MIN), wanted: 1, ready: 1, .. });
-    Ok(replicas::Member { release, settings: release, fits, on: on.parse()?, since: Timestamp::UNIX_EPOCH, copies, drain: "30s".parse()?, id: Some("copy".to_owned()), service, .. })
-}
-
-pub(crate) fn placed(on: &str, copies: usize, member: Option<replicas::Member>) -> Result<Replicas, InvalidValue> {
-    let desired = Desired { copies, since: Timestamp::UNIX_EPOCH, cause: Cause::Declared };
-    Ok(Replicas { desired, places: BTreeMap::from([(on.parse()?, copies)]), members: member.map(|member| ("web".to_owned(), member)).into_iter().collect(), .. })
-}

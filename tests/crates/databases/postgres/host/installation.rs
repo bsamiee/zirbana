@@ -3,7 +3,7 @@ use core::{assert_matches, error::Error, time::Duration};
 use futures::future::join_all;
 use rstest::rstest;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::installation::{IdentityColumn, Privileges, SchemaChange, SchemaObjects};
+use zirbana_postgres::schema::installation::{Privileges, SchemaChange, SchemaObjects};
 use zirbana_postgres_tests::{Database, SharedServer, both};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -26,18 +26,8 @@ async fn is_held(database: &Database, objects: &SchemaObjects<'_>) -> Result<Opt
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn library(declaration: &str) -> SchemaObjects<'_> {
-    let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
     let rows = "INSERT INTO library.installation DEFAULT VALUES ON CONFLICT DO NOTHING";
-    SchemaObjects { name: "library", declaration, rows, privileges: Privileges::WithheldRoutines, identity_column, .. }
-}
-
-fn taken(record: &str, identity: &str) -> String {
-    format!(
-        "DO $$ DECLARE record text := obj_description('library'::regnamespace, 'pg_namespace'); BEGIN
-             DROP SCHEMA library CASCADE; CREATE SCHEMA library; CREATE TABLE library.installation (origin {identity});
-             EXECUTE format('COMMENT ON SCHEMA library IS %L', {record});
-         END $$"
-    )
+    SchemaObjects { name: "library", declaration, rows, privileges: Privileges::WithheldRoutines, .. }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -112,9 +102,12 @@ async fn a_start_refuses_each_drift_and_a_repair_undoes_it_beside_what_the_appli
 }
 
 #[rstest]
-#[case::a_schema_without_a_record(&taken("NULL", "uuid"), None)]
-#[case::one_with_the_record_of_another_schema(&taken(r#"jsonb_set(record::jsonb, '{schema}', '"loans"')"#, "uuid"), None)]
-#[case::one_with_an_identity_of_another_type(&taken("record", "text"), None)]
+#[case::a_schema_without_a_record("COMMENT ON SCHEMA library IS NULL", None)]
+#[case::one_with_the_record_of_another_schema(
+    r#"DO $$ BEGIN EXECUTE format('COMMENT ON SCHEMA library IS %L', jsonb_set(obj_description('library'::regnamespace, 'pg_namespace')::jsonb, '{schema}', '"loans"')); END $$"#,
+    None
+)]
+#[case::a_column_of_ours_with_another_type("ALTER TABLE library.installation ALTER origin DROP DEFAULT, ALTER origin TYPE text", Some("library.installation.origin"))]
 #[case::a_column_in_a_table_of_ours("ALTER TABLE library.item ADD COLUMN paid int", Some("column library.item.paid"))]
 #[case::a_routine_beside_ours("CREATE FUNCTION library.total(int) RETURNS int LANGUAGE sql AS 'SELECT 1999'", Some("routine library.total(integer)"))]
 #[tokio::test]

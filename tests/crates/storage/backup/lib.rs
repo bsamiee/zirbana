@@ -3,7 +3,7 @@
 use core::{assert_matches, error::Error, future::ready, ops::Deref, time::Duration};
 use std::{io, path::Path};
 
-use futures::future::LocalBoxFuture;
+use futures::future::{LocalBoxFuture, join_all};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use jiff::{SignedDuration, Timestamp};
 use tempfile::NamedTempFile;
@@ -141,7 +141,7 @@ pub async fn a_cut_backup_keeps_what_it_reports(
     Ok(())
 }
 
-pub async fn holds_its_archives(repository: &Repository, sizes: &[&[u8]]) -> Result<(), Box<dyn Error>> {
+async fn holds_its_archives(repository: &Repository, sizes: &[&[u8]]) -> Result<(), Box<dyn Error>> {
     let orders = subject("orders");
     let [week, month, year] = [7, 30, 365].map(|days| Timestamp::now() + SignedDuration::from_hours(24 * days));
     let whole = |until: Timestamp| Timestamp::from_second(until.as_second() + i64::from(until.subsec_nanosecond() > 0)).map(Hold::Until);
@@ -167,9 +167,12 @@ pub async fn holds_its_archives(repository: &Repository, sizes: &[&[u8]]) -> Res
 }
 
 async fn keeps_its_first_contents(repository: &Repository, length: usize) -> Result<(), RepositoryError> {
-    let (orders, id, original) = (subject("orders"), Uuid::new_v4(), contents(length));
+    let (orders, [id, contested], original) = (subject("orders"), [(); 2].map(|()| Uuid::new_v4()), contents(length));
     let (source, longer) = (file(&original)?, file(&contents(length + 1))?);
     let changed = original.split_last().map(|(last, rest)| file(&[rest, &[last ^ 1]].concat())).transpose()?;
+    let rivals = join_all([&source, &longer].map(|file| repository.save(capture(&orders, contested, file.path())))).await;
+    let stored = repository.find(&orders, &contested.into()).await?;
+    assert_eq!(rivals.iter().flatten().map(Some).collect::<Vec<_>>(), [stored.as_ref()], "two programs save {length} bytes and one more under one ID: {rivals:?}");
     let first = || Capture { description: "größe 𝄞 \u{7f}", ..capture(&orders, id, source.path()) };
     let saved = repository.save(first()).await?;
     assert_eq!(repository.save(first()).await?, saved, "{length} bytes saved again");

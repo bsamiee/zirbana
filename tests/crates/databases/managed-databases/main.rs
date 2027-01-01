@@ -7,11 +7,10 @@ cfg_select! {
         mod branches;
         mod copies;
         mod endpoints;
-        mod host;
         mod offers;
         mod pools;
-        mod scenarios;
         mod servers;
+        mod suppliers;
     }
     _ => {}
 }

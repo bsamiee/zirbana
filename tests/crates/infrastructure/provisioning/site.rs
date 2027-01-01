@@ -2,7 +2,7 @@ use core::{future::pending, time::Duration};
 use std::sync::{Arc, nonpoison::Mutex};
 
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use zirbana_accounts::{Guarantees, ObjectReference, Observation, Ownership, ProviderError, Refusal, Supplier};
 use zirbana_faults::Failpoint;
@@ -33,6 +33,7 @@ impl Resources for Machines {
     type Outputs = Option<ObjectReference>;
     type Secrets = Option<Secret>;
     type Supplied = String;
+    type Error = Failure<String, ProviderError>;
 
     fn supplied(outputs: &Outputs<Self>) -> Option<String> { outputs.values.as_ref().map(|object| object.identity.id.clone()) }
     fn object(outputs: &Outputs<Self>) -> Option<&ObjectReference> { outputs.values.as_ref() }
@@ -78,17 +79,18 @@ pub(super) enum Outcome {
     Unresolved,
     Underway,
     Pending(Pending),
+    Expired { waited: bool },
     Rejected(String),
     Refused(Option<Refusal>),
     Abandoned(Vec<(String, Option<String>)>),
-    Unrestored(Box<Self>),
     Invalid(String),
+    Unrestored(Box<[Self; 2]>),
 }
 
 impl From<Failure<String, ProviderError>> for Outcome {
     fn from(failure: Failure<String, ProviderError>) -> Self {
         match failure {
-            Failure::Unrestored { failure, .. } => Self::Unrestored(Box::new(Self::from(*failure))),
+            Failure::Unrestored { failure, cleanup } => Self::Unrestored(Box::new([*failure, *cleanup].map(Self::from))),
             Failure::Effect(error) => Self::Refused(error.refusal()),
             Failure::Change(ChangeError { fault, .. }) => match fault {
                 errors::Fault::Stale => Self::Stale,
@@ -96,6 +98,7 @@ impl From<Failure<String, ProviderError>> for Outcome {
                 errors::Fault::Irreversible => Self::Irreversible,
                 errors::Fault::Unresolved(_) => Self::Unresolved,
                 errors::Fault::Unfinished(Pending::Underway { .. }) => Self::Underway,
+                errors::Fault::Unfinished(Pending::Expired(wait)) => Self::Expired { waited: wait.is_some() },
                 errors::Fault::Unfinished(pending) => Self::Pending(pending),
                 errors::Fault::Rejected { reason, .. } => Self::Rejected(reason),
                 errors::Fault::Abandoned(objects) => Self::Abandoned(objects.into_iter().map(|object| (object.id, object.failure)).collect()),
@@ -196,17 +199,17 @@ impl Site {
     pub(super) async fn run(
         &self,
         change: &Change<Machines>,
-        program: impl AsyncFn(&mut Step<'_, Machines, Failure<String, ProviderError>>) -> Result<Outputs<Machines>, Failure<String, ProviderError>>,
+        program: impl AsyncFn(&mut Step<'_, Machines>) -> Result<Outputs<Machines>, Failure<String, ProviderError>>,
     ) -> Result<Outcome, StateFailure> {
         let (environment, ann) = (self.environment(), holder("ann"));
-        let working = environment.claim::<String, Record<Machines>>(Scope::everything(), &ann).until(pending::<()>()).during(async |claim| {
+        let working = environment.claim_until::<String, Record<Machines>>(Scope::everything(), &ann, pending::<()>()).await?.during(async |claim| {
             let run = Run { stop: self.stop.clone(), drain: Some(self.drain.clone()), patience: self.patience, settles: self.settles.clone(), ..run(Some(claim)) };
             Ok::<_, StateFailure>(change.clone().perform(&run, program).await)
         });
         Ok(working.await?.map_or_else(Outcome::from, |_| Outcome::Completed))
     }
 
-    pub(super) async fn follow(&self, step: &mut Step<'_, Machines, Failure<String, ProviderError>>, calls: &[Call]) -> Result<Outputs<Machines>, Failure<String, ProviderError>> {
+    pub(super) async fn follow(&self, step: &mut Step<'_, Machines>, calls: &[Call]) -> Result<Outputs<Machines>, Failure<String, ProviderError>> {
         let servers: &dyn Supplier<Server> = &self.servers;
         let mut held = step.record.outputs().and_then(Machines::object).cloned();
         for call in calls {
@@ -217,11 +220,14 @@ impl Site {
                         Origin::Adopt { id, .. } => held.identity.has_id(id),
                         Origin::Existing(_) => false,
                     });
-                    Some(step.obtain(servers, origin, current, async |step| step.create(servers, 1).await).await?.0)
+                    Some(match step.obtain(servers, origin, current).await? {
+                        Some((server, _)) => server,
+                        None => step.create(servers, 1).await?.0,
+                    })
                 }
-                (Call::AdoptOrCreate(id), _) => match step.adopt(servers, id, None).await {
-                    Ok((server, _)) => Some(server),
-                    Err(_) => Some(step.create(servers, 1).await?.0),
+                (Call::AdoptOrCreate(id), _) => match step.obtain(servers, &Origin::Adopt { id: id.clone(), mark: None }, None).await {
+                    Ok(Some((server, _))) => Some(server),
+                    Ok(None) | Err(_) => Some(step.create(servers, 1).await?.0),
                 },
                 (Call::Create(size), _) => Some(step.create(servers, *size).await?.0),
                 (Call::Enter(stage), held) => {
@@ -257,7 +263,7 @@ impl Site {
         Ok(Outputs::new(held))
     }
 
-    pub(super) async fn clear(&self, step: &mut Step<'_, Machines, Failure<String, ProviderError>>) -> Result<(), Failure<String, ProviderError>> {
+    pub(super) async fn clear(&self, step: &mut Step<'_, Machines>) -> Result<(), Failure<String, ProviderError>> {
         let servers: &dyn Supplier<Server> = &self.servers;
         for (left, _) in step.abandoned(servers).await? {
             step.remove(servers, &left).await?;
@@ -285,7 +291,11 @@ impl Site {
     }
 
     pub(super) async fn finish(&self, change: &Change<Machines>) -> Result<(Outcome, Option<Finding>), StateFailure> {
-        let ended = self.perform(change).await?;
+        let mut ended = self.perform(change).await?;
+        if ended == Outcome::Unresolved {
+            sleep(HOUR).await;
+            ended = self.perform(change).await?;
+        }
         if ended != Outcome::Unresolved {
             return Ok((ended, None));
         }
@@ -308,3 +318,4 @@ pub(super) const MINUTE: Duration = Duration::from_mins(1);
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn address() -> String { "server".to_owned() }
+pub(super) fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }

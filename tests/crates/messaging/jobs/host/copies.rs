@@ -103,7 +103,8 @@ async fn a_copy_without_history_keeps_definitions_alone() -> Result<(), Box<dyn 
     assert_eq!(copy.value::<i64>(LEFT).await?, 0, "what senders and handlers left");
     assert_eq!([jobs.value::<bool>(SAMPLED).await?, copy.value(SAMPLED).await?], [true, false], "whether the planner's statistics of the original and of its copy hold the key of an order");
     let groups = copy.value::<Vec<String>>("SELECT array_agg(name ORDER BY name) FROM jobs.consumer_group").await?;
-    assert_eq!((copy.schema().queues(copy.pool()).await?.len(), groups), (3, GROUPS.map(str::to_owned).to_vec()));
+    let installed = copy.schema().installed(&mut *copy.pool().acquire().await?).await?;
+    assert_eq!((installed.contents().map(|held| held.queues.len()), groups), (Some(3), GROUPS.map(str::to_owned).to_vec()));
     Ok(())
 }
 
@@ -112,7 +113,6 @@ async fn a_copy_sends_no_scheduled_job_until_told_to_and_then_none_of_the_times_
     const REWIND: &str = "WITH passed AS (UPDATE jobs.schedule SET last_scheduled_at = last_scheduled_at - interval '2 days')
         UPDATE jobs.installation SET schedules_from = schedules_from - interval '2 days' WHERE schedules_from < 'infinity'";
     let jobs = Jobs::of(&[local(ORDERS)]).await?;
-    let (pool, schema) = (jobs.pool(), jobs.schema());
     let sent = async |within: Duration| {
         let worker = jobs.worker(ORDERS, WorkerConfig { schedules: vec!["0 3 * * *".parse::<Cron>()?.into()], ..WorkerConfig::default() });
         let due = timeout(within, worker.poll(1)).await.ok().transpose()?.flatten();
@@ -128,13 +128,11 @@ async fn a_copy_sends_no_scheduled_job_until_told_to_and_then_none_of_the_times_
     let (long, short) = (Duration::from_secs(60), Duration::from_millis(500));
     assert!(sent(long).await?, "the original sends no job for its last time");
     fork(&jobs, History::Keep).await?;
-    assert_eq!((sent(short).await?, schema.statistics(pool).await?.runs_schedules), (false, false), "jobs of the copy for a time that passed, and whether it says that its schedules run");
-    assert_eq!(
-        [schema.start_schedules(pool).await?, schema.start_schedules(pool).await?, schema.stop_schedules(pool).await?, schema.start_schedules(pool).await?],
-        [true, false, true, true],
-        "which calls change something"
-    );
-    assert_eq!((sent(short).await?, schema.statistics(pool).await?.runs_schedules), (false, true), "jobs for the times that passed while schedules were off");
+    assert!(!sent(short).await?, "a job of the copy for a time that passed");
+    let (pool, schema) = (jobs.pool(), jobs.schema());
+    let runs = async |runs: bool| Ok::<_, JobsError>((schema.run_schedules(pool, runs).await?, schema.statistics(pool).await?.runs_schedules));
+    assert_eq!([runs(false).await?, runs(true).await?, runs(true).await?], [(false, false), (true, true), (false, true)], "whether a call changes something, and whether schedules run");
+    assert!(!sent(short).await?, "a job for the times that passed while schedules were off");
     assert!(sent(long).await?, "no job for a time that passed since");
     Ok(())
 }

@@ -1,6 +1,5 @@
 use core::net::IpAddr;
 
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Comparison, Difference, Observation, Refusal, Resource, SyncStatus};
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
@@ -36,7 +35,6 @@ impl Resource for Address {
     type Change<'input> = Change<'input>;
 
     const KIND: &'static str = "address";
-    const MANAGED: &'static [&'static str] = &["attached"];
 
     fn compare(address: &Observation<Self>, change: &Change<'_>, (): ()) -> Comparison {
         let Self { attached, replaces, .. } = &address.observed;
@@ -85,13 +83,9 @@ impl Request<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn network_interface<'input>(place: &Placement<'input>) -> Result<Option<&'input str>, Refusal> {
-    match (place.interface, place.machine.observed.interfaces.as_slice()) {
-        (None, []) => Ok(None),
-        (None, [only]) => Ok(Some(&only.id)),
-        (None, interfaces) if let Ok(primary) = interfaces.iter().filter(|interface| interface.primary).exactly_one() => Ok(Some(&primary.id)),
-        (Some(requested), interfaces) if interfaces.iter().any(|interface| is_within(&interface.id, requested)) => Ok(Some(requested)),
-        _ => Err(Refusal::Invalid("select one of the machine's network interfaces")),
-    }
+    let interfaces = &place.machine.observed.interfaces;
+    let is_present = place.interface.is_none_or(|requested| interfaces.iter().any(|interface| is_within(interface, requested)));
+    is_present.ok_or(Refusal::Invalid("select one of the machine's network interfaces")).map(|()| place.interface.or(interfaces.first().map(String::as_str)))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]

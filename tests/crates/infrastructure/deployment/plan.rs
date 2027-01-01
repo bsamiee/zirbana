@@ -3,7 +3,6 @@ use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -11,7 +10,6 @@ use http::{Method, StatusCode};
 use ipnet::Ipv4Net;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use nonempty_collections::nebts;
 use proptest::prelude::ProptestConfig;
 use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
@@ -20,45 +18,41 @@ use rstest::rstest;
 use serde_json::Value;
 use tempfile::TempDir;
 use uuid::Uuid;
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::{self, Site};
 use zirbana::reference::{Address, Id, Kind, Producer, Segment};
 use zirbana::resource::connection::Encoding;
 use zirbana::route::{Route, Target};
 use zirbana::{Document, literal};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts_tests::{Cloud, Outcome, reply};
-use zirbana_backup::Selection;
-use zirbana_certificates::{Authority, Domain, Scope, SubjectName};
+use zirbana_backup::{Problem, RepositoryError, Subject};
+use zirbana_certificates::acme::{Basis, Renewal};
 use zirbana_compute::addresses;
 use zirbana_declarations::{
-    AddressFamily, App, AppResourcesValue, Backend, BackupSchedule, Binding, BootDisk, Challenge, Disk, Environment, ExternalEndpoint, ExternalEndpointFields, HostedService, Instance, Machine,
-    MachineConnection, Postgres, PostgresLimits, Process, ProgramFile, Property, Replicas, ResourceKind, Rollout, Unnamed, Visibility, VolumeAccess, VolumeVersions,
+    AddressFamily, App, Backend, BackupSchedule, Binding, BootDisk, Challenge, Disk, Environment, Exposure, ExternalEndpoint, ExternalEndpointFields, HostedService, Instance, Machine,
+    MachineConnection, Postgres, PostgresLimits, Process, ProgramFile, Property, Recovery, Replicas, ResourceKind, Rollout, Standbys, Unnamed, VolumeAccess, VolumeVersions, Vpc,
 };
 use zirbana_declarations::{
     acme, app, backend, backups, bucket, cluster, container, daemon, disk, disk_kind, dockerfile, environment, external_zone, identity, image, ingress, instance, join, json, k3s, kubernetes, local,
 };
 use zirbana_declarations::{aws, azure, cloudflare, digitalocean, google, neon, tailscale};
 use zirbana_declarations::{
-    machine, machine_pool, nfs_export, node, output, override_, place, postgres, python, queue, reserved_address, route, secret, shared_filesystem, ssh_agent, stream, subnet, tree, volume, vpc,
-    wireguard,
+    machine, machine_pool, nat, nfs_export, node, objective, output, override_, place, postgres, probe, python, queue, reserved_address, route, secret, shared_filesystem, ssh_agent, stream, subnet,
+    tree, volume, vpc, wireguard,
 };
-use zirbana_deployment::RenewalWindow;
-use zirbana_deployment::changes::comparison::{Field, Reading};
-use zirbana_deployment::continuity::ArchiveError;
+use zirbana_deployment::changes::observation::{Field, Reading};
 use zirbana_deployment::definition::Language;
-use zirbana_deployment::definition::disclosure::Kept;
 use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::machines::hosts::Provision;
-use zirbana_deployment::plan::notes::{self, Note, Remedy};
+use zirbana_deployment::notes::{self, Note, Remedy, RenewalWindow, Unattended};
 use zirbana_deployment::plan::report::local::{Effect, stated};
 use zirbana_deployment::plan::report::{PartialPlan, Plan};
 use zirbana_deployment::plan::rollouts::{self, Contention, Replacement, Step};
 use zirbana_deployment::plan::values::State;
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::volumes::{Layout, Place, StoredVolume, VolumeKey};
-use zirbana_deployment::state::work::certificates::{CertificateRequest, IssuedCertificate, Issuer, KeyMaterial, RenewalSchedule};
-use zirbana_deployment::state::work::continuity::Data;
+use zirbana_deployment::state::work::certificates::{CertificateRequest, IssuedCertificate};
 use zirbana_deployment::state::work::meshes::MeshConfiguration;
 use zirbana_deployment::state::work::networks::{NetworkDetails, NetworkPart};
 use zirbana_deployment::state::work::routes::{Carrier, Publication, Routes, Version};
@@ -68,14 +62,11 @@ use zirbana_deployment::state::work::{Infrastructure, Work};
 use zirbana_deployment::{DeploymentError, Failure, FailureClass, SuggestedCall};
 use zirbana_managed_databases::servers::Source;
 use zirbana_placement::selection::Role;
-use zirbana_placement::{PlacementConflict, PlanError};
+use zirbana_placement::{MachineConflict, PlacementConflict, PlanError};
 use zirbana_placement_tests::backends;
-use zirbana_postgres::PostgresError;
-use zirbana_postgres::databases::Refusal;
 use zirbana_project_tests::document;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Interruption, Reason, Wait};
-use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::{self, Record, Request};
+use zirbana_provisioning::record::{self, Request};
 use zirbana_reachability::paths::Encryption;
 use zirbana_reverse_proxy::traefik::RouteState;
 use zirbana_rollouts::copies::{Versions, Weight};
@@ -84,7 +75,7 @@ use zirbana_virtual_networks::resources::Network;
 
 use crate::definition::evaluated;
 use crate::entrances::carried;
-use crate::environments::{Checkout, OWNER, bought, host, object, request, runtime, served_image, standing};
+use crate::environments::{Checkout, OWNER, bought, certified, host, object, runtime, served_image, standing};
 use crate::filesystems::filestore;
 use crate::suppliers::{VIRTUAL_MACHINE, suppliers, vps};
 use crate::{closed, server, supplied, unprivileged};
@@ -109,19 +100,13 @@ fn reviewed(declared: &Backend, recorded: impl FnOnce(&mut Snapshot) -> Outcome)
 fn planned(declared: &Backend) -> Outcome<Plan> { reviewed(declared, |_| Ok(())) }
 
 impl Checkout {
-    pub(crate) async fn step(&self, address: &str) -> Outcome<Change<Infrastructure>> {
-        let (plan, address) = (self.inspect().await?, address.parse::<Address>()?);
-        let step = plan.graph.as_ref().and_then(|Kept(changes)| changes.find(&address)).cloned();
-        Ok(step.ok_or_else(|| plan.to_string())?)
-    }
-
     async fn complete(&self, address: &str) -> Outcome {
         let Change { action, work, .. } = self.step(address).await?;
         self.place(address, Request { action, work, ..Request::completed((), ()) }).await
     }
 
     async fn settle(&self, plan: &Plan) -> Outcome {
-        let Kept(changes) = plan.graph.as_ref().ok_or_else(|| plan.to_string())?;
+        let changes = plan.changes.as_ref().ok_or_else(|| plan.to_string())?;
         let recorded = changes.changes().filter(|change| change.recorded);
         let requests = recorded.map(|change| (change.address.clone(), Request { action: change.action, work: change.work.clone(), ..Request::completed((), ()) })).collect_vec();
         Ok(self.update(|state| requests.into_iter().for_each(|(address, request)| state.place(&address, request))).await?)
@@ -129,7 +114,7 @@ impl Checkout {
 
     async fn scheduled(&self, apps: &Apps) -> Outcome<Option<Plan>> {
         let plan = self.planned(apps).await?;
-        let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+        let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Machine { conflict: MachineConflict::Unreachable { .. }, .. } | PlacementConflict::Count { .. });
         match plan.inventory.unscheduled.as_ref().and_then(DeploymentError::find) {
             Some(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Ok(None),
             _ => Ok(Some(plan)),
@@ -141,7 +126,7 @@ impl Checkout {
 
 // --- [DEFINITIONS]
 
-pub(crate) fn media(size: &str) -> Environment { environment("production").shared_filesystems(shared_filesystem("media", regional(size).network("projects/shop/global/networks/default"))) }
+fn media(size: &str) -> Environment { environment("production").shared_filesystems(shared_filesystem("media", regional(size).network("projects/shop/global/networks/default"))) }
 
 fn studio(production: Environment) -> Backend { backend("studio").environments(production) }
 fn serving(app: App) -> Backend { studio(environment("production").machines(server("vps", vps()))).apps(app) }
@@ -169,7 +154,7 @@ fn linking() -> Backend {
     let api = app("api", node("api")).processes("web", Process::new().port(8080)).processes("admin", Process::new().port(8081)).processes("tenant", Process::new().port(8082));
     let [web, admin, tenant] = ["web", "admin", "tenant"].map(|process| api.select(process));
     let site = app("site", node("site").env("PUBLIC_API", web.public_url()).env("ADMIN", admin.public_url()).env("TENANT", tenant.public_url()));
-    let (edge, routes) = (closed("web"), (route(web), route(admin).subdomain("admin").visibility(Visibility::Private), route(tenant).subdomain("*")));
+    let (edge, routes) = (closed("web"), (route(web), route(admin).subdomain("admin").exposure(Exposure::private()), route(tenant).subdomain("*")));
     studio(environment("production").machines(&edge).zone(external_zone("example.com")).ingress(ingress(&edge)).routes(routes)).apps((api, site))
 }
 
@@ -215,7 +200,15 @@ fn clustered(egress: &[&str]) -> Backend {
     studio(hosting(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb")).place(place(&shop).on(&east)).clusters(east)).apps(shop)
 }
 
-fn networked() -> Environment { environment("production").networks([("office", "10.30.0.0/16"), ("lab", "10.31.0.0/16")].map(|(name, range)| vpc(name, range).provider(digitalocean::vpc("fra1")))) }
+fn offices() -> [Vpc; 2] { [("office", "10.30.0.0/16"), ("lab", "10.31.0.0/16")].map(|(name, range)| vpc(name, range).provider(digitalocean::vpc("fra1"))) }
+
+fn unfit() -> Environment {
+    let [office, lab] = offices();
+    let droplet = digitalocean::droplet("s-1vcpu-1gb").region("fra1").launch(digitalocean::Launch::new("debian-13-x64"));
+    let (web, api) = (machine("web", droplet.clone()).connection(unprivileged()).boot(BootDisk::new("50 GB")), server("api", droplet));
+    environment("production").machines((web, api)).networks([office.subnets(["10.30.1.0/24", "10.30.2.0/26"].map(subnet)), lab.subnets(subnet("10.31.1.0/24").nat(nat()))])
+}
+
 fn relocated() -> Environment { environment("production").shared_filesystems(["media", "archive"].map(|name| shared_filesystem(name, nfs_export("nas.example.com:/media")))) }
 fn archiving(production: Environment) -> Backend { studio(production.backup(backups(aws::s3("archives")).schedule(BackupSchedule::new("1d", "30d")))) }
 
@@ -235,6 +228,19 @@ fn building() -> Backend {
 
 fn resized(server: &str) -> Environment { environment("production").machines(machine("web", google::compute("shop", "us-east1-b", "n2-standard-4")).adopt(server)) }
 fn resized_at_azure() -> Backend { studio(environment("production").machines(machine("web", azure::virtual_machine("prod", "westus", "Standard_D4s_v3")).adopt(VIRTUAL_MACHINE))) }
+
+fn unattended() -> Backend {
+    let (machines, pool) = (["web", "box"].map(|name| server(name, vps()).site(name)), machine_pool("burst", vps(), 2));
+    let production = environment("production").machines(machines).machine_pools(pool).instances(instance(ResourceKind::Postgres, "main").standbys(Standbys::new(1).synchronous(1)));
+    archiving(production.recovery(Recovery::manual()).objectives(objective("shop", probe("https://shop.example.com", "1m"), 0.99, "30d")))
+}
+
+fn voting() -> Backend {
+    let [one, two, three] = ["one", "two", "three"].map(|name| server(name, vps()));
+    let members = [one.site("attic"), two.site("attic"), three];
+    let network = vpc("main", "10.20.0.0/16").subnets(subnet("10.20.1.0/24").machines(&members));
+    studio(environment("production").recovery(Recovery::manual()).networks(network).clusters(cluster("nodes", k3s("v1.37.4+k3s1", &members))).machines(members))
+}
 
 fn released(version: &str, copies: u16, rollout: Option<Rollout>) -> Backend {
     let shop = shop().env("VERSION", version).processes("web", Process::new());
@@ -258,7 +264,7 @@ fn clustering(production: Environment) -> Environment {
 }
 
 fn routing(production: Environment) -> Environment {
-    production.zone(external_zone("shop.internal")).ingress(ingress(server("data", vps()))).routes(route(served("mill").select("grind")).visibility(Visibility::Private))
+    production.zone(external_zone("shop.internal")).ingress(ingress(server("data", vps()))).routes(route(served("mill").select("grind")).exposure(Exposure::private()))
 }
 
 fn calling() -> Process { Process::new().env("SHOP", output("route:shop.internal", Property::Url)) }
@@ -318,16 +324,6 @@ fn listed(source: Source) -> notes::Admission { notes::Admission::Listed { sourc
 
 // --- [CERTIFICATES]
 
-pub(crate) fn certified(name: &str) -> Outcome<Record<Infrastructure>> {
-    let (at, names) = (Timestamp::now(), nebts![name.parse::<SubjectName>()?]);
-    let validity = at..=at + SignedDuration::from_hours(90 * 24);
-    let certificate = Authority::new("ca", nebts![Scope::from("example.com".parse::<Domain>()?)], &validity)?.issue(&names, &validity)?;
-    let work = CertificateRequest { issuer: Issuer::Public { directory: "https://ca.example/directory".to_owned(), profile: None } };
-    let issued = IssuedCertificate { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() };
-    let outputs = Outputs::confidential::<CertificateRequest>(issued, KeyMaterial::Issued(certificate));
-    Ok(Record { current: Some(Request { state: record::State::Completed { at, outputs }, ..request(Action::Create, work) }), .. })
-}
-
 fn issue(state: &mut Snapshot, name: &str) -> Outcome {
     state.records.insert(format!("route:{name}/certificate").parse()?, certified(name)?);
     Ok(())
@@ -384,16 +380,16 @@ fn a_failure_names_the_lines_that_declare_it_also_within_a_partial_plan_that_adv
         r#"import { backend, environment, machine, ssh, volume } from "zirbana";
 const data = volume("data");
 const logs = volume("logs");
-const staging = environment("staging", machine("preview", ssh({ host: "203.0.113.7" })), volume("data"), volume("logs"));
-export default backend("studio", staging, environment("production", machine("main", ssh({ host: "203.0.113.8" })), data, logs));
+const staging = environment("staging", machine("preview", ssh("203.0.113.7")), volume("data"), volume("logs"));
+export default backend("studio", staging, environment("production", machine("main", ssh("203.0.113.8")), data, logs));
 "#,
     )?;
     let definition = evaluated(&host)?;
     let [data, logs] = ["volume:data", "volume:logs"].try_map(str::parse::<Address>)?;
-    let refused = zirbana::errors::Refusal { related: Box::new([logs.into()]), ..Site::from(data).refuse("insufficient space") };
-    let missing = ArchiveError::Missing { data: Box::new(Data::KeyValue(production.clone().into())), selection: Selection::Latest };
+    let refused = errors::Refusal { related: vec![logs.into()], ..Site::from(data).refuse("insufficient space") };
+    let missing = RepositoryError::Archive { subject: Subject { service: "main".to_owned(), name: "cart".to_owned() }, id: Uuid::nil(), problem: Problem::Missing };
     let failures = [refused.into(), DeploymentError::reported(FailureClass::Unavailable, "no answer"), missing.into()];
-    let run = Run::new("plan", host.started);
+    let run = Run::new("plan");
     let locating = async |failure: DeploymentError| definition.operate(&run, &host, &production, async |_| Err::<(), _>(failure)).await.err().ok_or("a refused operation succeeded");
     let failures = runtime()?.block_on(join_all(failures.map(locating))).into_iter().collect::<Result<Vec<_>, _>>()?;
 
@@ -429,9 +425,18 @@ export default backend("studio", staging, environment("production", machine("mai
 #[case::and_not_one_that_names_its_ranges(clustered(&[OFFICE, "2001:db8::/32"]), &[], &["`instance:main`"])]
 #[case::a_former_mesh_without_its_login(studio(environment("production")), &[FORMER_MESH], _, tailnet)]
 #[case::a_former_mesh_without_its_login_beside_the_next(studio(environment("production").mesh(wireguard::network().range("10.77.0.0/24"))), &[FORMER_MESH], _, tailnet)]
-#[case::a_network_of_another_account(studio(networked()), &["`network:office`"], &["`network:lab`"], joined)]
+#[case::a_network_of_another_account(studio(environment("production").networks(offices())), &["`network:office`"], &["`network:lab`"], joined)]
+#[case::each_subnet_gateway_and_server_that_its_supplier_lacks(
+    studio(unfit()),
+    &["`network:office/subnet:10.30.2.0/26`", "`network:lab/subnet:10.31.1.0/24/gateway`", "`machine:web`", "`machine:api`"],
+    &["`network:office/subnet:10.30.1.0/24`", "`network:lab/subnet:10.31.1.0/24`"]
+)]
 #[case::another_source_for_a_shared_filesystem(studio(relocated()), &["`shared-filesystem:media`"], &["`shared-filesystem:archive`"], filestore)]
 #[case::a_backup_schedule_without_durable_data(archiving(environment("production")), &["`environment:production` backup"])]
+#[case::a_backup_schedule_for_a_database_that_its_supplier_hosts(
+    archiving(hosting(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb")).machines(server("vps", vps()))).apps(shop().resources("db", postgres())),
+    &["`environment:production` backup"]
+)]
 #[case::and_not_one_for_a_volume_before_its_first_version(archiving(versioned()), &[], &["`environment:production` backup"], unpublished)]
 #[case::a_pool_whose_key_nobody_has(studio(environment("production").machine_pools(machine_pool("burst", vps(), 2))), &["`machine:burst-1`"])]
 fn a_plan_refuses(
@@ -475,6 +480,25 @@ fn a_refused_filesystem_holds_no_app_back_that_never_mounts_it() -> Outcome {
 fn a_plan_says_that(#[case] declared: Backend, #[case] notes: Vec<Note>) -> Outcome {
     let plan = planned(&declared)?;
     let is_asked = |note: &&Note| matches!(note, Note::UnroutedBucket { .. } | Note::UnsavedImages { .. } | Note::Admission { .. } | Note::EmptiedDisk { .. });
+    assert_eq!(plan.inventory.notes.iter().filter(is_asked).cloned().collect_vec(), notes, "{plan}");
+    Ok(())
+}
+
+#[rstest]
+#[case::nobody_attends_to_without_a_controller(
+    unattended(),
+    vec![Note::WithoutController { work: [Unattended::Pools, Unattended::Failover, Unattended::Alerts].into() }]
+)]
+#[case::one_loss_takes_from_a_cluster(
+    voting(),
+    vec![
+        Note::UnknownSites { machines: [at("three")].into(), workloads: [Address::from(&literal!(Id<Cluster>, "nodes"))].into() },
+        Note::SharedQuorum { cluster: Address::from(&literal!(Id<Cluster>, "nodes")), domain: "site attic".to_owned(), servers: 2, of: 3 }
+    ]
+)]
+fn a_plan_says_what(#[case] declared: Backend, #[case] notes: Vec<Note>) -> Outcome {
+    let plan = planned(&declared)?;
+    let is_asked = |note: &&Note| matches!(note, Note::WithoutController { .. } | Note::UnknownSites { .. } | Note::SharedQuorum { .. });
     assert_eq!(plan.inventory.notes.iter().filter(is_asked).cloned().collect_vec(), notes, "{plan}");
     Ok(())
 }
@@ -530,7 +554,7 @@ fn a_plan_says_how_a_program_reaches_each_server_and_what_nothing_encrypts(
 #[case::jobs_by_age_with_a_week_as_default("queue", vec![queue(Unnamed).keep("3d").into(), queue(Unnamed).into(), queue(Unnamed).keep("9d").into()])]
 fn a_plan_says_that_a_tighter_policy_alone_deletes_what_is_held(
     #[case] kind: &str,
-    #[case] tightest_first: Vec<AppResourcesValue>,
+    #[case] tightest_first: Vec<zirbana_declarations::Request>,
     #[values(None, Some(postgres()))] beside: Option<Postgres>,
 ) -> Outcome {
     let address = format!("app:web/{kind}:held");
@@ -573,12 +597,12 @@ fn a_plan_orders_and_has_a_total_once_it_knows_each_price(#[case] declared: Envi
 #[test]
 fn a_plan_orders_nothing_beyond_the_quotas_of_its_accounts() -> Outcome {
     let web = machine("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3"));
-    let disks = ["data", "index"].map(|name| disk(name, &web).size("10GiB").detached(true));
+    let disks = ["data", "index", "logs"].map(|name| disk(name, &web).size("10GiB").detached(true));
     let plan = planned(&studio(media("5TiB").machines(web).disks(disks)))?;
     let unscheduled = plan.inventory.unscheduled.as_ref().ok_or_else(|| plan.to_string())?;
     let Some(PlanError::Conflicts(conflicts)) = unscheduled.find() else { return Err(plan.to_string().into()) };
     let quotas = conflicts.iter().map(|conflict| if let PlacementConflict::Quota { name, .. } = conflict { Some(name.as_str()) } else { None }).collect::<BTreeSet<_>>();
-    assert_eq!((quotas.len(), quotas.contains(&None), &plan.changes), (2, false, &None), "of disks and of storage: {plan}");
+    assert_eq!((quotas.len(), quotas.contains(&None), plan.changes.is_some()), (2, false, false), "of disks and of storage: {plan}");
     Ok(())
 }
 
@@ -748,24 +772,23 @@ fn an_offline_local_plan_keeps_the_independent_database_and_server(#[case] besid
 }
 
 #[test]
-fn a_schema_nobody_can_read_or_run_whole_is_one_failure_of_its_own_database_in_a_local_plan() -> Outcome {
-    const MISPLACED: [(&str, &str); 2] = [("nested", "archive/orders.sql"), ("spelled", "orders.SQL")];
-    let structured = ["absent", "nested", "spelled"].map(|name| app(name, node(name)).resources("db", postgres().structure("./sql")));
-    let shop = app("shop", node("shop")).resources("db", postgres());
-    let checkout = Checkout::declaring(&backend("studio").local(local().instances(instance(ResourceKind::Postgres, "shared"))).apps(structured.into_iter().chain([shop])))?;
-    for (app, file) in MISPLACED {
-        let path = checkout.host.root.join(app).join("sql").join(file);
-        fs_err::create_dir_all(path.parent().ok_or("the folder of a file")?)?;
-        fs_err::write(path, "CREATE TABLE orders (id bigint PRIMARY KEY);")?;
-    }
-    let plan = checkout.local()?;
-    let refused = plan.inventory.failures.iter().flat_map(DeploymentError::causes).filter_map(|cause| {
-        let Subject::Declared(owner) = cause.site()?.subject else { return None };
-        let misplaced = if let Some(PostgresError::Refusal { reason: Refusal::SchemaFile { path }, .. }) = cause.find() { Some(path.as_path()) } else { None };
-        Some((owner.to_string(), misplaced))
-    });
-    let expected = MISPLACED.map(|(app, file)| (app, Some(Path::new(file)))).into_iter().chain([("absent", None)]);
-    assert_eq!(refused.collect::<BTreeSet<_>>(), expected.map(|(app, file)| (format!("app:{app}/database:db"), file)).collect(), "{plan}");
+fn a_local_plan_names_the_one_daemon_whose_program_this_computer_lacks() -> Outcome {
+    let found = [daemon("found", ["syncd"]), daemon("absolute", ["/opt/sync/syncd"]), daemon("uploaded", ["relayd"]).binary("./bin/relayd")];
+    let mut checkout = Checkout::declaring(&backend("studio").local(local().daemons(found.into_iter().chain([daemon("lacking", ["absent"])]))))?;
+    fs_err::os::unix::fs::symlink("/bin/sh", checkout.host.home.join("syncd"))?;
+    checkout.host.path = checkout.host.home.clone().into_os_string();
+    let refused = checkout.local().err().ok_or("a plan for a program that nobody has")?;
+    let sites = refused.causes().filter_map(|cause| Some(cause.find::<errors::Refusal>()?.at.to_string()));
+    assert_eq!(sites.collect_vec(), ["`daemon:lacking` command[0]"], "{refused}");
+    Ok(())
+}
+
+#[test]
+fn a_schema_nobody_can_read_is_one_failure_of_its_own_database_in_a_local_plan() -> Outcome {
+    let (absent, shop) = (app("absent", node("absent")).resources("db", postgres().structure("./sql")), app("shop", node("shop")).resources("db", postgres()));
+    let plan = Checkout::declaring(&backend("studio").local(local().instances(instance(ResourceKind::Postgres, "shared"))).apps((absent, shop)))?.local()?;
+    let failed = plan.inventory.failures.iter().flat_map(DeploymentError::causes).filter_map(|cause| Some(cause.site()?.subject.to_string()));
+    assert_eq!(failed.collect_vec(), ["app:absent/database:db"], "{plan}");
     Ok(())
 }
 
@@ -870,7 +893,9 @@ fn a_plan_names_the_time_in_which_a_certificate_needs_an_apply() -> Outcome {
         let (address, record) = ("route:www.example.com/certificate".parse::<Address>()?, certified("www.example.com")?);
         let IssuedCertificate { fingerprint, expires, .. } = record.outputs_of::<CertificateRequest>().cloned().ok_or("the certificate")?;
         let at = expires - SignedDuration::from_hours(48);
-        checkout.update(|state| (state.records.insert(address.clone(), record), state.renewals.insert(address, RenewalSchedule { fingerprint, at, ask_again: at }))).await?;
+        checkout
+            .update(|state| (state.records.insert(address.clone(), record), state.renewals.insert(address, Renewal { fingerprint, at, ask_again: at, basis: Basis::Window { explanation: None } })))
+            .await?;
         let plan = checkout.inspect().await?;
         let certificates = BTreeMap::from([("www.example.com".parse()?, RenewalWindow { from: at, until: expires })]);
         assert!(plan.inventory.notes.contains(&Note::CertificateRenewals { certificates, is_attended: false }), "{plan}");

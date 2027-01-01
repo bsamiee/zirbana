@@ -5,7 +5,7 @@ use std::error::Report;
 
 use backon::Retryable;
 use bollard::models::{ContainerCreateBody, HostConfig};
-use futures::{FutureExt, StreamExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{FutureExt, StreamExt, future};
 use ipnet::IpNet;
 use itertools::Itertools;
 use procfs_core::net::{TcpNetEntries, TcpNetEntry, TcpState};
@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use zirbana_terminal::process::Process;
 
-use super::{Container, temporary};
+use super::{Container, commands::Commands, temporary};
 use crate::client::{Docker, ProjectClient, RESPONSE_LIMIT, pauses, repeats};
 use crate::errors::{DockerError, decode};
 use crate::ownership::Label;
@@ -27,38 +27,24 @@ pub struct Connection {
     pub peer: SocketAddr,
 }
 
-struct Sockets(Vec<TcpNetEntry>);
-
-impl Sockets {
-    fn read(container: &str, tables: &[u8]) -> Result<Self, DockerError> {
-        const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 0, page_size: 0, is_little_endian: cfg!(target_endian = "little") };
-        let tables = String::from_utf8_lossy(tables);
-        let headed = iter::once("").chain(tables.lines().filter(|row| !row.contains("local_address"))).join("\n");
-        let read = TcpNetEntries::from_buf_read(headed.as_bytes(), &SYSTEM);
-        read.map(|TcpNetEntries(sockets)| Self(sockets)).map_err(|source| DockerError::malformed(format!("TCP sockets of container {container}"), source))
-    }
-
-    fn incoming(&self) -> BTreeSet<Connection> {
-        let listening = self.0.iter().filter(|socket| socket.state == TcpState::Listen).map(|socket| socket.local_address.port()).collect::<BTreeSet<_>>();
-        let is_live = |state: &TcpState| matches!(state, TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait | TcpState::LastAck | TcpState::Closing);
-        let live = self.0.iter().filter(|socket| is_live(&socket.state) && listening.contains(&socket.local_address.port()));
-        let outside = live.filter_map(|socket| {
-            let (local, peer) = (canonical(socket.local_address), canonical(socket.remote_address));
-            let is_own = peer.ip() == local.ip() || peer.ip().is_loopback();
-            (!is_own).then_some(Connection { port: NonZero::new(local.port())?, peer })
-        });
-        outside.collect()
-    }
-
-    fn peers(&self) -> BTreeSet<SocketAddr> {
-        self.0.iter().filter(|socket| matches!(socket.state, TcpState::Established | TcpState::SynSent)).map(|socket| canonical(socket.remote_address)).collect()
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn dial(server: SocketAddr, limit: Duration) -> Vec<String> { ["nc", "-vvz", "-w", &seconds(limit), &server.ip().to_string(), &server.port().to_string()].map(str::to_owned).into() }
-pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
+pub(super) async fn dial(commands: Commands<'_>, server: SocketAddr, limit: Duration) -> Result<(), DockerError> {
+    let seconds = limit.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string();
+    commands.within(limit.saturating_add(RESPONSE_LIMIT)).exec(["nc", "-vvz", "-w", &seconds, &server.ip().to_string(), &server.port().to_string()]).await.map(drop)
+}
+
+fn incoming(sockets: &[TcpNetEntry]) -> BTreeSet<Connection> {
+    let listening = sockets.iter().filter(|socket| socket.state == TcpState::Listen).map(|socket| socket.local_address.port()).collect::<BTreeSet<_>>();
+    let is_live = |state: &TcpState| matches!(state, TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait | TcpState::LastAck | TcpState::Closing);
+    let live = sockets.iter().filter(|socket| is_live(&socket.state) && listening.contains(&socket.local_address.port()));
+    let outside = live.filter_map(|socket| {
+        let (local, peer) = (canonical(socket.local_address), canonical(socket.remote_address));
+        let is_own = peer.ip() == local.ip() || peer.ip().is_loopback();
+        (!is_own).then_some(Connection { port: NonZero::new(local.port())?, peer })
+    });
+    outside.collect()
+}
 
 const fn canonical(address: SocketAddr) -> SocketAddr { SocketAddr::new(address.ip().to_canonical(), address.port()) }
 
@@ -71,11 +57,11 @@ impl ProjectClient {
         }
         let helper = temporary::Container::in_network(self, self.project.network().name).await?;
         let dialing = async |helper: &temporary::Container| {
-            let dials = endpoints.iter().map(async |&endpoint| match helper.commands().within(window.saturating_add(RESPONSE_LIMIT)).exec(dial(endpoint, window)).await {
+            let dials = endpoints.iter().map(async |&endpoint| match dial(helper.commands(), endpoint, window).await {
                 Err(refused @ DockerError::Exited { .. }) => Ok(Some((endpoint, refused))),
-                answered => answered.map(|_| None),
+                answered => answered.map(|()| None),
             });
-            dials.collect::<FuturesUnordered<_>>().try_filter_map(async |unreached| Ok(unreached)).try_collect().await
+            future::join_all(dials).await.into_iter().filter_map(Result::transpose).collect()
         };
         helper.scoped(dialing).await
     }
@@ -93,28 +79,35 @@ impl Docker {
 impl ProjectClient {
     pub async fn with_stream<T, E: From<DockerError>>(&self, container: &str, port: NonZero<u16>, work: impl AsyncFnOnce(Process<DockerError>) -> Result<T, E>) -> Result<T, E> {
         let helper = temporary::Container::beside(self, container).await?;
-        let connecting = async |helper: &temporary::Container| Ok(work(helper.commands().open(["nc", &Ipv4Addr::LOCALHOST.to_string(), &port.to_string()]).await?).await);
-        helper.scoped(connecting).await?
+        helper.scoped(async |helper| work(helper.commands().open(["nc", &Ipv4Addr::LOCALHOST.to_string(), &port.to_string()]).await?).await).await
     }
 }
 
 // --- [ESTABLISHED]
 
 impl ProjectClient {
-    pub async fn tcp_peers(&self, container: &str) -> Result<BTreeSet<SocketAddr>, DockerError> { self.sockets(container).await.map(|sockets| sockets.peers()) }
-    pub async fn connections(&self, container: &str) -> Result<BTreeSet<Connection>, DockerError> { self.drain(container, Duration::ZERO).await }
+    pub async fn drain(&self, container: &str, within: Duration) -> Result<BTreeSet<Connection>, DockerError> { self.drained(container, within, incoming).await }
 
-    pub async fn drain(&self, container: &str, within: Duration) -> Result<BTreeSet<Connection>, DockerError> {
+    pub async fn drain_network(&self, container: &Container, network: &str, within: Duration) -> Result<BTreeSet<SocketAddr>, DockerError> {
+        let ranges = container.subnets().filter(|range| container.addresses(network).any(|address| range.contains(&address))).collect_vec();
+        let peers = |sockets: &[TcpNetEntry]| {
+            let live = sockets.iter().filter(|socket| matches!(socket.state, TcpState::Established | TcpState::SynSent)).map(|socket| canonical(socket.remote_address));
+            live.filter(|peer| ranges.iter().any(|range| range.contains(&peer.ip()))).collect::<BTreeSet<_>>()
+        };
+        self.drained(&container.id, within, peers).await
+    }
+
+    async fn drained<T: Ord + Send>(&self, container: &str, within: Duration, open: impl Fn(&[TcpNetEntry]) -> BTreeSet<T> + Sync) -> Result<BTreeSet<T>, DockerError> {
         const LONGEST_PAUSE: Duration = Duration::from_secs(5);
         let deadline = Instant::now() + within;
-        let idle = || self.unless_stopped(container, self.until_idle(container, deadline, (within / 16).min(LONGEST_PAUSE)).boxed());
+        let idle = || self.unless_stopped(container, self.until_idle(container, deadline, (within / 16).min(LONGEST_PAUSE), &open).boxed());
         let lost = |failure: &DockerError| failure.is_disconnected() && Instant::now() < deadline;
         Ok(idle.retry(repeats(LONGEST_PAUSE)).when(lost).await?.unwrap_or_default())
     }
 
     pub async fn drain_as_recorded(&self, leaving: &Container, limit: Duration) {
         let container = leaving.id.as_str();
-        let recorded = self.project.namespace.value(leaving.labels(), Label::Drain).and_then(|milliseconds| milliseconds.parse().ok()).map(Duration::from_millis);
+        let recorded = leaving.recorded(&self.project.namespace, Label::Drain).ok().flatten().map(Duration::from_millis);
         let Some(within) = recorded.map(|within| within.min(limit)).filter(|within| !within.is_zero()) else { return };
         match self.drain(container, within).await {
             Ok(left) if left.is_empty() => (),
@@ -125,35 +118,33 @@ impl ProjectClient {
 
     pub async fn drain_and_stop(&self, container: &str, limit: Duration) -> Result<(), DockerError> {
         if let Some(current) = self.container(container).await?.filter(Container::is_running) {
-            let withdrawing = async || {
+            let withdrawing = async {
                 self.withdraw_aliases(&current.id).await.unwrap_or_else(|error| tracing::warn!(container, error = %Report::new(&error), "a leaving container could not give up its aliases"));
             };
-            match current.served().next() {
-                None => {
-                    withdrawing().await;
-                    self.drain_as_recorded(&current, limit).await;
-                }
-                Some(_) => {
-                    self.drain_as_recorded(&current, limit).await;
-                    withdrawing().await;
-                }
-            }
+            let (withdrawing, draining) = (withdrawing.boxed(), self.drain_as_recorded(&current, limit).boxed());
+            let [first, last] = if current.served().next().is_none() { [withdrawing, draining] } else { [draining, withdrawing] };
+            first.await;
+            last.await;
         }
         self.stop(container).await
     }
 
-    async fn sockets(&self, container: &str) -> Result<Sockets, DockerError> {
+    async fn sockets(&self, container: &str) -> Result<Vec<TcpNetEntry>, DockerError> {
         const COMMAND: [&str; 3] = ["cat", "/proc/net/tcp", "/proc/net/tcp6"];
+        const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 0, page_size: 0, is_little_endian: cfg!(target_endian = "little") };
         let printed = self.commands(container).run(COMMAND).await?;
         let tables = if printed.stdout.is_empty() { printed.success(COMMAND.join(" ")).map_err(DockerError::exited(container))? } else { printed.stdout };
-        Sockets::read(container, &tables)
+        let tables = String::from_utf8_lossy(&tables);
+        let headed = iter::once("").chain(tables.lines().filter(|row| !row.contains("local_address"))).join("\n");
+        let read = TcpNetEntries::from_buf_read(headed.as_bytes(), &SYSTEM).map_err(|source| DockerError::malformed(format!("TCP sockets of container {container}"), source));
+        read.map(|TcpNetEntries(sockets)| sockets)
     }
 
-    async fn until_idle(&self, container: &str, deadline: Instant, longest_pause: Duration) -> Result<BTreeSet<Connection>, DockerError> {
+    async fn until_idle<T: Ord + Send>(&self, container: &str, deadline: Instant, longest_pause: Duration, open: &(impl Fn(&[TcpNetEntry]) -> BTreeSet<T> + Sync)) -> Result<BTreeSet<T>, DockerError> {
         let watching = async |helper: &temporary::Container| {
             let mut pauses = pin!(pauses(longest_pause));
             loop {
-                let left = self.sockets(helper.id()).await?.incoming();
+                let left = open(&self.sockets(helper.id()).await?);
                 if left.is_empty() || timeout_at(deadline, pauses.next()).await.is_err() {
                     break Ok(left);
                 }

@@ -20,7 +20,7 @@ use zirbana_accounts::{Condition, Kind, Location, Lookup, Mutations, Natives, Ob
 use super::DatabaseService;
 use crate::offers::{Offer, Terms};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Billing, Capabilities, Capacity, CopyMethod, Copying, Endpoint, Engine, Origin, Point, Request, Role, Server, Setting, Source, SuspendTimeout,
+    AdministratorLogin, AdministratorSource, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Origin, Point, Request, Role, Server, Source, SuspendTimeout,
 };
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -30,6 +30,7 @@ mod offers;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const BRANCHES_PER_PAGE: (&str, &str) = ("limit", "10000");
+const BRANCH_LIFETIME: SignedDuration = SignedDuration::from_hours(30 * 24);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -395,11 +396,9 @@ impl Kind<Account> for Server {
                 let is_shared = request.sources.is_none_or(|sources| settings.sources(false) == *sources);
                 is_shared.ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("a branch has the allowed addresses of its project")))?;
                 let at = if let Point::Time(at) = point { Some(at) } else { None };
-                let replicas = request.capacity.nodes.map_or(0, |nodes| nodes.get() as usize - 1);
-                let kinds = iter::chain([ComputeKind::Writer], iter::repeat_n(ComputeKind::Replica, replicas));
                 let order = json!({
-                    "branch": { "name": name, "parent_id": branch, "parent_timestamp": at, "expires_at": request.expires_at.map(whole_second) },
-                    "endpoints": kinds.map(|kind| ComputeOrder { kind, branch_id: None, autoscaling }).collect::<Vec<_>>(),
+                    "branch": { "name": name, "parent_id": branch, "parent_timestamp": at, "expires_at": request.expires_at.map(|end| whole_second(end.min(Timestamp::now() + BRANCH_LIFETIME))) },
+                    "endpoints": [ComputeOrder { kind: ComputeKind::Writer, branch_id: None, autoscaling }],
                 });
                 account.client.start(Method::POST, ["projects", project, "branches"], &order).await
             }
@@ -419,25 +418,20 @@ impl Kind<Account> for Server {
     async fn apply(account: &Account, server: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let native = <Self as Kind<Account>>::current(account, server).await?;
         let (BranchServer { project, branch, .. }, client) = (&native, account.client.at(["projects", &native.project.id])?);
-        let mutations = change.lacking(Some(&server.observed)).into_iter().try_fold(Mutations::new(), |mutations, setting| match setting {
-            Setting::ExpiresAt(at) => Ok(mutations.then([submit(&client, Method::PATCH, vec!["branches", &*branch.id], json!({ "branch": { "expires_at": whole_second(at) } }))])),
-            Setting::Sources(_) if branch.expires_at.is_some() => Err(PROVIDER.refuse(native.id(), Refusal::Unsupported("a copy that ends has the allowed addresses of its project"))),
-            Setting::Sources(sources) => {
-                let settings = project.settings.admitting(&sources, branch.protected)?;
-                Ok(mutations.then([submit(&client, Method::PATCH, Vec::new(), json!({ "project": { "settings": settings } }))]))
-            }
-            Setting::Capacity(capacity) => native.resize(&client, &capacity, mutations),
-            Setting::Administrator(_) => Ok(mutations),
-        });
-        mutations?.await
+        let Change { expires_at, sources, capacity, .. } = change.lacking(Some(&server.observed));
+        (sources.is_none() || branch.expires_at.is_none()).ok_or_else(|| PROVIDER.refuse(native.id(), Refusal::Unsupported("a copy that ends has the allowed addresses of its project")))?;
+        let settings = sources.map(|sources| project.settings.admitting(&sources, branch.protected)).transpose()?;
+        let ending = expires_at.map(|at| submit(&client, Method::PATCH, vec!["branches", &*branch.id], json!({ "branch": { "expires_at": whole_second(at) } })));
+        let admitting = settings.map(|settings| submit(&client, Method::PATCH, Vec::new(), json!({ "project": { "settings": settings } })));
+        let mutations = Mutations::new().then(ending).then(admitting);
+        capacity.iter().try_fold(mutations, |mutations, capacity| native.resize(&client, capacity, mutations))?.await
     }
 }
 
 #[async_trait]
 impl DatabaseService for Account {
-    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
+    async fn administrator_password(&self, server: &Observation<Server>, user: &str) -> Result<Option<SecretString>, ProviderError> {
         let id = &server.identity.id;
-        let Some(AdministratorLogin { user, .. }) = &server.observed.administrator else { return Ok(None) };
         let [project, branch] = path(id)?;
         match self.client.get::<Password>(["projects", project, "branches", branch, "roles", user, "reveal_password"], &[]).await {
             Err(error) if error.status() == Status::Unsupported && server.owner.is_some() => {
@@ -455,8 +449,8 @@ impl DatabaseService for Account {
 
     fn copying(&self, server: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
         server.observed.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a branch with an end has no branches of its own. Copy its source")))?;
-        let billing = Billing { increment_seconds: const { NonZero::new(3_600).unwrap() }, .. };
-        Ok(Copying { method: CopyMethod::Branch, billing, lifetime: Some(SignedDuration::from_hours(30 * 24)), .. })
+        let billing = Billing { increment: SignedDuration::from_hours(1), .. };
+        Ok(Copying { method: CopyMethod::Branch, billing, lifetime: Some(BRANCH_LIFETIME), .. })
     }
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> { offers::find(self, terms).await }

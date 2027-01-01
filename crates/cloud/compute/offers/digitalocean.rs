@@ -14,8 +14,8 @@ use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use zirbana_accounts::digitalocean::{Account, PROVIDER, Team};
 use zirbana_accounts::quotas::{Quota, QuotaScope, ServiceLimit, ServiceLimits};
 use zirbana_accounts::{Location, ProviderError, Scope};
-use zirbana_costs::prices::{Charge, Price, PriceList, Quantity, Query};
-use zirbana_costs::rates::{Cost, Currency, Period, Rate};
+use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query, Tier, UnitPrice};
+use zirbana_costs::rates::{Currency, Period};
 use zirbana_costs::{Gap, Partial, quotes::Quote};
 
 use super::{Availability, Catalog, DiskOrder, Offer, Order, Place, Storage};
@@ -62,7 +62,7 @@ impl Catalog for Team {
                 hardware: Hardware { gpus: droplet.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count), architectures: vec![Arch::Amd64], ..Hardware::sized(Some(droplet.vcpus), Some(droplet.memory)) },
                 storage: droplet.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
                 locations: locations.collect(),
-                estimate: droplet.price().into(),
+                estimate: droplet.price(),
                 gaps: gaps.clone(),
                 ..
             }
@@ -79,12 +79,13 @@ impl Catalog for Team {
 
     async fn quote<'order>(&'order self, order: &'order Order<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
         let (free, unlimited) = (ready(Price::free(order)), ready(None::<Quota>));
+        let listed = |service, quantity| self.price(Query { service, .. }, quantity, at);
         Ok(match order {
-            Order::Disk(disk) => Quote::new(priced(self, "volume-volumes", Quantity::capacity(disk.bytes), at), volume_limits(self, disk, at)),
-            Order::Snapshot => Quote::new(priced(self, "volume-volume-snapshots", Quantity::Metered, at), unlimited),
-            Order::Image => Quote::new(priced(self, "droplet-snapshots", Quantity::Metered, at), unlimited),
+            Order::Disk(disk) => Quote::new(listed("volume-volumes", Quantity::capacity(disk.bytes)), volume_limits(self, disk, at)),
+            Order::Snapshot => Quote::new(listed("volume-volume-snapshots", Quantity::Metered), unlimited),
+            Order::Image => Quote::new(listed("droplet-snapshots", Quantity::Metered), unlimited),
             Order::PublicAddress => Quote::new(free, unlimited),
-            Order::Address(AddressFamily::Ipv4) => Quote::new(priced(self, "reserved-ips", Quantity::ONE, at), counted(self, "floating_ip_count", "reserved_ips", &[], at)),
+            Order::Address(AddressFamily::Ipv4) => Quote::new(listed("reserved-ips", Quantity::ONE), counted(self, "floating_ip_count", "reserved_ips", &[], at)),
             Order::Address(AddressFamily::Ipv6(_)) => Quote::new(free, counted(self, "floating_ip_reserved_ipv6_count", "reserved_ipv6", &[], at)),
         })
     }
@@ -93,16 +94,11 @@ impl Catalog for Team {
 // --- [PRICES]
 
 impl DropletSize {
-    fn price(&self) -> Result<Price, Gap> {
-        let [hourly, monthly] = [self.price_hourly, self.price_monthly].map(|amount| Some(amount).filter(|amount| *amount > Decimal::ZERO));
-        let amount = hourly.ok_or_else(|| Gap::Omitted(format!("DigitalOcean states no price for {}", self.slug)))?;
-        let cost = monthly.into_iter().fold(Cost::from(Rate { amount, currency: Currency::USD, per: Period::Hour }), Cost::capped);
-        Ok(Price { product: self.slug.clone(), charge: Charge::Usage { cost } })
+    fn price(&self) -> Partial<Price> {
+        let [hourly, monthly_cap] = [self.price_hourly, self.price_monthly].map(|amount| Some(amount).filter(|amount| *amount > Decimal::ZERO));
+        let tiers = hourly.map(|amount| vec![Tier { from: Decimal::ZERO, amount, monthly_cap }]);
+        Product { name: self.slug.clone(), unit_price: tiers.map(|tiers| UnitPrice { currency: Currency::USD, measure: None, per: Some(Period::Hour), tiers }), .. }.price(Quantity::ONE)
     }
-}
-
-async fn priced(team: &Team, service: &str, quantity: Quantity, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
-    Ok(Partial::of(service, team.products(Query { service, .. }, at).await?.iter(), quantity))
 }
 
 // --- [LIMITS]

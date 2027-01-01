@@ -76,11 +76,6 @@ impl Reference {
     pub fn new<'token>(tokens: impl IntoIterator<Item = &'token str>) -> Self { tokens.into_iter().fold(Self::default(), |place, token| place.below(token)) }
     pub fn definition(name: &str) -> Self { Self::new(["$defs", name]) }
 
-    pub fn local(reference: &str) -> Option<Self> {
-        let pointer = percent_decode_str(reference.strip_prefix('#')?).decode_utf8().ok()?;
-        (pointer.is_empty() || pointer.starts_with('/')).then(|| Self(pointer.into_owned()))
-    }
-
     pub const fn is_whole(&self) -> bool { self.0.is_empty() }
     pub fn is_definition(&self) -> bool { self.0.strip_prefix("/$defs/").is_some_and(|name| !name.contains('/')) }
 
@@ -98,6 +93,11 @@ impl Reference {
             })
         });
         names.flatten()
+    }
+
+    fn local(reference: &str) -> Option<Self> {
+        let pointer = percent_decode_str(reference.strip_prefix('#')?).decode_utf8().ok()?;
+        (pointer.is_empty() || pointer.starts_with('/')).then(|| Self(pointer.into_owned()))
     }
 
     fn below(&self, token: &str) -> Self { Self(format!("{}/{}", self.0, token.replace('~', "~0").replace('/', "~1"))) }

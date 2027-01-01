@@ -2,42 +2,47 @@ use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
+use zirbana::View;
 use zirbana::declaration::Lookup;
+use zirbana::machine::Reach;
 use zirbana::names::Name;
-use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana::values::View;
+use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
+use zirbana_provisioning::graph::Change;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Holder, Readers, Scope};
 
 use crate::DeploymentError;
+use crate::changes::execution::Executor;
+use crate::changes::{Protections, acquisition_action};
 use crate::definition::disclosure::Withheld;
+use crate::errors::failure::report;
 use crate::errors::refused;
 use crate::host::{Host, Run};
-use crate::operator::Context;
+use crate::machines::servers;
+use crate::operator::{Context, Operator};
 use crate::releases::delivery::preview;
 use crate::rotation::Rotated;
-use crate::state::work::Disclosed;
 use crate::state::work::clusters::{Cluster, ClusterDetails};
-use crate::state::{ClaimStore, Committed, DeploymentIdentity, Observation, Snapshot};
+use crate::state::work::machines::MachineOrder;
+use crate::state::work::{Disclosed, Work};
+use crate::state::{ClaimStore, Committed, DeploymentIdentity, Identities, Observation, Snapshot, environment_address};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod adoption;
 mod partitions;
 mod settlement;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Inspection {
     pub backend: Name,
     pub environment: Name,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
-    pub readers: Option<Readers>,
+    pub readers: Option<Readers> = None,
     pub holders: Vec<Holder>,
     pub state: Option<Box<StateRecord>>,
 }
@@ -55,14 +60,13 @@ impl fmt::Display for Inspection {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct StateRecord {
     pub basis: Fingerprint,
     pub revisions: Vec<Committed>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rotation: Option<Rotated>,
+    pub rotation: Option<Rotated> = None,
     pub objects: BTreeMap<Address, String>,
     pub records: BTreeMap<Address, Record<Disclosed>>,
     pub contents: Withheld<Snapshot>,
@@ -110,21 +114,21 @@ impl fmt::Display for StateRecord {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, derive_more::Display)]
+#[report(derive_more::Display)]
 #[display("Revision history for {environment}\n{}", revisions.iter().format_with("", |revision, out| out(&format_args!("  {revision}\n"))))]
 pub struct History {
     pub environment: Name,
     pub revisions: Vec<Committed>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema, derive_more::Display)]
+#[report(derive_more::Display)]
 #[schemars(rename = "AuthorityReport")]
 pub struct Certificates {
     #[schemars(description = "Certificates of the environment's own authority in PEM. While another one takes over, both are here")]
     pub certificates: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct ClaimRemoval {
     pub environment: Name,
     pub addresses: Vec<Address>,
@@ -139,6 +143,24 @@ impl fmt::Display for ClaimRemoval {
             ([], addresses) => writeln!(out, "Unlock ended no claims overlapping {} in {environment}", addresses.iter().format(", ")),
             (holders, _) => holders.iter().try_for_each(|holder| writeln!(out, "Ended the claim on {environment} {holder}")),
         }
+    }
+}
+
+#[report]
+pub struct Adoption {
+    pub environment: Name,
+    pub machine: Id<{ Kind::Machine }>,
+    pub ssh_host_key: String,
+    pub allocation: Option<String>,
+    pub changed: bool,
+}
+
+impl fmt::Display for Adoption {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let action = if self.changed { "Adopted" } else { "Confirmed" };
+        write!(out, "{action} {} in {}", self.machine, self.environment)?;
+        self.allocation.iter().try_for_each(|id| write!(out, " ({id})"))?;
+        writeln!(out)
     }
 }
 
@@ -192,10 +214,46 @@ impl Context<'_> {
     }
 }
 
+impl Operator<'_> {
+    pub async fn adopt(&self, machine: &Id<{ Kind::Machine }>) -> Result<Adoption, DeploymentError> {
+        let machine = self.require(machine)?;
+        let order = match machine.reach() {
+            Reach::Direct(..) => None,
+            Reach::Found(_) => Some(MachineOrder::from(machine)),
+            Reach::Created(_) | Reach::Priced => return Err(servers::unsupported(machine, "adoption requires a machine declared with `adopt` or `existing`")),
+        };
+        let address = Address::from(&machine.id);
+        let scope = Scope::write([&address]).reading([environment_address()]);
+        let adopting =
+            self.claimed(scope, format!("state adopt {} {}", self.name(), machine.id.name()), async |claimed| {
+                let recorded = claimed.state();
+                let acquisition = match &order {
+                    Some(order) if Identities::from(&*recorded).server(machine)?.is_none() => Some(Change {
+                        protected: Protections::from(&claimed.view).covers(&address),
+                        ..recorded.change(address.clone(), acquisition_action(&machine.origin), Work::Machine(order.clone()))
+                    }),
+                    Some(_) | None => None,
+                };
+                let is_acquired = acquisition.is_none();
+                let acquiring = acquisition.map(|change| Executor { claimed: claimed.context(), .. }.perform(change, async |step| Box::pin(claimed.converge_server(machine, step, &recorded)).await));
+                OptionFuture::from(acquiring).await.transpose()?;
+                let state = claimed.state();
+                let opening = claimed.run.bounded(async || match &order {
+                    Some(_) => Box::pin(claimed.first_login(machine, (&*state).into())).await,
+                    None => claimed.open(machine, (&*state).into()).await,
+                });
+                let ssh_host_key = claimed.enroll(machine, &state, &opening.await?).await?;
+                let is_known = state.hosts.get(machine.id.name()) == Some(&ssh_host_key);
+                let allocation = Identities::from(&*state).server(machine)?.map(|object| object.identity.id);
+                Ok(Adoption { environment: claimed.name().clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_acquired && is_known) })
+            });
+        adopting.await
+    }
+}
+
 fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use adoption::Adoption;
 pub use partitions::{Partition, Rewrite, Rewritten};
-pub use settlement::{Decision, Recovery, Requests, Settlement};
+pub use settlement::{Decision, Recovery, Settlement};

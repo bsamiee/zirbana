@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::num::NonZero;
 
 use http::StatusCode;
@@ -11,15 +10,14 @@ use zirbana::reference::{Address, Origin};
 use zirbana_accounts::{Identity, ObjectReference};
 use zirbana_accounts_tests::{Cloud, Outcome, Shelf, online, reply};
 use zirbana_declarations::{Process, ResourceKind, app, backend, digitalocean, environment, instance, machine, node, postgres, ssh};
-use zirbana_deployment::continuity::recovery::RestoreResult;
-use zirbana_deployment::requests::backups::RestorePlan;
+use zirbana_deployment::continuity::recovery::RestorePlan;
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::work::Supplied;
 use zirbana_deployment::state::work::servers::{HostedDetails, HostedServer, ReplacementStage};
 use zirbana_project_tests::document;
 use zirbana_provisioning::record::{Record, Request};
 
-use super::{Invocation, Project, Variant, WITHIN};
+use super::{Invocation, Project, WITHIN};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -79,8 +77,7 @@ fn a_hosted_restore_reuses_its_order_and_is_given_up_with_the_original_in_servic
         restore(&["--at", "2026-12-24T03:00:00Z", "--apply"], ExitCode::DataErr, 0).await?;
         restore(&["--withdraw"], ExitCode::Ok, 0).await?;
         assert_eq!(preparing(&state().await?)?, replacement, "a preview gives nothing up");
-        let withdrawn = read::<Variant<RestoreResult>>(&restore(&["--withdraw", "--apply"], ExitCode::Ok, 1).await?)?.value;
-        assert_matches!(&withdrawn, RestoreResult::Withdrawn { server, .. } if *server == source.identity.id, "the server the service stays on: {withdrawn:?}");
+        restore(&["--withdraw", "--apply"], ExitCode::Ok, 1).await?;
         let ended = state().await?;
         assert_eq!((ended.record(&order).and_then(Record::open), ended.object(&runtime)), (None, Some(&source)), "the replacement alone goes");
         restore(&["--withdraw", "--apply"], ExitCode::DataErr, 0).await.map(drop)

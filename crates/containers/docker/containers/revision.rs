@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use oci_spec::image::Digest;
 use serde::{Deserialize, Serialize};
-use tar::{Archive, Entry, EntryType};
+use tar::{Archive, EntryType};
 use tokio::task;
 use zirbana_filesystem::existing;
 use zirbana_registry::sha256;
@@ -34,67 +34,40 @@ impl Revision {
 
     pub(crate) async fn files(&self) -> io::Result<Vec<PathBuf>> {
         let archive = self.archive.clone();
-        let listing = move || {
-            let mut archive = open(&archive)?;
-            let files = archive.entries()?.map(|entry| entry.and_then(|entry| Ok((entry.header().entry_type() != EntryType::Directory).then_some(entry.path()?.into_owned()))));
-            files.filter_map(Result::transpose).collect()
-        };
-        task::spawn_blocking(listing).await?
+        task::spawn_blocking(move || entries(&archive, |path, _, _| Some(path))).await?
     }
 
-    pub(super) fn at(&self, digest: Digest) -> Self {
-        let archive = self.archive.with_file_name(digest.digest()).with_added_extension("tar");
-        Self { digest, archive, update: None }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum Item {
-    File { mode: u32, content: Digest },
-    Link(Vec<u8>),
+    pub(super) fn at(&self, digest: Digest) -> Self { Self::new(self.archive.parent().unwrap_or(Path::new("")), digest) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn difference(from: &Path, to: &Path) -> io::Result<Option<FileUpdate>> {
-    let (Some(earlier), Some(current)) = (existing(items(from))?, existing(items(to))?) else { return Ok(None) };
-    let removed = earlier.iter().filter(|(path, _)| !current.contains_key(*path));
-    let changed = current.iter().filter(|(path, item)| earlier.get(*path) != Some(*item));
-    if removed.clone().chain(changed.clone()).any(|(_, item)| matches!(item, Item::Link(_))) {
-        return Ok(None);
-    }
-    let changed = changed.map(|(path, _)| path.as_path()).collect::<BTreeSet<_>>();
-    let upload = |entry: io::Result<Entry<'_, _>>| {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        if !changed.contains(path.as_path()) {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        Ok(Some(Upload { path: absolute(&path)?, mode: entry.header().mode()?, bytes: bytes.into(), .. }))
-    };
-    let uploads = open(to)?.entries()?.map(upload).filter_map(Result::transpose).collect::<io::Result<_>>()?;
-    Ok(Some(FileUpdate { uploads, removed: removed.map(|(path, _)| absolute(path)).collect::<Result<_, _>>()?, replaces_folders: true }))
+    let Some(earlier) = existing(entries(from, |path, mode, bytes| Some((path, (mode, sha256(&bytes))))))? else { return Ok(None) };
+    let mut earlier = earlier.into_iter().collect::<BTreeMap<_, _>>();
+    let Some(changed) = existing(entries(to, |path, mode, bytes| (earlier.remove(&path) != Some((mode, sha256(&bytes)))).then_some((path, mode, bytes))))? else { return Ok(None) };
+    let uploads = changed.into_iter().map(|(path, mode, bytes)| mode.map(|mode| Ok(Upload { path: absolute(&path)?, mode, bytes: bytes.into(), .. })));
+    let removed = earlier.into_iter().map(|(path, (mode, _))| mode.map(|_| absolute(&path)));
+    let files = uploads.collect::<Option<io::Result<Vec<_>>>>().zip(removed.collect::<Option<io::Result<BTreeSet<_>>>>());
+    files.map(|(uploads, removed)| Ok(FileUpdate { uploads: uploads?, removed: removed?, replaces_folders: true })).transpose()
 }
 
-fn open(archive: &Path) -> io::Result<Archive<BufReader<fs_err::File>>> { Ok(Archive::new(BufReader::new(fs_err::File::open(archive)?))) }
-
-fn items(archive: &Path) -> io::Result<BTreeMap<PathBuf, Item>> {
-    let read = |entry: io::Result<Entry<'_, _>>| {
+fn entries<T>(archive: &Path, mut read: impl FnMut(PathBuf, Option<u32>, Vec<u8>) -> Option<T>) -> io::Result<Vec<T>> {
+    let mut archive = Archive::new(BufReader::new(fs_err::File::open(archive)?));
+    let entries = archive.entries()?.map(|entry| {
         let mut entry = entry?;
-        let item = match entry.header().entry_type() {
-            EntryType::Directory => return Ok(None),
-            EntryType::Symlink | EntryType::Link => Item::Link(entry.link_name_bytes().unwrap_or_default().into_owned()),
+        let path = entry.path()?.into_owned();
+        match entry.header().entry_type() {
+            EntryType::Directory => Ok(None),
+            EntryType::Symlink | EntryType::Link => Ok(read(path, None, entry.link_name_bytes().unwrap_or_default().into_owned())),
             _ => {
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes)?;
-                Item::File { mode: entry.header().mode()?, content: sha256(&bytes) }
+                Ok(read(path, Some(entry.header().mode()?), bytes))
             }
-        };
-        Ok(Some((entry.path()?.into_owned(), item)))
-    };
-    open(archive)?.entries()?.map(read).filter_map(Result::transpose).collect()
+        }
+    });
+    entries.filter_map(Result::transpose).collect()
 }
 
 fn absolute(path: &Path) -> io::Result<String> { path.to_str().map(|path| format!("/{path}")).ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, path.display().to_string())) }

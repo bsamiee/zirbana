@@ -2,6 +2,7 @@ use core::error::Error;
 use core::time::Duration;
 use core::{assert_matches, pin::pin, slice};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use futures::{StreamExt, TryStreamExt};
 use nonempty_collections::nev;
@@ -11,7 +12,7 @@ use zirbana_service_manager::units::Units;
 use zirbana_service_manager::{Control, File, LogEntry, LogItem, LogQuery, LogSource, LogStart, ProcessState, Readiness, Service, ServiceError, ServiceManager, Severity, Trigger};
 
 use super::fixtures::{DEADLINE, Host, NOTHING, exporting, goes_on, pending, scripted, settles, sleeper, system};
-use crate::fixtures::{PREFIX, first, folders};
+use crate::fixtures::{PREFIX, first};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -45,6 +46,21 @@ async fn a_service_and_a_schedule_are_controlled_by_name() -> Result<(), Box<dyn
         assert_eq!((observed.enabled, observed.is_active()), (Some(enabled), is_active), "{action:?} reaches the schedule");
         assert_matches!(host.services.control(&system("wbe"), action).await, Err(ServiceError::NotLoaded { .. }), "{action:?} of a misspelled name");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_service_whose_unit_somebody_else_changed_is_not_restarted() -> Result<(), Box<dyn Error>> {
+    const DROP_IN: &str = "/etc/systemd/system/example.web.service.d/own.conf";
+    let host = Host::start().await?;
+    let web = sleeper("web", Scope::System, "600");
+    host.apply(slice::from_ref(&web)).await?;
+    let running = host.process(&web.id).await?;
+    host.sh("echo '# own' >>/etc/systemd/system/example.web.service")?;
+    assert_matches!(host.services.control(&web.id, Control::Restart).await, Err(ServiceError::Outdated { service }) if service == web.id, "systemd would start the version it read before");
+    host.sh(&format!("install -D /dev/null {DROP_IN}; printf '[Service]\nNice=5\n' >{DROP_IN}; systemctl daemon-reload"))?;
+    assert_matches!(host.services.control(&web.id, Control::Restart).await, Err(ServiceError::Overridden { paths, .. }) if paths == nev![PathBuf::from(DROP_IN)]);
+    assert_eq!(host.process(&web.id).await?, running);
     Ok(())
 }
 
@@ -90,7 +106,7 @@ async fn a_folder_its_manager_does_not_read_keeps_its_files_and_starts_nothing()
     let running = host.process(&web.id).await?;
     assert_matches!(running, ProcessState::Running { .. });
     let home = host.services.home.join("other");
-    let other = ServiceManager { user: folders(home.clone()), home, ..host.services.clone() };
+    let other = ServiceManager { user: home.clone().into(), home, ..host.services.clone() };
     other.group(PREFIX).reconcile(slice::from_ref(&export)).await.map_err(first)?;
     assert_eq!(pending(other.group(PREFIX), slice::from_ref(&export)).await?, NOTHING);
     assert_eq!(host.process(&web.id).await?, running, "a service of another home stays");

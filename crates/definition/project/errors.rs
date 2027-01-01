@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::reference::{Address, Definition, Rewrite, Rewriter};
+use crate::reference::{self, Address};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,38 +24,29 @@ impl InvalidValue {
     pub fn withheld(expected: impl Into<Cow<'static, str>>) -> Self { Self { expected: expected.into(), found: None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, thiserror::Error, crate::Rewrite)]
 #[error("{at}: {reason}")]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DefinitionRefusal")]
 pub struct Refusal {
     pub at: Site,
-    pub reason: Box<str>,
-    pub related: Box<[Site]>,
+    pub reason: String,
+    pub related: Vec<Site>,
 }
 
 impl Refusal {
-    pub(crate) fn beside(self, related: Site) -> Self { Self { related: Box::new([related]), ..self } }
+    pub(crate) fn beside(self, related: Site) -> Self { Self { related: vec![related], ..self } }
 
     pub(crate) fn among(sites: impl IntoIterator<Item = Site>, reason: impl FnOnce(&Site) -> String) -> Option<Self> {
         let mut related = sites.into_iter().collect::<Vec<_>>();
         let at = related.pop()?;
         let reason = reason(related.first()?);
-        Some(Self { related: related.into(), ..at.refuse(reason) })
+        Some(Self { related, ..at.refuse(reason) })
     }
 }
 
 impl From<InvalidValue> for Refusal {
-    fn from(value: InvalidValue) -> Self { Site::from(Subject::Backend).refuse(value.to_string()) }
-}
-
-impl<Owner> Rewrite<Owner> for Refusal {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
-        let Self { at, reason, related } = self;
-        let mut site = |site: Site| Rewrite::<Definition>::rewritten(site, rewriter);
-        let (at, related) = (site(at), related.into_iter().map(site).collect());
-        Self { at, reason: rewriter.text(reason.into()).into(), related }
-    }
+    fn from(value: InvalidValue) -> Self { Site::from(reference::Segment::Backend).refuse(value.to_string()) }
 }
 
 // --- [SITES]
@@ -64,7 +55,7 @@ impl<Owner> Rewrite<Owner> for Refusal {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DefinitionSite")]
 pub struct Site {
-    pub subject: Subject,
+    pub subject: Address,
     pub field: Pointer,
 }
 
@@ -79,7 +70,7 @@ impl Site {
         rows.into_iter().enumerate().map(move |(index, row)| (at.index(index), row))
     }
 
-    pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
+    pub fn refuse(self, reason: impl Into<String>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Vec::new() } }
 
     pub(crate) fn case(&self, value: &impl Serialize) -> Self {
         let written = json!(value);
@@ -95,34 +86,13 @@ impl Site {
 }
 
 impl<T> From<T> for Site
-where Subject: From<T>
+where Address: From<T>
 {
     fn from(subject: T) -> Self { Self { subject: subject.into(), field: Pointer::default() } }
 }
 
 impl fmt::Display for Site {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.field.0.as_slice() {
-            [] => write!(f, "{}", self.subject),
-            [_, ..] => write!(f, "{} {}", self.subject, self.field),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display, strum::EnumTryAs, crate::Rewrite)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "DefinitionSubject")]
-pub enum Subject {
-    #[display("the backend")]
-    Backend,
-    #[display("`{_0}`")]
-    Declared(Address),
-}
-
-impl<T> From<T> for Subject
-where Address: From<T>
-{
-    fn from(value: T) -> Self { Self::Declared(value.into()) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "`{}`{}", self.subject, prefixed(" ", Some(&self.field).filter(|field| !field.0.is_empty()))) }
 }
 
 // --- [POINTERS]

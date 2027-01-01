@@ -1,4 +1,5 @@
 use core::{borrow::Borrow, fmt, iter, mem};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{Mount, MountType, MountVolumeOptions, Volume};
@@ -8,7 +9,7 @@ use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ComputeTarget, FormerAddress, Id, Kind};
-use zirbana::volume::Storage;
+use zirbana::volume::{self, Access, Storage};
 use zirbana_docker::{Docker, DockerError, Project, projects::Observation};
 use zirbana_state::StateFailure;
 use zirbana_volumes::VersionId;
@@ -64,6 +65,15 @@ impl StoredVolume {
         let has_versions = matches!(self.layout(), Some(Layout::Versions { .. }));
         let folder = self.folder().or_else(|| has_versions.then(Uuid::nil));
         VolumeSource { volume: self.volume.clone(), subpath: folder.map(|folder| zirbana_volumes::subpath(folder).display().to_string()), read_only: has_versions }
+    }
+
+    pub fn mismatch(&self, observed: Option<&Volume>) -> Option<String> {
+        let expected = self.created()?;
+        match observed.map(created) {
+            None => Some("is missing".to_owned()),
+            Some(None) => Some(format!("has no creation timestamp to match {expected}")),
+            Some(Some(made)) => (made != expected).then(|| format!("was created at {made}, expected {expected}")),
+        }
     }
 
     pub(crate) const fn is_local(&self) -> bool { matches!(self.place, Place::Docker { .. }) }
@@ -245,14 +255,7 @@ impl<'state> VolumeEntry<'state> {
     pub(crate) fn host(self) -> Option<&'state Name> { self.machine().filter(|_| self.shared_filesystem().is_none()) }
     pub(crate) fn local_machine(self) -> Option<&'state Name> { self.machine().filter(|_| self.is_local()) }
 
-    pub(crate) fn refusal(self, observed: Option<&Volume>) -> Option<String> {
-        let name = self.name();
-        Loss::of(self.created(), observed).map(|loss| match loss {
-            Loss::Gone => format!("retained volume {name} is missing, which held {self}"),
-            Loss::Remade { made: Some(made), expected } => format!("retained volume {name} was created at {made}, expected {expected}, so it is not the one that held {self}"),
-            Loss::Remade { made: None, expected } => format!("retained volume {name} held {self}, and has no creation timestamp to match {expected}"),
-        })
-    }
+    pub(crate) fn refusal(self, observed: Option<&Volume>) -> Option<String> { self.mismatch(observed).map(|mismatch| format!("retained volume {}, which held {self}, {mismatch}", self.name())) }
 
     pub(crate) fn lost(self, observed: &Observation) -> Option<String> {
         let current = observed.volumes.iter().find(|volume| volume.name == self.name());
@@ -264,22 +267,6 @@ impl fmt::Display for VolumeEntry<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}", self.key)?;
         iter::zip(&self.stored.on, iter::once(" on ").chain(iter::repeat(", "))).try_for_each(|(target, lead)| write!(out, "{lead}{target}"))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Loss {
-    Gone,
-    Remade { made: Option<Timestamp>, expected: Timestamp },
-}
-
-impl Loss {
-    pub fn of(expected: Option<Timestamp>, observed: Option<&Volume>) -> Option<Self> {
-        let expected = expected?;
-        match observed.map(created) {
-            None => Some(Self::Gone),
-            Some(made) => (made != Some(expected)).then_some(Self::Remade { made, expected }),
-        }
     }
 }
 
@@ -298,6 +285,12 @@ pub struct Volumes {
 impl Volumes {
     pub const fn is_empty(&self) -> bool { self.stored.is_empty() && self.moves.is_empty() }
     pub fn declared(&self, id: &Id<{ Kind::Volume }>) -> Option<&StoredVolume> { self.stored.get(&VolumeKey::Declared(id.clone())) }
+
+    pub(crate) fn in_place<'volume, M: Clone>(&self, volume: &'volume volume::Volume<M>) -> Cow<'volume, volume::Volume<M>> {
+        let has_versions = |recorded: &&StoredVolume| matches!((recorded.layout(), volume.access), (Some(Layout::Versions { .. }), Access::Versions(_)));
+        let current = self.declared(&volume.id).filter(has_versions).and_then(StoredVolume::storage).filter(|_| volume.shared_filesystem().is_some());
+        current.map_or(Cow::Borrowed(volume), |current| Cow::Owned(volume::Volume { storage: Some(current.clone()), ..volume.clone() }))
+    }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.stored.iter().map(VolumeEntry::from) }
     pub(crate) fn places(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.iter().chain(self.moves.iter().map(|(key, moving)| VolumeEntry { key, stored: &moving.beside })) }

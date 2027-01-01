@@ -1,6 +1,7 @@
 use core::future::{pending, ready};
 use core::net::SocketAddr;
 use core::num::NonZero;
+use core::pin::pin;
 use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
+use backon::{ConstantBuilder, Retryable};
 use futures::future::join_all;
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -24,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 use uuid::Uuid;
-use zirbana::app::process::Ready;
+use zirbana::app::process::Lifecycle;
 use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::names::Name;
@@ -38,7 +40,6 @@ use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryServer, TelemetryStore
 use zirbana_terminal::console;
 
 use crate::DeploymentError;
-use crate::errors::class::FailureClass;
 use crate::host::ownership::{Component, WorkloadLabel, checkout_name, labelled};
 use crate::host::paths::EngineHome;
 use crate::host::progress::{Exception, Progress};
@@ -78,11 +79,14 @@ impl Receiver {
         let (store, receiver) = (TelemetryStore::new(&self.history), self.clone());
         let origin = ServiceIdentity { checkout: Some(checkout_name(project).to_owned()), ..ServiceIdentity::default() };
         let beginning = async move {
-            let after = Some(latest(&store).await);
+            let latest = Query { limit: Some(NonZero::<u32>::MIN), ..Query::from(BatchFilter::default()) };
+            let after = pin!(store.follow(latest).filter_map(readable)).next().await.map(|page| page.after);
             let exceptions = Query { origin: origin.clone(), after, ..Query::from(ErrorFilter::default()) };
-            let exceptions = told(store.follow(exceptions), move |group| receiver.exception(group).into_iter().collect());
+            let exceptions = store.follow(exceptions).filter_map(readable).flat_map(|page| stream::iter(page.records.into_iter().rev()));
+            let exceptions = exceptions.filter_map(move |group| ready(receiver.exception(group)));
             let output = Query { origin, after, ..Query::from(BatchFilter { signal: Some(Signal::Logs), ..BatchFilter::default() }) };
-            stream::select(exceptions, told(store.follow(output), printed))
+            let output = store.follow(output).filter_map(readable).flat_map(|page| stream::iter(page.records.into_iter().rev().flat_map(printed)));
+            stream::select(exceptions, output)
         };
         beginning.flatten_stream().boxed()
     }
@@ -120,7 +124,7 @@ impl Recording {
     pub(super) async fn finish(self) -> io::Result<()> {
         let Self { stop, running } = self;
         stop.cancel();
-        timeout(Ready::within().into(), running).await?.map_err(io::Error::from)
+        timeout(Lifecycle::START_TIMEOUT.into(), running).await?.map_err(io::Error::from)
     }
 }
 
@@ -161,18 +165,10 @@ impl Collector {
         let identity = workload(&self.origin, Some(&component), labelled(labels, Label::Name), labelled(labels, WorkloadLabel::Release));
         let turn = Arc::clone(self.turns.lock().entry(id.clone()).or_default());
         let _turn = turn.lock().await;
-        while let Err(error) = self.record(&id, &identity).await {
-            match error.class() {
-                FailureClass::Unavailable | FailureClass::Retry => {
-                    tracing::warn!(container = id, %error, "could not store the output of a container, which waits");
-                    let Some(()) = self.stop.run_until_cancelled(sleep(Forwarding::INTERVAL)).await else { break };
-                }
-                FailureClass::Paused | FailureClass::Refused | FailureClass::Forbidden | FailureClass::Defect => {
-                    tracing::warn!(container = id, %error, "the output of a container is not stored");
-                    break;
-                }
-            }
-        }
+        let recording = (|| self.record(&id, &identity)).retry(ConstantBuilder::default().with_delay(Forwarding::INTERVAL).without_max_times());
+        let recording = recording.when(|error| error.class().is_transient() && !self.stop.is_cancelled());
+        let recorded = recording.notify(|error, _| tracing::warn!(container = id, %error, "could not store the output of a container, which waits")).await;
+        recorded.unwrap_or_else(|error| tracing::warn!(container = id, %error, "the output of a container is not stored"));
     }
 
     async fn record(&self, id: &str, identity: &ServiceIdentity) -> Result<(), DeploymentError> {
@@ -194,7 +190,7 @@ impl Collector {
             };
             JournalEntry { position: Some(json!(position).to_string()), record: Some((identity.clone(), output_record(line.at, stream, &line.text()))) }
         });
-        self.store.follow_journal(&journal, entries, &[]).await
+        self.store.follow_journal(&journal, entries).await
     }
 
     async fn outlasted(&self, id: &str) {
@@ -218,30 +214,12 @@ impl Collector {
 
 fn journal(container: &str) -> String { format!("container:{container}") }
 
-async fn latest(store: &TelemetryStore) -> i64 {
-    let query = Query { limit: Some(NonZero::<u32>::MIN), ..Query::from(BatchFilter::default()) };
-    loop {
-        match store.read(&query, Timestamp::now()).await {
-            Ok(page) => break page.after,
-            Err(error) => tracing::warn!(error = %Report::new(error), "cannot read what the apps report, trying again"),
-        }
+async fn readable<Record>(page: Result<Page<Record>, StoreError>) -> Option<Page<Record>> {
+    if let Err(error) = &page {
+        tracing::warn!(error = %Report::new(error), "cannot read what the apps report, trying again");
         sleep(Forwarding::INTERVAL).await;
     }
-}
-
-fn told<Record: Send + 'static>(
-    pages: impl futures::Stream<Item = Result<Page<Record>, StoreError>> + Send + 'static,
-    events: impl Fn(Record) -> Vec<Progress> + Send + 'static,
-) -> impl futures::Stream<Item = Progress> + Send + 'static {
-    let records = pages.then(async |page| match page {
-        Ok(page) => page.records,
-        Err(error) => {
-            tracing::warn!(error = %Report::new(error), "cannot read what the apps report, trying again");
-            sleep(Forwarding::INTERVAL).await;
-            Vec::new()
-        }
-    });
-    records.flat_map(move |records| stream::iter(records.into_iter().rev().flat_map(&events).collect::<Vec<_>>()))
+    page.ok()
 }
 
 fn printed(StoredBatch { batch, .. }: StoredBatch) -> Vec<Progress> {

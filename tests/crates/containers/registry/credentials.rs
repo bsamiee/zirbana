@@ -1,9 +1,11 @@
-use core::{assert_matches, error::Error};
+use core::assert_matches;
 
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_registry::credentials::CredentialError;
 use zirbana_registry::{AuthConfig, Credential, Credentials, Host};
+
+use crate::Outcome;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,10 +20,6 @@ const WRITTEN: &str = r#"{
     },
     "credHelpers": { "docker.io": "fixture-absent" }
 }"#;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome<T> = Result<T, Box<dyn Error>>;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

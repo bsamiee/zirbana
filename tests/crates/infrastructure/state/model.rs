@@ -41,7 +41,6 @@ pub(crate) struct Rivals {
 
 impl Rivals {
     const PRECISION_LIMIT: u64 = 1 << f64::MANTISSA_DIGITS;
-    const ACCEPTED: u64 = Self::PRECISION_LIMIT + 2;
 
     pub(crate) fn ending(ends: &'static [End]) -> impl Strategy<Value = Self> {
         let (at, value) = (select(&ADDRESSES[..]), Self::PRECISION_LIMIT..Self::PRECISION_LIMIT + 3);
@@ -61,25 +60,21 @@ impl Rivals {
         filling.release().await?;
 
         let first = claiming(&rights.scope, "ann").await?;
-        let planned = first.state();
         rights.write(&first, &mut state, early).await;
-        let named = match first.require_basis(&planned.basis()?, |_, value| *value == Self::ACCEPTED).await {
-            Err(StateFailure::Changed { address, .. }) => Some(address),
-            unchanged => unchanged.map(|()| None)?,
-        };
-        let has_changed = |address: &&&str| values(&planned).get(**address) != state.get(**address) && state.get(**address) != Some(&Self::ACCEPTED);
-        assert_eq!(named.as_deref(), rights.covers.iter().find(has_changed).copied(), "the first address of {rights:?} that {early:?} changed");
         let is_within = narrower.writes.is_subset(&rights.writes) && narrower.covers.is_subset(&rights.covers);
         assert_matches!((first.narrow(narrower.scope.clone()).await, is_within), (Ok(()), true) | (Err(StateFailure::Conflict { .. }), false), "{narrower:?} within {rights:?}");
         let rights = if is_within { narrower } else { rights };
-        assert_eq!(values(&first.state()), rights.visible(&state), "what {rights:?} show at last");
+        assert_eq!(values(&first.state().within(&first.scope())), rights.visible(&state), "what {rights:?} cover at last");
 
         let second = match claiming(&others.scope, "bob").await {
             Ok(second) => {
                 assert!(!rights.conflict(others), "{others:?} were given beside {rights:?}");
+                let former = state.clone();
                 others.write(&second, &mut state, next).await;
+                assert_eq!(values(&first.state()), former, "what {rights:?} read last, while {others:?} write");
+                first.refresh(&Scope::everything()).await?;
                 rights.write(&first, &mut state, late).await;
-                assert_eq!(values(&second.state()), others.visible(&state), "what {others:?} show beside {rights:?}");
+                assert_eq!(values(&second.state().within(&second.scope())), others.visible(&state), "what {others:?} cover beside {rights:?}");
                 assert!(environment.take_over(&rights.scope).await?.iter().all(|ended| ended.user == "ann"), "{rights:?} ended {others:?}");
                 drop(first.release().await);
                 second
@@ -104,7 +99,7 @@ impl Rivals {
                     }
                 };
                 for (ended, address) in ended.iter().flat_map(|ended| ADDRESSES.map(|address| (ended, address))) {
-                    assert_matches!(ended.set(address.to_owned(), Some(Self::ACCEPTED)).await, Err(StateFailure::Ended { .. } | StateFailure::Conflict { .. }), "{address} after {end:?}");
+                    assert_matches!(ended.set(address.to_owned(), Some(Self::PRECISION_LIMIT)).await, Err(StateFailure::Ended { .. } | StateFailure::Conflict { .. }), "{address} after {end:?}");
                 }
                 assert_eq!(values(&environment.read(&Scope::everything()).await?), state, "what {end:?} leaves");
                 let second = claiming(&others.scope, "bob").await?;
@@ -144,15 +139,14 @@ impl Rights {
     fn visible(&self, state: &State) -> State { state.iter().filter(|(address, _)| self.covers.contains(*address)).map(|(&address, &value)| (address, value)).collect() }
 
     async fn write(&self, claim: &Claim<String, u64>, state: &mut State, changes: &Changes) {
-        let visible = self.visible(state);
-        let is_admitted = changes.iter().all(|(address, value)| self.writes.contains(address) || value.as_ref() == visible.get(address));
+        let is_admitted = changes.iter().all(|(address, value)| self.writes.contains(address) || value.as_ref() == state.get(address));
         let answer = claim.update(|state| changes.iter().for_each(|(address, value)| state.set((*address).to_owned(), *value))).await;
         assert_matches!((&answer, is_admitted), (Ok(()), true) | (Err(StateFailure::Conflict { .. }), false), "{changes:?} by {self:?}");
         for (address, value) in changes.iter().filter(|(address, _)| is_admitted && self.writes.contains(*address)) {
             state.remove(address);
             state.extend(value.map(|value| (*address, value)));
         }
-        assert_eq!(values(&claim.state()), self.visible(state), "what {self:?} show after {changes:?}");
+        assert_eq!(values(&claim.state()), *state, "what {self:?} show after {changes:?}");
     }
 }
 

@@ -2,26 +2,19 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
-    "Blob",
-    "Dns",
-    "Files",
-    "FlexibleServer",
     "Image",
     "ImageId",
     "ImageMarketplace",
     "ImageMarketplaceFields",
-    "KeyVault",
     "Launch",
     "Redundancy",
     "Security",
-    "VirtualMachine",
-    "VirtualNetwork",
     "blob",
     "dns",
     "files",
@@ -36,15 +29,12 @@ type Image = ImageId | ImageMarketplace
 """An Azure image resource ID or a version of a platform image."""
 
 
-
 class ImageId(TypedDict, closed=True):
     id: str
 
 
-
 class ImageMarketplace(TypedDict, closed=True):
     marketplace: ImageMarketplaceFields
-
 
 
 class ImageMarketplaceFields(TypedDict, closed=True):
@@ -52,7 +42,6 @@ class ImageMarketplaceFields(TypedDict, closed=True):
     offer: str
     sku: str
     version: str
-
 
 
 class Launch(TypedDict, closed=True):
@@ -73,12 +62,6 @@ type Security = Literal["standard", "trusted-launch"]
 """`trusted-launch` starts with Secure Boot and a virtual TPM. `standard` has neither, for unsigned drivers and for machine images."""
 
 
-class VirtualMachine(_values.Declaration):
-    """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing."""
-
-    __slots__ = ()
-
-
 
 def virtual_machine(
     *,
@@ -89,7 +72,7 @@ def virtual_machine(
     launch: Launch | None = None,
     resource_group: str | None = None,
     zone: str | None = None,
-) -> VirtualMachine:
+) -> zirbana.Capacity:
     """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
@@ -102,7 +85,7 @@ def virtual_machine(
         zone: A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.
     """
     return _values.build(
-        VirtualMachine,
+        zirbana.Capacity,
         {
             "subscription": subscription,
             "region": region,
@@ -114,12 +97,6 @@ def virtual_machine(
         },
         tag="azure.virtualMachine",
     )
-
-
-class Files(_values.Declaration):
-    """Azure Files share with NFS in a subscription and location."""
-
-    __slots__ = ()
 
 
 
@@ -137,7 +114,7 @@ def files(
     size: zirbana.Size | None = None,
     subnet: str | None = None,
     throughput: int | None = None,
-) -> Files:
+) -> zirbana.FilesystemSource:
     """Azure Files share with NFS in a subscription and location.
 
     Args:
@@ -155,7 +132,7 @@ def files(
         throughput: Provisioned throughput in MiB per second. Omit to use what Azure recommends for the size.
     """
     return _values.build(
-        Files,
+        zirbana.FilesystemSource,
         {
             "subscription": subscription,
             "region": region,
@@ -174,52 +151,37 @@ def files(
     )
 
 
-class FlexibleServer(_values.Declaration):
-    """Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
-
-    __slots__ = ()
-
-
 
 def flexible_server(
     *,
     subscription: str,
     region: str,
     resource_group: str,
-    tier: str,
     size: str,
     admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
-) -> FlexibleServer:
+) -> zirbana.HostedService:
     """Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
 
     Args:
         subscription: The Azure subscription ID.
         region: The Azure location name.
         resource_group: Resource group of the server.
-        tier: The Flexible Server SKU tier.
         size: The Flexible Server SKU name.
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return _values.build(
-        FlexibleServer,
+        zirbana.HostedService,
         {
             "subscription": subscription,
             "region": region,
             "resourceGroup": resource_group,
-            "tier": tier,
             "size": size,
             "admits": admits,
             "credential": credential,
         },
         tag="azure.flexibleServer",
     )
-
-
-class VirtualNetwork(_values.Declaration):
-    """Azure virtual network in one region of a resource group."""
-
-    __slots__ = ()
 
 
 
@@ -230,23 +192,24 @@ def virtual_network(
     /,
     *,
     credential: str | None = None,
-) -> VirtualNetwork:
+) -> zirbana.NetworkProvider:
     """Azure virtual network in one region of a resource group."""
     return _values.build(
-        VirtualNetwork,
+        zirbana.NetworkProvider,
         {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential},
         tag="azure.virtualNetwork",
     )
 
 
-class KeyVault(_values.Declaration):
-    """An Azure Key Vault secret holding a JSON object of string values."""
 
-    __slots__ = ()
-
-
-
-def key_vault(vault: str, secret: str, /, *, credential: str | None = None, version: str | None = None) -> KeyVault:
+def key_vault(
+    vault: str,
+    secret: str,
+    /,
+    *,
+    credential: str | None = None,
+    version: str | None = None,
+) -> zirbana.SecretSource:
     """An Azure Key Vault secret holding a JSON object of string values.
 
     Args:
@@ -254,33 +217,25 @@ def key_vault(vault: str, secret: str, /, *, credential: str | None = None, vers
         version: Version identifier. Omit to read the current version.
     """
     return _values.build(
-        KeyVault,
+        zirbana.SecretSource,
         {"vault": vault, "secret": secret, "credential": credential, "version": version},
         tag="azure.keyVault",
     )
 
 
-class Blob(_values.Declaration):
-    """Existing Azure Blob Storage container."""
 
-    __slots__ = ()
-
-
-
-def blob(account: str, container: str, /, *, credential: str | None = None) -> Blob:
+def blob(account: str, container: str, /, *, credential: str | None = None) -> zirbana.Store:
     """Existing Azure Blob Storage container.
 
     Args:
         account: Storage account name.
         credential: Credential variable prefix for Azure.
     """
-    return _values.build(Blob, {"account": account, "container": container, "credential": credential}, tag="azure.blob")
-
-
-class Dns(_values.Declaration):
-    """A public Azure DNS zone in its subscription and resource group."""
-
-    __slots__ = ()
+    return _values.build(
+        zirbana.Store,
+        {"account": account, "container": container, "credential": credential},
+        tag="azure.blob",
+    )
 
 
 
@@ -296,7 +251,7 @@ def dns(
     existing: str | None = None,
     mark: str | None = None,
     protect: bool | None = None,
-) -> Dns:
+) -> zirbana.Zone:
     """A public Azure DNS zone in its subscription and resource group.
 
     Args:
@@ -308,7 +263,7 @@ def dns(
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return _values.build(
-        Dns,
+        zirbana.Zone,
         {
             "id": f"zone:{domain}",
             "subscription": subscription,

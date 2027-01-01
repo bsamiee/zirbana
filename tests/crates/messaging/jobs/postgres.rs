@@ -71,7 +71,10 @@ impl Jobs {
     }
 
     pub async fn lease(&self, queue: &str, group: Option<&str>, WorkerConfig { version, origin, retry, lease, .. }: &WorkerConfig) -> Result<Option<Lease>, sqlx::Error> {
-        let leasing = sqlx::query_as::<_, (Uuid, Uuid, i32)>("SELECT id, delivery, attempt FROM jobs.lease($1, ARRAY[uuidv7()], $2, $3, $4, coalesce($5, ''), $6, $7, $8)");
+        let leasing = sqlx::query_as::<_, (Uuid, Uuid, i32)>(
+            "SELECT job.* FROM json_array_elements(jobs.lease($1, ARRAY[uuidv7()], $2, $3, $4, coalesce($5, ''), $6, $7, $8)->'grants') lease
+            CROSS JOIN LATERAL json_to_record(lease->'envelope') job (id uuid, delivery uuid, attempt int)",
+        );
         let leasing = leasing.bind(queue).bind(retry.attempts.get().cast_signed()).bind(lease.get()).bind(version).bind(group).bind(group.map(|_| "start"));
         let origin = origin.as_ref();
         let leased = leasing.bind(origin.map(|origin| &origin.process)).bind(origin.map(|origin| &origin.release)).fetch_optional(self.pool()).await?;
@@ -87,7 +90,7 @@ impl Jobs {
     }
 
     pub async fn handled(&self, queue: &str) -> Result<Vec<String>, sqlx::Error> {
-        const FINISH: &str = "SELECT jobs.finish(array_agg(id), array_agg('done'::jobs.job_outcome), array_agg(NULL::text)) FROM jobs.job WHERE queue = $1 HAVING count(*) > 0";
+        const FINISH: &str = "SELECT jobs.finish(array_agg(ROW(id, NULL, 'done', NULL)::jobs.settlement)) FROM jobs.job WHERE queue = $1 HAVING count(*) > 0";
         const DELETE: &str = "WITH gone AS (DELETE FROM jobs.job WHERE queue = $1 RETURNING *) SELECT message #>> '{}' FROM gone ORDER BY enqueued_at, id";
         sqlx::query(FINISH).bind(queue).execute(self.pool()).await?;
         sqlx::query_scalar(DELETE).bind(queue).fetch_all(self.pool()).await
@@ -154,9 +157,9 @@ pub fn aged(by: Duration) -> String {
 }
 
 pub async fn relay(source: &PgConnectOptions, destinations: impl IntoIterator<Item = (String, PgConnectOptions)>) -> Result<(), Box<dyn Error>> {
-    const SETTLED: &str = "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL AND conflicted_at IS NULL)
+    const SETTLED: &str = "NOT EXISTS (SELECT FROM jobs.outbox WHERE settled_at IS NULL)
         AND NOT EXISTS (SELECT FROM jobs.queue q WHERE q.stage = 'sending' AND q.pruned_through > q.receipts_pruned_through
-            AND NOT EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name AND o.conflicted_at IS NOT NULL))";
+            AND NOT EXISTS (SELECT FROM jobs.outbox o WHERE o.queue = q.name AND o.refusal IS NOT NULL))";
     let relaying = OutboxRelay::spawn(source.clone().into(), destinations.into_iter().map(|(name, login)| (name, login.into())));
     let settled = until(&PgPoolOptions::new().max_connections(1).connect_lazy_with(source.clone()), SETTLED).await;
     let failures = relaying.close().await;

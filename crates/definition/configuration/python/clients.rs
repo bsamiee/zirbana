@@ -11,13 +11,13 @@ use zirbana::reference::ProcessReference;
 use zirbana::resource::message::Scalar;
 use zirbana_bindings::pascal;
 use zirbana_bindings::python::{blocks, documentation, identifier, union};
-use zirbana_bindings::types::{self, Shape, Type};
+use zirbana_bindings::types::{Shape, Type};
 
 use super::{SPELLING, document, module, raw_text};
 use crate::access::{Access, Client, Library};
 use crate::descriptions::Calls;
 use crate::errors::RenderError;
-use crate::openapi::{self, Argument, Case, Content, Described, Description, Encoding, Items, Key, Operation, Parameter, Results};
+use crate::openapi::{self, Case, Content, Description, Encoding, Key, Location, Operation, Parameter};
 use crate::protobuf::{Protos, Service};
 use crate::reader::Files;
 
@@ -53,31 +53,28 @@ struct Classes<'api> {
 struct Method<'api> {
     operation: &'api Operation,
     constant: String,
-    arguments: Vec<Argument<'api>>,
-    classes: [Classes<'api>; 3],
+    arguments: Vec<(String, Type, &'api Parameter)>,
+    classes: [Classes<'api>; 2],
 }
 
 impl<'api> Method<'api> {
     fn new(operation: &'api Operation, client: &mut openapi::Client) -> Self {
-        const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: argument, body: "clients.Upload", field: "bytes", file: "clients.File", list: Some("Sequence"), .. };
-        let (results, events): (&[Case], &[Case]) = match &operation.results {
-            Results::Several(cases) => (cases, &[]),
-            Results::Stream { items: Items::Cases(cases), .. } => (&[], cases),
-            Results::One(_) | Results::Stream { items: Items::Lines(_) | Items::Events(_), .. } => (&[], &[]),
-        };
+        const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: argument, bytes, .. };
+        let Operation { stream, results, failures, .. } = operation;
         let arguments = client.arguments(operation, &ARGUMENTS);
-        let classes = [("results", "Answer", "", results), ("events", "Event", "Event", events), ("failures", "AnswerError", "Error", operation.failures.as_slice())];
-        let classes = classes.map(|(keyword, base, end, cases)| {
-            let cases = cases.iter().filter(|case| matches!(case.key, Key::Status(_) | Key::Event(_)));
-            let cases = cases.map(|case| (client.name(&format!("{}{}{end}", pascal(&operation.name), case.name().trim_end_matches(end))), case));
+        let (keyword, base, end) = if stream.is_some() { ("events", "Event", "Event") } else { ("results", "Answer", "") };
+        let several = if results.len() > 1 { results.as_slice() } else { &[] };
+        let classes = [(keyword, base, end, several), ("failures", "AnswerError", "Error", failures.as_slice())].map(|(keyword, base, end, cases)| {
+            let cases = cases.iter().filter(|case| case.key.label().is_some());
+            let cases = cases.map(|case| (client.name(&format!("{}{}{end}", pascal(&operation.name), case.key.name().trim_end_matches(end))), case));
             Classes { keyword, base, cases: cases.collect() }
         });
         Self { operation, constant: format!("_{}", operation.name.to_uppercase()), arguments, classes }
     }
 
     fn documentation(&self) -> python::Tokens {
-        let arguments = self.arguments.iter().filter_map(|Argument { field, .. }| Some(format!("    {}: {}", field.key, field.description.as_deref()?)));
-        let [.., failures] = &self.classes;
+        let arguments = self.arguments.iter().filter_map(|(key, _, parameter)| Some(format!("    {key}: {}", parameter.description.as_deref()?)));
+        let [_, failures] = &self.classes;
         let raised = failures.cases.iter().map(|(class, case)| format!("    {class}: {}", case.description));
         let sections = [("Args", arguments.collect_vec()), ("Raises", raised.collect_vec())].into_iter().filter(|(_, entries)| !entries.is_empty());
         documentation(&iter::once(self.operation.description.clone()).chain(sections.map(|(title, entries)| format!("{title}:\n{}", entries.join("\n")))).join("\n\n"))
@@ -93,21 +90,24 @@ struct Module<'client> {
 impl Module<'_> {
     fn call(&self, method @ Method { operation, constant, arguments, classes }: &Method<'_>) -> python::Tokens {
         let classes = classes.iter().filter(|classes| !classes.cases.is_empty());
-        let classes = classes.map(|Classes { keyword, cases, .. }| format!(", {keyword}={{{}}}", cases.iter().map(|(class, case)| format!("{}: {class}", literal(&case.key.to_string()))).join(", ")));
+        let classes = classes.map(|Classes { keyword, cases, .. }| {
+            let rows = cases.iter().filter_map(|(class, case)| Some(format!("{}: {class}", literal(&case.key.label()?))));
+            format!(", {keyword}={{{}}}", rows.format(", "))
+        });
         quote!($constant = $(&self.http).Operation[$(self.result(method))]($(raw_text(&operation.table(arguments).to_string()))$(classes.collect::<String>())))
     }
 
     fn method(&self, method: &Method<'_>, caller: Caller) -> python::Tokens {
-        let Method { operation: Operation { name, is_deprecated, method: verb, path, results, .. }, constant, arguments, .. } = method;
+        let Method { operation: Operation { name, is_deprecated, method: verb, path, stream, .. }, constant, arguments, .. } = method;
         let (result, generator) = (self.result(method), |name: &str| python::import("collections.abc", name));
-        let (definition, call, returned): (_, _, python::Tokens) = match (caller, results) {
-            (Caller::Blocking, Results::One(_) | Results::Several(_)) => ("def", "self._send", result),
-            (Caller::Awaited, Results::One(_) | Results::Several(_)) => ("async def", "await self._send", result),
-            (Caller::Blocking, Results::Stream { .. }) => ("def", "self._follow", quote!($(generator("Generator"))[$result])),
-            (Caller::Awaited, Results::Stream { .. }) => ("def", "self._follow", quote!($(generator("AsyncGenerator"))[$result])),
+        let (definition, call, returned): (_, _, python::Tokens) = match (caller, stream) {
+            (Caller::Blocking, None) => ("def", "self._send", result),
+            (Caller::Awaited, None) => ("async def", "await self._send", result),
+            (Caller::Blocking, Some(_)) => ("def", "self._follow", quote!($(generator("Generator"))[$result])),
+            (Caller::Awaited, Some(_)) => ("def", "self._follow", quote!($(generator("AsyncGenerator"))[$result])),
         };
         let (declared, passed): (Vec<_>, Vec<_>) = arguments.iter().map(|argument| self.argument(argument)).unzip();
-        let declared = iter::zip(arguments, declared).sorted_by_key(|(argument, _)| !argument.field.is_required).map(|(_, declaration)| declaration).collect_vec();
+        let declared = iter::zip(arguments, declared).sorted_by_key(|((.., parameter), _)| !parameter.is_required).map(|(_, declaration)| declaration).collect_vec();
         let receiver = if declared.is_empty() { "self" } else { "self, *, " };
         let deprecated = is_deprecated.then(|| -> python::Tokens {
             let text = literal(&format!("`{verb} {path}` is deprecated"));
@@ -120,20 +120,17 @@ impl Module<'_> {
         }
     }
 
-    fn argument(&self, Argument { field: types::Field { key, is_required, annotation, .. }, described }: &Argument<'_>) -> (python::Tokens, String) {
-        let accepted = match described {
-            Described::Parameter(Parameter { encoding: Encoding::Delimited | Encoding::Exploded | Encoding::Verbatim, .. }) => accepted(annotation),
-            Described::Parameter(_) | Described::Body(_) | Described::Field(..) => SPELLING.annotation(annotation),
-        };
+    fn argument(&self, (key, annotation, parameter): &(String, Type, &Parameter)) -> (python::Tokens, String) {
+        let accepted = if matches!(parameter.encoding, Encoding::Json(_)) { SPELLING.annotation(annotation) } else { accepted(annotation) };
         let takes_null = matches!(self.client.types.resolved(annotation).0, Shape::Any | Shape::Nullable(_) | Shape::Scalar(Scalar::Null));
         let http = &self.http;
         let passed = format!("{key}={key}");
-        match described {
-            _ if *is_required => (quote!($key: $accepted), passed),
-            Described::Body(_) if takes_null => (quote!($key: $accepted | $http.Omitted = $http.OMITTED), passed),
-            Described::Body(_) => (quote!($key: $accepted | None = None), format!("{key}=_http.OMITTED if {key} is None else {key}")),
-            Described::Parameter(_) | Described::Field(..) if takes_null => (quote!($key: $accepted = None), passed),
-            Described::Parameter(_) | Described::Field(..) => (quote!($key: $accepted | None = None), passed),
+        match (parameter.location, takes_null) {
+            _ if parameter.is_required => (quote!($key: $accepted), passed),
+            (Location::Body, true) => (quote!($key: $accepted | $http.Omitted = $http.OMITTED), passed),
+            (Location::Body, false) => (quote!($key: $accepted | None = None), format!("{key}=_http.OMITTED if {key} is None else {key}")),
+            (_, true) => (quote!($key: $accepted = None), passed),
+            (_, false) => (quote!($key: $accepted | None = None), passed),
         }
     }
 
@@ -148,27 +145,20 @@ impl Module<'_> {
         classes.collect()
     }
 
-    fn result(&self, Method { operation, classes, .. }: &Method<'_>) -> python::Tokens {
+    fn result(&self, Method { operation, classes: [own, _], .. }: &Method<'_>) -> python::Tokens {
         let library = &self.library;
-        match &operation.results {
-            Results::One(case) => self.held(case.content.as_ref()),
-            Results::Stream { items: Items::Lines(schema), .. } => SPELLING.annotation(self.client.annotation(schema)),
-            Results::Stream { items: Items::Events(content), .. } => quote!($library.Event[$(self.held(Some(content)))]),
-            Results::Several(cases) | Results::Stream { items: Items::Cases(cases), .. } => {
-                let [results, events, _] = classes;
-                let others = cases.iter().filter_map(|Case { key, content, .. }| -> Option<python::Tokens> {
-                    match key {
-                        Key::Status(_) | Key::Event(_) => None,
-                        Key::OtherEvent => Some(quote!($library.Event[$(self.held(content.as_ref()))])),
-                        Key::UnrecognizedEvent => Some(quote!($library.UnrecognizedEvent)),
-                    }
-                });
-                union(iter::chain(&results.cases, &events.cases).map(|(class, _)| -> python::Tokens { quote!($class) }).chain(others))
+        let others = operation.results.iter().filter_map(|Case { key, content, .. }| -> Option<python::Tokens> {
+            let held = self.held(content.as_ref());
+            match key {
+                Key::Status(_) | Key::Line | Key::Event(_) => own.cases.is_empty().then_some(held),
+                Key::OtherEvent => Some(quote!($library.Event[$held])),
+                Key::UnrecognizedEvent => Some(quote!($library.UnrecognizedEvent)),
             }
-        }
+        });
+        union(own.cases.iter().map(|(class, _)| -> python::Tokens { quote!($class) }).chain(others))
     }
 
-    fn held(&self, content: Option<&Content>) -> python::Tokens { content.map_or_else(|| quote!(None), |content| SPELLING.annotation(&self.client.value(content, "bytes"))) }
+    fn held(&self, content: Option<&Content>) -> python::Tokens { content.map_or_else(|| quote!(None), |content| SPELLING.annotation(&self.client.answer(content, "bytes"))) }
 }
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -183,32 +173,32 @@ const GRPC: Runtime = Runtime { distribution: "connectrpc", module: "_grpc", sou
 
 // --- [FILES]
 
-pub(super) fn render(folder: &Path, access: &Access<'_>, clients: &[Client<'_>]) -> Files {
-    let written = clients.iter().map(|client| files(folder, access, client)).collect::<Validated<Vec<_>, _>>().ok()?;
+pub(super) fn render(access: &Access<'_>, clients: &[Client<'_>]) -> Files {
+    let written = clients.iter().map(|client| files(access, client)).collect::<Validated<Vec<_>, _>>().ok()?;
     let (library, types) = match access.library {
         Library::Embedded => (".", TYPES),
         Library::Referenced => ("zirbana.clients", ""),
     };
     let runtimes = clients.iter().map(|client| Runtime::new(client.calls)).unique_by(|runtime| runtime.module).map(|Runtime { module, source, .. }| {
         let source = source.replace("from zirbana.clients import", &format!("from {library} import"));
-        (folder.join(module).with_extension("py"), document(&access.heading("Runtime of the clients"), &source))
+        access.beside(format!("clients/{module}.py"), document(&access.heading("Runtime of the clients"), &source))
     });
-    Ok(iter::once((folder.join("__init__.py"), document(&access.heading("Types of the clients"), types))).chain(runtimes).chain(written.concat()).collect())
+    Ok(iter::once(access.beside("clients/__init__.py", document(&access.heading("Types of the clients"), types))).chain(runtimes).chain(written.concat()).collect())
 }
 
-fn files(folder: &Path, access: &Access<'_>, client: &Client<'_>) -> Result<Vec<(PathBuf, String)>, RenderError> {
+fn files(access: &Access<'_>, client: &Client<'_>) -> Result<Vec<(PathBuf, String)>, RenderError> {
     let Client { key, process, calls, stubs } = client;
     let distribution = Runtime::new(calls).distribution;
-    access.features.contains(distribution).ok_or_else(|| RenderError::MissingDependency { process: (*process).clone(), dependency: format!("`{distribution}`") })?;
+    access.reader.features.contains(distribution).ok_or_else(|| RenderError::MissingDependency { process: (*process).clone(), dependency: format!("`{distribution}`") })?;
     let (name, heading) = (identifier(key.as_ref()), format!("Client for `{process}`"));
     match calls {
-        Calls::OpenApi(description) => Ok(vec![(folder.join(&name).with_extension("py"), module(access, &heading, &operations(access.library, key.as_ref(), process, description)))]),
+        Calls::OpenApi(description) => Ok(vec![access.beside(format!("clients/{name}.py"), module(access, &heading, &operations(access.library, key.as_ref(), process, description)))]),
         Calls::Grpc(protos) => {
-            let folder = folder.join(&name);
+            let folder = Path::new("clients").join(&name);
             let services = services(&name, process, protos, stubs)?;
             let types = access.heading(&format!("gRPC types for `{process}`"));
-            let stubs = stubs.iter().filter(|(path, _)| path != Path::new("__init__.py")).map(|(path, text)| (folder.join(path), format!("# {types}\n\n{text}")));
-            Ok(iter::chain([(folder.join("__init__.py"), module(access, &heading, &services))], stubs).collect())
+            let stubs = stubs.iter().filter(|(path, _)| path != Path::new("__init__.py")).map(|(path, text)| access.beside(folder.join(path), format!("# {types}\n\n{text}")));
+            Ok(iter::chain([access.beside(folder.join("__init__.py"), module(access, &heading, &services))], stubs).collect())
         }
     }
 }
@@ -225,7 +215,7 @@ fn operations(library: Library, key: &str, process: &ProcessReference, descripti
         Library::Embedded => python::import("..", "clients"),
         Library::Referenced => python::import("zirbana", "clients"),
     };
-    let uploads = methods.iter().any(|method| method.operation.body.is_some()).then(|| -> python::Tokens { quote!($(register(sequence()))$(register(library.clone()))) });
+    let uploads = methods.iter().flat_map(|method| &method.arguments).any(|(.., parameter)| matches!(parameter.encoding, Encoding::Bytes { .. })).then(|| register(library.clone()));
     let module = &Module { http: python::import(".", HTTP.module), library, client: &client };
     let (http, default) = (&module.http, &python::import("..", format!("get_{}", identifier(key))));
     let class = |caller: Caller| -> python::Tokens {
@@ -234,8 +224,12 @@ fn operations(library: Library, key: &str, process: &ProcessReference, descripti
             Caller::Awaited => (awaited, "AsyncClient", "are awaited"),
         };
         quote! {
-            class $class($http.$base, default=$default):
+            class $class($http.$base):
                 $(documentation(&format!("Client whose calls {manner}.\n\n{}", description.heading(process))))
+                $['\n']
+                @$(python::import("typing", "override"))
+                def _default(self) -> $http.Connection:
+                    return $default()
                 $['\n']
                 $(for method in methods join ($['\n']) => $(module.method(method, caller)))
         }
@@ -246,6 +240,14 @@ fn operations(library: Library, key: &str, process: &ProcessReference, descripti
 }
 
 // --- [ARGUMENTS]
+
+const fn bytes(location: Location) -> &'static str {
+    match location {
+        Location::Form => "bytes",
+        Location::Multipart => "clients.File",
+        Location::Path | Location::Query | Location::Header | Location::Cookie | Location::Body => "clients.Upload",
+    }
+}
 
 fn accepted(annotation: &Type) -> python::Tokens {
     match &annotation.0 {
@@ -290,8 +292,12 @@ fn services(key: &str, process: &ProcessReference, protos: &Protos, stubs: &[(Pa
         let class = public(&name);
         let caller = |base: &str, manner: &str| -> python::Tokens {
             quote! {
-                class $(format!("{title}{base}"))($grpc.$base, $stub.$(format!("{class}{base}")), default=$default):
+                class $(format!("{title}{base}"))($grpc.$base, $stub.$(format!("{class}{base}"))):
                     $(documentation(&format!("Client for the service `{address}` of `{process}` whose calls {manner}.")))
+                    $['\n']
+                    @$(python::import("typing", "override"))
+                    def _default(self) -> $grpc.Connection:
+                        return $default()
             }
         };
         Ok([caller("Client", "are awaited"), caller("ClientSync", "block until the answer is there")])
@@ -305,7 +311,6 @@ fn stub(file: &str) -> (Vec<String>, String) {
         let word = public(&if word.starts_with(|letter: char| letter.is_ascii_digit()) { format!("_{word}") } else { word });
         if word.trim_end_matches('_').ends_with("_pb") { format!("{word}_") } else { word }
     };
-    let file = file.strip_suffix(".proto").unwrap_or(file);
     let (folders, name) = file.rsplit_once('/').map_or((None, file), |(folders, name)| (Some(folders), name));
     (folders.into_iter().flat_map(|folders| folders.split('/')).map(module).collect(), format!("{}_connect", module(name)))
 }

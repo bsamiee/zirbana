@@ -7,9 +7,7 @@ use itertools::Itertools;
 use sysexits::ExitCode;
 use tokio::process::Command;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{
-    App, DiskFilesystem, DiskPlacement, Process, SharedFilesystem, Volume, VolumeAccess, VolumeVersions, app, backups, disk, environment, image, nfs, place, shared_filesystem, volume,
-};
+use zirbana_declarations::{App, DiskFilesystem, Process, SharedFilesystem, Volume, VolumeAccess, VolumeVersions, app, backups, disk, environment, image, nfs, place, shared_filesystem, volume};
 use zirbana_deployment::containers::volumes::versions::{Listing, Publication};
 use zirbana_docker_tests::Call;
 use zirbana_faults::Fault;
@@ -125,10 +123,6 @@ async fn workers_on_two_hosts_read_one_version_whole_and_the_loss_of_one_host_le
     reading(&both, "two").await?;
     let readers = versions(&shop).await?.versions.into_iter().map(|(id, version)| (id, version.readers)).collect::<BTreeMap<_, _>>();
     assert_eq!(readers, BTreeMap::from([(one, BTreeSet::new()), (two, BTreeSet::from([WORK.parse()?]))]), "who reads which version");
-    for (version, word) in [(one, "one"), (two, "two")] {
-        select(&shop, &version.to_string()).await?;
-        reading(&both, word).await?;
-    }
 
     let survivor = edge.copy(WORK).await?;
     let count = async || -> Outcome<usize> { Ok(edge.read(&survivor, "/read").await?.lines().count()) };
@@ -154,7 +148,7 @@ async fn a_disk_serves_programs_on_two_machines_and_they_get_their_files_back_fr
     let servers = [files, vault];
     servers.iter().try_for_each(|server| server.exec(&["sh", "-ec", LEASE]).map(drop))?;
     let serve = async |server: &Machine| -> Outcome {
-        let media = disk("media", server).size("1GiB").filesystem(DiskFilesystem::Ext4).placement(DiskPlacement::storage_pool(Incus::POOL));
+        let media = disk("media", server).size("1GiB").filesystem(DiskFilesystem::Ext4).placement(Incus::POOL);
         let shared = shared_filesystem("media", nfs(&media));
         let uploads = volume("uploads").storage(&shared).access(VolumeAccess::shared());
         let writer = app("train", image(BUSYBOX)).processes("work", idle().mounts("/data", &uploads));
@@ -223,7 +217,7 @@ async fn a_volume_moves_with_every_version_while_a_worker_reads_it_is_taken_back
 
     let dataset = dataset(&next, "1s");
     let train = train("true", &dataset);
-    let (backend, production) = (shop.backend().apps(&train), shop.production().shared_filesystems(&next).volumes(&dataset).place(place(&train).on(web)));
+    let (backend, production) = (shop.backend().apps(&train), environment("production").machines(&shop.machines).shared_filesystems(&next).volumes(&dataset).place(place(&train).on(web)));
     shop.deploy(&backend.clone().environments(production.clone().backup(backups(bucket_of(&stored))))).await?;
     let created = shop.back_up(&[DATASET]).await?;
     assert_eq!(created.len(), 1, "the selected version has one archive: {created:?}");

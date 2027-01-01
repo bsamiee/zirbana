@@ -15,21 +15,13 @@ public sealed partial class GrantedBucket : Declaration, IRecorded
     internal override string? Segment => "bucket";
 
     public Output AccessKeyId => Field("accessKeyId");
-
     public Output Authority => Field("authority");
-
     public Output Bucket => Field("bucket");
-
     public Output Endpoint => Field("endpoint");
-
     public Output ForcePathStyle => Field("forcePathStyle");
-
     public Output Region => Field("region");
-
     public Output RequestChecksumCalculation => Field("requestChecksumCalculation");
-
     public PrivateExpression SecretAccessKey => PrivateField("secretAccessKey");
-
     public Output Tls => Field("tls");
 }
 
@@ -41,19 +33,12 @@ public sealed partial class GrantedCache : Declaration, IRecorded
     internal override string? Segment => "cache";
 
     public Output Authority => Field("authority");
-
     public Output Host => Field("host");
-
     public PrivateExpression Password => PrivateField("password");
-
     public Output Port => Field("port");
-
     public Output Prefix => Field("prefix");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
-
     public Output User => Field("user");
 }
 
@@ -75,23 +60,14 @@ public sealed partial class GrantedDatabase : Declaration, IRecorded
     internal override string? Segment => "database";
 
     public Output Authority => Field("authority");
-
     public Output Database => Field("database");
-
     public Output Host => Field("host");
-
     public PrivateExpression Password => PrivateField("password");
-
     public PrivateExpression PoolUrl => PrivateField("poolUrl");
-
     public Output Port => Field("port");
-
     public PrivateExpression ReadUrl => PrivateField("readUrl");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
-
     public Output User => Field("user");
 }
 
@@ -103,19 +79,12 @@ public sealed partial class GrantedKv : Declaration, IRecorded
     internal override string? Segment => "kv";
 
     public Output Authority => Field("authority");
-
     public Output Host => Field("host");
-
     public PrivateExpression Password => PrivateField("password");
-
     public Output Port => Field("port");
-
     public Output Prefix => Field("prefix");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
-
     public Output User => Field("user");
 }
 
@@ -144,29 +113,29 @@ public static class Granted
 {
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedBucket Bucket(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Bucket", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Bucket", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedCache Cache(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Cache", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Cache", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedContainer Container(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Container", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Container", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedDatabase Database(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Database", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Database", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedKv Kv(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Kv", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Kv", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedMachine Machine(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Machine", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Machine", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 
     /// <summary>Object another environment grants, such as <c>studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8</c>. The revision after <c>@</c> names what you reviewed. A plan prints it for an address without one.</summary>
     public static GrantedProcess Process(string address, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Granted.Process", new(sourceFilePath, sourceLineNumber)) { Reference = address, Fields = [("address", address)] });
+        new(new Call("Granted.Process", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", address)] });
 }

@@ -27,14 +27,8 @@ pub enum BuildError {
     Ecosystem(#[from] EcosystemError),
     #[error(transparent)]
     Variable(#[from] VariableError),
-    #[error("the build of `{name}` exited with status {code} at {step}{}", printed(output))]
-    Command { name: String, step: String, code: u32, output: Box<str> },
-    #[error("BuildKit cannot build `{name}`{}{}: {reason}", stated(" at", step.as_ref()), stated(", line", line.as_ref()))]
-    Dockerfile { name: String, step: Option<String>, line: Option<usize>, image: Option<Box<Reference>>, reason: Box<str> },
-    #[error("BuildKit failed to build `{name}`{}: {reason}{}", stated(" at", step.as_ref()), printed(output))]
-    Solve { name: String, step: Option<String>, reason: Box<str>, output: Box<str> },
-    #[error("the builder of `{name}` has no disk space, memory or open files left: {reason}")]
-    Exhausted { name: String, reason: Box<str> },
+    #[error("BuildKit cannot build `{name}`{}{}: {reason}{}", stated(" at ", step), stated(", line ", line.iter().filter(|_| code.is_none())), stated("\n", (!output.is_empty()).then_some(output)))]
+    Solve { name: Box<str>, step: Option<Box<str>>, line: Option<usize>, code: Option<u32>, image: Option<Box<Reference>>, kind: ErrorKind, reason: Box<str>, output: Box<str> },
     #[error("the connection to BuildKit failed: {reason}")]
     Connection { reason: Box<str> },
     #[error("the project's own tool in `{image}` did not finish reading it within {within:?}")]
@@ -58,10 +52,9 @@ impl BuildError {
             Self::Source(SourceError::Io(source)) | Self::Io(source) => source.kind(),
             Self::Registry(source) => source.kind(),
             Self::Docker(source) => source.kind(),
-            Self::Source(_) | Self::Ecosystem(_) | Self::Variable(_) | Self::Command { .. } | Self::Dockerfile { .. } | Self::Unoffered { .. } => ErrorKind::InvalidInput,
-            Self::Exhausted { .. } => ErrorKind::StorageFull,
+            Self::Source(_) | Self::Ecosystem(_) | Self::Variable(_) | Self::Unoffered { .. } => ErrorKind::InvalidInput,
             Self::Connection { .. } | Self::Unresolved { .. } => ErrorKind::NotConnected,
-            Self::Solve { .. } => ErrorKind::Other,
+            Self::Solve { kind, .. } => *kind,
             Self::Unread { .. } => ErrorKind::TimedOut,
         }
     }
@@ -69,11 +62,6 @@ impl BuildError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn stated(before: &str, value: Option<&impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.into_iter().try_for_each(|value| write!(out, "{before} {value}"))) }
-
-fn printed(output: &str) -> impl fmt::Display {
-    fmt::from_fn(move |out| match output {
-        "" => Ok(()),
-        output => write!(out, "\n{output}"),
-    })
+fn stated(before: &str, values: impl IntoIterator<Item: fmt::Display> + Clone) -> impl fmt::Display {
+    fmt::from_fn(move |out| values.clone().into_iter().try_for_each(|value| write!(out, "{before}{value}")))
 }

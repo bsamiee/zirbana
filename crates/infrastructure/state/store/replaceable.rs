@@ -7,7 +7,7 @@ use futures::stream::BoxStream;
 use jiff::Timestamp;
 use object_store::{Result, UpdateVersion, path::Path};
 
-use super::{Since, Store, Stored};
+use super::{Store, Stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ impl fmt::Display for Replaceable {
 #[async_trait]
 impl Store for Replaceable {
     async fn read(&self, key: &Path) -> Result<Option<Stored>> { self.current().read(key).await }
-    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Since> { self.current().read_since(key, known).await }
+    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Option<Stored>> { self.current().read_since(key, known).await }
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> { self.current().write(key, at, bytes).await }
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.current().list(prefix).await }
     async fn folders(&self, prefix: &Path) -> Result<BTreeSet<Path>> { self.current().folders(prefix).await }

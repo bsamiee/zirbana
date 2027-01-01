@@ -96,7 +96,7 @@
             "id": "instance:accounts",
             "service": "postgres",
             "serves": ["app:billing", "queue:letters"],
-            "hosted": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "resourceGroup": "accounts", "tier": "GeneralPurpose", "size": "Standard_D2s_v3" } }
+            "hosted": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "resourceGroup": "accounts", "size": "Standard_D2s_v3" } }
         }],
         "place": [{ "workload": "app:billing", "on": "machine:primary" }],
         "containers": [{

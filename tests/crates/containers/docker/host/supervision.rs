@@ -18,10 +18,11 @@ use zirbana_faults::{Failpoint, Fault, Pause};
 use zirbana_machine::{Machine, Privilege};
 use zirbana_registry::sha256;
 
-use super::{ENDING, Outcome, Shop, archive, on, restarting, words};
+use super::{ENDING, Outcome, Shop, archive, on, restarting};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const ENDLESS: [&str; 2] = ["sleep", "600"];
 const OUTPUT: NonZero<usize> = NonZero::new(1024).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,10 +33,10 @@ struct Supervised {
 }
 
 impl Supervised {
-    async fn new(entrypoint: Option<Vec<String>>, removes_itself: bool) -> Outcome<Self> {
+    async fn new(entrypoint: &[&str], removes_itself: bool) -> Outcome<Self> {
         let shop = Shop::open("supervision")?;
         let mut run = on(shop.echoing("run"), HostConfig { auto_remove: Some(removes_itself), ..HostConfig::default() });
-        run.body.entrypoint = entrypoint.or(run.body.entrypoint.take());
+        run.body.entrypoint = Some(entrypoint.iter().map(|&word| word.to_owned()).collect());
         let id = shop.create(&run).await?;
         Ok(Self { shop, id })
     }
@@ -76,9 +77,9 @@ async fn a_stored_command_runs_at_most_once_and_the_next_supervisor_records_how_
     let revision = Revision::new(home.path(), sha256(program));
     fs_err::write(&revision.archive, archive(&[("app/main", Some(program))])?)?;
     let uploads = vec![Upload { path: "/etc/key".to_owned(), bytes: key.clone().into_bytes().into(), .. }];
-    let web = on(shop.echoing("web"), HostConfig { restart_policy: Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED)), ..HostConfig::default() });
+    let web = on(shop.echoing("web"), restarting(RestartPolicyNameEnum::UNLESS_STOPPED));
     let mut declared = ContainerSpec { uploads, revision: Some(revision), ..web };
-    declared.body.entrypoint = Some(words(["sh", "/app/main"]));
+    declared.body.entrypoint = Some(["sh", "/app/main"].map(str::to_owned).into());
     declared.body.env = Some(vec![format!("TOKEN={token}")]);
     let stored = ContainerSpec::deserialize(ContainerSpec::serialize(&declared, value::Serializer)?)?;
     let container = shop.create(&stored.invocation(&shop.project, shop.project.container_name("run"), [])).await?;
@@ -121,13 +122,10 @@ async fn a_process_that_ran_out_of_memory_is_the_cause(#[case] status: u32, #[ca
     let script = format!("dd if=/dev/zero of=/dev/null bs=64M count=1; sleep 2; exit {status}");
     let id = shop.create(&shop.program("run", &script, HostConfig { memory, memory_swap: memory, ..HostConfig::default() })).await?;
     let (ended, events) = events_during(&shop, timeout(ENDING, shop.supervise(&id, None, OUTPUT, start))).await?;
-    let supervised = match ended?? {
-        supervision::Outcome::Exited { exit, .. } => exit,
-        other => return Err(format!("{other:?}").into()),
-    };
+    let supervised = if let supervision::Outcome::Exited { exit, .. } = ended?? { Some(exit) } else { None };
     let told = events.into_iter().find_map(|event| if let Action::Exited { exit, .. } = event.action { Some(exit) } else { None });
     let held = shop.container(&id).await?.and_then(|held| held.exit().cloned());
-    assert_eq!([Some(supervised), told, held], [(); 3].map(|()| Some(Exit { status, cause: cause.clone() })), "supervised, told in an event and held by the container");
+    assert_eq!([supervised, told, held], [(); 3].map(|()| Some(Exit { status, cause: cause.clone() })), "supervised, told in an event and held by the container");
     Ok(())
 }
 
@@ -135,7 +133,7 @@ async fn a_process_that_ran_out_of_memory_is_the_cause(#[case] status: u32, #[ca
 
 #[tokio::test]
 async fn automatic_removal_preserves_the_output_of_both_streams() -> Outcome<()> {
-    let run = Supervised::new(Some(words(["sh", "-c", "printf 'out \\t\\n\\n'; printf 'err\\t \\n\\n' >&2; exit 37"])), true).await?;
+    let run = Supervised::new(&["sh", "-c", "printf 'out \\t\\n\\n'; printf 'err\\t \\n\\n' >&2; exit 37"], true).await?;
     let ended = run.supervised(start).await?;
     run.shop.removed(&run.id).await?;
     let printed = ["out \t\n\nerr\t \n\n", "err\t \n\nout \t\n\n"];
@@ -152,7 +150,7 @@ async fn automatic_removal_preserves_the_output_of_both_streams() -> Outcome<()>
 #[case::to_both_and_lost_them(Some(Fault::LostReply.at(0)), Some(Fault::LostReply.at(1)), Some(137))]
 #[tokio::test]
 async fn a_command_ends_at_its_deadline_while_docker_owes_a_reply(#[case] starting: Option<Arc<Failpoint>>, #[case] inspecting: Option<Arc<Failpoint>>, #[case] killed: Option<u32>) -> Outcome<()> {
-    let run = Supervised::new(None, true).await?;
+    let run = Supervised::new(&ENDLESS, true).await?;
     let [starts, inspections] = [&starting, &inspecting].map(|point| point.clone().unwrap_or_else(Failpoint::off));
     let starter = run.shop.cut(&starts, Call::is_start)?;
     let worker = starter.cut(&inspections, |call| matches!(call, Call::Read { path } if path.ends_with("/json")))?;
@@ -185,7 +183,7 @@ async fn a_command_ends_at_its_deadline_while_docker_owes_a_reply(#[case] starti
 #[case::and_its_answer_is_lost(Fault::LostReply.at(0))]
 #[tokio::test]
 async fn an_overdue_command_is_killed_once_by_the_supervisor_that_resumes_it(#[case] killing: Arc<Failpoint>) -> Outcome<()> {
-    let run = Supervised::new(None, false).await?;
+    let run = Supervised::new(&ENDLESS, false).await?;
     run.shop.launch(&run.id).await?;
     assert_matches!(run.shop.remove_stopped(&run.id).await, Err(refusal) if refusal.status() == Some(409), "a running command");
     let worker = run.shop.cut(&killing, Call::is_kill)?;
@@ -202,13 +200,13 @@ async fn an_overdue_command_is_killed_once_by_the_supervisor_that_resumes_it(#[c
 #[case::without_a_deadline(None)]
 #[tokio::test]
 async fn an_exit_stays_as_recorded_though_docker_tells_it_late_and_its_logs_never(#[case] limit: Option<Duration>) -> Outcome<()> {
-    let (run, waiting, reading) = (Supervised::new(None, false).await?, Pause::before(0), Pause::before(0));
+    let (run, waiting, reading) = (Supervised::new(&ENDLESS, false).await?, Pause::before(0), Pause::before(0));
     run.shop.launch(&run.id).await?;
     let worker = run.shop.cut(&waiting.point, Call::is_wait)?;
     let mut first = pin!(worker.supervise(&run.id, limit, OUTPUT, unasked));
     let _untold = timeout(ENDING, waiting.during(&mut first)).await??;
     run.shop.kill(&run.id).await?;
-    let recorded = run.shop.wait_exit(&run.id, None).await?;
+    let recorded = run.shop.container(&run.id).await?.and_then(|held| held.exit().cloned()).ok_or("the killed command has no exit")?;
     elapse(ENDING).await;
     let first = timeout(ENDING, first).await??;
 
@@ -233,7 +231,7 @@ async fn an_exit_stays_as_recorded_though_docker_tells_it_late_and_its_logs_neve
 #[case::to_start_it(Call::is_start)]
 #[tokio::test]
 async fn a_request_lost_before_docker_starts_a_command_is_an_error_at_once_and_leaves_the_container(#[case] is_lost: fn(&Call) -> bool) -> Outcome<()> {
-    let run = Supervised::new(None, false).await?;
+    let run = Supervised::new(&ENDLESS, false).await?;
     let worker = run.shop.cut(&Fault::LostRequest.at(0), is_lost)?;
     let supervised = timeout(ENDING, worker.supervise(&run.id, Some(2 * ENDING), OUTPUT, start)).await?;
     assert_matches!(supervised, Err(lost) if lost.is_disconnected());
@@ -246,7 +244,7 @@ async fn a_request_lost_before_docker_starts_a_command_is_an_error_at_once_and_l
 #[case::and_another_program_had_started_it(true)]
 #[tokio::test]
 async fn a_command_somebody_removes_before_its_dispatch_never_ran_unless_docker_tells_of_its_end(#[case] is_started: bool) -> Outcome<()> {
-    let (run, waiting) = (Supervised::new(None, false).await?, Pause::before(0));
+    let (run, waiting) = (Supervised::new(&ENDLESS, false).await?, Pause::before(0));
     let worker = run.shop.cut(&waiting.point, is_attachment)?;
     let mut supervision = pin!(worker.supervise(&run.id, None, OUTPUT, unasked));
     let unattached = timeout(ENDING, waiting.during(&mut supervision)).await??;
@@ -262,10 +260,10 @@ async fn a_command_somebody_removes_before_its_dispatch_never_ran_unless_docker_
 
 #[tokio::test]
 async fn a_command_that_succeeded_and_is_gone_before_the_decision_to_retire_it_keeps_its_exit() -> Outcome<()> {
-    let run = Supervised::new(Some(words(["true"])), true).await?;
+    let run = Supervised::new(&["true"], true).await?;
     let retire = async || {
         run.shop.launch(&run.id).await?;
-        run.shop.removed(&run.id).await.map_err(|error| io::Error::other(error.to_string()))?;
+        run.shop.wait_removed(&run.id).await?;
         Ok::<_, DockerError>(Dispatch::Retire)
     };
     assert_matches!(run.supervised(retire).await?, supervision::Outcome::Exited { exit, .. } if exit.is_success());
@@ -274,14 +272,14 @@ async fn a_command_that_succeeded_and_is_gone_before_the_decision_to_retire_it_k
 
 #[tokio::test]
 async fn a_refused_start_is_told_with_its_reason_though_the_container_removed_itself() -> Outcome<()> {
-    let run = Supervised::new(Some(vec![format!("/{}", Uuid::new_v4())]), true).await?;
+    let run = Supervised::new(&["/absent"], true).await?;
     assert_matches!(run.supervised(start).await?, supervision::Outcome::Refused(reason) if !reason.is_empty());
     run.shop.removed(&run.id).await
 }
 
 #[tokio::test]
 async fn a_refused_start_keeps_its_reason_until_the_command_is_started_again() -> Outcome<()> {
-    let run = Supervised::new(Some(vec![format!("/{}", Uuid::new_v4())]), false).await?;
+    let run = Supervised::new(&["/absent"], false).await?;
     let first = run.supervised(start).await?;
     let recovered = run.supervised(async || Ok(Dispatch::Retire)).await?;
     let repeated = run.supervised(start).await?;

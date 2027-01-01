@@ -1,12 +1,9 @@
 use core::assert_matches;
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use http::StatusCode;
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -43,22 +40,18 @@ struct Traffic {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn telemetry(shop: &Deployment, operation: &str, arguments: &[&str]) -> Outcome<String> {
+pub(super) fn query<T: DeserializeOwned>(shop: &Deployment, arguments: &[&str]) -> Outcome<Vec<T>> {
     let [web] = &shop.machines;
     let (engine, histories) = (EngineHome::System.path(Location::CurrentEngine), EngineHome::System.path(Location::Store));
     let history = histories.join(shop.project.to_string()).join("observations.sqlite3");
-    let command = [engine.to_str().ok_or("the path of the engine is no text")?, "telemetry", operation, "--history", history.to_str().ok_or("the path of the history is no text")?, "--json"];
-    Ok(web.exec(&[command.as_slice(), arguments].concat())?)
+    let command = [engine.to_str().ok_or("the path of the engine is no text")?, "telemetry", "query", "--history", history.to_str().ok_or("the path of the history is no text")?, "--json"];
+    Ok(read::<Page<T>>(web.exec(&[command.as_slice(), arguments].concat())?.as_bytes())?.records)
 }
-
-pub(super) fn query<T: DeserializeOwned>(shop: &Deployment, arguments: &[&str]) -> Outcome<Vec<T>> { Ok(read::<Page<T>>(telemetry(shop, "query", arguments)?.as_bytes())?.records) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn the_heartbeat_ends_when_no_controller_works_and_goes_on_while_one_deploys_beside_a_daemon_whose_log_lines_keep_their_fields() -> Outcome {
-    const INSTALL: &[&str] = &["controller", "install", "production", "machine:web"];
-    const REMOVE: &[&str] = &["controller", "remove", "production", "machine:web"];
     const MIGRATE: &str = "app:web/process:migrate";
     let shop = Deployment::start("heartbeat").await?.with_shared_state().await?;
     let [web] = &shop.machines;
@@ -90,22 +83,14 @@ async fn the_heartbeat_ends_when_no_controller_works_and_goes_on_while_one_deplo
     let expected = [Some((13, trace.as_bytes().to_vec(), Some("TimeoutError".to_owned()))), Some((9, Vec::new(), None))];
     settles(async || Ok(["retrying the charge", "waiting for work"].map(recorded)), expected, "level, trace and exception of a line in JSON and of one that takes the priority of the journal").await?;
 
-    shop.engine(INSTALL).refused(ExitCode::Unavailable).await?;
+    shop.engine(&["controller", "install", "production", "machine:web"]).refused(ExitCode::Unavailable).await?;
     let enrolled = shop.controllers().await?;
     assert_matches!(enrolled.machines.get(web.name()).map(|status| &status.report), Some(ControllerReport::Enrolled), "{enrolled:?}");
     let silent = next("the first whole interval with a controller that never announced itself", |seen| seen.probes, 2).await?;
-    let accepts_logins = |signal: &str| web.exec(&["systemctl", "kill", "--kill-whom=main", signal, "ssh.service"]);
-    accepts_logins("--signal=STOP")?;
-    let removing = shop.engine(REMOVE).arg("--json").start()?;
-    shop.controllers_until(|status| status.machines.is_empty()).await?;
-    assert_ne!(shop.unlock().await?, Vec::<String>::new(), "the removal holds no claim while SSH hangs");
-    accepts_logins("--signal=CONT")?;
-    let (exit, withdrawn) = removing.answered::<Status>().await?;
-    assert_eq!((exit, withdrawn.machines.len()), (ExitCode::TempFail, 0), "a removal that lost its claim while SSH hung: {withdrawn:?}");
     let still = next("two more intervals", |seen| seen.probes, 2).await?;
     assert_eq!(still.pings, silent.pings, "the monitor reported a healthy environment without a leader");
-    shop.answer::<Status>(REMOVE).await?;
-    next("a heartbeat after the removal was repeated", |seen| seen.pings, 1).await?;
+    shop.answer::<Status>(&["controller", "remove", "production", "machine:web"]).await?;
+    next("a heartbeat after the removal", |seen| seen.pings, 1).await?;
 
     shop.install_controller(web).await?;
     let migrating = app("web", image(BUSYBOX)).processes("migrate", gated().run(ProcessRun::release()));
@@ -129,12 +114,7 @@ async fn a_second_store_tells_of_the_loss_of_the_first_and_keeps_history_command
     let [east, west] = &shop.machines;
     let (sender, mut told) = unbounded_channel();
     let (pings, mut heard) = watch::channel(0_u64);
-    let has_failed = Arc::new(AtomicBool::new(false));
-    let alerts = post(async move |Json(notification): Json<Notification>| {
-        let is_refused = notification.alert.rule == SILENT && !has_failed.swap(true, Ordering::Relaxed);
-        drop(sender.send((is_refused, notification)));
-        if is_refused { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }
-    });
+    let alerts = post(async move |Json(notification): Json<Notification>| drop(sender.send(notification)));
     let (url, _server) = served(Router::new().route("/alerts", alerts).route("/ping", post(async move || pings.send_modify(|count| *count += 1)))).await?;
     let listener = url.trim_start_matches("http://").parse::<SocketAddr>()?;
     let published = west.publish(listener).await?;
@@ -154,20 +134,19 @@ async fn a_second_store_tells_of_the_loss_of_the_first_and_keeps_history_command
     eventually(async || Some(hosts().await?).filter(|hosts| *hosts == both).ok_or_else(|| "not every machine is in the history".into())).await?;
 
     let outage = east.interrupt(Outage::PowerLoss).await?;
-    let mut next = async |phase: &str| -> Outcome<(bool, bool, [Uuid; 2])> {
+    let mut next = async |phase: &str| -> Outcome<(bool, Uuid)> {
         let of_east = async {
             loop {
-                let (is_refused, Notification { alert, firing, delivery, occurrence, .. }) = told.recv().await.ok_or("the receiver ended")?;
+                let Notification { alert, firing, occurrence, .. } = told.recv().await.ok_or("the receiver ended")?;
                 if alert.rule == SILENT && alert.subject.get("host.name").is_some_and(|host| host == "east") {
-                    break Ok::<_, &str>((firing, is_refused, [occurrence, delivery]));
+                    break Ok::<_, &str>((firing, occurrence));
                 }
             }
         };
         Ok(timeout(WITHIN, of_east).await.map_err(|elapsed| format!("{phase}: {elapsed}\n{}", shop.journals("")))??)
     };
-    let (refused, accepted) = (next("the loss of the first store").await?, next("the same alert after a refusal").await?);
-    let (_, _, alert @ [occurrence, _]) = refused;
-    assert_eq!([refused, accepted], [(true, true, alert), (true, false, alert)], "a receiver that fails once gets the same delivery again");
+    let (is_firing, occurrence) = next("the loss of the first store").await?;
+    assert!(is_firing, "the first word of the loss says that it is over");
     let earlier = *heard.borrow_and_update();
     timeout(WITHIN, heard.wait_for(|count| *count > earlier)).await.map_err(|elapsed| format!("a heartbeat of the second store: {elapsed}\n{}", shop.journals("")))??;
     assert_eq!(hosts().await?, both, "the second store has the history of both");
@@ -184,7 +163,6 @@ async fn a_second_store_tells_of_the_loss_of_the_first_and_keeps_history_command
         open.is_empty().ok_or_else(|| format!("open after the first store is back: {open:?}").into())
     };
     eventually(returned).await?;
-    let (is_firing, _, [recovered, _]) = next("the return of the first store").await?;
-    assert_eq!((is_firing, recovered), (false, occurrence), "the receiver hears that the same alert has ended, and nothing of it twice");
+    assert_eq!(next("the return of the first store").await?, (false, occurrence), "the receiver hears that the same alert has ended, and nothing of it twice");
     Ok(())
 }

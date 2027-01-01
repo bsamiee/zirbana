@@ -1,3 +1,4 @@
+use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 use core::{fmt, iter, num::NonZero, str::FromStr, time::Duration};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -18,50 +19,31 @@ pub trait Credentials: fmt::Debug + Send + Sync {
     fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Host {
-    name: url::Host<Cow<'static, str>>,
-    port: Option<NonZero<u16>>,
-}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
+pub struct Host(Cow<'static, str>);
 
 impl Host {
-    pub const DOCKER_HUB: Self = Self { name: url::Host::Domain(Cow::Borrowed("docker.io")), port: None };
-    pub const GITHUB: Self = Self { name: url::Host::Domain(Cow::Borrowed("ghcr.io")), port: None };
+    pub const DOCKER_HUB: Self = Self(Cow::Borrowed("docker.io"));
+    pub const GITHUB: Self = Self(Cow::Borrowed("ghcr.io"));
+    pub(crate) const DOCKER_HUB_MIRROR: Self = Self(Cow::Borrowed("mirror.gcr.io"));
 
-    pub(crate) fn is_loopback(&self) -> bool {
-        match &self.name {
-            url::Host::Domain(name) => name == "localhost",
-            url::Host::Ipv4(address) => address.is_loopback(),
-            url::Host::Ipv6(address) => address.is_loopback(),
+    pub(crate) fn is_loopback(&self) -> bool { self.address().map_or_else(|| self.0.split(':').next() == Some("localhost"), |address| address.is_loopback()) }
+
+    fn address(&self) -> Option<IpAddr> { self.0.parse::<SocketAddr>().map(|socket| socket.ip()).or_else(|_| self.0.trim_matches(['[', ']']).parse()).ok() }
+
+    fn read(text: &str) -> Self {
+        let name = text.to_ascii_lowercase();
+        let socket = name.parse::<SocketAddr>().map(|socket| socket.to_string());
+        let host = socket.or_else(|_| name.trim_matches(['[', ']']).parse::<Ipv6Addr>().map(|address| format!("[{address}]"))).unwrap_or(name);
+        match host.as_str() {
+            "index.docker.io" | "registry-1.docker.io" => Self::DOCKER_HUB,
+            _ => Self(host.into()),
         }
-    }
-
-    pub(crate) fn mirror(&self) -> Option<Self> {
-        const GOOGLE: Host = Host { name: url::Host::Domain(Cow::Borrowed("mirror.gcr.io")), port: None };
-        (*self == Self::DOCKER_HUB).then_some(GOOGLE)
-    }
-
-    fn read(text: &str) -> Option<Self> {
-        let lowercase = text.to_ascii_lowercase();
-        let address = match lowercase.as_str() {
-            "index.docker.io" | "registry-1.docker.io" => "docker.io",
-            address => address,
-        };
-        let (name, port) = match address.rsplit_once(':') {
-            Some((name, port)) if name.ends_with(']') || !name.contains(':') => (name, Some(port.parse::<NonZero<u16>>().ok().filter(|number| number.to_string() == port)?)),
-            Some(_) | None => (address, None),
-        };
-        let unbracketed = name.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(name);
-        let name = unbracketed.parse().map(url::Host::Ipv6).or_else(|_| name.parse().map(url::Host::Ipv4)).unwrap_or_else(|_| url::Host::Domain(name.to_owned().into()));
-        Some(Self { name, port })
     }
 }
 
 impl From<&Reference> for Host {
-    fn from(reference: &Reference) -> Self {
-        let registry = reference.registry();
-        Self::read(registry).unwrap_or_else(|| Self { name: url::Host::Domain(registry.to_ascii_lowercase().into()), port: None })
-    }
+    fn from(reference: &Reference) -> Self { Self::read(reference.registry()) }
 }
 
 impl FromStr for Host {
@@ -69,19 +51,10 @@ impl FromStr for Host {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         const REPOSITORY: &str = "library/image";
-        let names_registry = || format!("{text}/{REPOSITORY}").parse::<Reference>().is_ok_and(|reference| reference.repository() == REPOSITORY);
-        let host = Self::read(text).filter(|host| match host.name {
-            url::Host::Domain(_) => names_registry(),
-            url::Host::Ipv4(_) | url::Host::Ipv6(_) => true,
-        });
-        host.ok_or_else(|| InvalidHost(text.to_owned()))
-    }
-}
-
-impl fmt::Display for Host {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}", self.name)?;
-        self.port.iter().try_for_each(|port| write!(out, ":{port}"))
+        let host = Self::read(text);
+        let names_registry = || format!("{host}/{REPOSITORY}").parse::<Reference>().is_ok_and(|reference| reference.repository() == REPOSITORY);
+        let has_valid_port = || host.0.split_once(':').is_none_or(|(_, port)| port.parse::<NonZero<u16>>().is_ok_and(|number| number.to_string() == port));
+        (host.address().is_some() || names_registry() && has_valid_port()).then_some(host).ok_or_else(|| InvalidHost(text.to_owned()))
     }
 }
 

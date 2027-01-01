@@ -1,23 +1,22 @@
 use core::assert_matches;
 use core::{error::Error, iter};
-use std::collections::BTreeSet;
 
 use jiff::Timestamp;
-use k8s_openapi::api::core::v1::NodeSystemInfo;
 use proptest::prelude::{Just, Strategy, prop, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::select;
 use rstest::rstest;
 use zirbana_k3s::configuration::Role::{self, Agent, Server};
-use zirbana_k3s::configuration::{NodeName, Phase};
-use zirbana_k3s::members::{Activity, Expiration, Host, Started};
+use zirbana_k3s::configuration::{Join, NodeName, Phase};
+use zirbana_k3s::members::{Activity, Expiration, Host};
 use zirbana_k3s::membership::{Action, Quorum, Reason};
-use zirbana_k3s::observation::{Installation, Observation, Status};
+use zirbana_k3s::observation::{Installation, Observation, Seat, Status};
 use zirbana_k3s::release::{UnsupportedStep, Version};
+use zirbana_k3s_tests::{NEWER, OLDER};
 use zirbana_kubernetes::nodes::Readiness;
 
 use crate::world::Event::{Declare, Displace, Expire, Outage, PowerOff, PowerOn, Recover, Replace, Save, Stop};
-use crate::world::{Cut, Declaration, Event, HOSTS, NEWER, OLDER, TOKENS, World};
+use crate::world::{AUTHORITY, Cut, Declaration, Event, HOSTS, TOKENS, World, address};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,11 +33,19 @@ fn with_agent<const COUNT: usize>(agent: &'static str, others: [&'static str; CO
 fn upgraded() -> Declaration { Declaration { release: NEWER, ..servers(THREE) } }
 fn rotated() -> Declaration { Declaration { token: "second", ..servers(THREE) } }
 const fn release(minor: u16, patch: u16) -> Version { Version { major: 1, minor, patch, revision: 1 } }
-fn outdated(host: Host) -> Host { Host { started: host.started.map(|started| Started { revision: "former".to_owned(), ..started }), failure: Some("unknown option".to_owned()), ..host } }
 
 fn grown(first: Declaration, events: impl IntoIterator<Item = Event>) -> Vec<Event> {
     let steps = iter::repeat_n(STEP, first.servers.len() + first.agents.len());
     iter::once(Declare(first)).chain(steps).chain(events).collect()
+}
+
+// --- [OBSERVATIONS]
+
+fn host<'seen>(seen: &'seen mut Observation, node: &str) -> Option<&'seen mut Host> {
+    match seen.nodes.get_mut(&NodeName::from(node))? {
+        Status { installation: Installation::K3s(host), .. } => Some(host),
+        Status { .. } => None,
+    }
 }
 
 // --- [STRATEGIES]
@@ -46,7 +53,7 @@ fn grown(first: Declaration, events: impl IntoIterator<Item = Event>) -> Vec<Eve
 fn declarations() -> impl Strategy<Value = Declaration> {
     (Just(HOSTS.to_vec()).prop_shuffle(), 1..=4_usize, 0..=2_usize, select(vec![OLDER, NEWER]), select(TOKENS.to_vec())).prop_map(|(hosts, servers, agents, release, token)| {
         let (servers, others) = hosts.split_at(servers);
-        Declaration { servers: servers.into(), agents: others.iter().copied().take(agents).collect(), release, token }
+        Declaration { servers: servers.into(), agents: others.iter().copied().take(agents).collect(), release, token, .. }
     })
 }
 
@@ -112,110 +119,98 @@ fn a_cluster_gets_to_its_declaration_after(#[case] first: Declaration, #[case] e
     Ok(World::history(grown(first, events))?.settle()?)
 }
 
-#[test]
-fn one_server_joins_at_a_time() -> Result<(), Box<dyn Error>> {
-    let mut world = World::history([Declare(servers(["a"])), STEP, Declare(servers(THREE))])?;
-    let Some(joining) = world.step(&BTreeSet::new())?? else { return Err("a server should join".into()) };
-    let Action::Join { node, join } = &joining else { return Err(format!("a server should join, not: {joining}").into()) };
-    world.apply(&joining, Cut::Never)?;
+#[rstest]
+#[case::the_only_entrance_of_an_agent_has_not_ended_its_start(
+    grown(servers(["a"]), [Declare(with_agent("b", ["a"]))]),
+    |seen: &mut Observation| host(seen, "a").into_iter().for_each(|host| host.activity = Activity::Changing),
+    Err(Reason::NotReady([("a".into(), None)].into()))
+)]
+#[case::the_only_entrance_fails_to_start_with_outdated_settings(
+    grown(servers(["a"]), [Declare(servers(["a", "b"]))]),
+    |seen: &mut Observation| {
+        if let Some(Host { activity, started: Some(started), failure, .. }) = host(seen, "a") {
+            (*activity, started.revision, *failure) = (Activity::Changing, "former".to_owned(), Some("unknown option".to_owned()));
+        }
+    },
+    Ok(Some(Action::Install { node: "a".into(), phase: Phase::Voting }))
+)]
+#[case::another_server_joins(
+    grown(servers(["a"]), [Declare(servers(THREE)), STEP]),
+    |seen: &mut Observation| {
+        if let Some(Status { installation: Installation::K3s(host), seat, registration, .. }) = seen.nodes.get_mut(&NodeName::from("b")) {
+            let phase = Phase::Joining(Join { server: address("a"), authority: AUTHORITY.to_owned() });
+            (host.activity, host.phase, host.database, *seat, *registration) = (Activity::Changing, phase, None, None, None);
+        }
+    },
+    Err(Reason::NotReady([("b".into(), None)].into()))
+)]
+#[case::nobody_has_led_the_controllers_since_a_restart(
+    grown(servers(THREE), [Declare(upgraded())]),
+    |seen: &mut Observation| seen.control_plane = Ok([("kube-controller-manager".to_owned(), Timestamp::UNIX_EPOCH)].into()),
+    Err(Reason::Leaderless(["kube-controller-manager".to_owned()].into()))
+)]
+#[case::two_of_three_servers_have_lost_their_disks(
+    grown(servers(THREE), [Declare(upgraded())]),
+    |seen: &mut Observation| {
+        seen.control_plane = Err(None);
+        seen.nodes.extend(["b", "c"].map(|node| (NodeName::from(node), Status { declared: Some(Server), installation: Installation::None(Box::default()), .. })));
+    },
+    Err(Reason::NoQuorum { away: ["b", "c"].map(NodeName::from).into(), failure: None })
+)]
+#[case::the_only_member_is_silent_before_others_join(
+    grown(servers(["a"]), [Declare(servers(THREE))]),
+    |seen: &mut Observation| seen.control_plane = Err(None),
+    Err(Reason::NotReady([("a".into(), None)].into()))
+)]
+#[case::members_that_nobody_declares_are_gone(
+    grown(servers(THREE), [Declare(servers(["a"]))]),
+    |seen: &mut Observation| {
+        seen.control_plane = Err(None);
+        seen.nodes.retain(|node, _| *node == NodeName::from("a"));
+    },
+    Err(Reason::NoQuorum { away: ["b", "c"].map(NodeName::from).into(), failure: None })
+)]
+#[case::a_recorded_cluster_has_lost_every_server(
+    grown(servers(["a"]), [Declare(Declaration { is_founded: true, ..servers(THREE) })]),
+    |seen: &mut Observation| {
+        seen.control_plane = Err(None);
+        seen.nodes.values_mut().for_each(|status| (status.installation, status.seat, status.registration) = (Installation::None(Box::default()), None, None));
+    },
+    Err(Reason::Stateless)
+)]
+#[case::a_server_answers_for_another_cluster(
+    grown(servers(THREE), [Declare(upgraded())]),
+    |seen: &mut Observation| seen.nodes.entry("c".into()).or_default().seat = Some(Seat::OtherCluster),
+    Err(Reason::OtherCluster(["c".into()].into()))
+)]
+#[case::a_host_that_was_to_have_stopped_still_reports(
+    grown(servers(THREE), [Replace("c"), STEP]),
+    |seen: &mut Observation| {
+        if let Some(Status { registration: Some(registration), .. }) = seen.nodes.get_mut(&NodeName::from("c")) {
+            registration.node.readiness = Readiness::Ready;
+        }
+    },
+    Err(Reason::Reporting("c".into()))
+)]
+fn a_cluster_finds_its_next_step_while(#[case] events: Vec<Event>, #[case] change: fn(&mut Observation), #[case] want: Result<Option<Action>, Reason>) -> Result<(), Box<dyn Error>> {
+    let world = World::history(events)?;
     let mut observation = world.observe();
-    let host = observation.nodes.get(node).and_then(Status::host).cloned().ok_or("the server has no K3s")?;
-    let starting = Host { activity: Activity::Changing, phase: Phase::Joining(join.clone()), token: None, database: None, ..host };
-    observation.nodes.insert(node.clone(), Status { installation: Installation::K3s(starting.into()), .. });
-    assert_eq!(world.plan(&observation, &BTreeSet::new()), Err(Reason::NotReady([(node.clone(), None)].into())));
+    let planned = world.plan(&observation);
+    assert_matches!(planned, Ok(Some(_)), "the cluster goes on without it");
+    change(&mut observation);
+    assert_eq!(world.plan(&observation), want, "in place of {planned:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::another_server(servers(["a", "b"]), |host: Host| host, Err(Reason::NotReady([("a".into(), None)].into())))]
-#[case::an_agent(with_agent("b", ["a"]), |host: Host| host, Err(Reason::NotReady([("a".into(), None)].into())))]
-#[case::nobody_as_its_settings_are_corrected(servers(["a", "b"]), outdated, Ok(Some(Action::Update { node: "a".into(), join: None })))]
-#[case::nobody_with_ended_certificates(servers(["a", "b"]), |host: Host| Host { expiration: Some(ENDED), ..host }, Ok(Some(Action::Start { node: "a".into(), expiration: Some(ENDED), token: None })))]
-fn a_server_that_answers_before_its_start_is_over_lets_in(
-    #[case] declaration: Declaration,
-    #[case] change: impl Fn(Host) -> Host,
-    #[case] want: Result<Option<Action>, Reason>,
-) -> Result<(), Box<dyn Error>> {
-    let world = World::history([Declare(servers(["a"])), STEP, Declare(declaration)])?;
-    assert_matches!(world.step(&BTreeSet::new())?, Ok(Some(Action::Join { .. })), "its start is over");
-    let mut observation = world.observe();
-    let server = observation.nodes.get_mut(&NodeName::from("a")).ok_or("the server is gone")?;
-    let host = server.host().cloned().ok_or("the server has no K3s")?;
-    server.installation = Installation::K3s(change(Host { activity: Activity::Changing, ..host }).into());
-    assert_eq!(world.plan(&observation, &BTreeSet::new()), want);
-    Ok(())
-}
-
-#[test]
-fn nobody_leaves_before_a_server_leads_the_controllers_after_a_restart() -> Result<(), Box<dyn Error>> {
-    let world = World::history(grown(servers(THREE), [Declare(upgraded())]))?;
-    let next = |renewed: i64| {
-        let control_plane = Ok([("kube-controller-manager".to_owned(), Timestamp::from_second(renewed)?)].into());
-        Ok::<_, Box<dyn Error>>(world.plan(&Observation { control_plane, ..world.observe() }, &BTreeSet::new()))
-    };
-    assert_eq!(next(0)?, Err(Reason::Leaderless(["kube-controller-manager".to_owned()].into())), "services still list pods that ended");
-    assert_eq!(next(1)?, Ok(Some(Action::Drain("a".into()))));
-    Ok(())
-}
-
-// --- [LOST_HOSTS]
-
-#[test]
-fn servers_that_lost_their_disks_count_against_the_quorum() -> Result<(), Box<dyn Error>> {
-    let world = World::history(grown(servers(THREE), []))?;
-    let (mut observation, lost) = (world.observe(), ["b", "c"].map(NodeName::from));
-    observation.control_plane = Err(None);
-    observation.nodes.extend(lost.clone().map(|node| (node, Status { installation: Installation::None(NodeSystemInfo::default().into()), .. })));
-    assert_eq!(world.plan(&observation, &BTreeSet::new()), Err(Reason::NoQuorum { away: lost.into(), failure: None }));
-    Ok(())
-}
-
-#[test]
-fn only_members_that_the_database_names_count_against_the_quorum() -> Result<(), Box<dyn Error>> {
-    let next = |events: Vec<Event>, away: [&str; 2]| {
-        let world = World::history(events)?;
-        let mut observation = world.observe();
-        observation.control_plane = Err(None);
-        away.iter().for_each(|node| drop(observation.nodes.remove(&NodeName::from(*node))));
-        Ok::<_, Box<dyn Error>>(world.plan(&observation, &BTreeSet::new()))
-    };
-    let never_joined = next(grown(servers(["a"]), [Declare(servers(THREE))]), ["b", "c"])?;
-    assert_eq!(never_joined, Err(Reason::NotReady([("a".into(), None)].into())));
-    let undeclared = next(grown(servers(THREE), [Declare(servers(["a"]))]), ["b", "c"])?;
-    assert_eq!(undeclared, Err(Reason::NoQuorum { away: ["b", "c"].map(NodeName::from).into(), failure: None }));
-    Ok(())
-}
-
-#[test]
-fn a_silent_host_keeps_its_node_until_it_is_proven_to_have_stopped() -> Result<(), Box<dyn Error>> {
-    let mut world = World::history(grown(servers(THREE), [PowerOff("c")]))?;
-    assert_eq!(world.step(&BTreeSet::new())?, Err(Reason::Unanswered(["c".into()].into())));
-
-    world = World::history(grown(servers(THREE), [Replace("c")]))?;
-    let lost = world.step(&BTreeSet::new())??.ok_or("nothing is done about the lost server")?;
-    assert_matches!(&lost, Action::Expel { node, .. } if *node == NodeName::from("c"));
-    world.apply(&lost, Cut::Never)?;
-    assert_eq!(world.step(&BTreeSet::new())?, Err(Reason::Unfenced("c".into())));
-
-    let (mut observation, fenced) = (world.observe(), BTreeSet::from(["c".into()]));
-    assert_eq!(world.plan(&observation, &fenced), Ok(Some(Action::TakeOutOfService("c".into()))));
-    let registration = observation.nodes.get_mut(&NodeName::from("c")).and_then(|status| status.registration.as_mut());
-    registration.ok_or("the node is gone")?.node.readiness = Readiness::Ready;
-    assert_eq!(world.plan(&observation, &fenced), Err(Reason::Reporting("c".into())), "the cluster still hears from it");
-    Ok(())
-}
-
-#[rstest]
-#[case::a_host_that_never_ran_k3s(Installation::None(NodeSystemInfo::default().into()), &[], Err(Reason::Unfenced("c".into())))]
-#[case::a_new_host_in_the_place_of_one_that_stopped(Installation::None(NodeSystemInfo::default().into()), &["c"], Ok(Some("a".into())))]
-#[case::a_silent_host(Installation::Unknown, &["c"], Err(Reason::Unanswered(["c".into()].into())))]
-fn a_return_to_a_snapshot_begins_beside(#[case] installation: Installation, #[case] fenced: &[&str], #[case] want: Result<Option<NodeName>, Reason>) -> Result<(), Box<dyn Error>> {
-    let world = World::history(grown(servers(THREE), [Save, Recover]))?;
-    let mut observation = world.observe();
-    observation.nodes.insert("c".into(), Status { installation, .. });
-    let planned = world.plan(&observation, &fenced.iter().map(|&node| node.into()).collect());
-    let first = planned.map(|action| if let Some(Action::Halt { first, .. }) = action { Some(first) } else { None });
-    assert_eq!(first, want);
+#[case::server(servers(["a", "b"]))]
+#[case::agent(with_agent("b", ["a"]))]
+fn a_host_joins_once_all_it_uses_admits_it(#[case] declared: Declaration) -> Result<(), Box<dyn Error>> {
+    let mut world = World::history(grown(servers(["a"]), [Declare(declared)]))?;
+    let observation = world.observe();
+    assert_matches!(world.plan(&observation), Ok(Some(Action::Install { node, .. })) if node == NodeName::from("b"));
+    world.unadmitted.insert("b".into());
+    assert_eq!(world.plan(&observation), Err(Reason::Unadmitted("b".into())));
     Ok(())
 }
 

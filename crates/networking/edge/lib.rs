@@ -8,7 +8,7 @@ mod zones;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use tunnels::connectors::{Connection, Connector, Replica, RunParameters};
+pub use tunnels::connectors::{Connection, Connector, Replica};
 pub use tunnels::routes::{Route, Routes};
 pub use tunnels::{Tunnel, Tunnels};
 pub use zones::Zone;

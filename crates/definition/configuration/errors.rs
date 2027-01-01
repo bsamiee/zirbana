@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use tokio::task::spawn_blocking;
-use zirbana::{names::Name, reference::ProcessReference};
+use zirbana::names::Name;
+use zirbana::reference::{Address, ProcessReference};
 
 use crate::queries::{Place, SqlFile, remedy};
 
@@ -44,6 +45,10 @@ impl From<ProjectError> for WriteError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}", _0.iter().format_with("\n", |(subject, error), format| format(&format_args!("{subject}: {error}"))))]
+pub struct RenderErrors(pub NEVec<(Address, RenderError)>);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RenderError {
     #[error("{file} returns more than one column named `{column}`. Give each a name of its own with `AS`")]
@@ -56,6 +61,8 @@ pub enum RenderError {
     MissingDriver,
     #[error("the client of `{process}` needs {dependency} among the dependencies of the app")]
     MissingDependency { process: ProcessReference, dependency: String },
+    #[error(transparent)]
+    Project(#[from] ProjectError),
     #[error("no client of `{process}` can be generated: {reason}")]
     Stubs { process: ProcessReference, reason: String },
     #[error("`{process}` and `{other}` define what C# generates into `{}` differently. State a `csharp_namespace` of its own in the `.proto` files of one", file.display())]

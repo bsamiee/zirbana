@@ -14,9 +14,10 @@ use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::units::{AutomountUnit, MountOptions, MountUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 
 use crate::Export;
+use crate::directory::CATALOG;
 use crate::errors::{MountRefusal, VolumeError};
 use crate::handshake::Identity;
-use crate::ledger::CATALOG;
+use crate::server::{SERVER, service};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -69,19 +70,19 @@ impl Mount {
         Ok((mount, filesystem))
     }
 
-    pub async fn share(machine: &Machine, path: &Path, export: Export, identity: Option<&Identity>, within: Duration) -> Result<(Self, Filesystem), VolumeError> {
+    pub async fn share(machine: &Machine, path: &Path, export: Export, identity: Option<&Identity>, within: Duration) -> Result<Self, VolumeError> {
         let machine = &machine.root();
         let mount = Self { path: path.to_owned(), source: Source::Nfs(export.clone()) };
-        let installing = async {
-            export.prepare(machine, path, mount.id(), identity, within).await?;
-            mount.install(machine).await
+        let was_installed = mount.install(machine).await?;
+        let mounting = async {
+            machine.while_locked(Self::LOCK, export.prepare(machine, path, mount.id(), identity, within)).await??;
+            mount.start(machine).await
         };
-        let was_installed = machine.while_locked(Self::LOCK, installing).await??;
-        let mounted = mount.start(machine).await;
+        let mounted = mounting.await;
         if mounted.is_err() && !was_installed {
             drop(mount.release(machine, within).await);
         }
-        mounted.map(|filesystem| (mount, filesystem))
+        mounted.map(|_| mount)
     }
 
     pub fn shows(&self, export: &Export) -> bool { self.units() == Self { path: self.path.clone(), source: Source::Nfs(export.clone()) }.units() }
@@ -180,7 +181,7 @@ impl Mount {
     fn id(&self) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_URL, self.path.as_os_str().as_encoded_bytes()) }
 
     fn units(&self) -> [Unit; 2] {
-        let docker = UnitName::new("docker", UnitType::Service);
+        let docker = service("docker");
         let (target, mount) = match &self.source {
             Source::Device(filesystem) => {
                 let target = UnitName::new("local-fs", UnitType::Target);
@@ -190,7 +191,7 @@ impl Mount {
             }
             Source::Nfs(export) => {
                 let definition = MountUnit { what: export.device(), r#where: self.path.clone(), r#type: Some(shares::FILESYSTEM.to_owned()), options: MountOptions(export.mount_options()), .. };
-                let (service, server) = (export.service(), UnitName::new("nfs-server", UnitType::Service));
+                let (service, server) = (export.service(), service(SERVER));
                 let options = UnitOptions { wants: service.iter().cloned().collect(), after: iter::chain([server], service).collect(), .. };
                 (UnitName::new("remote-fs", UnitType::Target), Unit { definition: definition.into(), options, .. })
             }
@@ -206,7 +207,7 @@ impl Mount {
         foreign.map_or(Ok(()), |(path, _)| Err(self.refused(machine, MountRefusal::ForeignUnit(path))))
     }
 
-    fn refused(&self, machine: &Machine, refusal: MountRefusal) -> VolumeError { refused(machine, &self.path, refusal) }
+    pub(crate) fn refused(&self, machine: &Machine, refusal: MountRefusal) -> VolumeError { refused(machine, &self.path, refusal) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

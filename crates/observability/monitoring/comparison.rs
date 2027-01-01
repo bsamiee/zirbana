@@ -17,8 +17,8 @@ use crate::InvalidSetting;
 
 // --- [LIMITS]
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize, Serialize, derive_more::Display, derive_more::Into)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Fraction between zero and one.", extend("minimum" = 0, "maximum" = 1)))]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize, Serialize, derive_more::Display, derive_more::Into, schemars::JsonSchema)]
+#[schemars(description = "Fraction between zero and one.", extend("minimum" = 0, "maximum" = 1))]
 #[serde(try_from = "f64", into = "f64")]
 #[display("{}", percent(*_0))]
 pub struct Share(f64);
@@ -33,8 +33,8 @@ impl TryFrom<f64> for Share {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize, Serialize, derive_more::Display, derive_more::Into)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Probability above zero and below one.", extend("exclusiveMinimum" = 0, "exclusiveMaximum" = 1)))]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize, Serialize, derive_more::Display, derive_more::Into, schemars::JsonSchema)]
+#[schemars(description = "Probability above zero and below one.", extend("exclusiveMinimum" = 0, "exclusiveMaximum" = 1))]
 #[serde(try_from = "f64", into = "f64")]
 #[display("{}", percent(*_0))]
 pub struct Probability(f64);
@@ -49,23 +49,23 @@ impl TryFrom<f64> for Probability {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ReleaseLimits", description = "How much worse than its predecessor a release may run."))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "ReleaseLimits", description = "How much worse than its predecessor a release may run.")]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Limits {
-    #[cfg_attr(feature = "schema", schemars(description = "Share of failed requests above that of the predecessor, such as 0.01."))]
+    #[schemars(description = "Share of failed requests above that of the predecessor, such as 0.01.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Share> = None,
-    #[cfg_attr(feature = "schema", schemars(description = "Rise of the latency percentile over that of the predecessor, such as 0.2 for a fifth. \
-        No limit below the width of the buckets that count latencies can be kept."))]
+    #[schemars(description = "Rise of the latency percentile over that of the predecessor, such as 0.2 for a fifth. \
+        No limit below the width of the buckets that count latencies can be kept.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency: Option<Share> = None,
-    #[cfg_attr(feature = "schema", schemars(description = "Percentile that `latency` limits. Defaults to 0.95."))]
+    #[schemars(description = "Percentile that `latency` limits. Defaults to 0.95.")]
     pub percentile: Probability = Probability(0.95),
-    #[cfg_attr(feature = "schema", schemars(description = "Restarts of copies that were ready before."))]
+    #[schemars(description = "Restarts of copies that were ready before.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restarts: Option<u32> = None,
-    #[cfg_attr(feature = "schema", schemars(description = "Probability with which a release that keeps the limits is never called worse. Defaults to 0.95."))]
+    #[schemars(description = "Probability with which a release that keeps the limits is never called worse. Defaults to 0.95.")]
     pub confidence: Probability = Probability(0.95),
 }
 
@@ -261,8 +261,7 @@ impl Periods {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Interval<T> {
     pub low: T,
     pub high: T,
@@ -275,24 +274,31 @@ impl<T: PartialOrd + Copy> Interval<T> {
     }
 }
 
-// --- [VERDICTS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-#[display(rename_all = "lowercase")]
-pub enum Signal {
-    Errors,
-    Latency,
-    Restarts,
+impl fmt::Display for Interval<f64> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{} to {}", percent(self.low), percent(self.high)) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+impl fmt::Display for Interval<Duration> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.high {
+            Duration::MAX => write!(out, "{} or more", rounded(self.low)),
+            high => write!(out, "{} to {}", rounded(self.low), rounded(high)),
+        }
+    }
+}
+
+// --- [VERDICTS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, derive_more::Display, strum::EnumDiscriminants, schemars::JsonSchema)]
+#[strum_discriminants(name(Signal), derive(Deserialize, Serialize, schemars::JsonSchema, strum::Display), serde(rename_all = "camelCase"), strum(serialize_all = "lowercase"))]
+#[strum_discriminants(doc = "What a limit compares.")]
 #[serde(tag = "signal", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Measure {
+    #[display("{candidate} of requests failed, {stable} before, {limit} more allowed")]
     Errors { candidate: Interval<f64>, stable: Interval<f64>, limit: Share },
+    #[display("{percentile} of requests took {candidate}, {stable} before, {limit} more allowed")]
     Latency { percentile: Probability, candidate: Interval<Duration>, stable: Interval<Duration>, limit: Share },
+    #[display("{candidate} restarts, {limit} allowed")]
     Restarts { candidate: u64, limit: u32 },
 }
 
@@ -300,23 +306,7 @@ impl Measure {
     fn judged(self, is_exceeded: Option<bool>, open: fn(Self) -> Gap) -> Result<(bool, Self), Gap> { is_exceeded.map(|is_exceeded| (is_exceeded, self)).ok_or_else(|| open(self)) }
 }
 
-impl fmt::Display for Measure {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let shares = |Interval { low, high }: Interval<f64>| format!("{} to {}", percent(low), percent(high));
-        let latencies = |Interval { low, high }: Interval<Duration>| match high {
-            Duration::MAX => format!("{} or more", rounded(low)),
-            _ => format!("{} to {}", rounded(low), rounded(high)),
-        };
-        match self {
-            Self::Errors { candidate, stable, limit } => write!(out, "{} of requests failed, {} before, {limit} more allowed", shares(*candidate), shares(*stable)),
-            Self::Latency { percentile, candidate, stable, limit } => write!(out, "{percentile} of requests took {}, {} before, {limit} more allowed", latencies(*candidate), latencies(*stable)),
-            Self::Restarts { candidate, limit } => write!(out, "{candidate} restarts, {limit} allowed"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Gap {
     #[display("nobody read the {_0} of both releases")]
@@ -327,23 +317,15 @@ pub enum Gap {
     Coarse(Measure),
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Verdict {
+    #[display("within limits: {}", _0.iter().format("; "))]
     Within(Vec<Measure>),
-    Exceeded(#[cfg_attr(feature = "schema", schemars(with = "Vec<Measure>"))] NEVec<Measure>),
-    Inconclusive(#[cfg_attr(feature = "schema", schemars(with = "Vec<Gap>"))] NEVec<Gap>),
-}
-
-impl fmt::Display for Verdict {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Within(measures) => write!(out, "within limits: {}", measures.iter().format("; ")),
-            Self::Exceeded(measures) => write!(out, "above limits: {}", measures.iter().format("; ")),
-            Self::Inconclusive(gaps) => write!(out, "undecided: {}", gaps.iter().format("; ")),
-        }
-    }
+    #[display("above limits: {}", _0.iter().format("; "))]
+    Exceeded(#[schemars(with = "Vec<Measure>")] NEVec<Measure>),
+    #[display("undecided: {}", _0.iter().format("; "))]
+    Inconclusive(#[schemars(with = "Vec<Gap>")] NEVec<Gap>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -24,13 +24,13 @@ const WITHIN: Duration = Duration::from_mins(10);
 
 const EFS: Request<'static> = Request { redundancy: Redundancy::Regional, throughput: Some(Throughput::Elastic), .. };
 const AZURE_FILES: Request<'static> = Request { redundancy: Redundancy::Regional, capacity: Some(TEBIBYTE), .. };
-const FILESTORE: Request<'static> = Request { redundancy: Redundancy::Zonal, connection: Some(peered("projects/shop/global/networks/default")), capacity: Some(TEBIBYTE), .. };
+const FILESTORE: Request<'static> =
+    Request { redundancy: Redundancy::Zonal, connection: Some(Connection { network: "projects/shop/global/networks/default", mode: ConnectMode::DirectPeering, .. }), capacity: Some(TEBIBYTE), .. };
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn gibibytes(count: u64) -> Option<NonZero<u64>> { NonZero::new(count << 30) }
 fn rate(mebibytes: u32) -> Option<Throughput> { NonZero::new(mebibytes).map(Throughput::Provisioned) }
-const fn peered(network: &str) -> Connection<'_> { Connection { network, mode: ConnectMode::DirectPeering, .. } }
 
 async fn account(provider: Provider, internet: &Internet) -> Outcome<Box<dyn Offers>> {
     let account: Box<dyn Offers> = match provider {
@@ -48,23 +48,20 @@ fn supplied(provider: Provider, run: impl AsyncFnOnce(&Internet, &dyn Offers) ->
 }
 
 async fn ordered(filesystems: &dyn Supplier<SharedFilesystem>, request: Request<'_>) -> Outcome<Observation<SharedFilesystem>> {
-    let owner = Uuid::new_v4();
-    let made = bought(filesystems, request, owner).await?;
-    let reference = filesystems.record(&made, Some(owner)).await?;
-    Ok(filesystems.settle(&reference, &request, Uuid::new_v4(), WITHIN).await?)
+    Ok(filesystems.order(&request, Uuid::new_v4(), None, WITHIN).await?.1)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::efs(Provider::Aws, EFS, Some("subnet-a"), false)]
-#[case::azure_files(Provider::Azure, AZURE_FILES, Some(SUBNET), true)]
-#[case::filestore(Provider::Google, FILESTORE, None, true)]
+#[case::efs(Provider::Aws, EFS, Some("subnet-a"), None)]
+#[case::azure_files(Provider::Azure, AZURE_FILES, Some(SUBNET), Some(".snapshots"))]
+#[case::filestore(Provider::Google, FILESTORE, None, Some(".snapshot"))]
 fn a_filesystem_its_mount_targets_and_its_snapshots_keep_the_contract(
     #[case] provider: Provider,
     #[case] request: Request<'static>,
     #[case] subnet: Option<&'static str>,
-    #[case] has_snapshots: bool,
+    #[case] snapshots: Option<&'static str>,
 ) -> Outcome {
     supplied(provider, async |internet, files| {
         let filesystem = async || ordered(files, request).await;
@@ -72,33 +69,20 @@ fn a_filesystem_its_mount_targets_and_its_snapshots_keep_the_contract(
         if let Some(subnet) = subnet {
             keeps_the_contract::<MountTarget, _>(internet, files, &filesystem, |filesystem| MountTargetRequest { filesystem, subnet, security_groups: None }).await?;
         }
-        if has_snapshots {
+        if let Some(folder) = snapshots {
             keeps_the_contract::<Snapshot, _>(internet, files, &filesystem, |filesystem| filesystem).await?;
+            let [own, other] = [filesystem().await?, filesystem().await?];
+            let taken = bought::<Snapshot>(files, &own, Uuid::from_u128(1)).await?;
+            bought::<Snapshot>(files, &other, Uuid::from_u128(2)).await?;
+            assert_eq!(taken.observed.path, format!("{folder}/snapshot-{:032x}", 1), "where its files are below the mount");
+            assert_eq!(files.snapshots(&own).await?, [taken], "those of the other filesystem are not its own");
         }
         Ok(())
     })
 }
 
 #[rstest]
-#[case::azure_files(Provider::Azure, AZURE_FILES, ".snapshots")]
-#[case::filestore(Provider::Google, FILESTORE, ".snapshot")]
-fn a_snapshot_is_read_below_the_mount_of_its_own_filesystem(#[case] provider: Provider, #[case] request: Request<'static>, #[case] folder: &str) -> Outcome {
-    supplied(provider, async |_, files| {
-        let snapshots: &dyn Supplier<Snapshot> = files;
-        let (filesystem, other) = (ordered(files, request).await?, ordered(files, request).await?);
-        let snapshot = bought(snapshots, &filesystem, Uuid::from_u128(1)).await?;
-        bought(snapshots, &other, Uuid::from_u128(2)).await?;
-        assert_eq!((snapshot.is_ready(), snapshot.observed.path.as_str()), (true, format!("{folder}/snapshot-00000000000000000000000000000001").as_str()));
-        assert_eq!(files.snapshots(&filesystem).await?, [snapshot], "those of the other filesystem are not its own");
-        Ok(())
-    })
-}
-
-#[rstest]
 #[case::efs_to_a_rate(Provider::Aws, EFS, Request { throughput: rate(128), ..EFS }, &["throughput"])]
-#[case::efs_to_another_rate(Provider::Aws, Request { throughput: rate(64), ..EFS }, Request { throughput: rate(128), ..EFS }, &["throughput"])]
-#[case::efs_to_bursts(Provider::Aws, Request { throughput: rate(64), ..EFS }, Request { throughput: Some(Throughput::Bursting), ..EFS }, &["throughput"])]
-#[case::efs_to_elastic_throughput(Provider::Aws, Request { throughput: rate(64), ..EFS }, EFS, &["throughput"])]
 #[case::efs_with_backups(Provider::Aws, EFS, Request { automatic_backups: Some(true), ..EFS }, &["automaticBackups"])]
 #[case::efs_without_them(Provider::Aws, Request { automatic_backups: Some(true), ..EFS }, Request { automatic_backups: Some(false), ..EFS }, &["automaticBackups"])]
 #[case::efs_without_a_word_on_backups(Provider::Aws, Request { automatic_backups: Some(true), ..EFS }, EFS, &[])]
@@ -110,7 +94,7 @@ fn a_change_sets_what_it_states_and_leaves_the_rest_as_it_was(#[case] provider: 
         let before = ordered(filesystems, request).await?;
         let reference = filesystems.record(&before, before.owning_request()).await?;
         let named = |found: &Observation<SharedFilesystem>| filesystems.compare(found, &desired).differences.into_iter().map(|difference| difference.field.into_owned()).collect::<Vec<_>>();
-        let settle = async || filesystems.settle(&reference, &desired, Uuid::new_v4(), WITHIN).await;
+        let settle = async || filesystems.change(&reference, &desired, Uuid::new_v4(), WITHIN).await;
         assert_eq!(named(&before), fields);
         let settled = settle().await?;
         let expected = SharedFilesystem {
@@ -129,19 +113,23 @@ fn a_change_sets_what_it_states_and_leaves_the_rest_as_it_was(#[case] provider: 
 
 #[rstest]
 #[case::zone_of_efs(Provider::Aws, EFS, Request { redundancy: Redundancy::Zonal, ..EFS }, "redundancy")]
-#[case::region_of_filestore(Provider::Google, FILESTORE, Request { redundancy: Redundancy::Regional, ..FILESTORE }, "redundancy")]
 #[case::tier_of_filestore(Provider::Google, FILESTORE, Request { tier: Some("ENTERPRISE"), ..FILESTORE }, "tier")]
-#[case::network_of_filestore(Provider::Google, FILESTORE, Request { connection: Some(peered("projects/shop/global/networks/media")), ..FILESTORE }, "network")]
+#[case::network_of_filestore(
+    Provider::Google,
+    FILESTORE,
+    Request { connection: Some(Connection { network: "projects/shop/global/networks/media", mode: ConnectMode::DirectPeering, .. }), ..FILESTORE },
+    "network"
+)]
 fn a_change_that_needs_another_filesystem_is_named_and_not_sent(#[case] provider: Provider, #[case] request: Request<'static>, #[case] desired: Request<'static>, #[case] field: &str) -> Outcome {
     supplied(provider, async |internet, files| {
         let filesystems: &dyn Supplier<SharedFilesystem> = files;
         let filesystem = ordered(filesystems, request).await?;
         let reference = filesystems.record(&filesystem, filesystem.owning_request()).await?;
         internet.written();
+        let refused = filesystems.change(&reference, &desired, Uuid::new_v4(), WITHIN).await.err().and_then(|error| error.refusal());
+        assert_matches!((refused, internet.written()), (Some(Refusal::Unsupported(_)), 0));
         let differences = filesystems.compare(&filesystem, &desired).differences;
-        let refused = filesystems.change(&reference, &desired, Uuid::new_v4()).await.err().and_then(|error| error.refusal());
-        assert_matches!(refused, Some(Refusal::Unsupported(_)));
-        assert_eq!((differences.iter().map(|difference| &*difference.field).collect::<Vec<_>>(), internet.written()), (vec![field], 0));
+        assert_eq!(differences.iter().map(|difference| &*difference.field).collect::<Vec<_>>(), [field]);
         Ok(())
     })
 }

@@ -50,6 +50,8 @@ internal enum ApiStyle
     Exploded,
     Verbatim,
     Json,
+    Items,
+    Bytes,
 }
 
 internal sealed class ApiContracts(JsonSerializerContext context)
@@ -72,7 +74,7 @@ internal sealed class ApiContracts(JsonSerializerContext context)
         {
             (_, JsonValueKind.Undefined or JsonValueKind.Null) => [],
             (ApiStyle.Json, _) => [(null, written.GetRawText())],
-            (_, JsonValueKind.Array) => [.. from item in written.EnumerateArray() where item.ValueKind is not JsonValueKind.Null select ((string?)null, Scalar(item))],
+            (_, JsonValueKind.Array) => [.. from item in written.EnumerateArray() where item.ValueKind is not JsonValueKind.Null select ((string?)null, style is ApiStyle.Items ? item.GetRawText() : Scalar(item))],
             (_, JsonValueKind.Object) => [.. from field in written.EnumerateObject() where field.Value.ValueKind is not JsonValueKind.Null select ((string?)field.Name, Scalar(field.Value))],
             _ => [(null, Scalar(written))],
         };
@@ -123,12 +125,9 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
 
     internal ApiRequest Query<T>(string name, T value, ApiStyle style)
     {
-        query.AddRange(style switch
-        {
-            ApiStyle.Exploded => contracts.Members(value, style).Select(member => $"{Uri.EscapeDataString(member.Name ?? name)}={Uri.EscapeDataString(member.Value)}"),
-            _ when contracts.Text(value, style, Uri.EscapeDataString) is { } text => [$"{Uri.EscapeDataString(name)}={text}"],
-            _ => [],
-        });
+        query.AddRange(style is ApiStyle.Delimited && contracts.Text(value, style, Uri.EscapeDataString) is { } text
+            ? [$"{Uri.EscapeDataString(name)}={text}"]
+            : contracts.Members(value, style).Select(member => $"{Uri.EscapeDataString(member.Name ?? name)}={Uri.EscapeDataString(member.Value)}"));
         return this;
     }
 
@@ -166,9 +165,9 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    internal ApiRequest Fields<T>(string name, IEnumerable<T>? values, ApiStyle style)
+    internal ApiRequest Form<T>(string name, T value, ApiStyle style)
     {
-        foreach (string text in (values ?? []).Select(value => contracts.Text(value, style)).OfType<string>()) Form().fields!.Add(new(name, text));
+        foreach ((string? _, string text) in contracts.Members(value, style)) Form().fields!.Add(new(name, text));
         return this;
     }
 
@@ -178,13 +177,9 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    internal ApiRequest Parts<T>(string name, IEnumerable<T>? values, ApiStyle style, string? mediaType = null)
+    internal ApiRequest Multipart<T>(string name, T value, ApiStyle style, string? mediaType = null)
     {
-        foreach (string text in (values ?? []).Select(value => contracts.Text(value, style)).OfType<string>())
-        {
-            Attach(new ByteArrayContent(Encoding.UTF8.GetBytes(text)), $"form-data; name=\"{Quoted(name)}\"", mediaType);
-        }
-
+        foreach ((string? _, string text) in contracts.Members(value, style)) Attach(new ByteArrayContent(Encoding.UTF8.GetBytes(text)), $"form-data; name=\"{Quoted(name)}\"", mediaType);
         return this;
     }
 
@@ -249,25 +244,23 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    internal async IAsyncEnumerable<T> LinesAsync<T>(string mediaType, Func<ApiContent, T> read, Action<HttpRequestMessage>? configure, [EnumeratorCancellation] CancellationToken cancellationToken)
+    internal async IAsyncEnumerable<T> LinesAsync<T>(string mediaType, Func<ApiAnswer, T> read, Action<HttpRequestMessage>? configure, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await StartAsync(HttpCompletionOption.ResponseHeadersRead, mediaType, configure, cancellationToken).ConfigureAwait(false);
         Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await foreach (byte[] line in ReadLinesAsync(PipeReader.Create(body), cancellationToken).ConfigureAwait(false))
         {
-            if (line.AsSpan().ContainsAnyExcept(" \t\r"u8)) yield return Item(response, line, read);
+            if (line.AsSpan().ContainsAnyExcept(" \t\r"u8)) yield return new ApiAnswer(response, line, Encoding.UTF8, contracts, "").Decode(read);
         }
     }
 
-    internal async IAsyncEnumerable<SseItem<T>> EventsAsync<T>(string mediaType, Func<string, ApiContent, T> read, Action<HttpRequestMessage>? configure, [EnumeratorCancellation] CancellationToken cancellationToken)
+    internal async IAsyncEnumerable<SseItem<T>> EventsAsync<T>(string mediaType, Func<ApiAnswer, T> read, Action<HttpRequestMessage>? configure, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         using HttpResponseMessage response = await StartAsync(HttpCompletionOption.ResponseHeadersRead, mediaType, configure, cancellationToken).ConfigureAwait(false);
         Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        SseParser<T> events = SseParser.Create(body, (name, data) => Item(response, data.ToArray(), item => read(name, item)));
+        SseParser<T> events = SseParser.Create(body, (name, data) => new ApiAnswer(response, data.ToArray(), Encoding.UTF8, contracts, name).Decode(read));
         await foreach (SseItem<T> item in events.EnumerateAsync(cancellationToken).ConfigureAwait(false)) yield return item;
     }
-
-    private T Item<T>(HttpResponseMessage response, byte[] bytes, Func<ApiContent, T> read) => new ApiAnswer(response, new(bytes, Encoding.UTF8, contracts)).Decode(answer => read(answer.Body));
 
     private static async IAsyncEnumerable<byte[]> ReadLinesAsync(PipeReader pipe, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -329,29 +322,23 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
 
 // --- [DECODING]
 
-internal sealed class ApiContent(byte[] bytes, Encoding encoding, ApiContracts contracts)
+internal sealed class ApiAnswer(HttpResponseMessage response, byte[] bytes, Encoding encoding, ApiContracts contracts, string? name = null)
 {
+    internal HttpStatusCode Status => response.StatusCode;
+
+    internal string Name => name ?? "";
+
     internal byte[] Bytes => bytes;
 
     internal string Text => new StreamReader(new MemoryStream(bytes), encoding).ReadToEnd();
 
-    internal T Json<T>(bool isNullable = false) =>
-        JsonSerializer.Deserialize(new MemoryStream(bytes), contracts.Of<T>()) is T value ? value : isNullable ? default(T)! : throw new JsonException("The value is `null`, which its description does not state");
-}
+    private bool IsJson => name is not null || MediaType(response) is "" or [.., '/' or '+', 'j', 's', 'o', 'n'];
 
-internal sealed class ApiAnswer(HttpResponseMessage response, ApiContent body)
-{
-    internal HttpStatusCode Status => response.StatusCode;
-
-    internal ApiContent Body => body;
-
-    internal byte[] Bytes => body.Bytes;
-
-    internal string Text => body.Text;
-
-    private bool IsJson => MediaType(response) is "" or [.., '/' or '+', 'j', 's', 'o', 'n'];
-
-    internal T Json<T>(bool isNullable = false) => IsJson ? body.Json<T>(isNullable) : throw Undocumented();
+    internal T Json<T>(bool isNullable = false)
+    {
+        if (!IsJson) throw Undocumented();
+        return JsonSerializer.Deserialize(new MemoryStream(bytes), contracts.Of<T>()) is T value ? value : isNullable ? default(T)! : throw new JsonException("The value is `null`, which its description does not state");
+    }
 
     internal T Decode<T>(Func<ApiAnswer, T> read)
     {
@@ -372,7 +359,7 @@ internal sealed class ApiAnswer(HttpResponseMessage response, ApiContent body)
     internal static async Task<ApiAnswer> ReadAsync(HttpResponseMessage response, ApiContracts contracts, CancellationToken cancellationToken)
     {
         byte[] bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-        return new(response, new(bytes, Charset(response.Content.Headers.ContentType?.CharSet), contracts));
+        return new(response, bytes, Charset(response.Content.Headers.ContentType?.CharSet), contracts);
     }
 
     internal static string MediaType(HttpResponseMessage response) => response.Content.Headers.TryGetValues("Content-Type", out IEnumerable<string>? values) ? Essence(string.Join(',', values)) : "";

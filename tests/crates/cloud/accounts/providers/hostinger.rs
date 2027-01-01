@@ -18,15 +18,12 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
             let installed = json!({ "hostname": setup["hostname"], "data_center_id": setup["data_center_id"] });
             let server = objects.create(&format!("{place}/{number}"), &merged(installed, &subscription));
             let order = merged(objects.template("order").cloned().unwrap_or_default(), &subscription);
+            objects.stock(&format!("api/billing/v1/subscriptions/subscription-{number}"), &json!({}));
             Ok(found(&json!({ "order": order, "virtual_machine": server })))
         }
         ("POST", [parent @ .., "setup"]) => {
             let installed = json!({ "state": "running", "hostname": at(&call.body, "/hostname"), "data_center_id": at(&call.body, "/data_center_id") });
             objects.edit(&parent.join("/"), &installed).map(found).ok_or(StatusCode::NOT_FOUND)
-        }
-        ("GET", [server @ .., "ongoing-action"]) => {
-            let lock = &objects.get(&server.join("/")).ok_or(StatusCode::NOT_FOUND)?["actions_lock"];
-            Ok(found(&json!({ "data": objects.get(&place).filter(|_| *lock == "locked"), "actions_lock": lock })))
         }
         ("POST", [parent @ .., kind @ "subscriptions", subscription, "upgrade"] | [parent @ .., kind @ "subscriptions", subscription, "upgrade", "estimate"]) => {
             let held = objects.get(&format!("{}/{kind}/{subscription}", parent.join("/"))).or_else(|| objects.template(kind)).ok_or(StatusCode::NOT_FOUND)?;
@@ -63,7 +60,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
                 objects.template(kind).cloned().unwrap_or_default()
             });
             let is_over = text(&ending, "/expires_at") < "2026";
-            objects.resources.retain(|_, held| !is_over || held["subscription_id"] != *subscription);
+            objects.resources.retain(|_, held| !is_over || held["subscription_id"] != *subscription && held["id"] != *subscription);
             Ok(found(&ending))
         }
         _ => Err(StatusCode::NOT_FOUND),

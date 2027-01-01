@@ -1,6 +1,6 @@
 use core::ops::Deref;
 
-use zirbana_resources::{Request, Resource, Value};
+use zirbana_resources::{Resource, Value};
 
 use crate::engine::Lease;
 use crate::protocol::{Operation, Part};
@@ -30,8 +30,6 @@ impl<T> Deref for Container<T> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Lease {
-    pub(crate) fn resource<T: Value>(&self, resource: &Resource<T, Request>) -> Result<Container<T>, FixtureError> { self.container(Part::Resource(resource.request.key), resource) }
-
     pub(crate) fn container<T: Value, R>(&self, part: Part, reader: &Resource<T, R>) -> Result<Container<T>, FixtureError> {
         let app = reader.app;
         let values = match part {

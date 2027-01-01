@@ -193,13 +193,8 @@ impl<S: Store> Run<'_, S> {
         let length = |steps: u32| PositiveDuration::new(TIME_STEP * steps).filter(|_| !is_stream);
         let (delay, lifetime, retention) = (length(delay), deadline.and_then(length), key.and_then(|key| length(key.retention)));
         let job = NewJob::new(&number)?;
-        let job = match (key, retention) {
-            (Some(key), Some(retention)) => job.with_retained_key(key.name.to_owned(), retention),
-            (Some(key), None) => job.with_key(key.name.to_owned()),
-            (None, _) => job,
-        };
-        let job = delay.into_iter().fold(job, NewJob::with_delay);
-        let id = self.store.send(&lifetime.into_iter().fold(job, NewJob::with_deadline)).await?;
+        let job = if let Some(key) = key { job.with_retained_key(key.name.to_owned(), retention) } else { job };
+        let id = self.store.send(&job.with_delay(delay).with_deadline(lifetime)).await?;
         let key = key.map(|key| key.name);
         let twin = self.jobs.iter().position(|job| !is_stream && job.claims(key, now));
         prop_assert_eq!(self.jobs.iter().position(|job| job.id == id), twin, "the job that answers send {} under the key {:?}", number, key);
@@ -310,7 +305,7 @@ impl<S: Store> Run<'_, S> {
                     Ok(EffectOutcome::Unknown { receipt: Some(turn.to_string()) })
                 };
                 let charged = delivery.step_external(Self::CHARGE, lookup, dispatch).await;
-                match charged.map_err(JobsError::from) {
+                match charged {
                     Ok(value) => Ok(Some((delivery, Answer::Value(value)))),
                     Err(unknown @ JobsError::ExternalUnknown { .. }) => delivery.complete(unknown.into()).await.map(|()| None),
                     Err(refused) => Err(refused),
@@ -318,7 +313,7 @@ impl<S: Store> Run<'_, S> {
             }
             Operation::Step(name) => {
                 let recorded = delivery.step(name, async |_| Ok::<_, JobsError>(turn)).await;
-                recorded.map(|value| Some((delivery, Answer::Value(value)))).map_err(JobsError::from)
+                recorded.map(|value| Some((delivery, Answer::Value(value))))
             }
             Operation::Sleep => delivery.sleep(length).await.map(|resumed| Some((resumed, Answer::Elapsed))),
             Operation::Wait(name) => delivery.wait(name, positive(length)).await.map(|(resumed, received)| match received {

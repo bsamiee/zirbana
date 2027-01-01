@@ -2,9 +2,9 @@ use core::num::NonZero;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Location, Lookup, ObjectReference, Observation, Provider, ProviderError, Resource, Supplier, hostinger};
+use zirbana_accounts::{Location, Lookup, ObjectReference, Observation, Provider, ProviderError, Resource, Supplier, hostinger};
 use zirbana_accounts_tests::{Internet, Objects, Outcome, accounts};
-use zirbana_compute::machines::{self, Launch, Machine, MachineOrder, Size};
+use zirbana_compute::machines::{self, Launch, MachineOrder, Size};
 use zirbana_compute::{Compute, LoginKey};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -31,7 +31,6 @@ pub(crate) async fn account(provider: Provider, internet: &Internet) -> Outcome<
 pub(crate) fn azure() -> Result<zirbana_accounts::azure::Subscription, ProviderError> { accounts::azure(Some("shop"), Some("West Europe")) }
 pub(crate) fn google() -> Outcome<zirbana_accounts::google::Project> { accounts::google("shop", Location { region: None, zone: Some("us-central1-a".to_owned()) }) }
 
-pub(crate) fn server(id: &str) -> ObjectReference { ObjectReference::new::<Machine>(Identity { id: id.to_owned(), immutable: "7000".to_owned() }, Some(OWNER)) }
 pub(crate) fn owned<T: Resource>(found: &Observation<T>) -> ObjectReference { ObjectReference::new::<T>(found.identity.clone(), Some(OWNER)) }
 pub(crate) async fn found<T: Resource>(supplier: &dyn Supplier<T>, id: &str) -> Outcome<Observation<T>> { supplier.read(Lookup::Id(id)).await?.ok_or_else(|| format!("{id} is gone").into()) }
 

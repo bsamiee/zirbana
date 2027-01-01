@@ -3,16 +3,13 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 use fs_err::tokio::File;
-use nonempty_collections::nev;
-use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Artifact, Build, BuildContext, BuildError, Builder, Capture, Content, Dockerfile, Files, Image, Variable, VariableName};
+use zirbana_build::{Build, BuildError, Builder, Capture, Content, Dockerfile, Files, Image, Variable, VariableName};
 use zirbana_docker::containers::temporary::IMAGES;
-use zirbana_docker_tests::Service;
 use zirbana_registry::Client;
 
-use super::{Outcome, engine, loaded, repository, run, unique};
+use super::{Outcome, engine, unique};
 use crate::capture;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -24,16 +21,6 @@ async fn captured(checkout: &TempDir, recipe: &str, dockerfile: Dockerfile) -> O
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_dockerfile_reads_the_epoch_of_the_image_it_builds() -> Outcome<()> {
-    let (docker, checkout) = (engine()?, TempDir::new()?);
-    let recipe = format!("FROM {}\nUSER 0\nARG SOURCE_DATE_EPOCH\nRUN echo \"$SOURCE_DATE_EPOCH\" > /epoch\nENTRYPOINT [\"cat\"]\n", IMAGES.curl);
-    let capture = captured(&checkout, &recipe, Dockerfile { path: "Dockerfile".into(), .. }).await?;
-    let image = loaded(&docker, &capture, &repository()?).await?;
-    assert_eq!(String::from_utf8(run(&image, &["/epoch"])?.stdout)?, "0\n", "epoch in {}", image.reference);
-    Ok(())
-}
 
 #[tokio::test]
 async fn a_dockerfile_mounts_a_secret_that_is_not_text() -> Outcome<()> {
@@ -86,31 +73,6 @@ async fn a_build_leaves_the_files_of_its_stages_in_one_archive(#[case] files: Fi
     }
     assert_eq!(contents, expected.iter().map(|&path| (path.to_owned(), (word.clone(), true))).collect(), "files of {files:?}");
     let unknown = capture.files(&platform, Files::Difference { from: "workspace", to: "absent" }, &build, tokio::io::sink()).await;
-    assert_matches!(unknown, Err(BuildError::Solve { step: None, reason, .. }) if reason.contains("absent"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_dockerfile_reads_the_folder_the_image_and_the_app_it_names_as_contexts_from_a_stored_capture() -> Outcome<()> {
-    let (docker, checkout) = (engine()?, TempDir::new()?);
-    for (path, text) in [("shared/greeting.txt", "hello\n"), ("shared/run.log", "noise\n"), ("shared/.dockerignore", "*.log\n"), ("site/index.html", "page\n")] {
-        let file = checkout.path().join(path);
-        fs_err::create_dir_all(file.parent().unwrap_or(&file))?;
-        fs_err::write(file, text)?;
-    }
-    fs_err::create_dir(checkout.path().join("api"))?;
-    let recipe = "FROM tools\nUSER 0\nCOPY --from=shared . /shared\nCOPY --from=site /public/index.html /site.html\nRUN ls /shared > /listing\nENTRYPOINT [\"cat\"]\n";
-    let site = BuildContext::App(Box::new(Image { content: Content::Files("site".into()), .. }));
-    let contexts = [("shared", BuildContext::Folder("shared".into())), ("site", site), ("tools", BuildContext::Image(IMAGES.curl.clone()))].map(|(name, context)| (name.to_owned(), context));
-    let capture = captured(&checkout, recipe, Dockerfile { path: "api/Dockerfile".into(), contexts: contexts.into(), .. }).await?;
-    let (registry, apps, digest) = (Client::default(), Reference::with_tag(Service::registry(None)?.address, "apps".to_owned(), String::new()), capture.digest());
-    capture.publish(&registry, &apps).await?;
-    drop((capture, checkout));
-    let stored = Capture::find(&registry, &apps, &digest, &nev![docker.daemon().await?.platform], None).await?;
-    let Some(Artifact::Capture(stored)) = stored else { return Err(format!("{stored:?} in place of the capture").into()) };
-    assert_eq!(stored.digest(), digest);
-    let image = loaded(&docker, &stored, &repository()?).await?;
-    let printed = run(&image, &["/shared/greeting.txt", "/site.html", "/listing"])?;
-    assert_eq!(String::from_utf8(printed.stdout)?, "hello\npage\ngreeting.txt\n");
+    assert_matches!(unknown, Err(BuildError::Solve { step: None, reason, .. }) if reason.contains("absent"), "a stage that the Dockerfile lacks");
     Ok(())
 }

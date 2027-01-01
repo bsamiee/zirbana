@@ -1,17 +1,16 @@
-use core::{num::NonZero, str::FromStr};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use serde::{Deserialize, Serialize};
-use serde_with::{DeserializeFromStr, FromInto, SerializeDisplay};
+use serde_with::FromInto;
 use zirbana_service_manager::supervision::Logs;
 
 use crate::app::process::{Lifecycle, Trigger};
 use crate::decoding::entries;
-use crate::errors::InvalidValue;
 use crate::file::{FileContent, FilePath, MountPath, ProgramFile};
-use crate::names::ContainerVariable;
+use crate::names::{ContainerVariable, parsed};
 use crate::quantities::{Cpus, Duration, Size};
 use crate::reference::{Address, Id, Kind, ProgramReference};
 use crate::registry::parse_image_reference;
@@ -50,8 +49,8 @@ pub struct Container<O = (), I = ImageReference> {
     #[serde_as(deserialize_as = "BTreeMap<_, FromInto<FileContent>>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<FilePath, ProgramFile> = BTreeMap::new(),
-    #[schemars(description = "Container removal policy. Defaults to `stable`.")]
-    pub lifetime: Lifetime = Lifetime::Stable,
+    #[schemars(description = "Time after which the engine removes the container. Omit to keep it until it leaves the definition.")]
+    pub lifetime: Option<Lifetime> = None,
     #[schemars(description = "Run continuously or create a fresh container on request.", with = "String", extend("enum" = ["continuous", "manual"]))]
     pub run: Trigger = Trigger::Continuous,
     #[schemars(description = "Time an on-demand container may run before it is stopped.")]
@@ -71,32 +70,19 @@ pub struct Container<O = (), I = ImageReference> {
     pub on: O,
 }
 
-impl Container {
-    pub fn new(id: Id<{ Kind::Container }>, image: ImageReference) -> Self { Self { id, image, keep: Lifecycle::default(), logs: Logs::default(), on: (), .. } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, DeserializeFromStr, SerializeDisplay, derive_more::AsRef, derive_more::Display)]
+#[parsed(withheld "an image with its name in lowercase, such as `ghcr.io/acme/shop:1.2` or `nginx@sha256:<64 hexadecimal digits>`", Hash, derive_more::AsRef, derive_more::Display)]
 pub struct ImageReference(Reference);
 
-crate::Rewrite! { ImageReference }
-
-impl FromStr for ImageReference {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> { parse_image_reference(text).map(|(reference, _)| Self(reference)) }
+impl ImageReference {
+    fn read(text: &str) -> Option<Self> { parse_image_reference(text).map(|(reference, _)| Self(reference)) }
 }
 
 #[record(Copy)]
-#[schemars(description = "When the engine removes a container.")]
-pub enum Lifetime {
-    #[schemars(description = "Remove once the time has passed.", transform = builder(&["time"]))]
-    Expiring {
-        #[schemars(description = "Lifetime before automatic removal.")]
-        time: Duration,
-        #[schemars(description = "Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.")]
-        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-        renew: bool,
-    },
-    #[schemars(description = "Keep until explicitly removed.")]
-    Stable,
+#[schemars(description = "How long a temporary container exists.")]
+pub struct Lifetime {
+    #[schemars(description = "Time from the start of the container to its removal.")]
+    pub time: Duration,
+    #[schemars(description = "Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.")]
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub renew: bool = false,
 }

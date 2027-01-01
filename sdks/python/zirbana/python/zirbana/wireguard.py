@@ -2,18 +2,12 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["Network", "network"]
-
-
-class Network(_values.Declaration):
-    """WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it."""
-
-    __slots__ = ()
+__all__ = ["network"]
 
 
 
@@ -23,7 +17,7 @@ def network(
     port: int | None = None,
     range: zirbana.Ipv4Net | None = None,
     relay: zirbana.Machine | None = None,
-) -> Network:
+) -> zirbana.Mesh:
     """WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it.
 
     Args:
@@ -32,4 +26,4 @@ def network(
         range: Private IPv4 range that numbers the machines, such as `10.77.0.0/24`. By default, the engine picks one that no machine and no declared network uses, and keeps it.
         relay: Machine that forwards between two others when neither has an address that the other reaches. It can read what it forwards.
     """
-    return _values.build(Network, {"mtu": mtu, "port": port, "range": range, "relay": relay}, tag="wireguard.network")
+    return _values.build(zirbana.Mesh, {"mtu": mtu, "port": port, "range": range, "relay": relay}, tag="wireguard.network")

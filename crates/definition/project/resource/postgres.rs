@@ -146,7 +146,7 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Structure, D::Error> {
         UntaggedEnumVisitor::new()
             .expecting("a folder of SQL, or `{ folder, lockTimeout, renames, allow, partitions }`")
-            .string(|folder| Folder::try_new(folder).map(Structure::from).map_err(Error::custom))
+            .string(|folder| folder.parse::<Folder>().map(Structure::from).map_err(Error::custom))
             .map(|options| options.deserialize())
             .deserialize(deserializer)
     }

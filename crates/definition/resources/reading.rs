@@ -5,10 +5,7 @@ use std::{env, ffi::OsString, path::PathBuf};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub trait Value: Sized {
-    fn read(
-        source: &mut dyn FnMut(&str) -> Option<OsString>,
-        name: &str,
-    ) -> Result<Self, Vec<Fault>>;
+    fn read(source: &mut dyn FnMut(&str) -> Option<OsString>, name: &str) -> Result<Self, Vec<Fault>>;
 }
 
 pub trait Scalar: Sized {
@@ -18,16 +15,8 @@ pub trait Scalar: Sized {
 }
 
 impl<T: Scalar> Value for T {
-    fn read(
-        source: &mut dyn FnMut(&str) -> Option<OsString>,
-        name: &str,
-    ) -> Result<Self, Vec<Fault>> {
-        let missing = || {
-            vec![Fault {
-                variable: name.to_owned(),
-                reason: Reason::Missing,
-            }]
-        };
+    fn read(source: &mut dyn FnMut(&str) -> Option<OsString>, name: &str) -> Result<Self, Vec<Fault>> {
+        let missing = || vec![Fault { variable: name.to_owned(), reason: Reason::Missing }];
         Option::<T>::read(source, name)?.ok_or_else(missing)
     }
 }
@@ -70,45 +59,19 @@ pub struct Resource<T, R = ()> {
 }
 
 impl<T> Resource<T> {
-    pub const fn new(app: &'static str, variable: &'static str) -> Self {
-        Self {
-            app,
-            variable,
-            request: (),
-            value: PhantomData,
-        }
-    }
+    pub const fn new(app: &'static str, variable: &'static str) -> Self { Self { app, variable, request: (), value: PhantomData } }
 }
 
 impl<T: Value, R> Resource<T, R> {
-    pub fn read(&self) -> Result<T, Unset> {
-        self.read_from(|name| env::var_os(name))
-            .map_err(|error| Unset {
-                is_environment: true,
-                ..error
-            })
-    }
+    pub fn read(&self) -> Result<T, Unset> { self.read_from(|name| env::var_os(name)).map_err(|error| Unset { is_environment: true, ..error }) }
 
-    pub fn read_from<S: Into<OsString>>(
-        &self,
-        mut source: impl FnMut(&str) -> Option<S>,
-    ) -> Result<T, Unset> {
-        T::read(
-            &mut |name: &str| source(name).map(Into::into),
-            self.variable,
-        )
-        .map_err(|faults| Unset {
-            app: self.app,
-            faults,
-            is_environment: false,
-        })
+    pub fn read_from<S: Into<OsString>>(&self, mut source: impl FnMut(&str) -> Option<S>) -> Result<T, Unset> {
+        T::read(&mut |name: &str| source(name).map(Into::into), self.variable).map_err(|faults| Unset { app: self.app, faults, is_environment: false })
     }
 }
 
 impl<T, R: Copy> Clone for Resource<T, R> {
-    fn clone(&self) -> Self {
-        *self
-    }
+    fn clone(&self) -> Self { *self }
 }
 
 impl<T, R: Copy> Copy for Resource<T, R> {}
@@ -120,10 +83,7 @@ impl<T, R: Copy> Copy for Resource<T, R> {}
 pub enum Reason {
     Missing,
     NotUnicode,
-    Malformed {
-        value: String,
-        expected: &'static str,
-    },
+    Malformed { value: String, expected: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,25 +118,13 @@ impl fmt::Display for Unset {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let app = self.app;
         write!(formatter, "app {app} cannot read its resources: ")?;
-        self.faults.iter().try_fold("", |separator, fault| {
-            write!(formatter, "{separator}{fault}").map(|()| ", ")
-        })?;
-        self.is_environment
-            .then(|| {
-                write!(
-                    formatter,
-                    ": start it with `zirbana exec app:{app} -- <command>`"
-                )
-            })
-            .transpose()
-            .map(drop)
+        self.faults.iter().try_fold("", |separator, fault| write!(formatter, "{separator}{fault}").map(|()| ", "))?;
+        self.is_environment.then(|| write!(formatter, ": start it with `zirbana exec app:{app} -- <command>`")).transpose().map(drop)
     }
 }
 
 impl fmt::Debug for Unset {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
-    }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, formatter) }
 }
 
 impl Error for Unset {}
@@ -187,31 +135,17 @@ impl Error for Unset {}
 pub struct Secret(String);
 
 impl<T: Into<String>> From<T> for Secret {
-    fn from(text: T) -> Self {
-        Self(text.into())
-    }
+    fn from(text: T) -> Self { Self(text.into()) }
 }
 
 impl Deref for Secret {
     type Target = str;
 
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Scalar for Secret {
-    const EXPECTED: &'static str = "text";
-
-    fn parse(text: &str) -> Option<Self> {
-        Some(text.into())
-    }
+    fn deref(&self) -> &str { &self.0 }
 }
 
 impl fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("<hidden>")
-    }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("<hidden>") }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,13 +155,9 @@ impl<T: Into<String>> From<T> for DatabaseUrl {
     fn from(url: T) -> Self {
         let url = url.into();
         let (address, query) = url.split_once('?').unwrap_or_default();
-        let (roots, options) = query
-            .split('&')
-            .partition::<Vec<_>, _>(|option| *option == "sslrootcert=system");
+        let (roots, options) = query.split('&').partition::<Vec<_>, _>(|option| *option == "sslrootcert=system");
         let verified = roots.first().map(|_| {
-            let kept = options
-                .iter()
-                .filter(|option| !option.starts_with("sslmode="));
+            let kept = options.iter().filter(|option| !option.starts_with("sslmode="));
             let options = kept.copied().chain(["sslmode=verify-full"]);
             format!("{address}?{}", options.collect::<Vec<_>>().join("&"))
         });
@@ -238,39 +168,18 @@ impl<T: Into<String>> From<T> for DatabaseUrl {
 impl Deref for DatabaseUrl {
     type Target = str;
 
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Scalar for DatabaseUrl {
-    const EXPECTED: &'static str = "a URL";
-
-    fn parse(text: &str) -> Option<Self> {
-        Some(text.into())
-    }
+    fn deref(&self) -> &str { &self.0 }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<T: Scalar> Value for Option<T> {
-    fn read(
-        source: &mut dyn FnMut(&str) -> Option<OsString>,
-        name: &str,
-    ) -> Result<Self, Vec<Fault>> {
+    fn read(source: &mut dyn FnMut(&str) -> Option<OsString>, name: &str) -> Result<Self, Vec<Fault>> {
         let value = source(name).map(|text| {
             let value = text.into_string().map_err(|_| Reason::NotUnicode)?;
-            T::parse(&value).ok_or(Reason::Malformed {
-                value,
-                expected: T::EXPECTED,
-            })
+            T::parse(&value).ok_or(Reason::Malformed { value, expected: T::EXPECTED })
         });
-        value.transpose().map_err(|reason| {
-            vec![Fault {
-                variable: name.to_owned(),
-                reason,
-            }]
-        })
+        value.transpose().map_err(|reason| vec![Fault { variable: name.to_owned(), reason }])
     }
 }
 
@@ -285,7 +194,9 @@ macro_rules! scalars {
 }
 
 scalars! {
-    String: "text", |text| Some(text.to_owned());
+    String: "text", |text| Some(text.into());
+    Secret: "text", |text| Some(text.into());
+    DatabaseUrl: "a URL", |text| Some(text.into());
     PathBuf: "a path", |text| Some(text.into());
     IpAddr: "an IP address", |text| text.parse().ok();
     SocketAddr: "an IP address with a port", |text| text.parse().ok();

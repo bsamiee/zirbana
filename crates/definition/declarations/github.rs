@@ -7,8 +7,8 @@ use crate::declaration::Body;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 crate::declaration::types! {
-    EngineRelease from serde_json::Value;
-    PreviewPolicy from serde_json::Value;
+    EngineRelease;
+    PreviewPolicy;
     Delivery by delivery;
 }
 

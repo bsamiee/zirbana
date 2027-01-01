@@ -2,26 +2,23 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Launch", "Machine", "machine"]
+__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Launch", "machine"]
 
 
 type Endpoint = EndpointUnix | EndpointHttps
-
 
 
 class EndpointHttps(TypedDict, closed=True):
     https: str
 
 
-
 class EndpointUnix(TypedDict, closed=True):
     unix: str
-
 
 
 class Launch(TypedDict, closed=True):
@@ -37,12 +34,6 @@ class Launch(TypedDict, closed=True):
     """Simple streams server that holds the image. Omit to use an image of the Incus server."""
 
 
-class Machine(_values.Declaration):
-    """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing."""
-
-    __slots__ = ()
-
-
 
 def machine(
     *,
@@ -53,7 +44,7 @@ def machine(
     launch: Launch | None = None,
     memory: zirbana.Size | None = None,
     pool: str | None = None,
-) -> Machine:
+) -> zirbana.Capacity:
     """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing.
 
     Args:
@@ -62,7 +53,7 @@ def machine(
         pool: Storage pool of the machine's independent disks.
     """
     return _values.build(
-        Machine,
+        zirbana.Capacity,
         {
             "endpoint": endpoint,
             "project": project,

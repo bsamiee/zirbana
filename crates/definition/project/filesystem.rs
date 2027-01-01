@@ -1,12 +1,7 @@
-use core::str::FromStr;
-
-use schemars::JsonSchema;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Host;
 
-use crate::errors::InvalidValue;
 use crate::file::FilePath;
-use crate::names::text;
+use crate::names::{parsed, text};
 use crate::provider::{ProviderAccount, ProviderScope, aws, azure, google};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record};
@@ -66,20 +61,18 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
-#[schemars(with = "String", description = "Exported directory as `host:/path`, such as `nas.example.com:/archive`. An IPv6 address stands in brackets.")]
+#[parsed(named "an exported directory such as `nas.example.com:/archive`, with an IPv6 address in brackets", derive_more::Display)]
+#[schemars(description = "Exported directory as `host:/path`, such as `nas.example.com:/archive`. An IPv6 address stands in brackets.")]
 #[display("{host}:{path}")]
 pub struct ExportLocation {
     pub host: Host,
     pub path: ExportPath,
 }
 
-impl FromStr for ExportLocation {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let parsed = text.split_once(":/").and_then(|(host, path)| Some(Self { host: Host::parse(host).ok()?, path: format!("/{path}").parse().ok()? }));
-        parsed.ok_or_else(|| InvalidValue::new("an exported directory such as `nas.example.com:/archive`, with an IPv6 address in brackets", text))
+impl ExportLocation {
+    fn read(text: &str) -> Option<Self> {
+        let (host, path) = text.split_once(":/")?;
+        Some(Self { host: Host::parse(host).ok()?, path: format!("/{path}").parse().ok()? })
     }
 }
 

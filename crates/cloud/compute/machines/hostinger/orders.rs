@@ -26,8 +26,8 @@ use crate::machines::{BootDisk, Machine, Request};
 pub struct Launch {
     pub price: String,
     pub template: NonZero<u64>,
-    pub payment_method: Option<NonZero<u64>>,
-    pub post_install_script: Option<NonZero<u64>>,
+    pub payment_method: Option<NonZero<u64>> = None,
+    pub post_install_script: Option<NonZero<u64>> = None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,10 +52,6 @@ impl Setup {
             ssh_keys: vec![request.login.public.to_owned()],
             post_install_script_id: launch.post_install_script,
         })
-    }
-
-    fn fits(&self, server: &VirtualMachine, paid: Option<&str>) -> bool {
-        server.data_center_id.is_none_or(|center| center == self.data_center_id) && server.subscription_id.as_deref().zip(paid).is_none_or(|(current, paid)| current == paid)
     }
 }
 
@@ -153,13 +149,11 @@ impl Compute for Account {
         };
         let orphans = subscriptions.into_iter().filter(|subscription| !subscription.is_ending()).filter_map(|subscription| {
             let server = delivered.get(subscription.id.as_str()).copied();
-            let total = subscription.amount(subscription.total_price);
-            let plan = server.and_then(|server| server.plan.clone()).or(subscription.name).filter(|name| sold.is_named(name))?;
-            let machine = server.map(|server| server.id.to_string());
-            let orphan = Orphan { subscription: subscription.id, machine, plan, total, currency: subscription.currency_code, bought_at: subscription.created_at };
-            server.is_none_or(is_unclaimed).then_some(orphan)
+            let plan = server.and_then(|server| server.plan.as_ref()).or(subscription.name.as_ref())?;
+            let is_orphan = sold.is_named(plan) && server.is_none_or(is_unclaimed);
+            is_orphan.then(|| Orphan { subscription: subscription.into(), machine: server.map(|server| server.id.to_string()) })
         });
-        Ok(orphans.sorted_by_key(|orphan| Reverse(orphan.bought_at)).collect())
+        Ok(orphans.sorted_by_key(|orphan| Reverse(orphan.subscription.created_at)).collect())
     }
 
     async fn set_up(&self, machine: &str, request: &Request<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
@@ -171,8 +165,6 @@ impl Compute for Account {
         self.deliver(None, machine.as_deref(), &setup).await?;
         Ok(Receipt::Delivery { order: None, machine, setup }.into())
     }
-
-    async fn cancel(&self, orphan: &Orphan) -> Result<Operation, ProviderError> { self.end_renewal(&orphan.subscription, orphan.machine.as_deref()).await }
 }
 
 impl Account {
@@ -196,15 +188,10 @@ impl Account {
         Ok(Receipt::Upgrade { order: order.accepted()?, machine: id.clone(), from: server.plan }.into())
     }
 
-    pub(super) async fn end_renewal(&self, subscription: &str, machine: Option<&str>) -> Result<Operation, ProviderError> {
-        let subscription = self.client.set_renewal(subscription, false).await?.id;
-        Ok(machine.map_or_default(|machine| Receipt::Ending { machine: machine.to_owned(), subscription }.into()))
-    }
-
     pub(super) async fn deliver(&self, order: Option<&Order>, machine: Option<&str>, setup: &Setup) -> Result<Progress, ProviderError> {
         let paid = order.and_then(|order| order.subscription_id.as_deref());
         let server = match machine {
-            Some(id) => self.server(id).await?,
+            Some(id) => self.fetch((), id).await?,
             None => {
                 let is_delivered = |server: &VirtualMachine| paid.map_or_else(|| server.is_named(&setup.hostname), |paid| server.subscription_id.as_deref() == Some(paid));
                 let servers = self.rows((), None).try_collect::<Vec<_>>().await?;
@@ -219,11 +206,11 @@ impl Account {
                     _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {}", setup.hostname)),
                 })
             }
-            (Some(server), _) if !setup.fits(&server, paid) => Err(PROVIDER.refuse(server.id, Refusal::Replaced)),
+            (Some(server), _) if server.data_center_id.is_some_and(|center| center != setup.data_center_id) => Err(PROVIDER.refuse(server.id, Refusal::Replaced)),
             (Some(server), _) if server.state == State::Initial && server.owner().is_none() && !server.is_locked() => {
                 let id = server.id.to_string();
                 let Err(error) = self.client.submit(Method::POST, path(&id, "setup"), Some(setup)).await else { return Ok(Progress::Pending { after: None }) };
-                let current = self.server(&id).await.ok().flatten();
+                let current = self.fetch((), &id).await.ok().flatten();
                 current.is_some_and(|server| server.is_named(&setup.hostname)).then_some(Progress::Pending { after: None }).ok_or(error)
             }
             (server, _) => self.advance(server, Some(&setup.hostname)).await,

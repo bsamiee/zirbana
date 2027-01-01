@@ -1,44 +1,42 @@
+use core::convert::identity;
 use core::num::NonZero;
 use core::{fmt, iter, slice};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
 use bollard_buildkit_proto::moby::buildkit::v1::{self, Exporter, ListWorkersRequest, SolveRequest};
-use futures::{FutureExt, TryFutureExt};
+use futures::{FutureExt, TryFutureExt, future};
 use hyper_util::rt::TokioIo;
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Digest, Os, Platform};
-use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use secrecy::SecretSlice;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tonic::Status;
-use tonic::transport::{self, Certificate, Channel, ClientTlsConfig, Endpoint, Uri};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use tower::service_fn;
 use zirbana_docker::{Daemon, Docker, progress::Observer};
 use zirbana_registry::{Client, platforms};
 
 use self::cache::insecure;
-use self::file_sync::Folders;
-use self::frontend::option;
-use self::gateway::Gateway;
+use self::gateway::{Gateway, option};
 use self::progress::reason;
-use self::session::Archive;
-use crate::definition::{BUILD_CONTEXT, Capture, Definition, Origin};
+use self::session::{Archive, FileTree};
+use self::sources::policy;
+use crate::capture::BuildInputs;
+use crate::definition::{BUILD_CONTEXT, Capture, Origin};
 use crate::dockerfile::Files;
 use crate::errors::BuildError;
 use crate::secrets::Secrets;
-use crate::variables::{VariableError, VariableName, secrets};
+use crate::source::SourceError;
+use crate::variables::VariableName;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod cache;
-mod file_sync;
-mod frontend;
 mod gateway;
 mod llb;
 mod progress;
@@ -60,21 +58,9 @@ pub struct Offer {
     pub emulated: Vec<Platform> = Vec::new(),
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Tls {
-    pub authority: Option<String> = None,
-    pub identity: Option<Identity> = None,
-}
-
-#[derive(Debug, Clone)]
-pub struct Identity {
-    pub certificate: String,
-    pub key: SecretString,
-}
-
 #[derive(Debug, Clone)]
 pub struct Builder {
-    offers: Vec<Offer>,
+    pub mut(self) offer: Offer,
     engine: Option<String>,
     channel: Channel,
     slots: Arc<Semaphore>,
@@ -82,6 +68,7 @@ pub struct Builder {
 
 impl Builder {
     const EPOCH: &str = "0";
+    const HEADER_LIMIT: u32 = 16 * 1024 * 1024;
 
     pub async fn docker(docker: &Docker) -> Result<Self, BuildError> {
         let Daemon { id, info, .. } = docker.daemon().await?;
@@ -92,31 +79,13 @@ impl Builder {
         };
         let builder = Self { engine: Some(id), ..Self::connect(open).await? };
         let processors = info.ncpu.and_then(|count| usize::try_from(count).ok()).and_then(NonZero::new);
-        Ok(match processors {
-            Some(processors) => builder.with_slots(processors),
-            None => builder,
-        })
+        Ok(processors.into_iter().fold(builder, Self::with_slots))
     }
 
-    pub async fn unix(socket: &Path) -> Result<Self, BuildError> {
-        let socket = socket.to_owned();
-        Self::connect(move || UnixStream::connect(socket.clone())).await
-    }
-
-    pub async fn tcp(address: &str, tls: Option<&Tls>) -> Result<Self, BuildError> {
-        let endpoint = |scheme: &str| Endpoint::from_shared(format!("{scheme}://{address}")).map(limited).map_err(io::Error::other);
-        let endpoint = match tls {
-            None => endpoint("http")?,
-            Some(Tls { authority, identity }) => {
-                let trusted = match authority {
-                    Some(authority) => ClientTlsConfig::new().ca_certificate(Certificate::from_pem(authority)),
-                    None => ClientTlsConfig::new().with_native_roots(),
-                };
-                let proven = identity.iter().fold(trusted, |tls, Identity { certificate, key }| tls.identity(transport::Identity::from_pem(certificate, key.expose_secret())));
-                endpoint("https")?.tls_config(proven).map_err(io::Error::other)?
-            }
-        };
-        Self::over(endpoint.connect_lazy()).await
+    pub async fn buildkit(address: &str, tls: Option<ClientTlsConfig>) -> Result<Self, BuildError> {
+        let endpoint = Endpoint::from_shared(address.replacen("tcp://", tls.as_ref().map_or("http://", |_| "https://"), 1)).map_err(io::Error::other)?;
+        let secured = tls.into_iter().try_fold(endpoint, Endpoint::tls_config).map_err(io::Error::other)?;
+        Self::over(secured.http2_max_header_list_size(Self::HEADER_LIMIT).connect_lazy()).await
     }
 
     pub async fn connect<S, F>(open: impl Fn() -> F + Send + 'static) -> Result<Self, BuildError>
@@ -124,27 +93,25 @@ impl Builder {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Future<Output = io::Result<S>> + Send + 'static,
     {
-        Self::over(limited(Endpoint::from_static("http://localhost")).connect_with_connector_lazy(service_fn(move |_: Uri| open().map_ok(TokioIo::new).boxed()))).await
+        let endpoint = Endpoint::from_static("http://localhost").http2_max_header_list_size(Self::HEADER_LIMIT);
+        Self::over(endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| open().map_ok(TokioIo::new).boxed()))).await
     }
 
     pub fn with_slots(self, slots: NonZero<usize>) -> Self { Self { slots: Arc::new(Semaphore::new(slots.get().min(Semaphore::MAX_PERMITS))), ..self } }
 
     async fn over(channel: Channel) -> Result<Self, BuildError> {
         let workers = ControlClient::new(channel.clone()).list_workers(ListWorkersRequest::default()).await.map_err(|status| BuildError::Connection { reason: reason(&status).into() })?;
-        let offers = workers.into_inner().record.into_iter().filter_map(|worker| {
-            let mut offered = worker.platforms.into_iter().map(|offered| platforms::new(Os::from(&*offered.os), Arch::from(&*offered.architecture), Some(offered.variant)));
-            Some(Offer { native: offered.next()?, emulated: offered.collect() })
-        });
-        Ok(Self { offers: offers.collect(), engine: None, channel, slots: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)) })
+        let default = workers.into_inner().record.into_iter().next().map_or_default(|worker| worker.platforms);
+        let mut offered = default.into_iter().map(|offered| platforms::new(Os::from(&*offered.os), Arch::from(&*offered.architecture), Some(offered.variant)));
+        let native = offered.next().ok_or_else(|| BuildError::Connection { reason: "it has no worker that names its platform".into() })?;
+        Ok(Self { offer: Offer { native, emulated: offered.collect() }, engine: None, channel, slots: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)) })
     }
-
-    pub fn offers(&self) -> &[Offer] { &self.offers }
 
     pub(crate) fn belongs_to(&self, engine: &str) -> bool { self.engine.as_deref() == Some(engine) }
 
     pub(crate) async fn image(&self, request: &Request<'_>, platform: &Platform, output: Output<'_>) -> Result<Digest, BuildError> {
         let digest = Box::pin(self.build(request, platform, output)).await?;
-        digest.ok_or_else(|| BuildError::Solve { name: request.capture.digest().to_string(), step: None, reason: "BuildKit reported no digest of the image".into(), output: "".into() })
+        digest.ok_or_else(|| io::Error::other("BuildKit reported no digest of the image").into())
     }
 
     pub(crate) async fn build(&self, request: &Request<'_>, platform: &Platform, output: Output<'_>) -> Result<Option<Digest>, BuildError> {
@@ -169,7 +136,7 @@ impl Builder {
             exporters: vec![exporter],
             cache: Some(cache.exports(platform, registry)),
             frontend_attrs: image.map(|_| option("attest:provenance", "mode=min")).into_iter().collect(),
-            source_policy: sources.map(Sources::policy),
+            source_policy: sources.map(policy),
             ..SolveRequest::default()
         };
         let solving = self.solve(request, control, image, archive, async |gateway| {
@@ -188,13 +155,6 @@ impl Builder {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Execution {
-    Native,
-    CrossCompiled,
-    Emulated,
-}
-
 // --- [BUILDS]
 
 pub struct Build<'build> {
@@ -202,21 +162,13 @@ pub struct Build<'build> {
     pub registry: &'build Client,
     pub secrets: &'build BTreeMap<VariableName, SecretSlice<u8>> = &BTreeMap::new(),
     pub cache: Cache = Cache { .. },
-    pub sources: Option<&'build Sources> = None,
+    pub sources: Option<&'build BTreeMap<String, Pin>> = None,
     pub observer: Option<Observer> = None,
 }
 
 impl Build<'_> {
-    pub(crate) fn select_secrets(&self, definition: &Definition) -> Result<Secrets, VariableError> {
-        let apps = definition.apps();
-        let selected = Secrets::select(apps.iter().flat_map(|app| secrets(&app.variables)), self.secrets)?;
-        selected.variables(apps.iter().filter(|app| app.is_generated()).flat_map(|app| secrets(&app.variables)))?;
-        Ok(selected)
-    }
-
-    pub(crate) fn annotations(&self, capture: &Capture) -> BTreeMap<String, String> {
-        capture.definition.labels.clone().into_iter().chain([capture.record()]).chain(self.sources.and_then(Sources::record)).collect()
-    }
+    pub(crate) fn inputs(&self, capture: &Capture) -> BuildInputs { BuildInputs { capture: capture.digest(), sources: self.sources.cloned().unwrap_or_default() } }
+    pub(crate) fn annotations(&self, capture: &Capture) -> BTreeMap<String, String> { capture.definition.labels.clone().into_iter().chain([self.inputs(capture).record()]).collect() }
 }
 
 impl fmt::Debug for Build<'_> {
@@ -235,28 +187,30 @@ pub(crate) enum Output<'output> {
 pub(crate) struct Request<'build> {
     capture: &'build Capture,
     build: &'build Build<'build>,
-    folders: Folders,
+    folders: Arc<BTreeMap<String, FileTree>>,
     secrets: Secrets,
 }
 
 impl<'build> Request<'build> {
     pub(crate) async fn new(capture: &'build Capture, build: &'build Build<'build>, secrets: Secrets) -> Result<Self, BuildError> {
-        Ok(Self { capture, build, folders: Folders::read(capture.folders()).await?, secrets })
+        let reading = capture.folders().into_iter().map(async |(name, folder)| Ok::<_, SourceError>((name, FileTree::read(folder.clone()).await?)));
+        let folders = future::join_all(reading).await.into_iter().collect::<Result<_, _>>()?;
+        Ok(Self { capture, build, folders: Arc::new(folders), secrets })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Capture {
-    pub fn select<'offers, K>(&self, platform: &Platform, builders: impl IntoIterator<Item = (K, &'offers [Offer])>) -> Option<K> {
-        let compiled = matches!(self.definition.origin, Origin::Generated { native: true }).then_some(Execution::CrossCompiled);
-        let execution = |Offer { native, emulated }: &Offer| {
-            let is_native = |offered: &Platform| (offered.os(), offered.architecture()) == (native.os(), native.architecture());
-            let running = iter::chain([native], emulated).filter(|offered| platforms::runs(offered, platform));
-            iter::chain(running.map(|offered| if is_native(offered) { Execution::Native } else { Execution::Emulated }), compiled).min()
+    pub fn select<'offers, K>(&self, platform: &Platform, builders: impl IntoIterator<Item = (K, &'offers Offer)>) -> Result<K, BuildError> {
+        let compiles = matches!(self.definition.origin, Origin::Generated { native: true });
+        let rank = |Offer { native, emulated }: &Offer| {
+            let running = iter::chain([native], emulated).filter(|offered| platforms::runs(offered, platform)).collect::<Vec<_>>();
+            let is_native = running.iter().any(|offered| (offered.os(), offered.architecture()) == (native.os(), native.architecture()));
+            [is_native, compiles, !running.is_empty()].into_iter().position(identity)
         };
-        let able = builders.into_iter().filter_map(|(builder, offers)| Some((offers.iter().filter_map(execution).min()?, builder)));
-        able.min_by_key(|(execution, _)| *execution).map(|(_, builder)| builder)
+        let able = builders.into_iter().filter_map(|(builder, offer)| Some((rank(offer)?, builder)));
+        able.min_by_key(|(rank, _)| *rank).map(|(_, builder)| builder).ok_or_else(|| BuildError::Unoffered { platform: Box::new(platform.clone()) })
     }
 }
 
@@ -265,15 +219,10 @@ pub(crate) fn distinct<'platform>(platforms: impl IntoIterator<Item = &'platform
     normalized.sorted_by_cached_key(|platform| platforms::display(platform).to_string()).dedup().collect()
 }
 
-fn limited(endpoint: Endpoint) -> Endpoint {
-    const ERROR_LIMIT: u32 = 16 * 1024 * 1024;
-    endpoint.http2_max_header_list_size(ERROR_LIMIT)
-}
-
 fn repository(image: &Reference) -> String { [image.registry(), image.repository()].join("/") }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use self::cache::Cache;
 pub(crate) use self::cache::with_platform;
-pub use self::sources::{Pin, Sources};
+pub use self::sources::Pin;

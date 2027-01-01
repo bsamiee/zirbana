@@ -21,10 +21,10 @@ required-features = ["docker", "transfers"]
 
 [features]
 default = ["client"]
-client = ["dep:async-trait", "dep:aws-sdk-s3", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types-convert", "dep:aws-types", "dep:futures", "dep:itertools", "dep:jiff", "dep:reqwest", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:schemars", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:serde_with", "dep:strum", "dep:url", "dep:uuid", "dep:zirbana-accounts"]
+client = ["dep:async-trait", "dep:aws-sdk-s3", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types-convert", "dep:aws-types", "dep:base64", "dep:futures", "dep:itertools", "dep:jiff", "dep:reqwest", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:secrecy", "dep:serde_json", "dep:serde_with", "dep:url", "dep:uuid", "dep:zirbana-accounts"]
 docker = ["servers", "dep:bollard", "dep:bytesize", "dep:nonempty-collections", "dep:thiserror", "dep:zirbana-docker", "dep:zirbana-registry", "tokio/rt"]
 servers = ["client", "dep:aws-sdk-iam", "dep:http", "uuid/v4"]
-transfers = ["client", "dep:aws-s3-transfer", "dep:base64", "dep:crc-fast", "dep:fs-err", "dep:http", "dep:http-body-util", "dep:md-5", "dep:serde_path_to_error", "dep:sha2", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio-util", "tokio/rt", "tokio/sync", "tokio/time"]
+transfers = ["client", "dep:aws-s3-transfer", "dep:crc-fast", "dep:fs-err", "dep:http", "dep:http-body-util", "dep:md-5", "dep:serde_path_to_error", "dep:sha2", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio-util", "tokio/rt", "tokio/sync", "tokio/time"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -50,14 +50,14 @@ nonempty-collections = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
-schemars = { workspace = true, optional = true }
+schemars.workspace = true
 secrecy = { workspace = true, features = ["serde"], optional = true }
-serde = { workspace = true, optional = true }
+serde.workspace = true
 serde_json = { workspace = true, optional = true }
 serde_path_to_error = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-strum = { workspace = true, optional = true }
+strum.workspace = true
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use aws_sdk_s3::types::{BucketVersioningStatus, CorsRule, ObjectLockRetentionMode};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
@@ -22,7 +23,7 @@ use super::access::PublicAccess;
 use super::changes::Setting;
 use super::retention::{ObjectLock, Retention};
 use super::rules::{Expiration, Lifecycle, ManagedRule, browser_rule};
-use super::{Bucket, Versions, has_owned_bucket, marked, planned};
+use super::{Bucket, Versions, marked, planned};
 use crate::capabilities::Capabilities;
 use crate::s3::ObjectStorage;
 
@@ -45,12 +46,13 @@ pub struct Buckets {
 
 impl Buckets {
     pub async fn open(key: AccessKey<'_>) -> Result<Self, ProviderError> {
-        let issuer = Authorizer { api: http::Client::hosted(PROVIDER, "https://api.backblazeb2.com/b2api/v4/")?, id: key.id.to_owned(), secret: key.secret.into() };
-        let (grant, Authorization { account_id: account, api_info: ApiInfo { storage_api: StorageApi { native, s3, allowed } }, .. }) = issuer.clone().authorize().await?;
+        let login = BASE64_STANDARD.encode(format!("{}:{}", key.id, key.secret));
+        let issuer = http::Client::hosted(PROVIDER, "https://api.backblazeb2.com/b2api/v4/")?.authorized("Basic", &login)?;
+        let (grant, Session { account_id: account, api_info: ApiInfo { storage_api: StorageApi { api_url: native, s3_api_url: s3, allowed } }, .. }) = authorize(issuer.clone()).await?;
         let region = s3.host_str().and_then(|host| host.strip_prefix("s3.")?.split_once('.')).ok_or_else(|| PROVIDER.refuse(&s3, "the endpoint names no region"))?.0;
         let storage = ObjectStorage::open(PROVIDER, &key.config(s3.as_str(), region).build());
         let objects = object_store::Bucket::s3(PROVIDER, s3.as_str(), region, key, "");
-        let api = http::Client::hosted(PROVIDER, native.as_str())?.at(["b2api", "v4"])?.issued(move || issuer.clone().authorize().map_ok(|(grant, _)| grant), Some(grant));
+        let api = http::Client::hosted(PROVIDER, native.as_str())?.at(["b2api", "v4"])?.issued(move || authorize(issuer.clone()).map_ok(|(grant, _)| grant), Some(grant));
         let api = api.with_protocol(Protocol { open, sends_nulls: true, .. });
         let granted = allowed.buckets.map_or_else(|| vec![None], |buckets| buckets.into_iter().map(|bucket| Some(bucket.id)).collect());
         Ok(Self { storage, objects, api, account, granted })
@@ -122,10 +124,7 @@ impl Supplier<Bucket> for Buckets {
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let info = json!({ (Owner::KEY): owner });
         let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.versions == Versions::Locked });
-        match self.api.submit(Method::POST, ["b2_create_bucket"], Some(&body)).await {
-            Err(error) if error.status() == Status::Conflict && has_owned_bucket(self, name, owner).await? => Ok(Submission::new(name, ())),
-            answer => answer.map(|operation| Submission::new(name, operation)),
-        }
+        self.api.submit(Method::POST, ["b2_create_bucket"], Some(&body)).await.map(|operation| Submission::new(name, operation))
     }
 
     async fn mark(&self, bucket: &Observation<Bucket>, owner: Uuid) -> Result<Operation, ProviderError> {
@@ -142,11 +141,8 @@ impl Supplier<Bucket> for Buckets {
         let native = self.revise(id, |current| changes.iter().try_fold(current, |current, change| current.merged(&change.setting))).await?;
         let retention_days = changes.iter().find_map(|change| if let Setting::Retention(days) = change.setting { Some(days) } else { None });
         let Some(days) = retention_days else { return Ok(Operation::default()) };
-        let holding = async {
-            let (recorded, held) = self.storage.hold_versions(name, days, native.retention()?.recorded).await?;
-            self.revise(id, |current| Ok(current.marked(&recorded.marks()))).await?;
-            held
-        };
+        let marking = async |marks: Vec<(String, Option<String>)>| self.revise(id, |current| Ok(current.marked(&marks))).await.map(drop);
+        let holding = self.storage.hold_versions(name, days, native.retention()?.recorded, marking);
         let is_changed = bucket.revision != Some(native.revision.to_string());
         Box::pin(holding).await.map(Operation::from).map_err(|error| if is_changed { error.unconfirmed() } else { error })
     }
@@ -157,27 +153,11 @@ impl Supplier<Bucket> for Buckets {
     }
 }
 
-#[derive(Clone)]
-struct Authorizer {
-    api: http::Client,
-    id: String,
-    secret: SecretString,
-}
-
-impl Authorizer {
-    async fn authorize(self) -> Result<(Grant, Authorization), ProviderError> {
-        let request = self.api.request(Method::GET, ["b2_authorize_account"])?.basic_auth(&self.id, Some(self.secret.expose_secret()));
-        let authorization = self.api.send(request).await?.decode::<Authorization>()?;
-        Ok((Grant::new(PROVIDER, "", authorization.token.expose_secret(), None)?, authorization))
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Authorization {
+struct Session {
     account_id: String,
-    #[serde(rename = "authorizationToken")]
-    token: SecretString,
+    authorization_token: SecretString,
     api_info: ApiInfo,
 }
 
@@ -188,11 +168,10 @@ struct ApiInfo {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StorageApi {
-    #[serde(rename = "apiUrl")]
-    native: Url,
-    #[serde(rename = "s3ApiUrl")]
-    s3: Url,
+    api_url: Url,
+    s3_api_url: Url,
     allowed: Allowed,
 }
 
@@ -387,6 +366,11 @@ impl BucketRecord {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn authorize(issuer: http::Client) -> Result<(Grant, Session), ProviderError> {
+    let session = issuer.get::<Session>(["b2_authorize_account"], &[]).await?;
+    Ok((Grant::new(PROVIDER, "", session.authorization_token.expose_secret(), None)?, session))
+}
 
 fn open(answer: Response) -> Result<Response, ProviderError> {
     #[derive(Deserialize)]

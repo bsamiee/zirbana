@@ -2,8 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
-import type * as values from "#values";
+import type * as definition from "#definition";
+import * as values from "#values";
 
 export type TailnetOptions = {
     readonly credential?: string;
@@ -12,12 +12,9 @@ export type TailnetOptions = {
 };
 
 /** Tailscale network, reached with the account that owns it. */
-export interface Tailnet extends values.Declared<"tailscale.tailnet"> {}
-
-/** Tailscale network, reached with the account that owns it. */
-function tailnet(tailnet: string, options?: TailnetOptions): Tailnet;
+function tailnet(tailnet: string, options?: TailnetOptions): definition.Mesh;
 function tailnet(...stated: unknown[]): unknown {
-    return build({"arguments":["tailnet"],"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet"}, stated);
+    return values.build({"arguments":["tailnet"],"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet"}, stated);
 }
 
 export const tailscale = { tailnet };

@@ -1,6 +1,6 @@
 use core::iter;
 use core::net::Ipv4Addr;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::FutureExt;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zirbana_accounts::google::compute_engine;
 use zirbana_accounts_tests::{Cloud, Objects, Outcome, Shelf, bought, keeps_the_contract, online};
 use zirbana_virtual_networks::resources::{Ipv6Access, NatGateway, NatGatewayRequest, Network, Peering, PeeringRequest, Subnet, SubnetRequest};
-use zirbana_virtual_networks::topology::{NetworkSpec, Part, SubnetSpec};
+use zirbana_virtual_networks::topology::{NetworkSpec, Part, SubnetSpec, Topology};
 
 use super::fixtures::{
     AZURE, Account, DIGITALOCEAN, GOOGLE, GOOGLE_MACHINES, MACHINE_NUMBER, MACHINE_OWNER, MICROSOFT_NETWORK, WITHIN, each_subnet, key, opening, outward, routed, rule, spec, with_subnet,
@@ -229,6 +229,22 @@ fn networks_end_as_declared_where_one_supplier_differs(
 }
 
 #[test]
+fn a_record_that_still_stands_differs_in_nothing_while_its_declaration_changes() -> Outcome {
+    GOOGLE.opened(async |world| {
+        let shop = world.shop()?;
+        let former = world.declare("shop", Some(shop.clone()))?;
+        former.reconcile(None, WITHIN).await?;
+        let wider = NetworkSpec { prefixes: BTreeSet::from(["10.20.0.0/15".parse()?]), ipv6: true, ..opening(&shop, &[]) };
+        let declared = world.declare("shop", Some(wider))?;
+        let observed = declared.observe(declared.keys()).await?;
+        let changed = |topology: &Topology| topology.compare([key(Part::Network)], &observed).flat_map(|(.., comparison)| comparison.differences).map(|difference| difference.field).collect_vec();
+        let recorded = former.keys().into_iter().filter_map(|key| Some((key.clone(), former.part(&key)?)));
+        assert_eq!((changed(&declared), changed(&declared.with_parts(recorded))), (vec!["ipv6".into()], Vec::new()));
+        Ok(())
+    })
+}
+
+#[test]
 fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for_all() -> Outcome {
     DIGITALOCEAN.opened(async |world| {
         let shop = world.shop()?;
@@ -281,6 +297,12 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
         objects.stock(&format!("{subnets}/by-hand"), &json!({ "name": "by-hand", "ip_range": "10.20.9.0/24", "region": "fra1" }));
     }
 )]
+#[case::a_machine_in_a_subnet_that_moves(
+    GOOGLE,
+    |shop: NetworkSpec| Ok([Some(shop.clone()), Some(moved(&shop)?)]),
+    &["machine web"],
+    |objects: &mut Objects, network: &str| launch_at_google(objects, network, MACHINE_OWNER)
+)]
 #[case::a_machine_of_somebody_else(
     GOOGLE,
     |shop: NetworkSpec| Ok([Some(shop.clone()), Some(routed(&shop)?)]),
@@ -289,7 +311,7 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
 )]
 #[case::a_policy_that_passes_other_traffic_on(
     Account { shelf: || governed("AFTER_CLASSIC_FIREWALL"), ..GOOGLE },
-    |shop: NetworkSpec| admitting(&shop, [&[(443, "0.0.0.0/0"), (8443, "0.0.0.0/0"), (9100, "198.51.100.4/32")], &[(22, "203.0.113.7/32")]]),
+    |shop: NetworkSpec| admitting(&shop, [&[(443, "0.0.0.0/0"), (5432, "0.0.0.0/0"), (8443, "0.0.0.0/0"), (9100, "198.51.100.4/32")], &[(22, "203.0.113.7/32")]]),
     &["deny by rule 3 of baseline"]
 )]
 #[case::a_policy_of_the_network(
@@ -301,6 +323,11 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
     Account { shelf: || governed("BEFORE_CLASSIC_FIREWALL"), ..GOOGLE },
     |shop: NetworkSpec| admitting(&shop, [&[], &[(5432, "0.0.0.0/0")]]),
     &["deny by rule 1 of edge"]
+)]
+#[case::a_policy_before_the_network_has_a_subnet(
+    Account { shelf: || governed("AFTER_CLASSIC_FIREWALL"), ..GOOGLE },
+    |shop: NetworkSpec| Ok([Some(NetworkSpec { subnets: BTreeMap::new(), ingress: None, ..shop.clone() }), Some(shop)]),
+    &["deny by rule 3 of baseline"]
 )]
 #[case::an_ipv6_range_that_its_supplier_never_takes_back(
     GOOGLE,

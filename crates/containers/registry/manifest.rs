@@ -121,7 +121,7 @@ impl Document {
             return Err(RegistryError::DuplicatePlatform { platform: Box::new(first.platform.clone()) });
         }
         let entries = ordered.into_iter().flat_map(|(document, variants)| match &document.manifest.contents {
-            Contents::Index { manifests } => manifests.clone(),
+            Contents::Index { manifests } => manifests.iter().filter(|entry| belongs(entry, variants)).cloned().collect(),
             Contents::Image { .. } => {
                 let mut entry = document.descriptor();
                 entry.set_platform(variants.first().map(|variant| variant.platform.clone()));
@@ -156,6 +156,12 @@ pub fn sha256(bytes: &[u8]) -> Digest { encoded(Sha256::default().chain(bytes)) 
 
 #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
 pub(crate) fn encoded(hash: Sha256) -> Digest { hex::encode(hash.finalize_fixed()).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }
+
+fn belongs(entry: &Descriptor, variants: &[Variant]) -> bool {
+    let described = entry.annotations().as_ref().and_then(|annotations| annotations.get("vnd.docker.reference.digest")).map(String::as_str);
+    let own = || entry.platform().as_ref().filter(|platform| platforms::is_known(platform)).map(|_| entry.digest().as_ref());
+    described.or_else(own).is_none_or(|image: &str| variants.iter().any(|variant| variant.manifest.as_ref() == image))
+}
 
 pub(crate) fn decode<T: DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, RegistryError> {
     let mut json = serde_json::Deserializer::from_slice(bytes);

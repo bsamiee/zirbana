@@ -3,12 +3,7 @@
 from parts import accounts, bound, desk, grants, host, index, letters, post, shared, store
 from zirbana import aws, azure, backend, cloudflare, environment, ingress, instance, local, place, route
 
-server = instance(
-    "postgres",
-    "accounts",
-    hosted=azure.flexible_server(size="Standard_D2s_v3", tier="GeneralPurpose", region="westus2", resource_group="accounts", subscription="data-team"),
-    serves=[accounts, letters],
-)
+server = instance("postgres", "accounts", hosted=azure.flexible_server(size="Standard_D2s_v3", region="westus2", resource_group="accounts", subscription="data-team"), serves=[accounts, letters])
 live = environment(
     "production",
     route(store.processes["web"]),

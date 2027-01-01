@@ -5,15 +5,16 @@ use aws_sdk_ec2::types::{DomainType, Placement, RequestSpotLaunchSpecification, 
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::aws::Account;
-use zirbana_accounts::{Lookup, ObjectReference, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Lookup, ObjectReference, Observation, ProviderError, Refusal, Supplier};
 use zirbana_accounts_tests::{Internet, Moto, Outcome, accounts, bought, census, converges, keeps_the_contract, online, orders_once};
-use zirbana_compute::LoginKey;
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::attachments;
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::fencing::{Ending, Evidence, fence};
-use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Machine, MachineOrder, Size, aws};
+use zirbana_compute::machines::{BootDisk, Change, DiskDisposition, DiskRetention, Machine, MachineOrder, Size, aws};
 use zirbana_docker_tests::Service;
+
+use crate::accounts::{order, request};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -47,11 +48,7 @@ async fn server(client: &Client, image: &str) -> Outcome<MachineOrder> {
     let subnet = subnets.subnets().iter().find(|subnet| subnet.availability_zone() == Some(ZONE)).and_then(|subnet| subnet.subnet_id()).map(str::to_owned);
     let launch = aws::Launch { image: image.to_owned(), subnet, .. };
     let boot = BootDisk { bytes: Some(const { GIBIBYTE.saturating_mul(NonZero::new(8).unwrap()) }), .. };
-    Ok(MachineOrder { size: Size::Named("t3.micro".to_owned()), boot, launch: Some(Box::new(launch)) })
-}
-
-const fn ordered(order: &MachineOrder) -> machines::Request<'_> {
-    machines::Request { name: "web", order, login: LoginKey { user: "deploy", public: "ssh-ed25519 AAAA web" }, port: NonZero::new(2222) }
+    Ok(MachineOrder { boot, ..order("t3.micro", launch) })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -66,7 +63,7 @@ fn aws_keeps_the_contract(#[values(Kind::Machine, Kind::Disk, Kind::Snapshot, Ki
             server(client, image).await
         };
         match kind {
-            Kind::Machine => orders_once::<Machine, _>(internet, account, beside_another, ordered).await,
+            Kind::Machine => orders_once::<Machine, _>(internet, account, beside_another, request).await,
             Kind::Disk => keeps_the_contract::<Disk, _>(internet, account, async || Ok(client.create_volume().availability_zone(ZONE).size(1).send().await.map(drop)?), |()| DISK).await,
             Kind::Snapshot => orders_once::<Snapshot, _>(internet, account, async || bought::<Disk>(account, DISK, Uuid::new_v4()).await, |disk| disk).await,
             Kind::Address => {
@@ -84,27 +81,28 @@ fn a_halted_machine_is_changed_and_gives_its_disk_to_the_next_writer_across_a_cu
         let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (account, account);
         let (larger, doubled) = (Size::Named("t3.small".to_owned()), const { GIBIBYTE.saturating_mul(NonZero::new(2).unwrap()) });
         let kept = DiskDisposition { boot: DiskRetention::Delete, .. };
-        let is_refused = |answer: Result<Submission, ProviderError>| answer.is_err_and(|error| matches!(error.refusal(), Some(Refusal::State(_))));
+        let within = machines.limits().step;
+        let is_refused = |answer: Result<Option<Observation<Disk>>, ProviderError>| answer.is_err_and(|error| matches!(error.refusal(), Some(Refusal::State(_))));
         let launched = async || {
             let (server, owner) = (server(client, image).await?, Uuid::new_v4());
-            let machine = ObjectReference::new::<Machine>(bought(machines, ordered(&server), owner).await?.identity, Some(owner));
+            let machine = ObjectReference::new::<Machine>(bought(machines, request(&server), owner).await?.identity, Some(owner));
             let disk = ObjectReference::new::<Disk>(bought(disks, DISK, owner).await?.identity, Some(owner));
             Ok((machine, disk))
         };
         let retired = async |(machine, disk): &(ObjectReference, ObjectReference)| {
             let Some(server) = machines.read(Lookup::Id(&machine.identity.id)).await? else { return Outcome::Ok(()) };
-            let halted = fence(machines, machine, Ending::Cut, Uuid::new_v4(), machines.limits().step).await?;
+            let halted = fence(machines, machine, Ending::Cut, Uuid::new_v4(), within).await?;
             assert_eq!(halted.evidence, Evidence::Off, "{halted}");
             for change in [Change::Resize(&larger), Change::Retain(kept)] {
-                machines.change(machine, &change, Uuid::new_v4()).await?;
+                machines.change(machine, &change, Uuid::new_v4(), within).await?;
             }
             let place = attachments::Placement { machine: &server, interface: None };
-            disks.change(disk, &disks::Change::Attachment(attachments::Change::Attach { to: place, .. }), Uuid::new_v4()).await?;
-            disks.change(disk, &disks::Change::Grow(doubled), Uuid::new_v4()).await?;
-            assert!(is_refused(disks.remove(disk, Uuid::new_v4()).await), "an attached disk stays");
+            disks.change(disk, &disks::Change::Attachment(attachments::Change::Attach { to: place, .. }), Uuid::new_v4(), within).await?;
+            disks.change(disk, &disks::Change::Grow(doubled), Uuid::new_v4(), within).await?;
+            assert!(is_refused(disks.remove(disk, Uuid::new_v4(), within).await), "an attached disk stays");
             assert_eq!(machines.require(machine).await?.observed.size.as_deref(), Some("t3.small"));
-            disks.change(disk, &disks::Change::Attachment(attachments::Change::Detach { from: &halted.place, halted: Some(&halted) }), Uuid::new_v4()).await?;
-            machines.remove(machine, Uuid::new_v4()).await?;
+            disks.change(disk, &disks::Change::Attachment(attachments::Change::Detach { from: &halted.place, halted: Some(&halted) }), Uuid::new_v4(), within).await?;
+            machines.remove(machine, Uuid::new_v4(), within).await?;
             Ok(())
         };
         let left = async |(machine, disk): &(ObjectReference, ObjectReference)| {
@@ -128,9 +126,9 @@ fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome
             Outcome::Ok(orders.into_iter().filter(|order| order.state != Some(SpotInstanceState::Cancelled)).filter_map(|order| order.instance_id).collect::<Vec<_>>())
         };
         let id = open().await?.pop().ok_or("the order launched nothing")?;
-        let machine = ObjectReference::new::<Machine>(machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?.identity, Some(owner));
-        machines.adopt(&machine, None).await?;
-        machines.remove(&machine, Uuid::new_v4()).await?;
+        let launched = machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?;
+        let (machine, _) = machines.adopt(&launched, owner, None, machines.limits().step).await?;
+        machines.remove(&machine, Uuid::new_v4(), machines.limits().step).await?;
         assert_eq!((machines.read(Lookup::Id(&id)).await?, open().await?), (None, Vec::new()), "the running machine and the request that would replace it");
         Ok(())
     })

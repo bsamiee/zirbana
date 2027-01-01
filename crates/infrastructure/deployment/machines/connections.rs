@@ -4,8 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
-use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
 use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, Reach, ServerConnection};
 use zirbana::names::{Host, Name, UserName};
 use zirbana::reference::{ComputeTarget, Id, Kind};
@@ -13,7 +11,6 @@ use zirbana_accounts::{ObjectReference, Observation, Refusal};
 use zirbana_compute::machines::{self, AddressScope, PowerState};
 use zirbana_compute::{KeyAuthority, LoginKey};
 use zirbana_docker::ProjectClient;
-use zirbana_provisioning::outputs::Secret;
 use zirbana_ssh::authentication::{Auth, private_key, public_key};
 use zirbana_ssh::host_keys::HostKeys;
 use zirbana_ssh::keys::PublicKey;
@@ -27,29 +24,11 @@ use crate::host::{Server, boxed};
 use crate::machines::servers::unsupported;
 use crate::operator::{Claimed, Context, Operator};
 use crate::state::availability::Availability;
-use crate::state::work::Rewrite;
+use crate::state::logins::ManagedKey;
 use crate::state::{Identities, Snapshot};
 use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ManagedKey {
-    identity: Fingerprint,
-    pub(crate) user: UserName,
-    pub(crate) secret: Secret,
-}
-
-impl ManagedKey {
-    pub(crate) fn new(machine: &Machine, user: UserName, secret: SecretString) -> Result<Self, serde_json::Error> { Ok(Self { identity: Self::identity(machine)?, user, secret: secret.into() }) }
-
-    fn of<'state>(machine: &Machine, state: &'state Snapshot) -> Option<&'state Self> { state.ssh_keys.get(machine.id.name()).filter(|key| key.accepts(machine)) }
-
-    pub(crate) fn accepts(&self, machine: &Machine) -> bool { Self::identity(machine).is_ok_and(|identity| identity == self.identity) }
-
-    fn identity(machine: &Machine) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(&machine.connection.identity, machine.reach().login().map(|login| login.user))) }
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{on} could not be reached")]
@@ -115,7 +94,7 @@ impl<'run> Target<'run> {
             (None, None) => login.user,
             (None, Some(server)) => {
                 let (account, public) = (operator.accounts.compute(&machine.capacity, None).await?, auth.public_key().to_string());
-                match account.compute().key_authority(server, LoginKey { user: login.user.as_ref(), public: &public }).await? {
+                match account.key_authority(server, LoginKey { user: login.user.as_ref(), public: &public }).await? {
                     KeyAuthority::Account(Some(user)) => user.parse::<UserName>()?,
                     KeyAuthority::Account(None) | KeyAuthority::Guest | KeyAuthority::Machine | KeyAuthority::Shared => login.user,
                 }
@@ -145,7 +124,7 @@ impl<'run> Target<'run> {
         let machine = operator.declared_machine(jump, identities.state).ok_or_else(|| DeploymentError::unplanned(jump.name()))?;
         let opened = match identities.state.target(machine).availability {
             down @ (Availability::Off { .. } | Availability::Lost { .. }) => Err(unsupported(machine, format!("it is {down}"))),
-            Availability::Absent | Availability::Ordered { .. } | Availability::Active | Availability::Cordoned { .. } => operator.open(machine, identities).await,
+            Availability::Absent | Availability::Ordered { .. } | Availability::Active | Availability::Cordoned { .. } | Availability::Returning { .. } => operator.open(machine, identities).await,
         };
         opened.map_err(|error| error.at(&machine.id))
     }
@@ -183,10 +162,7 @@ impl<'run> Target<'run> {
         let private = async || {
             let secret = match managed {
                 Some(key) => &*key.secret,
-                None => {
-                    let name = machine_variable(&machine.id);
-                    operator.accounts.credentials().await?.names.get(name.as_ref()).ok_or_else(|| unsupported(machine, format!("{name} is unavailable")))?
-                }
+                None => operator.accounts.credentials().await?.require(&machine_variable(&machine.id))?,
             };
             Ok::<_, DeploymentError>(private_key(secret, None)?)
         };
@@ -259,7 +235,7 @@ impl Operator<'_> {
     }
 }
 
-pub(super) fn scope(login: &ServerConnection) -> Option<AddressScope> { login.private.map(|is_private| if is_private { AddressScope::Private } else { AddressScope::Public }) }
+pub(crate) fn scope(login: &ServerConnection) -> Option<AddressScope> { login.private.map(|is_private| if is_private { AddressScope::Private } else { AddressScope::Public }) }
 
 // --- [HOST_KEYS]
 

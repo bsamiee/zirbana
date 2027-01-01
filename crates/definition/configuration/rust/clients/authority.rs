@@ -6,10 +6,7 @@ use super::Process;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn read<T, E: Error + 'static>(
-    process: &Process,
-    decode: impl FnOnce(&[u8]) -> Result<T, E>,
-) -> io::Result<Option<T>> {
+pub fn read<T, E: Error + 'static>(process: &Process, decode: impl FnOnce(&[u8]) -> Result<T, E>) -> io::Result<Option<T>> {
     let Some(file) = process.authority.as_ref().filter(|_| process.tls) else {
         return Ok(None);
     };

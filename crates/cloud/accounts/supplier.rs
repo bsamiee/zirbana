@@ -8,10 +8,10 @@ use uuid::Uuid;
 use crate::comparison::{Comparison, SyncStatus};
 use crate::errors::{ProviderError, Refusal};
 use crate::operations::{Operation, Progress};
-use crate::orders::{Guarantees, Intent, Submission};
+use crate::orders::{Guarantees, Submission};
 use crate::polling::{Deadline, Limits, Pending};
 use crate::provider::Provider;
-use crate::resource::{Discovery, Holder, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, Ownership, Resource};
+use crate::resource::{Discovery, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, Ownership, Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,7 +57,7 @@ pub trait Scope: Debug + Send + Sync {
             Progress::Pending { after } => Ok(ControlFlow::Continue(Pending { reason: failed(format!("{operation} is unfinished")).unconfirmed(), after })),
             Progress::Failed { reason } => Err(failed(reason)),
             Progress::Awaiting(step) => Err(failed(step).unconfirmed()),
-            Progress::Finished | Progress::Expired | Progress::Ending => Ok(ControlFlow::Break(())),
+            Progress::Finished | Progress::Expired => Ok(ControlFlow::Break(())),
         };
         let expired = |last: Option<ProviderError>| last.unwrap_or_else(|| failed(format!("nothing answered about {operation}")).unconfirmed());
         Deadline::with(within, self.limits().pauses).poll(|| self.status(operation).map(&observed), expired).await
@@ -66,7 +66,7 @@ pub trait Scope: Debug + Send + Sync {
 
 #[async_trait]
 pub trait Supplier<T: Resource>: Scope {
-    fn guarantees(&self) -> Guarantees;
+    fn guarantees(&self) -> Guarantees { Guarantees { .. } }
     fn capabilities(&self) -> T::Capabilities { T::Capabilities::default() }
     fn list(&self) -> Discovery<'_, T>;
     fn list_owned(&self, _: Uuid) -> Discovery<'_, T> { self.list() }
@@ -98,14 +98,16 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     }
 
     pub fn adoption(&self, found: &Observation<T>, owner: Uuid, lost: Option<Uuid>) -> SyncStatus {
-        match self.holder_for(found, owner) {
-            Holder::Another(previous) if self.guarantees().ownership == Ownership::Writable && lost == Some(previous) => SyncStatus::OutOfSync,
-            holder => holder.adoption(),
+        match (&found.owner, self.guarantees().ownership) {
+            (Some(Owner::Request(holder)), _) if *holder == owner => SyncStatus::Synced,
+            (Some(Owner::Request(holder)), Ownership::Writable) if lost == Some(*holder) => SyncStatus::OutOfSync,
+            (Some(_), _) => SyncStatus::Refused(Refusal::Foreign),
+            (None, Ownership::Writable) => SyncStatus::OutOfSync,
+            (None, Ownership::ReadOnly | Ownership::Unrecorded) => SyncStatus::Synced,
         }
     }
 
     pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> { self.confirm(lookup, self.find(lookup).await?) }
-    pub async fn recover(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { self.confirm(Lookup::Owner(owner), self.find_order(request, owner).await?) }
     pub async fn recorded(&self, held: &ObjectReference) -> Result<Option<Observation<T>>, ProviderError> { self.lookup(held).await?.map(|found| self.verify(held, found)).transpose() }
 
     pub async fn require(&self, held: &ObjectReference) -> Result<Observation<T>, ProviderError> {
@@ -120,36 +122,11 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         Ok(ObjectReference { account, scope: Some(self.native_scope(Some(&found.location))), ..ObjectReference::new::<T>(found.identity.clone(), owner) })
     }
 
-    pub async fn adopt(&self, held: &ObjectReference, lost: Option<Uuid>) -> Result<Submission, ProviderError> {
-        let owner = held.owner.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::UNOWNED))?;
-        let found = self.require(&ObjectReference { owner: None, ..held.clone() }).await?;
-        self.submit(Intent::Adopt { id: &held.identity.id, lost }, Some(found), owner).await
-    }
-
-    pub async fn release(&self, held: &ObjectReference) -> Result<Submission, ProviderError> { self.submit(Intent::Release(held), self.marked(held).await?, Owner::NOBODY).await }
-    pub async fn remove(&self, held: &ObjectReference, request: Uuid) -> Result<Submission, ProviderError> { self.submit(Intent::Remove(held), self.lookup(held).await?, request).await }
-
-    pub async fn change(&self, held: &ObjectReference, change: &T::Change<'_>, request: Uuid) -> Result<Submission, ProviderError> {
-        self.submit(Intent::Change { object: held, change, forced: None }, self.lookup(held).await?, request).await
-    }
-
     pub(crate) fn verify(&self, held: &ObjectReference, found: Observation<T>) -> Result<Observation<T>, ProviderError> {
         match self.conflict(held, &found) {
             Some(refusal) => Err(self.provider().refuse(&held.identity.id, refusal)),
             None => Ok(found),
         }
-    }
-
-    pub(crate) async fn marked(&self, held: &ObjectReference) -> Result<Option<Observation<T>>, ProviderError> {
-        match self.guarantees().ownership {
-            Ownership::Writable => self.lookup(held).await,
-            Ownership::ReadOnly | Ownership::Unrecorded => Ok(None),
-        }
-    }
-
-    pub(crate) fn permitted(&self, held: &ObjectReference, found: &Observation<T>, comparison: Comparison) -> Comparison {
-        let unowned = || (held.owner.is_none() && comparison.status() == SyncStatus::OutOfSync).then_some(Refusal::UNOWNED);
-        Comparison { refusal: self.conflict(held, found).or_else(unowned).or(comparison.refusal), ..comparison }
     }
 
     pub(crate) fn conflict(&self, held: &ObjectReference, found: &Observation<T>) -> Option<Refusal> {
@@ -158,35 +135,20 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         (!is_same).then_some(Refusal::Replaced).or_else(|| (!is_owned()).then_some(Refusal::Foreign))
     }
 
-    fn holder_for(&self, found: &Observation<T>, owner: Uuid) -> Holder { Holder::of(found.owner.as_ref(), self.guarantees().ownership, |request| request == Some(owner)) }
-
-    fn confirm(&self, lookup: Lookup<'_>, found: Option<Observation<T>>) -> Result<Option<Observation<T>>, ProviderError> {
+    pub(crate) fn confirm(&self, lookup: Lookup<'_>, found: Option<Observation<T>>) -> Result<Option<Observation<T>>, ProviderError> {
         let Some(found) = found else { return Ok(None) };
         let refusal = match lookup {
-            _ if !self.location().contains(&found.location) => Some(Refusal::Invalid("it is outside the selected region or zone")),
-            Lookup::Id(_) => None,
-            Lookup::Owner(owner) => match self.holder_for(&found, owner) {
-                Holder::Project => None,
-                Holder::Unrecorded => Some(Refusal::Unproven),
-                Holder::Another(_) | Holder::Other(_) | Holder::Nobody => Some(Refusal::Foreign),
+            _ if !self.location().contains(&found.location) => Refusal::Invalid("it is outside the selected region or zone"),
+            Lookup::Owner(owner) if !found.is_owned_by(owner) => match self.adoption(&found, owner, None) {
+                SyncStatus::Synced => Refusal::Unproven,
+                SyncStatus::OutOfSync | SyncStatus::Progressing | SyncStatus::Refused(_) => Refusal::Foreign,
             },
+            Lookup::Id(_) | Lookup::Owner(_) => return Ok(Some(found)),
         };
-        match refusal {
-            Some(refusal) => Err(self.provider().refuse(&found.identity.id, refusal)),
-            None => Ok(Some(found)),
-        }
+        Err(self.provider().refuse(&found.identity.id, refusal))
     }
 
-    async fn submit(&self, intent: Intent<'_, '_, T>, found: Option<Observation<T>>, request: Uuid) -> Result<Submission, ProviderError> {
-        let id = found.as_ref().map(|found| found.identity.id.as_str()).or_else(|| intent.id());
-        match intent.compare(self, found.as_ref(), request).status() {
-            SyncStatus::OutOfSync => intent.send(self, found.as_ref(), request).await,
-            SyncStatus::Synced | SyncStatus::Progressing => Ok(Submission { id: id.map(str::to_owned), operation: Operation::default() }),
-            SyncStatus::Refused(refusal) => Err(self.provider().refuse(id.unwrap_or(T::KIND), refusal)),
-        }
-    }
-
-    async fn lookup(&self, held: &ObjectReference) -> Result<Option<Observation<T>>, ProviderError> {
+    pub(crate) async fn lookup(&self, held: &ObjectReference) -> Result<Option<Observation<T>>, ProviderError> {
         held.is_of::<T>().ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Invalid("it was recorded as another kind of object")))?;
         self.verify_scope(&held.identity.id, held.account.as_deref(), held.scope.as_ref()).await?;
         self.read(Lookup::Id(&held.identity.id)).await

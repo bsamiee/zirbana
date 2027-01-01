@@ -4,15 +4,15 @@ use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use bollard::models::{ContainerCreateBody, ImageSummary};
 use futures::future::{Either, select};
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Application, BuildError, Content, Ecosystem, Evaluation, Evaluator, Purpose, Variable, WorkingTree};
+use zirbana_build::{Application, BuildError, BuildInputs, Content, Ecosystem, Evaluation, Evaluator, Purpose, Variable, WorkingTree};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::{ContainerSpec, DockerError, Label, Namespace, Project};
@@ -20,7 +20,7 @@ use zirbana_docker_tests::{Object, own};
 use zirbana_filesystem::{Cache, existing};
 
 use super::{NAMESPACE, Outcome, application, built, captured, checkout, engine, evaluating, loaded, repository, run, unique};
-use crate::shell;
+use crate::{shell, wrote};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,72 +41,60 @@ print(sorted(path for path in loaded if path.endswith('.py') and is_stale(path))
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into(), .. }, "export default 37;\n") }
-fn python(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder: folder.into() }, "proof = 37\n") }
-fn rust(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Rust { folder: folder.into(), binary: None }, "pub const PROOF: u8 = 37;\n") }
-
-fn dotnet(folder: &Path) -> (Ecosystem, &'static str) {
-    (Ecosystem::Dotnet { project: folder.join("Api.csproj") }, "namespace Zirbana;\n\npublic static class Proof { public const int Value = 37; }\n")
-}
+const fn node(folder: PathBuf) -> Ecosystem { Ecosystem::Node { folder, .. } }
+const fn python(folder: PathBuf) -> Ecosystem { Ecosystem::Python { folder } }
+const fn rust(folder: PathBuf) -> Ecosystem { Ecosystem::Rust { folder, binary: None } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [APPLICATIONS]
 
 #[rstest]
-#[case::pnpm("node", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
-#[case::npm("npm", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
-#[case::yarn("yarn", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
-#[case::bun("bun", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["bun", "dist/server.js"], "ui 37\n")]
-#[case::node_outside_a_workspace("lone", node, "", "", "zirbana/resources.js", &["dist/server.js"], "lone 37 on 24\n")]
-#[case::python("python", python, "services/apps/ingest", "services/packages/lib", "ingest/app_resources/__init__.py", &["ingest"], "lib 37\n")]
+#[case::pnpm("node", node, "apps/portfolio", "packages/ui", &["dist/server.js"], "ui 37\n")]
+#[case::npm("npm", node, "apps/portfolio", "packages/ui", &["dist/server.js"], "ui 37\n")]
+#[case::yarn("yarn", node, "apps/portfolio", "packages/ui", &["dist/server.js"], "ui 37\n")]
+#[case::bun("bun", node, "apps/portfolio", "packages/ui", &["bun", "dist/server.js"], "ui 37\n")]
+#[case::node_outside_a_workspace("lone", node, "", "", &["dist/server.js"], "lone 37 on 24\n")]
+#[case::python("python", python, "services/apps/ingest", "services/packages/lib", &["ingest"], "lib 37\n")]
 #[case::python_without_a_package_or_a_stale_module_and_with_public_authorities(
     "python",
     python,
     "services/apps/web",
     "services/packages/lib",
-    "app_resources.py",
     &["python", "-B", "-c", STALE_MODULES],
     "web lib 37\n[]\n"
 )]
-#[case::poetry("python", python, "poetry/shop", "geo", "shop/app_resources/__init__.py", &["shop"], "geo 37\n")]
-#[case::pylock_with_a_local_folder("python", python, "pylock/shop", "geo", "shop/app_resources/__init__.py", &["shop"], "geo 37\n")]
-#[case::hashed_requirements("python", python, "requirements/shop", "requirements/shop", "shop/app_resources/__init__.py", &["python", "-m", "shop"], "shop 37\n")]
-#[case::rust_with_public_authorities("rust", rust, "apps/tiler", "crates/geo", "backend/mod.rs", &["sh", "-c", "test -s /etc/ssl/certs/ca-certificates.crt && tiler"], "geo 37\n")]
-#[case::dotnet("dotnet", dotnet, "apps/api", "libs/Shared", "zirbana/Zirbana.g.cs", &["./Api"], "shared 37\n")]
+#[case::poetry("python", python, "poetry/shop", "geo", &["shop"], "geo 37\n")]
+#[case::pylock_with_a_local_folder("python", python, "pylock/shop", "geo", &["shop"], "geo 37\n")]
+#[case::hashed_requirements("python", python, "requirements/shop", "requirements/shop", &["python", "-m", "shop"], "shop 37\n")]
+#[case::rust_with_public_authorities("rust", rust, "apps/tiler", "crates/geo", &["sh", "-c", "test -s /etc/ssl/certs/ca-certificates.crt && tiler"], "geo 37\n")]
+#[case::dotnet("dotnet", |folder: PathBuf| Ecosystem::Dotnet { project: folder.join("Api.csproj") }, "apps/api", "libs/Shared", &["./Api"], "shared 37\n")]
 #[tokio::test]
 async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
     #[case] fixture: &str,
-    #[case] app: fn(&Path) -> (Ecosystem, &'static str),
+    #[case] app: fn(PathBuf) -> Ecosystem,
     #[case] folder: &str,
     #[case] linked: &str,
-    #[case] generated: &str,
     #[case] command: &[&str],
     #[case] printed: &str,
 ) -> Outcome<()> {
     let docker = engine()?;
-    let (ecosystem, proof) = app(&Path::new(".").join(folder));
-    let application = application(ecosystem);
+    let application = application(app(Path::new(".").join(folder)));
     let recipe =
         application.recipe(Purpose::Release, WorkingTree::read(&checkout(fixture), None).await?.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform, BTreeMap::new())?).await?;
     let kinds = recipe.build.inputs.paths.iter().map(|path| Ok((existing(fs_err::metadata(checkout(fixture).join(path)))?.is_some_and(|found| found.is_dir()), path.as_str())));
     let sources = kinds.collect::<io::Result<Vec<_>>>()?.into_iter().filter(|(is_folder, _)| *is_folder).map(|(_, path)| path).collect::<BTreeSet<_>>();
     assert_eq!(sources, [folder, linked].into(), "the app and what it depends on");
-    let generated = Path::new(folder).join(generated).display().to_string();
-    let image = Box::pin(built(&docker, fixture, Content::Application(application), &[(&generated, proof)])).await?;
+    let image = Box::pin(built(&docker, &checkout(fixture), Content::Application(application))).await?;
     let Output { status, stdout, stderr } = run(&image, command)?;
     assert_eq!((status.code(), String::from_utf8_lossy(&stdout).as_ref(), String::from_utf8_lossy(&stderr).as_ref()), (Some(0), printed, ""));
     Ok(())
 }
 
 #[tokio::test]
-async fn msbuild_captures_lockfiles_published_archives_and_packages_from_enabled_project_feeds() -> Outcome<()> {
-    let docker = engine()?;
-    let project = br#"<Project Sdk="Microsoft.NET.Sdk">
-        <PropertyGroup>
-            <TargetFramework>net10.0</TargetFramework>
-            <RestoreConfigFile>settings/feeds.config</RestoreConfigFile>
-        </PropertyGroup>
+async fn msbuild_captures_imports_settings_and_lockfiles_of_each_project_with_the_packages_it_restores_or_publishes() -> Outcome<()> {
+    let project = r#"<Project Sdk="Microsoft.NET.Sdk">
+        <PropertyGroup><TargetFramework>net10.0</TargetFramework><RestoreConfigFile>settings/feeds.config</RestoreConfigFile></PropertyGroup>
         <Import Project="settings/build.xml" Condition="Exists('settings/build.xml')"/>
         <ItemGroup>
             <ProjectReference Include="libs/Shared.csproj;tools/Tool.csproj"/>
@@ -114,7 +102,7 @@ async fn msbuild_captures_lockfiles_published_archives_and_packages_from_enabled
             <Content Remove="assets/tools/Old.nupkg"/>
         </ItemGroup>
     </Project>"#;
-    let imported = br#"<Project>
+    let imported = r#"<Project>
         <PropertyGroup Condition="'$(SelfContained)' == 'true' And '$(Configuration)' == 'Release'">
             <RestoreAdditionalProjectSources>runtime-feed</RestoreAdditionalProjectSources>
         </PropertyGroup>
@@ -123,43 +111,29 @@ async fn msbuild_captures_lockfiles_published_archives_and_packages_from_enabled
             <None Update="assets/templates/*.nupkg" CopyToOutputDirectory="Always"/>
         </ItemGroup>
     </Project>"#;
-    let explicit = br#"<configuration><packageSources><clear/><add key="app" value="../app-feed"/></packageSources></configuration>"#;
-    let config = br#"<configuration>
-        <packageSources>
-            <clear/>
-            <add key="local" value="../vendor packages"/>
-            <add key="old" value="../retired"/>
-        </packageSources>
+    let disabled = r#"<configuration>
+        <packageSources><clear/><add key="local" value="../vendor packages"/><add key="old" value="../retired"/></packageSources>
         <disabledPackageSources><add key="old" value="true"/></disabledPackageSources>
     </configuration>"#;
-    let mapped = br#"<configuration>
-        <packageSources>
-            <clear/>
-            <add key="tools" value="../assets/tools"/>
-            <add key="other" value="../other"/>
-        </packageSources>
+    let mapped = r#"<configuration>
+        <packageSources><clear/><add key="tools" value="../assets/tools"/><add key="other" value="../other"/></packageSources>
         <packageSourceMapping><packageSource key="other"><package pattern="*"/></packageSource></packageSourceMapping>
     </configuration>"#;
-    let shared = b"<Project><PropertyGroup><NuGetLockFilePath>locks/shared.json</NuGetLockFilePath></PropertyGroup></Project>";
-    let projects = [("Api.csproj", project.as_slice()), ("libs/Shared.csproj", shared.as_slice()), ("tools/Tool.csproj", b"<Project/>".as_slice())];
+    let shared = "<Project><PropertyGroup><NuGetLockFilePath>locks/shared.json</NuGetLockFilePath></PropertyGroup></Project>";
+    let projects = [("Api.csproj", project), ("libs/Shared.csproj", shared), ("tools/Tool.csproj", "<Project/>")];
     let settings = [
-        ("settings/feeds.config", explicit.as_slice()),
-        ("settings/build.xml", imported.as_slice()),
-        ("libs/NuGet.Config", config.as_slice()),
-        ("tools/NuGet.Config", mapped.as_slice()),
-        ("packages.Api.lock.json", b"{}".as_slice()),
-        ("libs/locks/shared.json", b"{}".as_slice()),
+        ("settings/feeds.config", r#"<configuration><packageSources><clear/><add key="app" value="../app-feed"/></packageSources></configuration>"#),
+        ("settings/build.xml", imported),
+        ("libs/NuGet.Config", disabled),
+        ("tools/NuGet.Config", mapped),
+        ("packages.Api.lock.json", "{}"),
+        ("libs/locks/shared.json", "{}"),
     ];
     let selected =
         ["app-feed/Api.1.0.0.nupkg", "runtime-feed/Host.1.0.0.nupkg", "vendor packages/Support.1.0.0.nupkg", "assets/Example.nupkg", "assets/tools/Tool.nupkg", "assets/templates/Kit.nupkg"];
-    let excluded = ["retired/Support.0.9.0.nupkg", "assets/tools/private/Tool.nupkg", "assets/tools/Old.nupkg", "assets/Unused.nupkg"];
-    let packages = selected.into_iter().chain(excluded);
-    let checkout = tempfile::tempdir()?;
-    projects.into_iter().chain(settings).chain(packages.clone().map(|path| (path, b"".as_slice()))).try_for_each(|(path, bytes)| {
-        let file = checkout.path().join(path);
-        fs_err::create_dir_all(file.parent().unwrap_or(checkout.path()))?;
-        fs_err::write(file, bytes)
-    })?;
+    let packages = selected.into_iter().chain(["retired/Support.0.9.0.nupkg", "assets/tools/private/Tool.nupkg", "assets/tools/Old.nupkg", "assets/Unused.nupkg"]);
+    let (docker, checkout) = (engine()?, TempDir::new()?);
+    wrote(checkout.path(), projects.into_iter().chain(settings).chain(packages.clone().map(|path| (path, "")))).await?;
     let tree = WorkingTree::read(checkout.path(), None).await?;
     let app = application(Ecosystem::Dotnet { project: "Api.csproj".into() });
     let recipe = app.recipe(Purpose::Release, tree.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform, BTreeMap::new())?).await?;
@@ -210,7 +184,7 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
     let docker = engine()?.project(&project, NonZero::<usize>::MIN);
     own(None, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
     let content = Content::Files(SITE.into());
-    let image = Box::pin(built(&docker, "files", content, &[])).await?;
+    let image = Box::pin(built(&docker, &checkout("files"), content)).await?;
     let probe = Probe { check: Some(Check::Http { port: const { NonZero::new(80).unwrap() }, path: "/index.html".to_owned() }), .. };
     let body = ContainerCreateBody { env: Some(vec!["SERVER_ROOT=/public".to_owned()]), ..ContainerCreateBody::default() };
     let name = project.container_name("files");
@@ -226,10 +200,9 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
 
 #[tokio::test]
 async fn a_folder_of_thousands_of_small_files_is_built() -> Outcome<()> {
-    let (docker, run) = (engine()?, unique("page"));
-    let pages = (0..8_000).map(|page| (format!("{SITE}/pages/{page}.html"), format!("{run} {page}"))).collect::<Vec<_>>();
-    let pages = pages.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>();
-    let image = Box::pin(built(&docker, "files", Content::Files(SITE.into()), &pages)).await?;
+    let (docker, home, run) = (engine()?, TempDir::new()?, unique("page"));
+    wrote(home.path(), (0..8_000).map(|page| (format!("pages/{page}.html"), format!("{run} {page}")))).await?;
+    let image = Box::pin(built(&docker, home.path(), Content::Files("pages".into()))).await?;
     assert!(docker.acquire(&image, None).await?.has_digest(&image.digest));
     Ok(())
 }
@@ -245,8 +218,7 @@ async fn a_folder_of_thousands_of_small_files_is_built() -> Outcome<()> {
 async fn a_python_app_builds_with_its_local_packages_and_the_group_dev_and_runs_without_the_latter(#[case] folder: &str, #[case] program: &str, #[case] printed: &str) -> Outcome<()> {
     let command = Some(nev!["sh".to_owned(), "-c".to_owned(), format!("{program} > /app/{folder}/built")]);
     let application = Application { command, ..application(Ecosystem::Python { folder: folder.into() }) };
-    let generated = Path::new(folder).join(Path::new(folder).file_name().unwrap_or_default()).join("app_resources/__init__.py").display().to_string();
-    let image = Box::pin(built(&engine()?, "python", Content::Application(application), &[(&generated, "proof = 37\n")])).await?;
+    let image = Box::pin(built(&engine()?, &checkout("python"), Content::Application(application))).await?;
     let Output { status, stdout, stderr } = run(&image, &["sh", "-c", &format!("cat built && {program}")])?;
     assert_eq!((status.code(), String::from_utf8_lossy(&stdout).as_ref(), String::from_utf8_lossy(&stderr).as_ref()), (Some(0), printed, ""));
     Ok(())
@@ -258,9 +230,9 @@ async fn nuget_refuses_a_lockfile_without_the_platform_of_a_release() -> Outcome
     shell(home.path(), r#"cp -R "$1/." ."#, &[&checkout("dotnet").display().to_string()]).await?;
     fs_err::write(home.path().join("apps/api/packages.lock.json"), r#"{ "version": 1, "dependencies": { "net10.0": { "shared": { "type": "Project" } } } }"#)?;
     let content = Content::Application(application(Ecosystem::Dotnet { project: "apps/api/Api.csproj".into() }));
-    let capture = captured(&docker, &home.path().display().to_string(), content, &[], repository.repository()).await?;
+    let capture = captured(&docker, home.path(), content, repository.repository()).await?;
     let refused = loaded(&docker, &capture, &repository).await;
-    assert_matches!(refused, Err(BuildError::Command { output, .. }) if output.contains("NU1004") && output.contains("linux-"));
+    assert_matches!(refused, Err(BuildError::Solve { output, .. }) if output.contains("NU1004") && output.contains("linux-"));
     Ok(())
 }
 
@@ -269,13 +241,14 @@ async fn a_failed_build_returns_what_its_command_said_and_leaves_no_image() -> O
     let (docker, script) = (engine()?, "printf 'fixture refused the build\\n' >&2; exit 17");
     let application = Application { command: Some(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]), ..application(Ecosystem::Node { folder: "./".into(), .. }) };
     let repository = repository()?;
-    let capture = captured(&docker, "lone", Content::Application(application), &[], repository.repository()).await?;
+    let capture = captured(&docker, &checkout("lone"), Content::Application(application), repository.repository()).await?;
     let failed = loaded(&docker, &capture, &repository).await;
     assert_matches!(
         failed,
-        Err(BuildError::Command { code: 17, output, .. }) if output.as_ref() == "fixture refused the build"
+        Err(BuildError::Solve { code: Some(17), output, .. }) if output.as_ref() == "fixture refused the build"
     );
-    assert_eq!(docker.image(&capture.reference(&repository, &NEVec::new(docker.daemon().await?.platform), None).whole(), None).await?, None);
+    let inputs = BuildInputs { capture: capture.digest(), .. };
+    assert_eq!(docker.image(&inputs.reference(&repository, [&docker.daemon().await?.platform]).whole(), None).await?, None);
     Ok(())
 }
 
@@ -284,7 +257,7 @@ async fn a_build_ends_with_its_image_while_another_home_removes_images_without_a
     let (docker, bound, key) = (engine()?, const { NonZero::new(4).unwrap() }, NAMESPACE.key("build"));
     for _ in 0..4 {
         let repository = repository()?;
-        let capture = captured(&docker, "files", Content::Files(SITE.into()), &[], repository.repository()).await?;
+        let capture = captured(&docker, &checkout("files"), Content::Files(SITE.into()), repository.repository()).await?;
         let is_needed = |held: &ImageSummary, _: &str| held.labels.get(&key).map(String::as_str) != Some(repository.repository()) || !held.repo_tags.is_empty();
         let pruning = pin!(async {
             loop {

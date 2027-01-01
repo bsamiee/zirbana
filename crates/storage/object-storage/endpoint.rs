@@ -1,11 +1,22 @@
 use core::{fmt, num::NonZero};
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 pub const REGION: &str = "us-east-1";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::Display, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum Engine {
+    Seaweedfs,
+    Rustfs,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(clippy::enum_variant_names, reason = "The clients of AWS read `WHEN_SUPPORTED` and `WHEN_REQUIRED`")]

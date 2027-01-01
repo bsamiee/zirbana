@@ -9,12 +9,10 @@ use zirbana_deployment::continuity::rehearsal::{Rehearsal, Restored};
 use zirbana_postgres::backup::VerifiedRestore;
 use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::{Query, SeriesFilter};
-use zirbana_valkey::{ADMINISTRATOR, PORT};
 
 use crate::support::checkout::Checkout;
 use crate::support::programs::tenant;
-use crate::support::services::{self, administrator, credential, database_server, recorded_port};
-use crate::support::stores::{Answer, Tenant, call, holding, login};
+use crate::support::stores::{Answer, Login, Tenant, call, holding};
 use crate::support::{Invocation, WITHIN};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -27,16 +25,14 @@ async fn acknowledged_writes_survive_a_crash_and_new_containers_and_servers_whos
     const PAGES: &str = "shop_pages";
     const RESERVATION: &str = "shop_pages:reservation";
     let trial = Checkout::new("durable").await?;
-    trial.declare(&trial.backend().apps(tenant("shop").resources("pages", cache())).local(local().self_hosted(engines.iter().copied())))?;
-    trial.converge().await?;
+    trial.deploy(&trial.backend().apps(tenant("shop").resources("pages", cache())).local(local().self_hosted(engines.iter().copied()))).await?;
     let (docker, state) = (&trial.docker, trial.state().await?);
     let shop = Tenant::recorded(&state, "shop")?;
-    let server = state.services.instances.values().find(|server| server.logins.contains_key(PAGES)).ok_or("no cache is recorded")?;
-    let (port, password) = (recorded_port(server, PORT)?, credential(server, PAGES)?);
-    let ask = async |words: &[&str]| -> Outcome<Option<String>> { Ok(call(&login(port, PAGES, password).await?, words).await?) };
+    let pages = Login::issued(&state, PAGES)?;
+    let ask = async |words: &[&str]| -> Outcome<Option<String>> { Ok(call(&pages.keys().await?, words).await?) };
     shop.write("first").await?;
     ask(&["SET", RESERVATION, "pending"]).await?;
-    call::<()>(&login(port, ADMINISTRATOR, administrator(server)?).await?, &["SAVE"]).await?;
+    call::<()>(&Login::administrator(&state, PAGES, PAGES)?.keys().await?, &["SAVE"]).await?;
     ask(&["DEL", RESERVATION]).await?;
 
     let servers = docker.components().await?;
@@ -44,7 +40,7 @@ async fn acknowledged_writes_survive_a_crash_and_new_containers_and_servers_whos
         docker.kill(id).await?;
         docker.launch(id).await?;
         let server = docker.container(id).await?.ok_or("a container left with its crash")?;
-        Ok(docker.wait_ready_as_recorded(&server).await?)
+        Ok(docker.wait_ready(&server).await?)
     });
     join_all(restarted).await.into_iter().collect::<Result<(), _>>()?;
     assert_eq!(shop.read().await?, holding(["first"; 3]), "row, key and object after every server crashed");
@@ -77,8 +73,7 @@ async fn acknowledged_writes_survive_a_crash_and_new_containers_and_servers_whos
 #[tokio::test]
 async fn a_rehearsal_loads_live_rows_and_keys_into_another_server_and_one_that_admits_nobody_is_down(#[case] engine: Option<SelfHostedService>) -> Outcome {
     let trial = Checkout::new("rehearsed").await?;
-    trial.declare(&trial.backend().apps(tenant("shop")).local(local().self_hosted(engine)))?;
-    trial.converge().await?;
+    trial.deploy(&trial.backend().apps(tenant("shop")).local(local().self_hosted(engine))).await?;
     let (state, history) = (trial.state().await?, trial.path("observations.sqlite3"));
     let shop = Tenant::recorded(&state, "shop")?;
     shop.write("first").await?;
@@ -97,8 +92,8 @@ async fn a_rehearsal_loads_live_rows_and_keys_into_another_server_and_one_that_a
         Ok(series.iter().map(|series| series.samples.last().and_then(|sample| sample.value)).collect::<Vec<_>>())
     };
     assert_eq!(sampled().await?, [Some(1.0)], "`postgres.up` of a server that admits its administrator");
-    let server = services::postgres(database_server(&state)?)?;
-    server.with_cluster("shop_db", async |connection| Ok(sqlx::raw_sql("ALTER DATABASE postgres ALLOW_CONNECTIONS false").execute(connection).await?)).await?;
+    let mut administrator = Login::administrator(&state, "shop_db", "shop_db")?.database().await?;
+    sqlx::raw_sql("ALTER DATABASE postgres ALLOW_CONNECTIONS false").execute(&mut administrator).await?;
     assert_eq!(sampled().await?, [Some(0.0)], "`postgres.up` once it admits nobody, though its health check passes");
     Ok(())
 }

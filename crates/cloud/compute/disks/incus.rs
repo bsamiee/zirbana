@@ -143,14 +143,9 @@ impl Kind<Project> for Disk {
     }
 
     fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
-        let Some(Observation { identity, observed: source, .. }) = request.snapshot else { return Ok(()) };
-        let is_moved = project.pool.as_deref() != Some(Volume::of(&identity.id)?.pool) && source.kind != Some(ContentType::Filesystem.to_string());
-        let refusal = match (request.kind, source.bytes) {
-            (Some(kind), _) if source.kind.as_ref() != Some(&kind.name) => "a copy keeps the content type of its snapshot",
-            (_, Some(bytes)) if is_moved && bytes < request.bytes.get() => "a copy into another pool keeps the size of its snapshot. Order that size and grow the copy",
-            _ => return Ok(()),
-        };
-        Err(PROVIDER.refuse(&identity.id, Refusal::Unsupported(refusal)))
+        volume_id(project, Owner::NOBODY)?;
+        let other = request.snapshot.filter(|source| request.kind.is_some_and(|kind| source.observed.kind.as_ref() != Some(&kind.name)));
+        other.map_or(Ok(()), |source| Err(PROVIDER.refuse(&source.identity.id, Refusal::Unsupported("a copy keeps the content type of its snapshot"))))
     }
 
     fn id(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { volume_id(project, owner).map(Some) }
@@ -165,14 +160,16 @@ impl Kind<Project> for Disk {
 
     async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = async {
-            let (content, config, source) = match request.snapshot {
-                None => (request.kind.map_or_else(|| ContentType::Block.to_string(), |kind| kind.name.clone()), Properties::default(), json!({})),
+            let (content, bytes, config, source) = match request.snapshot {
+                None => (request.kind.map_or_else(|| ContentType::Block.to_string(), |kind| kind.name.clone()), request.bytes, Properties::default(), json!({})),
                 Some(snapshot) => {
                     let (Volume { pool, name }, native) = (Volume::of(&snapshot.identity.id)?, Snapshot::current(project, snapshot).await?.native);
-                    (native.content_type.to_string(), native.config.unwrap_or_default(), json!({ "type": "copy", "pool": pool, "name": name }))
+                    let is_resized = project.pool.as_deref() == Some(pool) || native.content_type == ContentType::Filesystem;
+                    let bytes = snapshot.observed.bytes.filter(|_| !is_resized).and_then(NonZero::new).unwrap_or(request.bytes);
+                    (native.content_type.to_string(), bytes, native.config.unwrap_or_default(), json!({ "type": "copy", "pool": pool, "name": name }))
                 }
             };
-            let config = config.without("dependent").owned(owner).with([("size", format!("{}B", request.bytes))]);
+            let config = config.without("dependent").owned(owner).with([("size", format!("{bytes}B"))]);
             Ok(json!({ "name": Owner::name("volume", owner), "type": "custom", "content_type": content, "source": source, "config": config }))
         };
         project.order::<Self>(&request, owner, body).await

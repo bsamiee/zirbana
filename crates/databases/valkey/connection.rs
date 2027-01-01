@@ -2,9 +2,10 @@ use core::{net::Ipv4Addr, num::NonZero};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use schemars::JsonSchema;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
+use zirbana_reachability::paths::{Login, Transport};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -13,6 +14,7 @@ mod stream;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub const ADMINISTRATOR: &str = "default";
 pub const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
 pub const TLS_PORT: NonZero<u16> = NonZero::new(6380).unwrap();
 
@@ -32,35 +34,21 @@ impl Engine {
     pub const PASSWORD_VARIABLE: &str = "REDISCLI_AUTH";
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Login<'login> {
-    pub user: &'login str,
-    pub password: &'login SecretString,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Tls {
-    Disabled,
-    Platform,
-    Authority(String),
-    Unverified,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub host: Host<String>,
     pub port: NonZero<u16>,
-    pub tls: Tls,
+    pub transport: Transport,
 }
 
 impl Endpoint {
-    pub const fn loopback(port: NonZero<u16>) -> Self { Self { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port, tls: Tls::Disabled } }
+    pub const fn loopback(port: NonZero<u16>) -> Self { Self { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port, transport: Transport::Plain } }
 
     pub fn url(&self, Login { user, password }: Login<'_>) -> Result<Url, ParseError> {
-        let Self { host, port, tls } = self;
-        let scheme = match tls {
-            Tls::Disabled => "redis",
-            Tls::Platform | Tls::Authority(_) | Tls::Unverified => "rediss",
+        let Self { host, port, transport } = self;
+        let scheme = match transport {
+            Transport::Plain => "redis",
+            Transport::Tls(_) => "rediss",
         };
         let [user, password] = [user, password.expose_secret()].map(|text| utf8_percent_encode(text, RESERVED));
         Url::parse(&format!("{scheme}://{user}:{password}@{host}:{port}"))

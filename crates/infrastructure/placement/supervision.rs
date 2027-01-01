@@ -1,21 +1,19 @@
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::daemon::{Daemon, Liveness, Readiness};
+use zirbana::daemon::Daemon;
 use zirbana::errors::{Refusal, Site};
 use zirbana::reference::Kind;
-use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Scope, ServiceReload, Signal};
+use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Scope, Signal};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn resolve_daemon(declared: &Daemon, manager: Manager, default: Scope) -> Validated<Daemon<Scope>, Refusal> {
-    let Daemon { after, logs, limits: Limits { memory, cpus, files }, .. } = declared;
+    let Daemon { after, logs, limits: Limits { memory, cpus, files }, attempts, notify, watchdog, keep, .. } = declared;
     let (at, scope) = (Site::from(&declared.id), declared.scope.unwrap_or(default));
-    let keep = declared.supervision();
     let fields: [(_, _, &[&str]); _] = [
-        (Field::Attempts, matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
-        (Field::Notify, keep.ready == Some(Readiness::Notify), &["keep", "ready"]),
-        (Field::Watchdog, matches!(keep.live, Some(Liveness::Notify(_))), &["keep", "live"]),
-        (Field::NotifyReload, keep.reload == Some(ServiceReload::Notify), &["keep", "reload"]),
+        (Field::Attempts, matches!(attempts, Attempts::Count(_)), &["attempts"]),
+        (Field::Notify, notify.is_some(), &["notify"]),
+        (Field::Watchdog, watchdog.is_some(), &["watchdog"]),
         (Field::StopSignal, keep.stop.signal.is_some_and(|signal| signal != Signal::Term), &["keep", "stop", "signal"]),
         (Field::Memory, memory.is_some(), &["limits", "memory"]),
         (Field::Cpus, cpus.is_some(), &["limits", "cpus"]),
@@ -25,5 +23,5 @@ pub(crate) fn resolve_daemon(declared: &Daemon, manager: Manager, default: Scope
     ];
     let unsupported = fields.into_iter().filter(|&(field, is_declared, _)| is_declared && !manager.honors(scope, field));
     let refused = unsupported.map(|(_, _, path)| at.keys(path).refuse(format!("{manager} cannot honor this value")));
-    NEVec::try_from_vec(refused.collect()).map_or_else(|| Validated::Good(Daemon { keep, scope, ..declared.clone() }), Validated::Fail)
+    NEVec::try_from_vec(refused.collect()).map_or_else(|| Validated::Good(Daemon { scope, ..declared.clone() }), Validated::Fail)
 }

@@ -239,8 +239,6 @@ impl Answer {
         let readers: [fn(&(dyn Error + 'static)) -> Option<Self>; _] = [
             Self::exchanged,
             Self::told,
-            #[cfg(feature = "aws")]
-            crate::aws::answer,
             #[cfg(feature = "aws-sdk")]
             crate::aws_sdk::answer,
             #[cfg(feature = "azure")]

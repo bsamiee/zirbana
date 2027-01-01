@@ -14,12 +14,13 @@ use zirbana::schedule::Schedule;
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
 use zirbana_provisioning::graph::waiting;
-use zirbana_service_manager::supervision::Limits;
+use zirbana_service_manager::supervision::{Attempts, Limits};
 
-use super::{AppImage, Application, Archiving, BuildSource, MachineImage, ObservedContainer, Plan, Process, Resource, Service, Volume};
+use super::{AppImage, Application, Archiving, BuildSource, Changes, MachineImage, ObservedContainer, Plan, Process, Resource, Service};
 use crate::continuity::Coverage;
 use crate::plan::values::Inputs;
 use crate::plan::{Origin, Provenance, VersionChange};
+use crate::state::work::Disclosed;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -51,19 +52,25 @@ impl fmt::Display for Plan {
         writeln!(out, "Desired topology")?;
         self.applications.iter().try_for_each(|(name, app)| self.application(out, name, app))?;
         self.instances.iter().try_for_each(|(name, service)| write!(out, "instance {name} {service}"))?;
-        self.volumes.iter().try_for_each(|volume| write!(out, "{volume}"))?;
+        self.volumes.iter().try_for_each(|volume| {
+            let on = (!volume.on.is_empty()).then(|| volume.on.iter().format(", "));
+            writeln!(out, "{}{}{}", volume.id, prefixed(" on ", volume.storage.as_ref()), prefixed(" at ", on))
+        })?;
         self.containers.iter().try_for_each(|container| {
             let Container { id, image, port, keep, memory, cpus, mounts, timeout, .. } = &**container;
-            let (on, port) = (prefixed(" on ", container.on.as_ref().map(Id::name)), prefixed(" at port ", *port));
+            let (on, port) = (prefixed(" on ", container.on.first()), prefixed(" at port ", *port));
             writeln!(out, "{id} from {image}{on}{port} runs {}{}{} ({keep})", container.run, timing(None, *timeout), limits(*memory, *cpus))?;
             mounts.iter().try_for_each(|(path, volume)| writeln!(out, "  mounts {volume} at {path}"))?;
             self.program(out, &id.into(), "  ", "environment")
         })?;
         self.daemons.iter().try_for_each(|daemon| {
-            let Daemon { id, scope, after, limits: Limits { memory, cpus, files }, keep, schedule, timeout, .. } = &**daemon;
+            let Daemon { id, scope, after, limits: Limits { memory, cpus, files }, start, attempts, notify, watchdog, keep, schedule, timeout, .. } = &**daemon;
             let after = (!after.is_empty()).then(|| after.iter().format(", "));
-            let (on, after, files) = (prefixed(" on ", daemon.on.as_ref().map(Id::name)), prefixed(" after ", after), prefixed(", files ", *files));
-            writeln!(out, "{id} in {scope} scope{on}{after}{}{}{files} ({keep})", timing(schedule.as_ref(), *timeout), limits(*memory, *cpus))?;
+            let (on, after, files) = (prefixed(" on ", daemon.on.first()), prefixed(" after ", after), prefixed(", files ", *files));
+            let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
+            let (starts, notify, watchdog) = (prefixed(" with at most ", limit), prefixed(", tells systemd of ", *notify), prefixed(", watchdog ", *watchdog));
+            let (timing, limits) = (timing(schedule.as_ref(), *timeout), limits(*memory, *cpus));
+            writeln!(out, "{id} in {scope} scope{on}{after}{timing}{limits}{files} (start {start}, restart {}{starts}{notify}{watchdog}, {keep})", daemon.restart())?;
             self.program(out, &id.into(), "  ", "environment")
         })?;
         self.choices.iter().try_for_each(|(workload, choice)| write!(out, "{workload} {choice}"))?;
@@ -129,12 +136,8 @@ impl Plan {
     }
 }
 
-impl fmt::Display for Volume {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { id, on, storage } = self;
-        let on = (!on.is_empty()).then(|| on.iter().format(", "));
-        writeln!(out, "{id}{}{}", prefixed(" on ", storage.as_ref()), prefixed(" at ", on))
-    }
+impl fmt::Display for Changes {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}", Disclosed::graph(self.0.clone())) }
 }
 
 impl fmt::Display for Archiving {
@@ -190,7 +193,7 @@ impl fmt::Display for Process {
             (None, None) => "runs its image entry".to_owned(),
         };
         let (trigger, schedule) = if let Trigger::Schedule(schedule) = trigger { (None, Some(schedule)) } else { (Some(trigger), None) };
-        let on = (!on.is_empty()).then(|| on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{} ({copies})", machine.name()))));
+        let on = (!on.0.is_empty()).then(|| on.0.iter().format_with(", ", |(target, copies), line| line(&format_args!("{target} ({copies})"))));
         let (gpus, port, published) = (prefixed(", gpus ", *gpus), prefixed(", port ", *port), prefixed(", loopback port ", *published));
         write!(out, "{command}{}{}{}{}{gpus}{port}{published} ({keep})", prefixed(" ", trigger), timing(schedule, *timeout), prefixed(" on ", on), limits(*memory, *cpus))
     }

@@ -8,13 +8,12 @@ use aws_sdk_ec2::types::{
 };
 use aws_sdk_ec2::{Client, error::ProvideErrorMetadata};
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream::BoxStream};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{self, Native, Regional, filter, is_named, made, owner_tags};
 use zirbana_accounts::aws::{Account, PROVIDER, read_error, write_error};
 use zirbana_accounts::{Condition, Identity, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission, Supplier};
-use zirbana_reachability::rules::overlap;
 
 use super::Networks;
 use crate::resources::{Egress, ExplicitRoutes, Integrity, Ipv6Access, Ipv6Ranges, Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Reach, Subnet, SubnetCapabilities, SubnetRequest};
@@ -73,8 +72,7 @@ impl Kind<Account> for Network {
     type Native = Regional<types::Vpc>;
 
     fn capabilities() -> NetworkCapabilities {
-        let egress = Egress { takes_public_addresses: true, .. };
-        NetworkCapabilities { ipv6: Some(Ipv6Ranges::External), explicit_routes: ExplicitRoutes::All, admits: Reach::Network, egress, .. }
+        NetworkCapabilities { ipv6: Some(Ipv6Ranges::External), explicit_routes: ExplicitRoutes::All, admits: Reach::Network, egress: Egress { translates_public_addresses: true, .. }, .. }
     }
 
     fn observe(_: &Account, native: Regional<types::Vpc>, (): &()) -> Result<Observation<Self>, ProviderError> {
@@ -169,9 +167,8 @@ impl Kind<Account> for Subnet {
             let assignment = client.modify_subnet_attribute().subnet_id(id).assign_ipv6_address_on_creation(assigned);
             return assignment.send().await.map(|_| Operation::default()).map_err(write_error);
         }
-        let beside = types::Subnet::list(&Client::new(&account.at(&found.location)), &[filter("vpc-id", wanted.network)]).try_collect::<Vec<_>>().await?;
         let network = Supplier::<Network>::find(account, Lookup::Id(wanted.network)).await?.ok_or_else(|| missing(wanted.network))?;
-        for range in free_ranges(&network.observed, wanted.prefix, &beside.iter().flat_map(held_ranges).collect()) {
+        for range in ipv6_ranges(&network.observed, wanted.prefix) {
             match client.associate_subnet_cidr_block().subnet_id(id).ipv6_cidr_block(range.to_string()).send().await {
                 Err(refused) if refused.code() == Some("InvalidSubnet.Conflict") => (),
                 answer => return answer.map(|_| Operation::default()).map_err(write_error),
@@ -193,15 +190,14 @@ fn octets(range: &IpNet) -> Option<[u8; 4]> { if let IpAddr::V4(address) = range
 fn exclusive_block(range: &IpNet) -> Option<u8> { octets(range).filter(|held| matches!(held, [10, ..] | [172, 16..=31, ..] | [192, 168, ..] | [198, 19, ..])).map(|[first, ..]| first) }
 fn primary(ranges: &BTreeSet<IpNet>) -> Option<&IpNet> { ranges.iter().min_by_key(|range| exclusive_block(range).is_none()) }
 
-fn free_ranges(network: &Network, beside: IpNet, taken: &BTreeSet<IpNet>) -> Vec<IpNet> {
+fn ipv6_ranges(network: &Network, beside: IpNet) -> Vec<Ipv6Net> {
     let assigned = network.prefixes.iter().find_map(|range| if let IpNet::V6(range) = range { range.subnets(64).ok() } else { None });
-    let assigned = assigned.into_iter().flatten().map(IpNet::V6).collect_vec();
+    let assigned = assigned.into_iter().flatten().collect_vec();
     let place = match beside {
         IpNet::V4(range) => u32::from(range.network()).checked_shr((range.max_prefix_len() - range.prefix_len()).into()).map_or(0, |place| place.to_be_bytes()[3]),
         IpNet::V6(_) => 0,
     };
-    let is_free = |range: &&IpNet| !taken.iter().any(|held| overlap(held, range));
-    assigned.iter().cycle().skip(place.into()).take(assigned.len()).filter(is_free).copied().collect()
+    assigned.iter().cycle().skip(place.into()).take(assigned.len()).copied().collect()
 }
 
 // --- [PEERINGS]

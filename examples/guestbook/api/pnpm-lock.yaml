@@ -190,14 +190,14 @@ snapshots:
 	"projects": {
 		".": {
 			"dependencies": {
-				"postgres": "4.3.0",
+				"postgres": "4.4.0",
 			},
 		},
 	},
 
 	"packages": {
-		"postgres@4.3.0": {
-			"integrity": "sha512-szNqTXEd4J7oYteLv420B2uDz1dVciUuS15aLjiJUdLma3vRpgxXJgX6cbYiAK8BfLmSwhhdnqe8xgC5Dsuy2w==",
+		"postgres@4.4.0": {
+			"integrity": "sha512-OR7jbRWqjJO0XIKDPkNF7la2bG0ANYGYsrdOsU/CuaPmU+ACp8KsUrlrRlXA6BghcImnLswCI3NZABcdguKs6w==",
 			"engines": {"node": ">=18"},
 		},
 	},

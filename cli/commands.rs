@@ -7,16 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use futures::FutureExt;
-use itertools::Itertools;
 use rustix::fs::Access;
 use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
 use tokio::signal::unix::SignalKind;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+use zirbana::decoding::read;
 use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::{DefinitionSource, Host, Run};
 use zirbana_deployment::requests::{Invocation, Operation, OperationResult, PROGRESS_PREFIX, Request};
-use zirbana_deployment::{DeploymentError, Failure, FailureClass, during};
+use zirbana_deployment::{DeploymentError, FailureClass, during};
 use zirbana_docker::installation::GROUP;
 use zirbana_mcp::Server;
 use zirbana_service_manager::supervision::Stop;
@@ -41,7 +41,7 @@ impl ProjectOptions {
             Some(CompiledDefinition::Input) => DefinitionSource::Document(self.input().await?.into()),
             Some(CompiledDefinition::File(file)) => DefinitionSource::Document(fs_err::tokio::read(file).await.map_err(during("read the compiled definition"))?.into()),
         };
-        Ok(Host { definition, started: self.started, ..Host::new(root, self.home()?, current_engine()?) })
+        Ok(Host { definition, ..Host::new(root, self.home()?, current_engine()?) })
     }
 
     #[expect(clippy::disallowed_methods, reason = "A system service and a container can start without `HOME`, and the user record still names the folder")]
@@ -50,7 +50,7 @@ impl ProjectOptions {
         home.ok_or_else(|| DeploymentError::reported(FailureClass::Refused, "a home directory is required through `HOME` or `--home`"))
     }
 
-    pub(crate) fn run(&self, command: &'static str) -> Result<Run, DeploymentError> { Ok(Run::new(command, self.started).with_signals()?.within(self.within)) }
+    pub(crate) fn run(&self, command: &'static str) -> Result<Run, DeploymentError> { Ok(Run::new(command).since(self.started).with_signals()?.within(self.within)) }
 
     pub(crate) fn perform<O: Operation>(&self, operation: O, is_json: bool, filter: EnvFilter) -> Result<ExitCode, DeploymentError> {
         blocked(Runtime::Current, async {
@@ -66,23 +66,14 @@ impl ProjectOptions {
             Some(ProgressFormat::Json) => self.run(O::NAME)?.with_progress(|event| write_event(PROGRESS_PREFIX, &event)),
             Some(ProgressFormat::Text | ProgressFormat::None) | None => self.run(O::NAME)?.with_progress(drop),
         };
-        let mut lines = run.bounded(async || self.input().await).await?.splitn(2, |byte| *byte == b'\n');
-        let (arguments, document) = (lines.next().unwrap_or_default(), lines.next().unwrap_or_default());
-        let arguments = zirbana::decoding::read::<Map<String, Value>>(arguments).map_err(during("decode the operation arguments"))?;
+        let arguments = read::<Map<String, Value>>(run.bounded(async || self.input().await).await?).map_err(during("decode the operation arguments"))?;
         let request = Request::<O>::read(arguments)?;
-        let definitions = [self.definition.is_some(), !document.is_empty(), request.place.definition.is_some()];
-        let stated = definitions.into_iter().filter(|is_stated| *is_stated).at_most_one();
-        stated.map_err(|_| DeploymentError::refused("definition", "is stated twice. State it in `--definition`, under `in` or behind the arguments"))?;
-        let host = match (run.bounded(async || self.host().await).await?, document) {
-            (host, []) => host,
-            (host, document) => Host { definition: DefinitionSource::Document(document.into()), ..host },
-        };
+        let is_single = self.definition.is_none() || request.place.definition.is_none();
+        is_single.ok_or_else(|| DeploymentError::refused("definition", "is stated twice. State it in `--definition` or under `in`"))?;
+        let host = run.bounded(async || self.host().await).await?;
         let directory = self.directory.as_ref().map(|_| host.root.clone());
-        let Invocation { result, ended } = request.invoke(run.with_directory(directory), &host, Capture::default).await;
-        Ok(match (ended, result) {
-            (Err(error), OperationResult::Failed { failure }) if error.needs_group() => OperationResult::Failed { failure: Box::new(Failure { message: self.regroup(error).to_string(), ..*failure }) },
-            (_, result) => result,
-        })
+        let invocation = request.invoke(run.with_directory(directory), &host, Capture::default).await;
+        Ok(Invocation { ended: invocation.ended.map_err(|error| self.regroup(error)), ..invocation }.into_result())
     }
 
     async fn input(&self) -> Result<&[u8], DeploymentError> {
@@ -122,7 +113,7 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log }: Arguments)
         parsed.map_err(|error| CommandFailure::Usage(format!("invalid log filter in `--log` or `ZIRBANA_LOG`: {error}").into()))
     };
     let ended = match command {
-        command if command.reads_requests() && matches!(project.definition, Some(CompiledDefinition::Input)) => {
+        Command::Mcp | Command::Service(ServiceCommand::Hold | ServiceCommand::Operation { .. }) if matches!(project.definition, Some(CompiledDefinition::Input)) => {
             return Err(CommandFailure::Usage("the requests of this command arrive on standard input. State the file of the definition in place of `--definition -`".into()));
         }
         Command::Registered(RegisteredCommand(perform)) => perform(&project, filter()?),

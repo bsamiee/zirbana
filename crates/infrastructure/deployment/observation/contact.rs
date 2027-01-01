@@ -13,14 +13,13 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use http::uri::Scheme;
 use itertools::Itertools;
 use reqwest::{Client, redirect::Policy};
+use tokio::io::empty;
 use tokio::time::{Instant, timeout};
-use uuid::Uuid;
+use zirbana::View;
 use zirbana::names::Hostname;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::Visibility;
-use zirbana::values::View;
+use zirbana::route::Exposure;
 use zirbana_dns::records::RecordSet;
-use zirbana_machine::Machine;
 use zirbana_monitoring::contact::{Attempt, Contact, Locations};
 use zirbana_ssh::SshError;
 
@@ -40,13 +39,12 @@ pub(crate) struct Contacts {
 }
 
 #[derive(Default)]
-pub(crate) struct Observer(Mutex<Latest>);
+pub(crate) struct Observer(Mutex<Option<BTreeMap<Address, Option<(Instant, Attempt)>>>>);
 
 impl Observer {
     pub(crate) fn round(&self, fresh_for: Duration) -> Option<BTreeMap<Address, Option<Attempt>>> {
-        let Latest { subjects, attempts } = &*self.0.lock();
-        let recent = |subject: &Address| attempts.get(subject).filter(|(at, _)| at.elapsed() < fresh_for).map(|(_, attempt)| *attempt);
-        Some(subjects.as_ref()?.iter().map(|subject| (subject.clone(), recent(subject))).collect())
+        let recent = |latest: Option<(Instant, Attempt)>| latest.filter(|(at, _)| at.elapsed() < fresh_for).map(|(_, attempt)| attempt);
+        Some(self.0.lock().as_ref()?.iter().map(|(subject, latest)| (subject.clone(), recent(*latest))).collect())
     }
 
     pub(crate) async fn observe(&self, operator: &Operator<'_>, location: impl Fn() -> Option<Id<{ Kind::Machine }>>, period: Duration, limit: Duration) -> ! {
@@ -60,7 +58,9 @@ impl Observer {
                     (Err(error), _) => tracing::debug!(%error, "could not read which machines and routes to observe"),
                     (Ok(state), Some(location)) => {
                         let subjects = operator.subjects(&state, &location, &clients);
-                        self.0.lock().subjects = Some(subjects.iter().map(|subject| subject.address.clone()).collect());
+                        let known = &mut *self.0.lock();
+                        let former = known.take().unwrap_or_default();
+                        *known = Some(subjects.iter().map(|Subject { address, .. }| (address.clone(), former.get(address).copied().flatten())).collect());
                         let started = subjects.into_iter().filter(|subject| underway.insert(subject.address.clone()));
                         probes.extend(started.map(async |Subject { address, probing }| (address, timeout(limit, probing).await.unwrap_or(Ok((Attempt::Failed, None))))));
                     }
@@ -69,18 +69,13 @@ impl Observer {
                     let failed = probed.as_ref().err().inspect(|error| tracing::debug!(%subject, %error, "a probe did not succeed")).and_then(evidence);
                     let (attempt, client) = probed.map_or((failed, None), |(attempt, client)| (Some(attempt), client));
                     underway.remove(&subject);
-                    self.0.lock().attempts.extend(attempt.map(|attempt| (subject.clone(), (Instant::now(), attempt))));
+                    let latest = attempt.map(|attempt| (Instant::now(), attempt));
+                    self.0.lock().as_mut().and_then(|known| known.get_mut(&subject)).into_iter().for_each(|former| *former = latest.or(*former));
                     clients.insert(subject, client);
                 }
             }
         }
     }
-}
-
-#[derive(Default)]
-struct Latest {
-    subjects: Option<BTreeSet<Address>>,
-    attempts: BTreeMap<Address, (Instant, Attempt)>,
 }
 
 struct Subject<'held> {
@@ -132,7 +127,7 @@ impl Operator<'_> {
 }
 
 fn routes(state: &Snapshot, view: &View<'_>, location: &Id<{ Kind::Machine }>) -> Vec<Subject<'static>> {
-    let direct = view.routes().filter(|routed| matches!((routed.route.visibility, &routed.route.edge), (Visibility::Public, None))).unique_by(|routed| &routed.hostname);
+    let direct = view.routes().filter(|routed| routed.route.exposure == Exposure::Public).unique_by(|routed| &routed.hostname);
     let published = direct.filter_map(|routed| Some((&routed.hostname, view.scheme(routed)?, &state.name(&routed.hostname)?.publication.records)));
     let entrances = state.entered().filter(|(machine, entrance)| machine != location && entrance.withdrawal.as_ref().is_none_or(|withdrawal| withdrawal.cause.is_observed())).collect::<Vec<_>>();
     let routes = published.cartesian_product(&entrances).filter_map(|((host, scheme, records), (machine, entrance))| {
@@ -147,15 +142,12 @@ fn routes(state: &Snapshot, view: &View<'_>, location: &Id<{ Kind::Machine }>) -
 // --- [PROBES]
 
 async fn reach(operator: &Operator<'_>, state: &Snapshot, machine: &zirbana::machine::Machine, open: Option<zirbana_ssh::Client>) -> Result<(Attempt, Option<zirbana_ssh::Client>), DeploymentError> {
-    const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
     let client = match open.filter(|client| !client.is_closed()) {
         Some(client) => client,
         None => operator.with_environment(state.declared.as_deref().unwrap_or(operator.environment)).open(machine, state.into()).await?,
     };
-    match Machine::from(client.clone()).read(BOOT_ID).await {
-        Err(_) if client.is_closed() => Ok((Attempt::Failed, None)),
-        read => Ok((Attempt::Answered { boot: read.ok().flatten().and_then(|text| Uuid::try_parse_ascii(text.trim_ascii()).ok()) }, Some(client))),
-    }
+    let asked = client.run(["true"], empty()).await;
+    Ok(if asked.is_err() && client.is_closed() { (Attempt::Failed, None) } else { (Attempt::Answered, Some(client)) })
 }
 
 async fn visit(host: Hostname, scheme: Scheme, addresses: Vec<SocketAddr>) -> Result<(Attempt, Option<zirbana_ssh::Client>), DeploymentError> {
@@ -163,13 +155,13 @@ async fn visit(host: Hostname, scheme: Scheme, addresses: Vec<SocketAddr>) -> Re
     let client = Client::builder().no_proxy().redirect(Policy::none()).tls_danger_accept_invalid_certs(true).resolve_to_addrs(&host, &addresses).build();
     let client = client.map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
     let answered = client.get(format!("{scheme}://{host}/")).send().await;
-    Ok((answered.map_or(Attempt::Failed, |_| Attempt::Answered { boot: None }), None))
+    Ok((answered.map_or(Attempt::Failed, |_| Attempt::Answered), None))
 }
 
 fn evidence(error: &DeploymentError) -> Option<Attempt> {
     error.causes().find_map(|cause| match cause.exact::<SshError>()? {
-        SshError::HostKey { .. } | SshError::Login { .. } => Some(Attempt::Answered { boot: None }),
-        SshError::Unreached { source, .. } if source.kind() == ErrorKind::ConnectionRefused => Some(Attempt::Answered { boot: None }),
+        SshError::HostKey { .. } | SshError::Login { .. } => Some(Attempt::Answered),
+        SshError::Unreached { source, .. } if source.kind() == ErrorKind::ConnectionRefused => Some(Attempt::Answered),
         failure => failure.is_retryable().then_some(Attempt::Failed),
     })
 }

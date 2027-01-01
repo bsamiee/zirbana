@@ -49,12 +49,9 @@ public class Resource<T>(string app, string key, string variable, Func<Variables
 
 public interface IProcess;
 
-public sealed class Process<T>(string app, string key, string variable, Func<Variables, string, T> find) : Resource<T>(app, key, variable, find), IProcess;
+public sealed class Process<T>(string app, string key, Func<Variables, string, T> find) : Resource<T>(app, key, key, find), IProcess;
 
-public sealed class BackendApp(string name)
-{
-    public string Name => name;
-}
+public sealed record BackendApp(string Name);
 
 public sealed class Variables(Func<string, string?> source)
 {
@@ -64,14 +61,7 @@ public sealed class Variables(Func<string, string?> source)
 
     public IReadOnlyList<Fault> Faults => faults;
 
-    public static string Part(string name, string property) => name is "" ? property : $"{name}_{property}";
-
-    public string Text(string name)
-    {
-        if (source(name) is { } text) return text;
-        faults.Add(new(name, null, null));
-        return "";
-    }
+    public string Text(string name) => Parsed(name, "text", static (string text, out string value) => (value = text) is not null);
 
     public string? OptionalText(string name) => source(name);
 
@@ -102,7 +92,7 @@ public sealed record Unconnected
 
 // --- [FAILURES]
 
-public sealed record Fault(string Variable, string? Value, string? Expected)
+public sealed record Fault(string Variable, string? Value, string Expected)
 {
     public override string ToString() => Value is null ? $"{Variable} is not set" : $"{Variable} holds \"{JavaScriptEncoder.UnsafeRelaxedJsonEscaping.Encode(Value)}\", not {Expected}";
 }
@@ -147,15 +137,12 @@ public interface IJobSource<out TMessage> : IJobQueue
 
     Secret PoolUrl { get; }
 
-    string? Message { get; }
+    string? Message => null;
 }
 
 public interface IJobReceiver<out TMessage> : IJobSource<TMessage>;
 
-public interface IJobReceiver : IJobReceiver<JsonElement>
-{
-    string? IJobSource<JsonElement>.Message => null;
-}
+public interface IJobReceiver : IJobReceiver<JsonElement>;
 
 public interface IStreamSubscriber<out TMessage> : IJobSource<TMessage>
 {
@@ -166,10 +153,7 @@ public interface IStreamSubscriber<out TMessage> : IJobSource<TMessage>
     Secret PoolConnectionString { get; }
 }
 
-public interface IStreamSubscriber : IStreamSubscriber<JsonElement>
-{
-    string? IJobSource<JsonElement>.Message => null;
-}
+public interface IStreamSubscriber : IStreamSubscriber<JsonElement>;
 
 // --- [PROCESSES]
 
@@ -271,7 +255,7 @@ internal static class PostgresKeywords
         string[] user = login < 0 ? [] : location[0][..login].Split(':', 2);
         (string Name, string Value)[] stated =
         [
-            ("SSL Mode", tls ? "VerifyFull" : "Disable"),
+            ("SslMode", tls ? "VerifyFull" : "Disable"),
             .. Hosts(Uri.UnescapeDataString(location[0][(login + 1)..])),
             ("Username", Uri.UnescapeDataString(user.ElementAtOrDefault(0) ?? "")),
             ("Password", Uri.UnescapeDataString(user.ElementAtOrDefault(1) ?? "")),
@@ -300,22 +284,15 @@ internal static class PostgresKeywords
 
     private static (string Name, string Value)? Keyword(string name, string value) => name switch
     {
-        "sslmode" => ("SSL Mode", value.Replace("-", "", StringComparison.Ordinal)),
-        "host" => ("Host", value),
-        "port" => ("Port", value),
+        "host" or "port" or "password" or "options" or "sslkey" or "sslnegotiation" or "channel_binding" or "application_name" => (name.Replace("_", "", StringComparison.Ordinal), value),
+        "sslmode" => ("SslMode", value.Replace("-", "", StringComparison.Ordinal)),
         "user" => ("Username", value),
-        "password" => ("Password", value),
         "dbname" => ("Database", value),
-        "options" => ("Options", value),
-        "sslrootcert" when value is "system" => ("SSL Mode", "VerifyFull"),
-        "sslrootcert" => ("Root Certificate", value),
-        "sslcert" => ("SSL Certificate", value),
-        "sslkey" => ("SSL Key", value),
-        "sslnegotiation" => ("SSL Negotiation", value),
+        "sslrootcert" when value is "system" => ("SslMode", "VerifyFull"),
+        "sslrootcert" => ("RootCertificate", value),
+        "sslcert" => ("SslCertificate", value),
         "connect_timeout" => ("Timeout", value),
-        "target_session_attrs" => ("Target Session Attributes", value),
-        "channel_binding" => ("Channel Binding", value),
-        "application_name" => ("Application Name", value),
+        "target_session_attrs" => ("TargetSessionAttributes", value),
         _ => null,
     };
 }

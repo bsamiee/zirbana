@@ -9,7 +9,7 @@ import { cloudflare } from 'zirbana/cloudflare';
 const shop = app('shop', node('./shop'), {
     processes: { web: { port: 3000 }, api: { entry: ['node', 'api.ts'], port: 4000 } },
 });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 
 export default backend(
     'shop',
@@ -35,7 +35,7 @@ Routes default to the environment's `zone` and accept a zone override. Set `subd
 
 Zones with exactly one listening app process give it a public route unless a route already names that process or occupies its default hostname. If more than one process listens, declare which ones to publish. Every routed environment needs `ingress`. The definition accepts `identity` as a target and reserves its hostname, but planning refuses it because no identity provider runs there.
 
-Public routes sharing a hostname must agree on zone and edge. They can differ by path. `/api` matches `/api` and `/api/users` and excludes `/apis`. The longest matching path wins. Traefik forwards the path with its prefix. Evaluation rejects duplicate decoded paths such as `/ab` and `/a%62`.
+Public routes sharing a hostname must agree on zone and `exposure`. They can differ by path. `/api` matches `/api` and `/api/users` and excludes `/apis`. The longest matching path wins. Traefik forwards the path with its prefix. Evaluation rejects duplicate decoded paths such as `/ab` and `/a%62`.
 
 Routes carry HTTP, WebSockets and gRPC. Traefik speaks HTTP/1.1 to a process, and HTTP/2 without TLS to one with [`api: grpc(...)`](definition.md#062-described_processes). Deployment offers no raw TCP or UDP route. Set `timeout` to bound the wait for upstream response headers. Omission leaves that wait unbounded.
 
@@ -48,7 +48,7 @@ Behind a load balancer or CDN, state its address ranges as `trustedProxies` in `
 - `X-Forwarded-For` then ends with the address of the proxy, after that of the visitor. Let your framework trust 2 hops
 - With `acme`, let the proxy connect to port 443. One that ends TLS and connects to port 80 gets status 418
 
-`visibility: 'private'` keeps a route [inside your networks](#013-private_routes).
+`exposure: 'private'` keeps a route [inside your networks](#013-private_routes).
 
 ### [01.1]-[GATEWAYS]
 
@@ -92,12 +92,12 @@ ingress([web, edge], acme('ops@example.com'))
 ### [01.3]-[PRIVATE_ROUTES]
 
 ```ts
-route(shop.processes.admin, { subdomain: 'admin', visibility: 'private' })
+route(shop.processes.admin, { subdomain: 'admin', exposure: 'private' })
 ```
 
 Private routes answer over HTTPS on port 8443, at the addresses the entrances have in declared subnets or the [mesh](networks.md#04-private_paths). `url` of this one is `https://admin.example.com:8443`, and its hostname has a [certificate](#021-proofs) like any other. Port 8081 redirects to 8443. Port 443 stays with public routes, as clouds translate the public address of a machine to its private one, and a proxy sees no difference.
 
-Planning refuses a private route without a private address. A machine that joins the mesh in the same `apply` counts, and its proxy opens the ports once it has joined. Private routes cannot use a tunnel.
+Planning refuses a private route without a private address. A machine that joins the mesh in the same `apply` counts, and its proxy opens the ports once it has joined.
 
 - In a zone at a provider, DNS leads the hostname to the private addresses of the entrances
 - Everybody can look these addresses up, and only your networks reach them
@@ -161,6 +161,7 @@ For the domain of a customer, `plan` names both records its owner has to add: th
 - Entrances that do not answer get it later, and the others are served meanwhile
 - After a refusal it waits a 180th of the lifetime, which is half a day for one of 90 days, and reports the reason until then
 - It asks the authority when to renew, as one that revokes certificates early says so there
+- When the authority does not answer, an earlier time it gave before stays
 - State holds that time and when to ask next, and `apply` goes by them too
 - Stopped environments renew nothing
 
@@ -170,10 +171,10 @@ Every entrance serves the certificates that the state holds. `plan` asks each ru
 
 Hostnames that move from Traefik to the engine, as beside a first wildcard, are served all the time:
 1. Traefik keeps and renews its certificate until the engine has one for the hostname
-2. Traefik then stops once for a moment, as it forgets a certificate only while stopped. `plan` shows that interruption
+2. Traefik loads that one, then stops once for a moment, as it forgets a certificate only while stopped. `plan` shows that interruption
 3. It starts with the certificates of the engine and holds none of its own for these hostnames
 
-Once the last wildcard has left, hostnames move back in one stop as well. Traefik gets the certificate that the engine had for each of them, serves it and renews it over HTTP before it ends. A hostname that only the wildcard covered is ordered the moment that certificate leaves, and shows a self-signed one for these seconds. When the order fails, the certificate of the wildcard comes back, and the next `apply` tries again.
+Once the last wildcard has left, hostnames move back without a stop. Traefik orders a certificate for each of them while the one of the engine still serves, and that one leaves afterwards. When an order fails, it stays, and the next `apply` tries again.
 
 `destroy` lists the certificates that nothing declares any more with their names and end, takes them from the entrances and closes the account at the authority with the last of them. A preview that closes does the same. An order that has not ended is given up first, and its proofs leave DNS. Where others share its proxy, that proxy also forgets the certificates it ordered for it over HTTP, which stops it for a moment.
 
@@ -201,7 +202,7 @@ To move a zone to another supplier, create it there, declare it in place of the 
 { zone: aws.route53('example.com') }
 ```
 
-`plan` shows the new zone at every hostname in it, and `apply` begins the move:
+`plan` shows the new zone at every hostname in it. It names what is known to stand in the way: records the new supplier cannot hold, and signatures of the zone. `apply` begins the move:
 1. All records of the zone go to the new copy, also those of others. The move waits and names every record that one of the suppliers cannot hold
 2. Delegation in the parent zone changes to the servers of the new copy
 3. Both copies answer until resolvers have forgotten the former delegation
@@ -302,7 +303,7 @@ Only the pods that the service selects change. Once the process or the field lea
 One Cloudflare tunnel per zone carries public routes through a `cloudflared` connector beside Traefik at every entrance. It uses proxied `CNAME` records and needs no public port at the origin.
 
 ```ts
-route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
+route(shop.processes.web, { exposure: cloudflare.tunnel({ cache: true }) })
 ```
 
 Routes in that zone share the tunnel's credential and ownership settings. The tunnel and zone must belong to the same account. Cloudflare terminates visitor TLS. Its base certificate covers the zone and one label below it. For a deeper name, give the token `SSL and Certificates Read`. Deployment looks for coverage in active certificate packs and uploaded certificates. See [Cloudflare access](../../crates/networking/edge/README.md).

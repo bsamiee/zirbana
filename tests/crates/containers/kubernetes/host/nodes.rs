@@ -120,7 +120,7 @@ async fn a_drain_keeps_the_copy_a_budget_needs_and_lets_a_task_finish_while_othe
     let program = shared.web("r1");
     let listener = program.listener.map(|listener| Listener { exposure: Exposure::Nodes, ..listener });
     start(&version, on_node(node.hostname(), version.workload(&Program { listener, ..program })), 2).await?;
-    let nodes = async || Ok::<_, KubernetesError>(version.backends().await?.unwrap_or_default().nodes);
+    let nodes = async || Ok::<_, KubernetesError>(version.backends().await?.nodes);
     let entrances = nodes().await?;
     let server = entrances.get("server").and_then(BTreeSet::first).ok_or("a node without a copy leads visitors too")?;
     assert_eq!(eventually(async || Ok(TcpStream::connect(server).and_then(get_page).await?)).await?, "r1");

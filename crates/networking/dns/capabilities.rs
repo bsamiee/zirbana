@@ -33,7 +33,6 @@ pub enum Unsupported {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    pub types: Option<&'static [RecordType]> = None,
     pub ownership: Ownership = Ownership::Unrecorded,
     pub ttl: TtlLimits = TtlLimits { .. },
     pub values: Option<usize> = None,
@@ -52,7 +51,6 @@ impl Capabilities {
 
     pub(crate) fn check(&self, apex: &Name, set: &RecordSet) -> Result<(), Unsupported> {
         let RecordKey { name, kind } = set.key();
-        self.types.is_none_or(|types| types.contains(kind)).ok_or(Unsupported::Type)?;
         (self.flattens_cnames || *kind != RecordType::CNAME || name != apex).ok_or(Unsupported::ApexCname)?;
         self.check_ttl(set.ttl())?;
 

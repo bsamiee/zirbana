@@ -11,7 +11,6 @@ use std::{os::unix::process::ExitStatusExt, process::Stdio};
 use futures::FutureExt;
 use rustix::process::Signal;
 use shlex::bytes::Quoter;
-use tokio::io::sink;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::SignalKind;
 use tokio::time::timeout;
@@ -107,7 +106,6 @@ pub async fn run<Stop>(mut command: Command, console: Option<Console<'_>>, grace
         return Ok(Err(reason));
     }
     let Some(Console { input, stdout, stderr, .. }) = console else { return run_in_foreground(command, grace, stopped).await };
-    let [stdout, stderr] = [stdout, stderr].map(|stream| stream.unwrap_or_else(|| Box::new(sink())));
     command.process_group(0).stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped());
     let attend = async |program: &mut Child, supervisor: &Supervisor| {
         let sent = input.zip(program.stdin.take());
@@ -148,12 +146,11 @@ async fn run_in_foreground<Stop>(command: Command, grace: Duration, stopped: Pin
             kind = &mut signals => Signal::from_named_raw(kind.as_raw_value()).into_iter().for_each(|signal| supervisor.forward(signal)),
         }
     };
-    let ended = supervise(command, grace, stopped, attend).await.map_err(during("run the command"))?;
-    match ended {
-        Ok(ExitStatus::Exited(_)) => drop(DropGuard::dismiss(recovering)),
-        Ok(ExitStatus::Signalled(_)) | Err(_) => drop(recovering),
-    }
-    Ok(ended)
+    supervise(command, grace, stopped, attend).await.map_err(during("run the command")).inspect(|ended| {
+        if let Ok(ExitStatus::Exited(_)) = ended {
+            drop(DropGuard::dismiss(recovering));
+        }
+    })
 }
 
 async fn supervise<Stop>(

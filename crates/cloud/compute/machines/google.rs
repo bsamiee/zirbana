@@ -16,7 +16,7 @@ use zirbana_accounts::google::compute_engine::{self, Native, Path, last, marks, 
 use zirbana_accounts::google::{Mutation, PROVIDER, Project, located, optional};
 use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
-use super::{AddressScope, Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request, addresses};
+use super::{AddressScope, Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, MachineOrder, Power, PowerState, Recovery, Request, addresses};
 use crate::accounts::{Compute, Suppliers};
 use crate::attachments::Attachment;
 use crate::disks;
@@ -120,7 +120,7 @@ impl Kind<Project> for Machine {
             size: Some(size),
             hardware: Hardware { vcpus, gpus, ..hardware },
             disks: disks.collect(),
-            interfaces: interfaces.iter().filter_map(|interface| interface.name.as_deref()).map(|name| NetworkInterface { id: name.to_owned(), primary: name == "nic0" }).collect(),
+            interfaces: interfaces.iter().filter_map(|interface| interface.name.clone()).collect(),
             public: addresses(PROVIDER, public.flatten().map(String::as_str))?,
             private: addresses(PROVIDER, private.flatten().map(String::as_str))?,
             ..
@@ -131,36 +131,17 @@ impl Kind<Project> for Machine {
 
     fn id(_: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("vm", owner))) }
 
-    fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
-        interface(request)?;
-        request.order.size.name(PROVIDER).and(project.zone()).map(drop)
-    }
+    fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> { order(project, request, Owner::NOBODY).map(drop) }
 
     async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, interface) = (request.launch::<Launch>(PROVIDER)?, interface(&request)?);
-        let (zone, size) = (project.zone()?, request.order.size.name(PROVIDER)?);
-        let (kind, iops, throughput) = performance(zone, request.order.boot.kind.as_ref());
-        let image = if launch.image.contains('/') { launch.image.clone() } else { format!("global/images/{}", launch.image) };
-        let boot = AttachedDiskInitializeParams::new()
-            .set_source_image(image)
-            .set_labels(marks(owner))
-            .set_or_clear_disk_size_gb(request.order.boot.bytes.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?)
-            .set_or_clear_disk_type(kind)
-            .set_or_clear_provisioned_iops(iops)
-            .set_or_clear_provisioned_throughput(throughput);
+        let order = order(project, &request, owner)?;
+        let is_pinned = stops_for_maintenance(&hardware::google::machine_type(project, project.zone()?, request.order.size.name(PROVIDER)?).await?);
+        let login = admit(project, request.login).await?;
         let done = format!("/var/lib/{}", Owner::name("ssh-port", owner));
         let once = request.port.map(|port| ("startup-script", format!("test -e {done} || {{\n{}\ntouch {done}\n}}", ssh_port_script(port))));
-        let is_pinned = stops_for_maintenance(&hardware::google::machine_type(project, zone, size).await?);
-        let login = admit(project, request.login).await?;
-        let instance = model::Instance::new()
-            .set_description(request.name)
-            .set_machine_type(format!("zones/{zone}/machineTypes/{size}"))
+        let instance = order
             .set_or_clear_scheduling(is_pinned.then(|| Scheduling::new().set_on_host_maintenance(OnHostMaintenance::Terminate)))
-            .set_can_ip_forward(launch.ip_forwarding)
-            .set_labels(marks(owner))
-            .set_metadata(Metadata::new().set_items(login.into_iter().chain(once).map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
-            .set_disks([AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(boot)])
-            .set_network_interfaces([interface]);
+            .set_metadata(Metadata::new().set_items(login.into_iter().chain(once).map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))));
         project.insert::<Self, _>(&request, owner, instance).await
     }
 
@@ -197,16 +178,34 @@ impl Kind<Project> for Machine {
 
 fn machine_type(instance: &model::Instance) -> Option<[String; 2]> { Some([last(instance.zone.as_deref()).unwrap_or_default(), last(instance.machine_type.as_deref())?]) }
 
-fn interface(request: &Request<'_>) -> Result<model::NetworkInterface, ProviderError> {
-    let Launch { network, subnetwork, external_ip, ipv6, .. } = request.launch::<Launch>(PROVIDER)?;
+fn order(project: &Project, request: &Request<'_>, owner: Uuid) -> Result<model::Instance, ProviderError> {
+    let (Launch { image, network, subnetwork, external_ip, ipv6, ip_forwarding }, MachineOrder { size, boot, .. }) = (request.launch::<Launch>(PROVIDER)?, request.order);
     (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network or a subnetwork"))?;
+    request.require_unprivileged(PROVIDER)?;
+    let external = (*ipv6 == Some(AddressScope::Public)).then(|| AccessConfig::new().set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6));
     let interface = model::NetworkInterface::new()
         .set_or_clear_network(network.as_deref())
         .set_or_clear_subnetwork(subnetwork.as_deref())
         .set_access_configs(external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)))
-        .set_or_clear_stack_type(ipv6.map(|_| StackType::Ipv4Ipv6));
-    let external = (*ipv6 == Some(AddressScope::Public)).then(|| AccessConfig::new().set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6));
-    Ok(interface.set_ipv_6_access_configs(external))
+        .set_or_clear_stack_type(ipv6.map(|_| StackType::Ipv4Ipv6))
+        .set_ipv_6_access_configs(external);
+    let zone = project.zone()?;
+    let (kind, iops, throughput) = performance(zone, boot.kind.as_ref());
+    let boot = AttachedDiskInitializeParams::new()
+        .set_source_image(if image.contains('/') { image.clone() } else { format!("global/images/{image}") })
+        .set_labels(marks(owner))
+        .set_or_clear_disk_size_gb(boot.bytes.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?)
+        .set_or_clear_disk_type(kind)
+        .set_or_clear_provisioned_iops(iops)
+        .set_or_clear_provisioned_throughput(throughput);
+    let instance = model::Instance::new()
+        .set_description(request.name)
+        .set_machine_type(format!("zones/{zone}/machineTypes/{}", size.name(PROVIDER)?))
+        .set_can_ip_forward(*ip_forwarding)
+        .set_labels(marks(owner))
+        .set_disks([AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(boot)])
+        .set_network_interfaces([interface]);
+    Ok(instance)
 }
 
 fn stops_for_maintenance(kind: &MachineType) -> bool {

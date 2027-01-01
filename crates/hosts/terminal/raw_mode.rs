@@ -49,7 +49,14 @@ impl Terminal {
         let entering = during("set terminal mode");
         let refused = || io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
         self.foreground().ok_or_else(refused).map_err(entering)?;
-        let shared = self.share(self.fd.metadata().map_err(entering)?.rdev())?;
+        let device = self.fd.metadata().map_err(entering)?.rdev();
+        let mut terminals = RAW_TERMINALS.lock();
+        let shared = match terminals.get(&device).and_then(Weak::upgrade) {
+            Some(shared) => shared,
+            None => Arc::new(Self::snapshot(self.fd.clone())?),
+        };
+        terminals.insert(device, Arc::downgrade(&shared));
+        drop(terminals);
         let guard = RawGuard { terminal: DropGuard::new(shared, |shared| Self::leave(shared, Self::reset).unwrap_or_else(log_restore_failure)), size: None };
         guard.terminal.make_raw()?;
         Ok(guard)
@@ -81,14 +88,6 @@ impl Terminal {
     }
 
     fn snapshot(fd: Arc<File>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
-
-    fn share(&self, device: u64) -> Result<Arc<Self>, TerminalError> {
-        let mut terminals = RAW_TERMINALS.lock();
-        match terminals.get(&device).and_then(Weak::upgrade) {
-            Some(shared) => Ok(shared),
-            None => Self::snapshot(self.fd.clone()).map(Arc::new).inspect(|shared| drop(terminals.insert(device, Arc::downgrade(shared)))),
-        }
-    }
 
     fn leave(shared: Arc<Self>, last: impl FnOnce(&Self) -> Result<(), TerminalError>) -> Result<(), TerminalError> {
         let _exclusive = RAW_TERMINALS.lock();

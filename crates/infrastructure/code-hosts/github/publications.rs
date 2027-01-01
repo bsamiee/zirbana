@@ -22,7 +22,7 @@ pub enum Attempt {
 }
 
 impl Attempt {
-    pub(super) async fn look_up<T, E>(self, lookup: impl AsyncFn() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+    async fn look_up<T>(self, lookup: impl AsyncFn() -> Result<Option<T>, ProviderError>) -> Result<Option<T>, ProviderError> {
         (async || lookup().await.transpose().ok_or(())).retry(self.lookups()).await.ok().transpose()
     }
 

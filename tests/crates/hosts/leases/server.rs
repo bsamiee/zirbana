@@ -5,7 +5,7 @@ use core::future::{pending, ready};
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::process::{Stdio, id};
+use std::process::Stdio;
 
 use futures::{FutureExt, future::join_all};
 use rstest::rstest;
@@ -18,11 +18,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex,
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use zirbana_faults::child_process;
-use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::pool::{Drain, Pool, Shared};
-use zirbana_leases::server::{Broker, Lent, Offer, Resource, Unreleased, answer};
+use zirbana_leases::server::{Broker, Resource, answer};
 use zirbana_leases::{Client, Lease, LeaseError, Refusal};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -33,15 +33,9 @@ const SECOND: Duration = Duration::from_secs(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
-struct Full {
-    until: u32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Room {
-    Broken,
     Free,
     Full,
     Late,
@@ -69,21 +63,17 @@ impl Broker for Hotel<'_> {
     type Status = usize;
     type Error = io::Error;
 
-    async fn lend(&self, room: Room, offer: Offer<io::Error>) -> Lent<io::Error> {
-        let departed = offer.departed();
-        let booking = async {
-            match room {
-                Room::Broken | Room::Free | Room::Stuck => (),
-                Room::Late => sleep(SECOND * 60).await,
-                Room::Full => return Err(ErrorKind::QuotaExceeded.into()),
-                Room::Waited => {
-                    departed.cancelled().await;
-                    return Err(ErrorKind::ConnectionAborted.into());
-                }
+    async fn lend(&self, room: Room, departed: CancellationToken) -> io::Result<(impl Resource<Error = io::Error>, impl Serialize)> {
+        match room {
+            Room::Free | Room::Stuck => (),
+            Room::Late => sleep(SECOND * 60).await,
+            Room::Full => return Err(ErrorKind::QuotaExceeded.into()),
+            Room::Waited => {
+                departed.cancelled().await;
+                return Err(ErrorKind::ConnectionAborted.into());
             }
-            Ok::<_, io::Error>((Booking { hotel: self, room, guests: 0 }, room))
-        };
-        offer.lend(booking).await
+        }
+        Ok((Booking { hotel: self, room, guests: 0 }, room))
     }
 
     fn status(&self) -> usize { self.vacated.borrow().len() }
@@ -91,7 +81,7 @@ impl Broker for Hotel<'_> {
 
     fn refusal(error: &io::Error) -> Refusal {
         match error.kind() {
-            ErrorKind::QuotaExceeded => Refusal::new(error, &Full { until: 9 }),
+            ErrorKind::QuotaExceeded => Refusal::new(error, &json!({ "until": 9 })),
             _ => Refusal::internal(error),
         }
     }
@@ -109,10 +99,9 @@ impl Resource for Booking<'_> {
 
     fn perform(&mut self, guests: u32) -> impl Future<Output = io::Result<()>> { ready((guests > 0).ok_or_else(|| ErrorKind::InvalidInput.into()).map(|()| self.guests += guests)) }
 
-    fn release(self) -> impl Future<Output = Result<(), Unreleased<Self, io::Error>>> {
+    fn release(&mut self) -> impl Future<Output = io::Result<()>> {
         ready(match self.room {
-            Room::Stuck => Err(Unreleased { left: Some(self), error: ErrorKind::ResourceBusy.into() }),
-            Room::Broken => Err(Unreleased { left: None, error: ErrorKind::ResourceBusy.into() }),
+            Room::Stuck => Err(ErrorKind::ResourceBusy.into()),
             Room::Free | Room::Full | Room::Late | Room::Waited => {
                 self.hotel.vacated.borrow_mut().push((self.room, self.guests));
                 Ok(())
@@ -187,19 +176,15 @@ async fn calls_for_one_lease_run_in_order_and_the_end_of_input_releases_the_rest
     Ok(())
 }
 
-#[rstest]
-#[case::that_can_be_tried_again(Room::Stuck, true, &[ErrorKind::ResourceBusy])]
-#[case::that_leaves_nothing_to_release(Room::Broken, false, &[])]
 #[tokio::test(start_paused = true)]
-async fn a_failed_release_keeps_the_lease_as_long_as_something_is_left(#[case] room: Room, #[case] is_held: bool, #[case] expected: &[ErrorKind]) -> Result<(), Box<dyn Error>> {
+async fn a_failed_release_keeps_the_lease_and_is_tried_again_once_the_connection_ends() -> Result<(), Box<dyn Error>> {
     let hotel = Hotel::default();
     let served = hotel.serve(async |near| {
-        let mut client = Client::new(near);
-        let Lease { handle, .. } = client.acquire::<Room>(&room).await?;
-        assert_matches!(client.release(handle.clone()).await, Err(LeaseError::Refused(_)));
-        Ok(client.perform::<()>(&handle, &1).await.is_ok())
+        let (mut lease, _) = Client::new(near).lease::<Room>(&Room::Stuck).await?;
+        assert_matches!(lease.release().await, Err(LeaseError::Refused(_)));
+        Ok(lease.perform::<()>(&1).await?)
     });
-    assert_eq!(served.await?, (is_held, expected.to_vec()), "{room:?} after a refused release, and once the connection ends");
+    assert_eq!(served.await?, ((), vec![ErrorKind::ResourceBusy]), "what the second attempt met");
     Ok(())
 }
 
@@ -223,18 +208,18 @@ async fn a_lease_nobody_waited_for_goes_back_once_it_is_there() -> Result<(), Bo
 async fn a_server_stays_for_its_connections_and_releases_their_leases_when_shut_down() -> Result<(), Box<dyn Error>> {
     let (hotel, folder, begun) = (Hotel::default(), TempDir::new()?, Instant::now());
     let endpoint = endpoint(folder.path());
-    let listener = endpoint.claim()?.bind(io::sink())?;
-    let (mut client, other) = (endpoint.connect().await?.ok_or("nobody listens")?, endpoint.connect().await?.ok_or("nobody listens")?);
+    let claim = endpoint.claim()?;
     let calling = async {
-        let (returned, _) = other.lease::<Room>(&Room::Free).await?;
+        let (mut client, other) = (endpoint.connect().await?.ok_or("nobody listens")?, endpoint.connect().await?.ok_or("nobody listens")?);
+        let (mut returned, _) = other.lease::<Room>(&Room::Free).await?;
         returned.release().await?;
         assert_eq!(client.status::<usize>().await?, 1, "leases that ended before their holder went on");
         let (mut lease, room) = client.lease::<Room>(&Room::Free).await?;
         lease.perform::<()>(&2).await?;
         sleep(SECOND * 60).await;
-        Ok::<_, LeaseError>((lease, room))
+        Ok::<_, Box<dyn Error>>((lease, room))
     };
-    let (_served, called) = tokio::join!(listener.serve(&hotel, SECOND, sleep(SECOND * 60)), calling);
+    let (_served, called) = tokio::join!(claim.serve(io::sink(), &hotel, SECOND, sleep(SECOND * 60)), calling);
     let (mut lease, room) = called?;
     assert_eq!((room, hotel.vacated.take(), begun.elapsed()), (Room::Free, vec![(Room::Free, 0), (Room::Free, 2)], SECOND * 60));
     assert_matches!(lease.closed().await, LeaseError::Closed);
@@ -246,8 +231,7 @@ async fn a_server_stays_for_its_connections_and_releases_their_leases_when_shut_
 #[tokio::test]
 async fn callers_share_one_server_and_start_another_once_it_was_killed() -> Result<(), Box<dyn Error>> {
     let serving = async {
-        let listener = endpoint(Path::new(".")).claim()?.bind(io::stderr())?;
-        drop(listener.serve(&Hotel::default(), IDLE, pending()).await);
+        drop(endpoint(Path::new(".")).claim()?.serve(io::stderr(), &Hotel::default(), IDLE, pending()).await?);
         Ok::<_, LeaseError>(())
     };
     let own = child_process(serving).await?;
@@ -276,22 +260,35 @@ async fn callers_share_one_server_and_start_another_once_it_was_killed() -> Resu
 }
 
 #[tokio::test]
-async fn a_server_that_is_not_the_one_started_is_refused_and_the_started_process_ends() -> Result<(), Box<dyn Error>> {
-    const LISTENING: &str = r#"echo $$ >process; echo '{"jsonrpc":"2.0","id":null,"result":null}'; exec sleep 60"#;
+async fn a_caller_whose_server_leaves_as_it_arrives_starts_the_next_one() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
-    let (endpoint, mut listener) = (endpoint(folder.path()), None);
+    let endpoint = endpoint(folder.path());
+    let (claim, leaving) = (endpoint.claim()?, UnixListener::bind(&endpoint.socket)?);
+    let ending = async {
+        drop(leaving.accept().await?);
+        drop((leaving, claim));
+        Ok::<_, io::Error>(())
+    };
+    let next = async || Err(io::Error::from(ErrorKind::QuotaExceeded));
+    let (started, ended) = tokio::join!(endpoint.connect_or_start(DEADLINE, next), ending);
+    ended?;
+    assert_matches!(started, Err(LeaseError::Start(source)) if source.kind() == ErrorKind::QuotaExceeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_that_says_it_is_ready_and_does_not_listen_is_ended() -> Result<(), Box<dyn Error>> {
+    const DEAF: &str = r#"echo $$ >process; echo '{"jsonrpc":"2.0","id":null,"result":null}'; exec sleep 60"#;
+    let folder = TempDir::new()?;
     let server = async || {
-        listener = Some(UnixListener::bind(&endpoint.socket)?);
-        let mut command = shell(LISTENING);
+        let mut command = shell(DEAF);
         command.current_dir(folder.path());
         Ok::<_, io::Error>(command)
     };
-    let refused = endpoint.connect_or_start(Duration::from_secs(4), server).await;
-    assert_matches!(refused, Err(LeaseError::Peer { actual, .. }) if actual == Some(id()));
+    assert_matches!(endpoint(folder.path()).connect_or_start(DEADLINE, server).await, Err(LeaseError::Exited { .. }));
     let started = fs_err::read_to_string(folder.path().join("process"))?;
     let started = Pid::from_raw(started.trim_end().parse()?).ok_or("the server was never started")?;
     assert_eq!(test_kill_process(started), Err(Errno::SRCH), "the process that failed to serve still runs");
-    drop(listener);
     Ok(())
 }
 
@@ -311,7 +308,7 @@ async fn a_server_ends_before_it_serves(#[case] server: fn(&Path) -> Command, #[
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_server_stays_for_a_caller_on_its_way_and_the_next_waits_until_it_is_gone() -> Result<(), Box<dyn Error>> {
+async fn a_server_stays_for_a_member_of_its_pools_and_the_next_waits_until_it_is_gone() -> Result<(), Box<dyn Error>> {
     struct Suites;
 
     impl Shared for Suites {
@@ -322,21 +319,17 @@ async fn a_server_stays_for_a_caller_on_its_way_and_the_next_waits_until_it_is_g
 
     let (folder, suites) = (TempDir::new()?, Pool::new(Suites, IDLE));
     let (endpoint, hotel) = (endpoint(folder.path()), Hotel { pools: vec![&suites], ..Hotel::default() });
-    let listener = endpoint.claim()?.bind(io::sink())?;
+    let claim = endpoint.claim()?;
     assert_matches!(endpoint.claim().map(drop), Err(LeaseError::Locked { .. }), "a second server at the same endpoint");
-    let coming = LockFile::new(endpoint.socket.with_added_extension("start.lock")).lock(Access::Shared)?;
     let member = suites.join("shared", async || Ok(())).await?;
     let calling = async {
         sleep(DEADLINE).await;
+        let status = endpoint.status::<usize>().await?;
         drop(member);
-        sleep(DEADLINE).await;
-        let mut client = endpoint.connect().await?.ok_or("the server left before its caller came")?;
-        drop(coming);
-        sleep(DEADLINE).await;
-        Ok::<_, Box<dyn Error>>(client.status::<usize>().await?)
+        Ok::<_, LeaseError>(status)
     };
-    let (served, called) = timeout(DEADLINE * 5, async { tokio::join!(listener.serve(&hotel, IDLE, pending()), calling) }).await?;
-    called?;
+    let (served, called) = timeout(DEADLINE * 5, async { tokio::join!(claim.serve(io::sink(), &hotel, IDLE, pending()), calling) }).await?;
+    assert_eq!(called?, Some(0), "the server left before its pool was empty");
 
     let server = async || Err(io::Error::from(ErrorKind::QuotaExceeded));
     assert_matches!(endpoint.connect_or_start(DEADLINE, server).await, Err(LeaseError::Timeout { limit }) if limit == DEADLINE);
@@ -346,12 +339,12 @@ async fn a_server_stays_for_a_caller_on_its_way_and_the_next_waits_until_it_is_g
     Ok(())
 }
 
-#[test]
-fn a_file_that_is_no_socket_stays_where_a_server_would_listen() -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn a_file_that_is_no_socket_stays_where_a_server_would_listen() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
     let endpoint = endpoint(folder.path());
     fs_err::write(&endpoint.socket, "notes")?;
-    assert_matches!(endpoint.claim()?.bind(io::sink()), Err(LeaseError::Endpoint { .. }));
+    assert_matches!(endpoint.claim()?.serve(io::sink(), &Hotel::default(), IDLE, pending()).await, Err(LeaseError::Endpoint { .. }));
     assert_eq!(fs_err::read_to_string(&endpoint.socket)?, "notes");
     Ok(())
 }

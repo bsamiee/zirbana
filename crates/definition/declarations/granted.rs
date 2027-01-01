@@ -7,19 +7,15 @@ use crate::declaration::Body;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 crate::declaration::types! {
-    Container by container;
-    Process by process;
+    Container by container at fixed;
+    Process by process at fixed;
 }
 
 impl Container {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     pub fn public_url(&self) -> crate::Expression<crate::Public> { self.0.output("publicUrl") }
 }
 
 impl Process {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     pub fn public_url(&self) -> crate::Expression<crate::Public> { self.0.output("publicUrl") }
 }
 

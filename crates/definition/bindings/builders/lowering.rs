@@ -62,9 +62,11 @@ impl Lowering<'_> {
             Some(_) | None => false,
         };
         let annotations = self.annotations;
-        let cases = iter::zip(0.., members).filter_map(|(index, case)| match definition.and_then(|name| annotations.handle(name, Some(index))) {
-            Some(handle) => Some(handed(handle)),
-            None => (!is_written(case)).then(|| self.accepted(None, case)),
+        let link = definition.and_then(|name| annotations.link(name));
+        let cases = iter::zip(0.., members).flat_map(|(index, case)| match definition.and_then(|name| annotations.handle(name, Some(index))) {
+            Some(handle) => vec![handed(handle)],
+            None if is_written(case) => Vec::new(),
+            None => annotations.linked(case).filter(|_| link.is_some()).map_or_else(|| vec![self.accepted(None, case)], |(_, handles)| handles),
         });
         choice(cases.collect_vec())
     }
@@ -81,8 +83,7 @@ impl Lowering<'_> {
             Some((name, admitted)) => self.target(format!("{name} {admitted:?}"), Target::Expression { name, admitted }),
             None => value.form.clone(),
         };
-        let handles = self.annotations.linked(row).map_or_default(|(_, handles)| handles);
-        let others = Subschema { form: choice(iter::once(Subschema { form, ..value.clone() }).chain(handles)), ..value };
+        let others = Subschema { form, ..value };
         if others.form == Form::Any { Form::Any } else { Form::Object(Object { names: None, others: Box::new(others), ..object.clone() }) }
     }
 
@@ -133,13 +134,12 @@ impl Catalog {
 
         let Lowering { targets, mut schemas, .. } = lowering;
         let mut taken = targets.keys().filter(|name| !schemas.contains_key(&Reference::definition(name))).cloned().collect();
-        let foreign = targets.keys().map(|name| (Reference::new([name.as_str()]), BuilderDirective::Foreign.on(Subschema::default())));
-        schemas.extend(foreign.chain(parameters));
+        schemas.extend(parameters);
         let ([places], mut types) = Types::lower([Contract::new(Direction::Sent, &schemas)], "", &mut taken, |_, reference| reference.names().join(""));
 
         let trees = targets.iter().filter(|(_, target)| **target == Target::Tree).filter_map(|(name, _)| {
             let (leaf, schema) = (places.get(&Reference::definition(name))?, annotations.definitions.0.get(name)?);
-            Some((name.clone(), Declaration { description: schema.description.clone(), is_generic: false, union: None, body: Body::Alias(leaf.clone()) }))
+            Some((name.clone(), Declaration { description: schema.description.clone(), body: Body::Alias(leaf.clone()) }))
         });
         types.declarations.extend(trees);
         Self { types, targets, places }

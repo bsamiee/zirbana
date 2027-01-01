@@ -1,5 +1,6 @@
 use core::iter;
 
+use super::queries::errors::Exception;
 use crate::signals::Severity;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -9,38 +10,31 @@ const PYTHON_FRAME: &str = "File \"";
 const PANICKED: &str = " panicked at ";
 const ADDED: [&str; 4] = ["Caused by:", "note: ", "stack backtrace:", "Node.js v"];
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct StackTrace<'text> {
-    pub(super) kind: Option<&'text str>,
-    pub(super) message: Option<String>,
-    pub(super) frame: Option<&'text str>,
-}
-
-impl<'text> StackTrace<'text> {
-    pub(super) fn read(text: &'text str) -> Option<Self> {
+impl Exception {
+    pub(super) fn printed(text: &str) -> Option<Self> {
         let lines = text.lines().map(|line| line.trim_start().strip_prefix("| ").unwrap_or(line)).collect::<Vec<_>>();
         Self::of_traceback(&lines).or_else(|| Self::of_panic(&lines)).or_else(|| Self::of_error(&lines))
     }
 
-    fn of_traceback(lines: &[&'text str]) -> Option<Self> {
+    fn of_traceback(lines: &[&str]) -> Option<Self> {
         let frames = || lines.iter().map(|line| line.trim()).filter(|line| line.starts_with(PYTHON_FRAME));
         let frame = frames().rfind(|frame| is_own(frame)).or_else(|| frames().next_back())?;
         let start = lines.iter().rposition(|line| line.ends_with(TRACEBACK)).map_or(0, |header| header + 1);
         let mut report = lines.iter().skip(start).skip_while(|line| line.is_empty() || is_indented(line)).take_while(|line| !line.is_empty() && !line.trim_start().starts_with('+'));
         let (kind, message) = report.next().map_or((None, ""), |line| line.split_once(": ").map_or((Some(*line), ""), |(kind, message)| (Some(kind), message)));
-        Some(Self { kind, message: joined(message, report), frame: Some(frame) })
+        Some(Self { kind: kind.map(str::to_owned), frame: Some(frame.to_owned()), message: joined(message, report), ..Self::default() })
     }
 
-    fn of_panic(lines: &[&'text str]) -> Option<Self> {
+    fn of_panic(lines: &[&str]) -> Option<Self> {
         let (start, place) = lines.iter().enumerate().find_map(|(index, line)| Some((index, line.split_once(PANICKED)?.1.strip_suffix(':')?)))?;
         let mut message = lines.iter().skip(start + 1).take_while(|line| !line.is_empty() && !ADDED.iter().any(|added| line.starts_with(added)));
         let frame = lines.iter().filter(|line| is_frame(line)).map(|line| line.trim()).find(|frame| is_own(frame)).unwrap_or(place);
-        Some(Self { kind: Some("panic"), message: joined(message.next().copied().unwrap_or_default(), message), frame: Some(frame) })
+        Some(Self { kind: Some("panic".to_owned()), frame: Some(frame.to_owned()), message: joined(message.next().copied().unwrap_or_default(), message), ..Self::default() })
     }
 
-    fn of_error(lines: &[&'text str]) -> Option<Self> {
+    fn of_error(lines: &[&str]) -> Option<Self> {
         let (above, traced) = lines.split_at(lines.iter().position(|line| is_frame(line))?);
         let frames = || traced.iter().filter(|line| is_frame(line)).map(|line| line.trim());
         let frame = frames().find(|frame| is_own(frame)).or_else(|| frames().next());
@@ -48,11 +42,9 @@ impl<'text> StackTrace<'text> {
         let heading = |read: fn(&str) -> Option<(&str, &str)>| above.iter().enumerate().find_map(|(index, line)| read(line).map(|(kind, message)| (index, Some(kind), message)));
         let first_line = || above.iter().enumerate().find(|(_, line)| !line.trim().is_empty()).map(|(index, line)| (index, None, *line));
         let (index, kind, message) = heading(suffixed).or_else(|| heading(prefixed)).or_else(first_line).unwrap_or_default();
-        Some(Self { kind, message: joined(message, above.iter().skip(index + 1)), frame })
+        Some(Self { kind: kind.map(str::to_owned), frame: frame.map(str::to_owned), message: joined(message, above.iter().skip(index + 1)), ..Self::default() })
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn goes_on(severity: i32, text: &str, next: &str) -> bool {
     const CHAINED: [&str; 2] = ["During handling of the above exception, another exception occurred:", "The above exception was the direct cause of the following exception:"];

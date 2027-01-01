@@ -9,28 +9,19 @@ use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
 use zirbana_postgres::statements::{Descriptions, describe};
 use zirbana_postgres_tests::{OwnServer, options};
 
-use crate::programs::{Project, reader, run_command, shop};
+use crate::programs::{Project, application, manifest, reader, run_command};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const NPGSQL: &str = r#"<Project><ItemGroup><PackageReference Include="Npgsql" Version="11.0.0" /></ItemGroup></Project>"#;
 const SQLX: [&str; 6] = ["jiff-sqlx/postgres", "sqlx/bigdecimal", "sqlx/json", "sqlx/postgres", "sqlx/rust_decimal", "sqlx/uuid"];
 
-const MANIFEST: &str = r#"[workspace]
-
-[package]
-name = "shop"
-edition = "2024"
-
-[[bin]]
-name = "shop"
-path = "main.rs"
-
-[dependencies]
-jiff-sqlx = { version = "1", default-features = false, features = ["postgres"] }
+const MANIFEST: &str = manifest!(
+    r#"jiff-sqlx = { version = "1", default-features = false, features = ["postgres"] }
 sqlx = { version = "0.9", default-features = false, features = ["bigdecimal", "json", "postgres", "runtime-tokio", "rust_decimal", "uuid"] }
 tokio = { version = "1", features = ["macros", "rt"] }
-"#;
+"#
+);
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -49,13 +40,13 @@ async fn rows_carried_by_generated_queries_equal_the_rows_postgresql_holds(#[cas
     sqlx::raw_sql(include_str!("queries/tables.sql")).execute(&mut observer).await?;
     let Descriptions { statements, rejections } = describe(&mut observer, STATEMENTS.map(|(name, sql)| (name.to_owned(), sql.to_owned()))).await?;
     assert!(rejections.is_empty(), "{rejections:?}");
-    let queries = statements.into_iter().map(|description| Query { resource: "db", description }).collect::<Vec<_>>();
+    let queries = statements.into_iter().map(|description| Query { app: "shop", resource: "db", description }).collect::<Vec<_>>();
     let project = Project::new(language, files.iter().copied())?;
-    project.generate(&reader(language, Library::Embedded, features), &backend("readers").apps(shop(language).resources("db", postgres())), &queries).await?;
+    project.generate(&reader(language, Library::Embedded, features), &backend("readers").apps(application("shop", language).resources("db", postgres())), &queries).await?;
 
     let (pooler, administrator) = (own.beside("beside")?, UserLimits { pool_size: 4, connections: 4, clients: 100 });
     own.pool(&pooler, &["postgres"], PoolerLimits { clients: 100, users: [("postgres".to_owned(), administrator)].into() }, None).await?;
-    let [direct, pooled] = [(own.port, Access::Session), (pooler.console.port, Access::Transaction)].map(|(port, access)| {
+    let [direct, pooled] = [(own.port, Access::Session), (pooler.port, Access::Transaction)].map(|(port, access)| {
         let mut url = options(port, "postgres", &own.password, &access.name("postgres")).to_url_lossy();
         url.set_query(None);
         url

@@ -16,8 +16,6 @@ pub enum StateFailure {
     Held { partition: String, address: Option<String>, holder: Box<Holder> },
     #[error("the claim on `{partition}` ended. It was released, or another holder took over")]
     Ended { partition: String },
-    #[error("{address} in `{partition}` changed after the plan was made")]
-    Changed { partition: String, address: String },
     #[error("{subject} {reason}")]
     Conflict { subject: String, reason: String },
     #[error("the state of `{partition}` moved to {to}. Open it there")]
@@ -47,7 +45,7 @@ impl StateFailure {
 
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Held { .. } | Self::Changed { .. } | Self::Arriving { .. } => ErrorKind::ResourceBusy,
+            Self::Held { .. } | Self::Arriving { .. } => ErrorKind::ResourceBusy,
             Self::Ended { .. } => ErrorKind::Interrupted,
             Self::Key(KeyFault::Missing | KeyFault::Excluded) => ErrorKind::PermissionDenied,
             Self::Conflict { .. } | Self::Moved { .. } | Self::Reader { .. } | Self::Key(KeyFault::Departing | KeyFault::Unusable { .. }) => ErrorKind::InvalidInput,
@@ -108,6 +106,13 @@ pub enum KeyFault {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn unless_held<T>(claimed: Result<T, StateFailure>) -> Result<Option<T>, StateFailure> {
+    match claimed {
+        Err(StateFailure::Held { .. }) => Ok(None),
+        claimed => claimed.map(Some),
+    }
+}
 
 fn answered(source: &object_store::Error) -> ErrorKind {
     match source {

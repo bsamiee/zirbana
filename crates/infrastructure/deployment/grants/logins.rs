@@ -13,7 +13,7 @@ use zirbana_state::exchange::Task;
 use crate::DeploymentError;
 use crate::operator::Claimed;
 use crate::services::postgres::ServerRequest;
-use crate::services::postgres::queues::exchange::MessageExchange;
+use crate::services::postgres::queues::MessageExchange;
 use crate::services::{ServiceTarget, Settled, answered};
 use crate::state::Snapshot;
 use crate::state::grants::{Backends, Content};

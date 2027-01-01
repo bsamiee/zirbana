@@ -1,85 +1,69 @@
-INSERT OR IGNORE INTO retention (subject, age) VALUES ('checks', 90 * 24 * 3600 * 1000000000), ('alerts', 90 * 24 * 3600 * 1000000000);
+-- --- [TYPES] ---------------------------------------------------------------------------
 
 -- --- [CHECKS]
 
-CREATE TABLE IF NOT EXISTS monitoring_probe (
-    id INTEGER PRIMARY KEY,
-    subject TEXT NOT NULL UNIQUE
-) STRICT;
+create table if not exists monitoring_probe (
+    id integer primary key,
+    subject text not null unique
+) strict;
 
-CREATE TABLE IF NOT EXISTS monitoring_check (
-    probe INTEGER NOT NULL REFERENCES monitoring_probe,
-    started INTEGER NOT NULL,
-    requests INTEGER NOT NULL,
-    failed INTEGER NOT NULL,
-    failure TEXT,
-    imported INTEGER NOT NULL,
-    PRIMARY KEY (probe, started)
-) STRICT, WITHOUT ROWID;
+create table if not exists monitoring_check (
+    probe integer not null references monitoring_probe,
+    started integer not null,
+    requests integer not null,
+    failed integer not null,
+    failure text,
+    imported integer not null,
+    primary key (probe, started)
+) strict, without rowid;
 
-CREATE INDEX IF NOT EXISTS monitoring_check_own ON monitoring_check (probe, started) WHERE NOT imported;
+create index if not exists monitoring_check_own on monitoring_check (probe, started) where not imported;
 
--- --- [EVALUATIONS]
+-- --- [ALERTS]
 
-CREATE TABLE IF NOT EXISTS monitoring_evaluation (
-    definition TEXT PRIMARY KEY,
-    through INTEGER NOT NULL DEFAULT 0,
-    continued INTEGER NOT NULL DEFAULT 1,
-    series TEXT NOT NULL DEFAULT '[]',
-    forwarded TEXT
-) STRICT, WITHOUT ROWID;
+create table if not exists monitoring_evaluation (
+    definition text primary key,
+    through integer not null default 0,
+    continued integer not null default true,
+    series text not null default '[]',
+    forwarded text
+) strict, without rowid;
 
--- --- [OCCURRENCES]
+create table if not exists monitoring_occurrence (
+    occurrence text primary key,
+    opened integer not null,
+    through integer not null,
+    transition text not null,
+    record text not null,
+    queue text not null,
+    alert text generated always as (record -> 'alert'),
+    definition text generated always as (record ->> '$.alert.definition'),
+    open integer generated always as (record ->> '$.state' <> 'clear')
+) strict;
 
-CREATE TABLE IF NOT EXISTS monitoring_occurrence (
-    occurrence TEXT PRIMARY KEY,
-    opened INTEGER NOT NULL,
-    through INTEGER NOT NULL,
-    transition TEXT NOT NULL,
-    record TEXT NOT NULL,
-    definition TEXT GENERATED ALWAYS AS (record ->> '$.alert.definition') VIRTUAL,
-    rule TEXT GENERATED ALWAYS AS (record ->> '$.alert.rule') VIRTUAL,
-    subject TEXT GENERATED ALWAYS AS (record -> '$.alert.subject') VIRTUAL,
-    open INTEGER GENERATED ALWAYS AS (record ->> '$.state' <> 'clear') VIRTUAL
-) STRICT;
+create index if not exists monitoring_occurrence_open on monitoring_occurrence (definition) where open;
+create index if not exists monitoring_occurrence_queue on monitoring_occurrence (opened) where queue <> '{}';
+create index if not exists monitoring_occurrence_alert on monitoring_occurrence (alert);
+create index if not exists monitoring_occurrence_history on monitoring_occurrence (through desc, occurrence);
 
-CREATE INDEX IF NOT EXISTS monitoring_occurrence_open ON monitoring_occurrence (definition, rule, subject) WHERE open;
-CREATE INDEX IF NOT EXISTS monitoring_occurrence_alert ON monitoring_occurrence (definition, rule, subject);
-CREATE INDEX IF NOT EXISTS monitoring_occurrence_history ON monitoring_occurrence (through DESC, occurrence);
+create table if not exists monitoring_silence (
+    record text primary key,
+    until integer not null
+) strict, without rowid;
 
-CREATE TABLE IF NOT EXISTS monitoring_queue (
-    occurrence TEXT NOT NULL REFERENCES monitoring_occurrence ON DELETE CASCADE,
-    delivery TEXT NOT NULL,
-    receiver TEXT NOT NULL,
-    notification TEXT NOT NULL,
-    permitted INTEGER NOT NULL,
-    attempt INTEGER NOT NULL,
-    hold INTEGER NOT NULL,
-    due INTEGER GENERATED ALWAYS AS (max(permitted, attempt)) VIRTUAL,
-    PRIMARY KEY (occurrence, delivery)
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS monitoring_queue_due ON monitoring_queue (receiver, due);
-
-CREATE TABLE IF NOT EXISTS monitoring_throttle (
-    receiver TEXT PRIMARY KEY,
-    until INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS monitoring_silence (
-    record TEXT PRIMARY KEY,
-    until INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
+create table if not exists monitoring_throttle (
+    receiver text primary key,
+    until integer not null
+) strict, without rowid;
 
 -- --- [PEERS]
 
-CREATE TABLE IF NOT EXISTS monitoring_exchange (
-    store TEXT PRIMARY KEY,
-    position INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
+create table if not exists monitoring_publication (
+    subject text primary key,
+    transition text not null,
+    at integer not null
+) strict, without rowid;
 
-CREATE TABLE IF NOT EXISTS monitoring_publication (
-    subject TEXT PRIMARY KEY,
-    transition TEXT NOT NULL,
-    at INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
+-- --- [VALUES] --------------------------------------------------------------------------
+
+insert or ignore into retention (subject, age) select column1, 90 * 24 * 3600 * 1000000000 from (values ('checks'), ('alerts'));

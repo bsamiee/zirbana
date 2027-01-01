@@ -13,10 +13,10 @@ use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Source};
 use zirbana::decoding::read;
 use zirbana::names::{Folder, VariableName};
+use zirbana::project::Document;
 use zirbana_filesystem::existing;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
-use crate::descriptions::described;
 use crate::errors::{ProjectError, blocking, inaccessible, refused};
 use crate::reader::{Language, Reader};
 
@@ -29,12 +29,18 @@ mod typescript;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct SourceTree<'root> {
     pub root: &'root Path,
+    pub document: &'root Document,
     pub build_root: Option<&'root Path> = None,
     pub path: Option<&'root OsStr> = None,
     pub bound: Option<NonZero<usize>> = None,
+    pub secret: Option<&'root (dyn Fn(&App, &VariableName) -> Option<String> + Sync)> = None,
+}
+
+impl fmt::Debug for SourceTree<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("SourceTree").field("root", &self.root).field("build_root", &self.build_root).finish_non_exhaustive() }
 }
 
 impl SourceTree<'_> {
@@ -43,16 +49,11 @@ impl SourceTree<'_> {
         package.into_iter().flat_map(|package| package.secrets.keys())
     }
 
-    pub async fn locate<'app, 'secret>(
-        &self,
-        apps: impl IntoIterator<Item = &'app App>,
-        secret: impl Fn(&App, &VariableName) -> Option<&'secret str>,
-    ) -> Result<Vec<(&'app App, Result<Reader, ProjectError>)>, ProjectError> {
+    pub async fn locate<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Vec<(&'app App, Result<Reader, ProjectError>)>, ProjectError> {
         let canonical = async |path: &Path| fs_err::tokio::canonicalize(path).await.map_err(inaccessible(path));
         let root = &canonical(self.root).await?;
         let workspace = &self.workspace(canonical(self.build_root.unwrap_or(self.root)).await?);
-        let apps = apps.into_iter().collect_vec();
-        let described = described(apps.iter().copied()).map(|(process, ..)| process).collect_vec();
+        let described = self.described().map(|(process, ..)| process).collect_vec();
         let locating = apps.into_iter().filter_map(|app| Some((app, Project::of(app)?))).map(async |(app, project)| {
             let origin = if let Project::Served(_) = project { root } else { &workspace.root };
             let locating = async {
@@ -68,7 +69,7 @@ impl SourceTree<'_> {
                             Base::Node(_) => typescript::locate(workspace, project, self.root, matches!(app.source, Source::Files(_))).await,
                             Base::Python(_) => python::locate(workspace, project, described.iter().any(|process| app.calls(process))).await,
                             Base::Rust(package) => cargo::locate(workspace, project, package.bin.as_ref().map(AsRef::as_ref), app).await,
-                            Base::Dotnet(_) => dotnet::locate(workspace, project, &build_secrets(app, project, &secret)?, app).await,
+                            Base::Dotnet(_) => dotnet::locate(workspace, project, &self.build_secrets(app, project)?, app).await,
                         }
                     }
                 }?;
@@ -85,6 +86,12 @@ impl SourceTree<'_> {
     pub(crate) fn workspace(&self, root: PathBuf) -> Workspace<'_> {
         let bound = self.bound.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZero::get);
         Workspace { root, path: self.path, slots: Semaphore::new(bound.min(Semaphore::MAX_PERMITS)) }
+    }
+
+    pub(crate) fn build_secrets<'app>(&self, app: &'app App, project: &Path) -> Result<Vec<(&'app str, String)>, ProjectError> {
+        let secrets = Self::reader_secrets(app)
+            .map(|name| Ok((name.as_ref(), self.secret.and_then(|secret| secret(app, name)).ok_or_else(|| refused(project, format_args!("needs the build secret `{name}` for MSBuild")))?)));
+        secrets.collect()
     }
 }
 
@@ -114,16 +121,16 @@ pub(crate) struct Workspace<'root> {
 }
 
 impl Workspace<'_> {
-    pub(crate) async fn evaluate<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &str, environment: &[(&str, &str)]) -> Result<T, ProjectError> {
+    pub(crate) async fn evaluate<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &str, environment: &[(&str, String)]) -> Result<T, ProjectError> {
         let answer = self.run(command, &[], project, tool, environment).await?;
         read(&answer).map_err(|error| ProjectError::new(project, ErrorKind::Other, format_args!("cannot be evaluated by {tool}, whose answer has another form: {}", diagnostic(environment, error))))
     }
 
-    pub(crate) async fn run(&self, command: Command, input: &[u8], project: &Path, tool: &str, environment: &[(&str, &str)]) -> Result<Vec<u8>, ProjectError> {
+    pub(crate) async fn run(&self, command: Command, input: &[u8], project: &Path, tool: &str, environment: &[(&str, String)]) -> Result<Vec<u8>, ProjectError> {
         let _permit = self.slots.acquire().await.map_err(|error| inaccessible(project)(io::Error::other(error)))?;
         let program = command.get_program().to_owned();
         let mut command = tokio::process::Command::from(command);
-        command.envs(self.path.map(|path| ("PATH", path))).envs(environment.iter().copied());
+        command.envs(self.path.map(|path| ("PATH", path))).envs(environment.iter().map(|(name, value)| (name, value)));
         let process = Process::<io::Error>::spawn(command).map_err(|source| match source.kind() {
             ErrorKind::NotFound =>
                 ProjectError::new(project, ErrorKind::Other, format_args!("cannot be evaluated by {tool}: {source}. Install `{}`, or add its folder to the search path", program.display())),
@@ -140,11 +147,6 @@ impl Workspace<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn build_secrets<'app, 'secret>(app: &'app App, project: &Path, secret: &impl Fn(&App, &VariableName) -> Option<&'secret str>) -> Result<Vec<(&'app str, &'secret str)>, ProjectError> {
-    let secrets = SourceTree::reader_secrets(app).map(|name| Ok((name.as_ref(), secret(app, name).ok_or_else(|| refused(project, format_args!("needs the build secret `{name}` for MSBuild")))?)));
-    secrets.collect()
-}
 
 pub(crate) fn relative(root: &Path, file: &Path) -> Result<PathBuf, ProjectError> {
     let parent = file.ancestors().skip(1).find(|folder| !matches!(existing(fs_err::symlink_metadata(folder)), Ok(None))).unwrap_or(file);
@@ -165,7 +167,7 @@ fn nearest(folder: &Path, root: &Path, names: &[&str]) -> Result<Option<(PathBuf
     files.map(|file| existing(fs_err::read_to_string(&file)).map_err(inaccessible(&file)).map(|text| Some((file, text?)))).find_map(Result::transpose).transpose()
 }
 
-fn diagnostic(environment: &[(&str, &str)], detail: impl fmt::Display) -> impl fmt::Display {
+fn diagnostic(environment: &[(&str, String)], detail: impl fmt::Display) -> impl fmt::Display {
     fmt::from_fn(move |formatter| match environment.iter().find(|(_, value)| !value.is_empty()) {
         Some((name, _)) => write!(formatter, "(details withheld because `{name}` is private)"),
         None => detail.fmt(formatter),

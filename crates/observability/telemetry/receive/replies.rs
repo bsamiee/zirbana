@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Full};
 use prost::Message;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::task::JoinError;
 use tonic::{Code, Status};
 use tonic_types::{BadRequest, StatusExt};
@@ -54,7 +54,15 @@ pub(super) fn reply(signal: Signal, protocol: Protocol, outcome: Result<Acceptan
             let partial_success = (rejected > 0 || message.is_some()).then(|| PartialSuccess { rejected: rejected.cast_signed(), error_message: message.unwrap_or_default() });
             let response = match protocol {
                 Protocol::Grpc | Protocol::HttpProtobuf => ExportResponse { partial_success }.encode_to_vec(),
-                Protocol::HttpJson => partial_success.map(|partial| ("partialSuccess", partial.to_json(signal))).into_iter().collect::<Value>().to_string().into_bytes(),
+                Protocol::HttpJson => {
+                    let rejected_records = match signal {
+                        Signal::Metrics => "rejectedDataPoints",
+                        Signal::Logs => "rejectedLogRecords",
+                        Signal::Traces => "rejectedSpans",
+                    };
+                    let partial = partial_success.map(|partial| json!({ "partialSuccess": { rejected_records: partial.rejected.to_string(), "errorMessage": partial.error_message } }));
+                    partial.unwrap_or_else(|| json!({})).to_string().into_bytes()
+                }
             };
             let ended = (protocol == Protocol::Grpc).then(|| Ok(HeaderMap::from_iter([(HeaderName::from_static("grpc-status"), HeaderValue::from_static("0"))])));
             let body = protocol.pack(response.into(), false).map(|body| Body::new(Full::new(body).with_trailers(ready(ended))));
@@ -81,16 +89,5 @@ pub(super) fn reply(signal: Signal, protocol: Protocol, outcome: Result<Acceptan
             };
             ([("accept-encoding", "gzip"), ("grpc-accept-encoding", "gzip")], refused).into_response()
         }
-    }
-}
-
-impl PartialSuccess {
-    fn to_json(&self, signal: Signal) -> Value {
-        let rejected_records = match signal {
-            Signal::Metrics => "rejectedDataPoints",
-            Signal::Logs => "rejectedLogRecords",
-            Signal::Traces => "rejectedSpans",
-        };
-        json!({ rejected_records: self.rejected.to_string(), "errorMessage": self.error_message })
     }
 }

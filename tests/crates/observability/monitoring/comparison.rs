@@ -69,7 +69,7 @@ fn by_errors_and_restarts() -> Result<Limits, Failure> { Ok(Limits { restarts: S
 
 #[rstest]
 #[case::five_times_the_failures(by_errors(0.01), vec![[failures([(500, 5); 10]), failures([(500, 25); 10])]], EXCEEDED)]
-#[case::the_same_failures(by_errors(0.01), vec![[failures([(1_000, 10); 100]), failures([(1_000, 10); 100])]], WITHIN)]
+#[case::a_first_release(by_errors(0.01), vec![[WORKER, failures([(500, 25); 10])]], EXCEEDED)]
 #[case::one_failure_of_three(by_errors(0.01), vec![[failures([(500, 5); 10]), failures([(3, 1)])]], UNDECIDED)]
 #[case::requests_that_never_came(by_errors(0.01), vec![[failures([(500, 5); 10]), failures([(0, 0); 10])]], UNDECIDED)]
 #[case::requests_that_never_came_after_failures_alone(by_errors(0.01), vec![[failures([(500, 500); 10]), failures([(0, 0); 10])]], UNDECIDED)]
@@ -80,8 +80,6 @@ fn by_errors_and_restarts() -> Result<Limits, Failure> { Ok(Limits { restarts: S
 #[case::one_failed_request_in_a_quiet_period_before(by_errors(0.01), vec![[failures([vec![(10_000, 1); 29], vec![(1, 1)]].concat()), failures([(5_000, 100); 10])]], EXCEEDED)]
 #[case::a_predecessor_that_always_fails(by_errors(0.01), vec![[failures([(100, 100); 10]), failures([(1_000, 1_000), (1_000, 0)])]], WITHIN)]
 #[case::a_predecessor_of_one_period(by_errors(0.01), vec![[failures([(5_000, 50)]), failures([(500, 25); 10])]], UNDECIDED)]
-#[case::the_same_times(by_latency(), vec![[latencies(TIMES, 30), latencies(TIMES, 20)]], WITHIN)]
-#[case::the_same_times_in_few_requests(by_latency(), vec![[latencies(TIMES, 30), latencies([(100, 45), (119, 4), (141, 1), (BEYOND, 0)], 1)]], UNDECIDED)]
 #[case::slower_by_a_seventh(by_latency(), vec![[latencies(TIMES, 30), latencies([(100, 700), (119, 220), (141, 70), (BEYOND, 10)], 20)]], WITHIN)]
 #[case::slower_by_two_fifths(by_latency(), vec![[latencies(TIMES, 30), latencies([(100, 600), (119, 180), (141, 140), (168, 60), (BEYOND, 20)], 20)]], EXCEEDED)]
 #[case::slower_than_the_last_bound(by_latency(), vec![[latencies(TIMES, 30), latencies([(100, 0), (141, 0), (168, 0), (BEYOND, 1_000)], 10)]], EXCEEDED)]

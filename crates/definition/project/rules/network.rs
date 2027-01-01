@@ -1,14 +1,15 @@
-use core::{iter, mem::discriminant};
+use core::iter;
 
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
+use zirbana_reachability::rules::{INTERNET, overlap};
 
 use crate::cluster::{Cluster, Distribution, K3s, Kubernetes};
-use crate::errors::{Refusal, Site, Subject, grouped, repeated};
+use crate::errors::{Refusal, Site, grouped, repeated};
 use crate::machine::Machine;
-use crate::network::{GatewayLimits, INTERNET, Ipv6Access, Limits, Mesh, Nat, Provider, StaticRoute, Subnet, Vpc, Wireguard, host_bits, overlap, overlapping};
-use crate::reference::{Id, Kind, Origin};
-use crate::values::View;
+use crate::network::{Mesh, Provider, StaticRoute, Subnet, Vpc, Wireguard, host_bits, overlapping};
+use crate::reference::{Address, Id, Kind, Origin, Segment};
+use crate::view::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -16,24 +17,16 @@ pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
     let (site, environment, networks) = (view.site(), view.environment, view.rows::<Vpc>());
     let ranges = networks.clone().map(|(at, network)| {
         let ranges = at.rows("subnets", &network.subnets).map(|(at, subnet)| (at.key("cidr"), &subnet.cidr));
-        let account = network.provider.as_ref().filter(|provider| provider.limits().spans_account).map(|provider| provider.provider_scope().credential);
-        ((account.is_none().then_some(at), account), ranges)
+        (if let Some(Provider::Digitalocean(team)) = &network.provider { Ok(&team.credential) } else { Err(at) }, ranges)
     });
     let overlapped = grouped::<_, _, Vec<_>>(ranges).into_values().flat_map(overlapping);
-    let members = networks.clone().flat_map(|(at, network)| {
-        at.rows("subnets", &network.subnets).flat_map(move |(at, subnet)| {
-            let attached = subnet.attached(network, view).filter(move |machine| network.provider.as_ref().is_some_and(|provider| provider.hosts(&machine.capacity)));
-            attached.map(move |machine| (machine.declaration(), at.key("machines")))
-        })
-    });
-    let shared = repeated(members, |declared| format!("`{declared}` is in another subnet already, and a provider's machine joins one"));
     let peerings = networks.flat_map(|(at, network)| network.peers.iter().map(move |peer| (((&network.id).min(peer), (&network.id).max(peer)), at.key("peers"))));
     let peered = repeated(peerings, |(network, peer)| format!("`{network}` and `{peer}` peer already. Declare a peering at one of them"));
     let installed = view.rows::<Cluster>().filter_map(|(at, cluster)| Some((at.key("distribution").case(&cluster.distribution), cluster.k3s()?)));
     let installed = repeated(installed.flat_map(|(at, k3s)| k3s.sites(&at).collect_vec()), |machine| format!("`{machine}` is a member already. One machine takes one role in one cluster"));
     let operators = site.rows("operators", &environment.operators).filter_map(|(at, range)| Some(at.refuse(host_bits(range)?)));
-    let mesh = view.mesh().map_or_default(|mesh| mesh.check(&environment.mesh.as_ref().map_or_else(|| Site::from(Subject::Backend), |_| site.clone()).key("mesh"), view));
-    operators.chain(overlapped).chain(shared).chain(peered).chain(installed).chain(mesh).collect()
+    let mesh = view.mesh().map_or_default(|mesh| mesh.check(&environment.mesh.as_ref().map_or_else(|| Site::from(Segment::Backend), |_| site.clone()).key("mesh"), view));
+    operators.chain(overlapped).chain(peered).chain(installed).chain(mesh).collect()
 }
 
 impl View<'_> {
@@ -49,33 +42,13 @@ impl View<'_> {
 impl Vpc {
     pub(crate) fn check(&self, at: &Site, view: &View<'_>) -> Vec<Refusal> {
         let (Self { id, blocks, ipv6, subnets, peers, operators, provider, origin, .. }, environment) = (self, view.environment);
-        let is_new = *origin == Origin::Create;
-        let is_native = iter::once(origin).chain(subnets.iter().map(|subnet| &subnet.origin)).any(|held| held.id().is_some());
-        let unowned = (provider.is_none() && is_native).then(|| "a native ID needs the provider that issued it".to_owned());
-        let unpicked =
-            (*ipv6 && !provider.as_ref().is_some_and(|provider| provider.limits().picks_ipv6)).then(|| "AWS and Google Cloud alone pick an IPv6 range for a network. Leave it out".to_owned());
+        let is_supplied = *ipv6 || origin.id().is_some() || subnets.iter().any(|subnet| subnet.origin.id().is_some() || subnet.ipv6.is_some() || subnet.nat.is_some());
+        let unprovided = (provider.is_none() && is_supplied).then(|| "native IDs, IPv6 ranges and NAT gateways come from a provider. State it as `provider`".to_owned());
         let ranges = at.rows("blocks", blocks);
-        let unfit = |(at, block): (Site, &IpNet)| {
-            let reason = match provider.as_ref()? {
-                Provider::Aws(_) if block.addr().is_ipv6() => format!("AWS creates a VPC of IPv4 blocks alone, and `{block}` is IPv6. State `ipv6` for a range that AWS picks"),
-                supplier => supplier.unfit(block)?,
-            };
-            Some(at.refuse(reason))
-        };
-        let unfit = match provider {
-            Some(Provider::Aws(_)) if is_new => ranges.clone().filter_map(unfit).collect(),
-            Some(Provider::Digitalocean(_)) if is_new && subnets.is_empty() => ranges.clone().map(unfit).collect::<Option<Vec<_>>>().unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let unaddressed = provider.as_ref().map(Provider::limits).filter(|limits| is_new && limits.ranges.needs_ipv4 && blocks.iter().all(|block| block.addr().is_ipv6()));
-        let unaddressed = unaddressed.map(|Limits { name, .. }| format!("a new network at {name} needs an IPv4 range, also beside an IPv6 one. Add one, such as `10.0.0.0/16`"));
-        let apart = ranges.clone().array_combinations::<2>().filter(|[(_, held), (_, block)]| is_new && !overlap(held, block));
-        let incompatible = apart.filter_map(|[(earlier, held), (at, block)]| Some(at.refuse(provider.as_ref()?.incompatible(held, block)?).beside(earlier)));
-        let incompatible = incompatible.unique_by(|refusal| refusal.at.clone());
         let spelled = at.rows("operators", operators).chain(ranges.clone()).filter_map(|(at, range)| Some(at.refuse(host_bits(range)?)));
 
         let (exposed, sources) = (environment.public_ssh(self).collect_vec(), environment.operator_ranges(self));
-        let manages_ingress = provider.is_some() && is_new;
+        let manages_ingress = provider.is_some() && *origin == Origin::Create;
         let unopened = match (manages_ingress, operators.as_slice(), sources, exposed.as_slice()) {
             (false, [_, ..], ..) if !environment.members(self, None).any(|machine| machine.upkeep.firewall) =>
                 Some("no managed firewall uses these ranges. Enable `upkeep.firewall` on an attached machine or omit `operators`".to_owned()),
@@ -89,27 +62,23 @@ impl Vpc {
             Site::from(machine.declaration()).keys(&["connection", "port"]).refuse(reason)
         });
 
-        let peerings = peers.iter().flat_map(|peer| self.peering_conflicts(peer, view)).map(|reason| at.key("peers").refuse(reason));
+        let peerings = peers.iter().filter_map(|peer| self.unpeerable(peer, view)).map(|reason| at.key("peers").refuse(reason));
         let within = at.rows("subnets", subnets).flat_map(|(at, subnet)| subnet.check(self, &at, view));
-        let faults = at.faults([(&["provider"], unowned), (&["blocks"], unaddressed), (&["ipv6"], unpicked), (&["operators"], unopened)]);
-        faults.chain(spelled).chain(unfit).chain(incompatible).chain(overlapping(ranges)).chain(clashing).chain(peerings).chain(within).collect()
+        at.faults([(&["provider"], unprovided), (&["operators"], unopened)]).chain(spelled).chain(overlapping(ranges)).chain(clashing).chain(peerings).chain(within).collect()
     }
 
-    fn peering_conflicts(&self, peer: &Id<{ Kind::Network }>, view: &View<'_>) -> Vec<String> {
+    fn unpeerable(&self, peer: &Id<{ Kind::Network }>, view: &View<'_>) -> Option<String> {
         let remote = match view.usable(peer) {
-            _ if self.id == *peer => return vec![format!("`{peer}` cannot peer with itself")],
-            Err(reason) => return vec![reason],
+            _ if self.id == *peer => return Some(format!("`{peer}` cannot peer with itself")),
+            Err(reason) => return Some(reason),
             Ok(remote) => remote,
         };
-        let (near, far) = (&self.id, &remote.id);
-        let apart = match (&self.provider, &remote.provider) {
-            (Some(own), Some(other)) if discriminant(own) != discriminant(other) => Some(format!("`{near}` and `{far}` are at different providers")),
-            (Some(own), Some(other)) => (own.limits().spans_account && own.provider_scope().credential != other.provider_scope().credential)
-                .then(|| format!("{} peers networks of one account, and `{near}` and `{far}` state different credentials", own.limits().name)),
-            (None, _) | (_, None) => Some(format!("a peering needs a `provider` in `{near}` and in `{far}`")),
-        };
-        let shared = self.blocks.iter().cartesian_product(&remote.blocks).filter(|(own, other)| overlap(own, other));
-        apart.into_iter().chain(shared.map(|(own, other)| format!("`{own}` overlaps `{other}` of `{far}`"))).collect()
+        match (&self.provider, &remote.provider) {
+            (Some(Provider::Digitalocean(own)), Some(Provider::Digitalocean(other))) if own.credential != other.credential =>
+                Some(format!("DigitalOcean peers networks of one account, and `{}` and `{peer}` state different credentials", self.id)),
+            (Some(_), Some(_)) => None,
+            (None, _) | (_, None) => Some(format!("a peering needs a `provider` in `{}` and in `{peer}`", self.id)),
+        }
     }
 }
 
@@ -117,20 +86,15 @@ impl Vpc {
 
 impl Subnet {
     fn check(&self, network: &Vpc, at: &Site, view: &View<'_>) -> Vec<Refusal> {
-        let (Self { cidr, machines, location, ipv6, routes, origin, .. }, provider) = (self, network.provider.as_ref());
+        let (Self { cidr, machines, location, ipv6, routes, nat, .. }, provider) = (self, network.provider.as_ref());
 
         let outside = network.blocks.iter().all(|block| !block.contains(cidr)).then(|| format!("`{cidr}` is outside the blocks of `{}`", network.id));
-        let unfit = provider.filter(|_| *origin == Origin::Create).and_then(|supplier| supplier.unfit(cidr));
         let misplaced = provider.and_then(|supplier| supplier.misplaced(self));
-        let unshared = (!network.ipv6).then(|| format!("`{}` has no IPv6 range to take a part of. State `ipv6` there too", network.id));
-        let unnumbered = ipv6.and_then(|access| match (provider, access) {
-            _ if cidr.addr().is_ipv6() => Some(format!("`{cidr}` is an IPv6 range already")),
-            (Some(Provider::Aws(_)), Ipv6Access::Internal) => Some("the IPv6 addresses of AWS are public. State `external`".to_owned()),
-            (Some(Provider::Aws(_)), Ipv6Access::External) | (Some(Provider::Google(_)), Ipv6Access::Internal) => unshared,
-            (Some(Provider::Google(_)), Ipv6Access::External) => None,
-            (None | Some(Provider::Azure(_) | Provider::Digitalocean(_)), _) => Some("AWS and Google Cloud alone give a subnet an IPv6 range. Leave it out".to_owned()),
-        });
-        let faults = at.faults([(&["cidr"], host_bits(cidr)), (&["cidr"], outside), (&["cidr"], unfit), (&["location"], misplaced), (&["ipv6"], unnumbered)]);
+        let doubled = routes.iter().find(|route| route.to == INTERNET[0]);
+        let doubled = doubled.map(|route| format!("the subnet routes `{}` through `{}` already. State that route or the gateway", route.to, route.via));
+        let untranslated = cidr.addr().is_ipv6().then(|| format!("a NAT gateway translates IPv4, and `{cidr}` is IPv6"));
+        let gateway = nat.as_ref().and(untranslated.or(doubled));
+        let faults = at.faults([(&["cidr"], host_bits(cidr)), (&["cidr"], outside), (&["location"], misplaced), (&["nat"], gateway)]);
 
         let list = at.key("machines");
         let absent = machines.iter().filter_map(|reference| Some(list.clone().refuse(view.lacks(reference)?)));
@@ -140,11 +104,16 @@ impl Subnet {
             let zoned = location.as_ref().zip(machine.capacity.provider_scope().and_then(|held| held.zone)).filter(|(place, zone)| !supplier.reaches(place, zone));
             let zoned = zoned.map(|(place, zone)| format!("`{declared}` is in `{zone}`, and the subnet in `{place}`"));
             let apart = (!is_hosted).then(|| format!("`{declared}` is at another provider, account or region than `{}`", network.id)).or(zoned);
-            let duplicate = machine.launch().filter(|_| is_hosted).and_then(|launch| launch.attachment.try_as_network()).map(|named| {
+            let hosting = view.environment.subnets_for(machine).find(|(other, _)| is_hosted && other.provider.as_ref().is_some_and(|supplier| supplier.hosts(&machine.capacity)));
+            let shared = hosting.filter(|(other, held)| (&other.id, held.cidr) != (&network.id, *cidr)).map(|(other, held)| {
+                let earlier = Site::from(Address::from(&other.id).child(Segment::Subnet(held.cidr))).key("machines");
+                list.clone().refuse(format!("`{declared}` is in another subnet already, and a provider's machine joins one")).beside(earlier)
+            });
+            let duplicate = machine.launch().filter(|_| is_hosted).and_then(|launch| launch.network).map(|named| {
                 let reason = format!("`{declared}` launches in `{named}`, and `{}` lists it in `{cidr}`. State one of the two", network.id);
                 list.clone().refuse(reason).beside(Site::from(declared.clone()).key("capacity"))
             });
-            apart.map(|reason| list.clone().refuse(reason)).into_iter().chain(duplicate)
+            apart.map(|reason| list.clone().refuse(reason)).into_iter().chain(shared).chain(duplicate)
         });
 
         let rows = at.rows("routes", routes);
@@ -164,44 +133,18 @@ impl Subnet {
             }
             _ => None,
         };
-        let is_within = provider.is_none_or(|provider| provider.limits().routes_within_subnet);
+        let is_within = matches!(provider, None | Some(Provider::Digitalocean(_)));
         let unreached = |via: &Id<{ Kind::Machine }>| {
             let is_reached = view.find(via).into_iter().flat_map(|via| view.environment.subnets_for(via)).any(|(of, held)| of.id == network.id && (held.cidr == *cidr) == is_within);
             let place = if is_within { "stands in the subnet" } else { "stands in another subnet of the network than the one" };
             (!is_reached).then(|| format!("`{via}` cannot route for `{cidr}`. A next hop in `{}` {place} it routes for", network.id))
         };
         let routed = rows.flat_map(|(at, StaticRoute { to, via })| at.faults([(&["to"], taken(to.trunc())), (&["to"], host_bits(to)), (&["via"], unreached(via))]));
-        let gateway = self.nat.iter().flat_map(|nat| nat.check(&at.key("nat"), self, network));
-        faults.chain(absent).chain(members).chain(routed).chain(twice).chain(gateway).collect()
+        faults.chain(absent).chain(members).chain(routed).chain(twice).collect()
     }
 
     fn attached<'document>(&self, network: &'document Vpc, view: &View<'document>) -> impl Iterator<Item = &'document Machine> {
         view.environment.members(network, Some(self.cidr)).unique_by(|machine| machine.declaration())
-    }
-}
-
-impl Nat {
-    fn check(&self, at: &Site, subnet: &Subnet, network: &Vpc) -> impl Iterator<Item = Refusal> + use<> {
-        let (Self { uplink, size, addresses, origin, .. }, cidr, [everywhere, _]) = (self, &subnet.cidr, INTERNET);
-        let untranslated = cidr.addr().is_ipv6().then(|| format!("a NAT gateway translates IPv4, and `{cidr}` is IPv6"));
-        let routed = subnet.routes.iter().find(|route| route.to == everywhere);
-        let routed = routed.map(|route| format!("the subnet routes `{everywhere}` through `{}` already. State that route or the gateway", route.via));
-        let is_open = |range: &IpNet| {
-            let mut open = network.subnets.iter().filter(|held| held.nat.is_none() && held.routes.iter().all(|route| route.to != everywhere));
-            range.addr().is_ipv4() && open.any(|held| held.cidr == *range)
-        };
-        let unprovided = network.provider.is_none().then(|| format!("a NAT gateway needs a `provider` in `{}`", network.id));
-        let limited = network.provider.as_ref().map(Provider::limits).map(|Limits { name, gateways: GatewayLimits { has_sizes, has_uplinks, addresses: most, new_addresses }, .. }| {
-            let is_new = *origin == Origin::Create;
-            let most = is_new.then_some(new_addresses).map_or(most, |first| first.min(most));
-            let unmoved = uplink.filter(|_| !has_uplinks).map(|_| format!("{name} has no NAT gateway in another subnet. Leave it out"));
-            let unplaced = uplink.filter(|range| !is_open(range)).map(|range| format!("`{range}` is no IPv4 subnet of `{}` with its own way to the internet", network.id));
-            let unsized_new = (is_new && has_sizes && size.is_none()).then(|| format!("{name} needs a size for a new NAT gateway"));
-            let oversized = size.filter(|_| !has_sizes).map(|_| format!("{name} has no sizes of NAT gateways. Leave it out"));
-            let crowded = (addresses.len() > most).then(|| format!("a NAT gateway of {name} takes at most {most} of these {} addresses", addresses.len()));
-            at.faults([(&["uplink"], unmoved.or(unplaced)), (&["size"], unsized_new.or(oversized)), (&["addresses"], crowded)])
-        });
-        at.faults([(&[], unprovided), (&[], untranslated), (&[], routed)]).chain(limited.into_iter().flatten())
     }
 }
 
@@ -217,7 +160,7 @@ impl Mesh {
                 let unfit = range.and_then(|range| match range.hosts().count() {
                     _ if range != range.trunc() => host_bits(&range.into()),
                     _ if !range.network().is_private() || !range.broadcast().is_private() => Some(format!("`{range}` is no private range. Use one such as `10.77.0.0/24`")),
-                    hosts if hosts < machines => Some(format!("`{range}` has {hosts} addresses, and {} has {machines} machines", view.site().subject)),
+                    hosts if hosts < machines => Some(format!("`{range}` has {hosts} addresses, and `{}` has {machines} machines", view.environment.id)),
                     _ => None,
                 });
                 let taken = range.iter().flat_map(|range| view.crossed(&at.key("range"), &(*range).into()));

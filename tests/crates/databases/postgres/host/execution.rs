@@ -198,6 +198,18 @@ async fn a_table_partitioned_by_declaration_takes_rows_at_once_and_counts_all_of
 }
 
 #[tokio::test]
+async fn a_change_that_differs_from_its_review_is_refused() -> Result<(), Box<dyn Error>> {
+    let [first, reviewed, other] = ["n bigint", "n bigint, body text", "n bigint, body int"].map(|columns| Folder::new(&format!("CREATE TABLE note ({columns});")));
+    let app = App::declaring(&first).await?;
+    let proposal = app.proposed(app.with(&reviewed)).await?.ok_or("a new column has nothing to do")?;
+    for (folder, review) in [(other.reviewed(&proposal), "another column"), (Folder { reviewed: Some(Review::Unchanged), ..reviewed }, "no change")] {
+        let refused = app.left(app.with(&folder)).await;
+        assert_matches!(&refused, Err(PostgresError::Refused { reason, .. }) if reason.contains("differ from the review"), "a change whose review has {review}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_file_that_leaves_its_transaction_open_declares_what_it_holds() -> Result<(), Box<dyn Error>> {
     let [closed, open] = ["", "BEGIN; "].map(|start| Folder::new(&format!("{start}CREATE TABLE note (n bigint);\nCREATE VIEW notes AS SELECT n FROM note;")));
     let app = App::declaring(&closed).await?;
@@ -253,7 +265,7 @@ async fn a_rename_behind_a_running_release_names_who_holds_a_row_goes_on_after_i
         (ended, begun.into_inner(), batches.into_inner())
     };
     let mut holder = app.pool.begin().await?;
-    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() FROM orders WHERE id = 1 FOR UPDATE").fetch_one(&mut *holder).await?;
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() FROM orders WHERE id = 4999 FOR UPDATE").fetch_one(&mut *holder).await?;
     let (held, begun, batches) = run().await;
     assert_matches!(
         &held,

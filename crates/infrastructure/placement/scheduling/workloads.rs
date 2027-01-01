@@ -12,7 +12,7 @@ use super::occupancy::Fleet;
 use super::program::{Range, whole};
 use crate::candidates::{Assignment, Candidates, Copies};
 use crate::catalog::{ServiceEngine, interface};
-use crate::dependencies::{Effect, Link, Relation};
+use crate::dependencies::{Link, Relation};
 use crate::inventory::{Availability, Compute, Evidence};
 use crate::placement::Intent;
 use crate::services::{Hosting, Instance, ServicePlacement, Share};
@@ -54,34 +54,21 @@ impl Demand {
             (ServiceEngine::Postgres, Some(least)) => Load::Divided(least),
             (_, Some(least)) => Load::Elastic(least),
         };
-        let logs = log_bytes(Logs::default()).saturating_mul(engine.ports().len() as u64);
+        let logs = engine.port().map_or_default(|_| log_bytes(Logs::default()));
         let reserved = Compute { memory: declared.memory.or(default), disk_bytes: logs, ..declared };
         Self { declared, reserved, load, is_proxied: interface(category).is_proxied, .. }
     }
 
     pub(super) fn proxy() -> Self { Self { load: Load::Fixed, ..Self::server(ServiceKind::ReverseProxy, ServiceEngine::Traefik, Compute { .. }) } }
 
-    fn new(on: &Candidates, desired: Option<usize>, is_left_out: impl Fn(&ComputeTarget) -> bool) -> Self {
-        let any = Range::up_to(whole(on.copies.per_target().get()));
-        let targets = |range: &dyn Fn(&ComputeTarget) -> Range| on.targets.iter().map(|target| (target.clone(), range(target))).collect::<BTreeMap<_, _>>();
-        match on.copies {
-            Copies::Each => {
-                let targets = targets(&|target| Range::exactly((!is_left_out(target)).into()));
-                let copies = Range::exactly(targets.values().map(|range| range.most).sum::<u32>().max(1));
-                Self { targets, copies, .. }
-            }
-            Copies::Count(count) => Self { targets: targets(&|_| any), copies: Range::exactly(whole(count.get())), .. },
-            Copies::Apart(count) => {
-                let targets = targets(&|target| if is_left_out(target) { Range::exactly(0) } else { any });
-                let left_out = targets.values().filter(|range| range.most == 0).count();
-                Self { targets, copies: Range::exactly(whole(count.get().saturating_sub(left_out).max(1))), .. }
-            }
-            Copies::Between { least, most } => {
-                let desired = whole(desired.unwrap_or(least).min(most.get()).max(least));
-                let share = most.get().div_ceil(on.targets.len().get());
-                Self { targets: targets(&|_| Range::up_to(desired)), copies: Range { least: whole(least), most: desired }, scale: Some(Scale { desired, share }), .. }
-            }
-        }
+    fn new(Candidates { targets, copies: Copies { least, most, is_apart } }: &Candidates, desired: Option<usize>, is_left_out: impl Fn(&ComputeTarget) -> bool) -> Self {
+        let open = targets.iter().filter(|target| !(*is_apart && is_left_out(target))).collect::<BTreeSet<_>>();
+        let standing = |count: usize| whole((count + open.len()).saturating_sub(targets.len().get()).max((*is_apart).into()));
+        let copies = Range { least: standing(*least), most: standing(desired.unwrap_or(*least).min(most.get()).max(*least)) };
+        let here = if *is_apart { Range { least: (copies.most as usize >= open.len()).into(), most: 1 } } else { Range::up_to(copies.most) };
+        let ranges = targets.iter().map(|target| (target.clone(), if open.contains(target) { here } else { Range::exactly(0) }));
+        let scale = (*least < most.get()).then(|| Scale { desired: copies.most, share: most.get().div_ceil(targets.len().get()) });
+        Self { targets: ranges.collect(), copies, scale, .. }
     }
 
     pub(super) const fn is_asleep(&self) -> bool { matches!(self.scale, Some(Scale { desired: 0, .. })) }
@@ -154,7 +141,7 @@ impl Intent {
             Some(_) => Either::Left((source, instance.address())),
             None => Either::Right((instance.address(), source.clone())),
         });
-        let used = self.dependencies.consumers().filter(|(program, resource)| program != resource);
+        let used = self.dependencies.uses().filter(|(program, resource)| program != resource);
         used.flat_map(move |(program, resource)| iter::chain([resource.clone()], hosted.get(resource).cloned()).map(move |resource| (program.clone(), resource))).chain(own)
     }
 
@@ -228,7 +215,7 @@ impl Intent {
             None => Some(home(address).clone()),
         };
 
-        let connected = links.iter().filter(|link| link.relation.has(Effect::Connects) && link.to.kind() != Kind::Machine && stays(&link.from));
+        let connected = links.iter().filter(|link| link.relation.connects() && link.to.kind() != Kind::Machine && stays(&link.from));
         let connected = connected.filter_map(|link| Some((link, server(&link.to)?))).flat_map(|(link, to)| {
             let relaying = || relays.get(&link.from).map(|relays| relays.iter().collect());
             let consumers = runs.get(&link.from).cloned().or_else(relaying).unwrap_or_else(|| vec![home(&link.from)]);

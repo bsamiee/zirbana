@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join;
 use itertools::Itertools;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::source::Source;
@@ -13,11 +11,11 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_state::Scope;
 
-use super::versions::governed;
 use crate::definition::target::Apps;
+use crate::errors::failure::report;
 use crate::errors::{both, refused};
 use crate::operator::{Claimed, Operator};
-use crate::plan::{Intended, Origin, Provenance, ReleaseRequest, VersionChange};
+use crate::plan::{Intended, Origin, Provenance, ReleaseRequest, VersionChange, governed};
 use crate::state::release::Release;
 use crate::state::{Committed, DeploymentIdentity, Snapshot, covers, environment_address};
 use crate::{Classified, DeploymentError, FailureClass};
@@ -38,8 +36,7 @@ impl Classified for RedeploymentError {
     fn class(&self) -> FailureClass { FailureClass::Refused }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Resumed {
     pub environment: Name,
     pub rollback: Option<Uuid>,
@@ -73,7 +70,7 @@ impl<'run> Operator<'run> {
             Origin::Environment { .. } => {
                 let state = recorded().await?;
                 let version = |app: &App| request.promoted.get(app.id.name()).map_or_else(|| app.clone(), |release| governed(&release.contents.app, self.document, &state));
-                let document = Document { apps: self.document.apps.iter().map(version).collect(), ..self.document.clone() }.compile()?.into_document();
+                let document = Document { apps: self.document.apps.iter().map(version).collect(), ..self.document.clone() }.compile()?;
                 self.with_document(&document)?.declared().await?.into_owned()
             }
         };
@@ -84,21 +81,17 @@ impl<'run> Operator<'run> {
 
     pub async fn rollback(&self, requested: Option<Uuid>) -> Result<Intended<'static>, DeploymentError> {
         let (state, declared) = (self.state().await?, self.declared().await?);
-        let whole = || BTreeSet::from([environment_address()]);
-        let target = requested.map(|target| (target, whole())).or_else(|| state.releases.returning());
-        let committed = match &target {
-            Some((target, _)) => state.releases.history().find(|committed| committed.release.revision.id == *target),
-            None => state.previous(),
-        };
-        let (release, restores, commit, former, covered) = match (committed, target) {
-            (Some(Committed { release: DeploymentIdentity { revision, source, .. }, apps, .. }), target) =>
-                (Some(revision), revision.id, source, apps, target.map_or_else(whole, |(_, covered)| covered)),
-            (None, Some((restores, _))) => {
+        let whole = |release| (release, BTreeSet::from([environment_address()]));
+        let earlier = || state.previous().map(|committed| whole(committed.release.revision.id));
+        let target = requested.map(whole).or_else(|| state.releases.returning()).or_else(earlier);
+        let (restores, covered) = target.ok_or_else(|| DeploymentError::reported(FailureClass::Refused, "there is no earlier release"))?;
+        let (release, commit, former, covered) = match state.releases.history().find(|committed| committed.release.revision.id == restores) {
+            Some(Committed { release: DeploymentIdentity { revision, source, .. }, apps, .. }) => (Some(revision), source, apps, covered),
+            None => {
                 let (app, _) = state.app_requests().find(|(_, request)| request.id == restores).ok_or(RedeploymentError::Unknown(restores))?;
                 let covered = BTreeSet::from([Address::from(&app)]);
-                (None, restores, None, BTreeMap::from([(app, restores)]), covered)
+                (None, None, BTreeMap::from([(app, restores)]), covered)
             }
-            (None, None) => return Err(DeploymentError::reported(FailureClass::Refused, "there is no earlier release")),
         };
 
         let is_covered = |app: &Id<{ Kind::App }>| covers(&covered, &app.into());
@@ -154,12 +147,6 @@ impl Snapshot {
         let held = |rollback| DeploymentError::refused(environment, format!("rollback {rollback} holds its delivery. Run `release resume {environment}` to allow the next promotion"));
         self.rollback_hold.map_or(Ok(()), |rollback| Err(held(rollback)))
     }
-}
-
-pub(crate) fn changed_schemas(promoted: &BTreeMap<Name, Release>, declared: BTreeMap<Address, String>) -> impl Iterator<Item = DeploymentError> {
-    let release = |database: &Address| promoted.get(database.root().try_as_app_ref()?);
-    let changed = declared.into_iter().filter(move |(owner, digest)| release(owner).is_some_and(|release| release.contents.schema(owner) != Some(digest.as_str())));
-    changed.map(|(owner, _)| refused(&owner, "the checkout declares another schema than the promoted release was tested with. Check out the files of that release and plan again"))
 }
 
 pub(super) fn require_apart(from: &Name, environment: &Name) -> Result<(), DeploymentError> {

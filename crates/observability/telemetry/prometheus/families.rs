@@ -9,11 +9,11 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{SERVICE_INSTANCE_ID, SERVICE_NAME};
 use prometheus_scraper::borrowed::{self, LabelPair, MetricFamily, MetricValue};
 use prometheus_scraper::owned::{MetricType, Number, Timestamp, UnsignedNumber};
+use prometheus_scraper::{Format, TextFormat};
 
-use super::exposition::Exposition;
 use super::histograms::{self, exemplars};
 use super::{FamilyError, SeriesFault, Target};
-use crate::metrics::{Instrument, metric_data_points, number};
+use crate::metrics::{Instrument, metric_data_points};
 use crate::signals::text;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,7 +30,7 @@ impl<'scrape> Origin<'scrape> {
         let (scope, mut labels): (_, BTreeMap<&'scrape str, &'scrape str>) =
             pairs.partition_map(|(name, value)| name.strip_prefix("otel_scope_").map_or(Either::Right((name, value)), |name| Either::Left((name, value))));
         let identity = [("job", SERVICE_NAME, "prometheus.job"), ("instance", SERVICE_INSTANCE_ID, "prometheus.instance")].into_iter().filter_map(|(label, attribute, exposed)| {
-            let (value, own) = (labels.remove(label)?, text(&target.resource.attributes, attribute));
+            let (value, own) = (labels.remove(label)?, text(&target.attributes, attribute));
             (own != Some(value)).then_some((if target.honor_labels || own.is_none() { attribute } else { exposed }, value))
         });
         let identity = identity.collect();
@@ -55,17 +55,17 @@ pub(super) const fn conventions(kind: MetricType) -> (&'static str, &'static [&'
 
 pub(super) fn is_target(family: &MetricFamily<'_>) -> bool { family.name == "target_info" || (family.name == "target" && family.r#type == MetricType::Info) }
 
-pub(super) fn metrics<'scrape>(family: &'scrape MetricFamily<'_>, exposition: Exposition, received: u64, target: &Target) -> (Vec<(Origin<'scrape>, Metric)>, Vec<FamilyError>) {
+pub(super) fn metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, received: u64, target: &Target) -> (Vec<(Origin<'scrape>, Metric)>, Vec<FamilyError>) {
     const UNITS: [&[(&str, &str)]; 4] = [
         &[("days", "d"), ("hours", "h"), ("minutes", "min"), ("seconds", "s"), ("milliseconds", "ms"), ("microseconds", "us"), ("nanoseconds", "ns")],
         &[("bytes", "By"), ("kibibytes", "KiBy"), ("mebibytes", "MiBy"), ("gibibytes", "GiBy"), ("tebibytes", "TiBy")],
         &[("kilobytes", "kBy"), ("megabytes", "MBy"), ("gigabytes", "GBy"), ("terabytes", "TBy")],
         &[("meters", "m"), ("volts", "V"), ("amperes", "A"), ("joules", "J"), ("watts", "W"), ("grams", "g"), ("celsius", "Cel"), ("hertz", "Hz"), ("percent", "%"), ("ratio", "1")],
     ];
-    let suffix = match (exposition, family.r#type) {
-        (Exposition::OpenMetrics, MetricType::Counter) => "_total",
-        (Exposition::OpenMetrics, MetricType::Info) => "_info",
-        (Exposition::OpenMetrics | Exposition::Protobuf | Exposition::Text, _) => "",
+    let suffix = match (format, family.r#type) {
+        (Format::Text(TextFormat::OpenMetrics), MetricType::Counter) => "_total",
+        (Format::Text(TextFormat::OpenMetrics), MetricType::Info) => "_info",
+        (Format::Text(_) | Format::Protobuf, _) => "",
     };
     let unit = family.unit.as_deref().unwrap_or_default();
     let described = Metric {
@@ -113,14 +113,14 @@ fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels:
     let (mut data, measured, created) = match &sample.value {
         MetricValue::Gauge(Number::Int(value)) | MetricValue::Untyped(Number::Int(value)) => (Instrument::Gauge.data(vec![point(Value::AsInt(*value))]), None, None),
         MetricValue::Gauge(Number::Float(value)) | MetricValue::Untyped(Number::Float(value)) => (Instrument::Gauge.data(vec![point(Value::AsDouble(*value))]), Some(*value), None),
-        MetricValue::Info(_) => (Instrument::UpDownCounter.data(vec![point(number(1))]), None, None),
+        MetricValue::Info(_) => (Instrument::UpDownCounter.data(vec![point(Value::AsInt(1))]), None, None),
         MetricValue::StateSet(set) => {
-            let states = set.states.iter().map(|state| NumberDataPoint { attributes: attributes([(name, &*state.name)]), ..point(number(state.enabled.into())) });
+            let states = set.states.iter().map(|state| NumberDataPoint { attributes: attributes([(name, &*state.name)]), ..point(Value::AsInt(state.enabled.into())) });
             (Instrument::UpDownCounter.data(states.collect()), None, None)
         }
         MetricValue::Counter(counter) => {
             let value = match counter.value {
-                UnsignedNumber::Uint(value) => number(value),
+                UnsignedNumber::Uint(value) => i64::try_from(value).map_or(Value::AsDouble(counter.value.as_f64()), Value::AsInt),
                 UnsignedNumber::Float(value) if value >= 0.0 || value.to_bits() == STALE => Value::AsDouble(value),
                 UnsignedNumber::Float(_) => return Err(SeriesFault::Counter),
             };

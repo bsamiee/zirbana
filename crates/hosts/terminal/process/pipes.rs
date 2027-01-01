@@ -28,7 +28,7 @@ pub struct Process<Error> {
     command: String,
     pub stdin: Sender,
     pub stdout: Receiver,
-    ended: Option<ReusableBoxFuture<'static, Result<(ExitStatus, Capture), Error>>>,
+    ended: Option<ReusableBoxFuture<'static, Result<CommandOutput, Error>>>,
     refused: Box<dyn Fn(CommandError) -> Error + Send + Sync>,
 }
 
@@ -41,24 +41,22 @@ impl<Error: From<io::Error> + Send + 'static> Process<Error> {
         command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, supervisor) = Supervisor::spawn(command, Reach::Group)?;
         let input = child.stdin.take().ok_or(ErrorKind::NotConnected)?;
-        let (output, stdout) = simplex::new(Self::CAPACITY);
-        let ended = async move {
+        let receiving = async move |output: Sender| {
             let mut stderr = Capture::default();
             let status = receive(&mut child, &supervisor, output, &mut stderr).await?;
             Ok((status, stderr))
         };
-        Ok(Self::new(name, input, stdout, ended, Error::from))
+        Ok(Self::new(name, input, receiving, Error::from))
     }
 
-    pub fn new(
+    pub fn new<Ended: Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static>(
         command: String,
         input: impl AsyncWrite + Send + 'static,
-        stdout: Receiver,
-        ended: impl Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static,
+        receive: impl FnOnce(Sender) -> Ended,
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Self {
-        let (stdin, written) = simplex::new(Self::CAPACITY);
-        let relay = Arc::new(Mutex::new(Some(Box::pin(relayed((written, input), ended)))));
+        let [(stdin, written), (output, stdout)] = [(); 2].map(|()| simplex::new(Self::CAPACITY));
+        let relay = Arc::new(Mutex::new(Some(Box::pin(relayed((written, input), receive(output))))));
         let ending = DropGuard::new(relay.clone(), |relay| {
             let left = relay.lock().take();
             drop(left);
@@ -66,7 +64,8 @@ impl<Error: From<io::Error> + Send + 'static> Process<Error> {
         let relaying = AbortOnDropHandle::new(tokio::spawn(poll_fn(move |cx| relay.lock().as_mut().map_or(Poll::Pending, |relay| relay.as_mut().poll(cx)))));
         let ended = ReusableBoxFuture::new(async move {
             let _ending = ending;
-            relaying.await.map_err(io::Error::from)?
+            let (status, stderr) = relaying.await.map_err(io::Error::from)??;
+            Ok::<_, Error>(CommandOutput { status, stdout: Vec::new(), stderr: stderr.finish().into() })
         });
         Self { command, stdin, stdout, ended: Some(ended), refused: Box::new(refused) }
     }
@@ -84,8 +83,7 @@ impl<Error: From<io::Error> + Send + 'static> Process<Error> {
         let receiving = async {
             let mut output = Vec::new();
             stdout.read_to_end(&mut output).await?;
-            let (status, stderr) = ended.await?;
-            Ok(CommandOutput { status, stdout: output, stderr: stderr.finish().into() })
+            Ok(CommandOutput { stdout: output, ..ended.await? })
         };
         relayed((input, stdin), receiving).await
     }
@@ -114,9 +112,7 @@ where io::Error: From<Error>
         let Some(ended) = &mut self.ended else { return Poll::Ready(Ok(())) };
         let ended = ready!(ended.poll(cx));
         self.ended = None;
-        let (status, stderr) = ended?;
-        let output = CommandOutput { status, stdout: Vec::new(), stderr: stderr.finish().into() };
-        output.success(&self.command).map_err(&self.refused)?;
+        ended?.success(&self.command).map_err(&self.refused)?;
         Poll::Ready(Ok(()))
     }
 }

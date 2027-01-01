@@ -8,14 +8,13 @@ use nonempty_collections::NEVec;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use url::ParseError;
-use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
+use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::resource::connection::Property;
 use zirbana_costs::rates::Currency;
 
-use crate::dependencies::Link;
 use crate::inventory::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,8 +26,8 @@ pub enum PlanError {
     Refused(NEVec<Refusal>),
     #[error("no service instance serves `{owner}`")]
     Unbound { owner: Address },
-    #[error("{subject} {reason}")]
-    Unconnected { subject: Box<Subject>, reason: UnconnectedReason },
+    #[error("`{subject}` {reason}")]
+    Unconnected { subject: Box<Address>, reason: UnconnectedReason },
     #[error("`{producer}` has yet to issue its {}", values.iter().format(" and "))]
     Unissued { producer: Address, values: BTreeSet<IssuedValue> },
     #[error("{}", .0.iter().format("\n"))]
@@ -43,7 +42,7 @@ impl PlanError {
     pub fn unissued(producer: Address, value: IssuedValue) -> Self { Self::Unissued { producer, values: BTreeSet::from([value]) } }
     pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unrecorded) }
 
-    pub(crate) fn unconnected(subject: Subject, reason: UnconnectedReason) -> Self { Self::Unconnected { subject: Box::new(subject), reason } }
+    pub(crate) fn unconnected(subject: Address, reason: UnconnectedReason) -> Self { Self::Unconnected { subject: Box::new(subject), reason } }
 
     pub const fn kind(&self) -> ErrorKind {
         match self {
@@ -53,10 +52,6 @@ impl PlanError {
             Self::Solver(_) => ErrorKind::Other,
         }
     }
-}
-
-impl From<InvalidValue> for PlanError {
-    fn from(value: InvalidValue) -> Self { Self::Refused(NEVec::new(value.into())) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
@@ -94,43 +89,22 @@ pub enum IssuedValue {
 pub enum PlacementConflict {
     #[display("{_0} is not declared here")]
     Unknown(Address),
-    #[display("{_0}, which the change removes")]
-    Stranded(Link),
     #[display("{_0}")]
     Invalid(Refusal),
+    #[display("{name} {conflict}")]
+    Machine { name: Name, conflict: MachineConflict },
     #[display("{assigned} of {copies} copies of {workload} fit on its machines")]
     Count { workload: Address, copies: usize, assigned: usize },
-    #[display("{workload} cannot use {machine}: {reason}")]
-    Unsuitable { workload: Address, machine: Name, reason: UnsuitableReason },
     #[display("{workload} has its data on {at}, and nothing moves it to {to}{}", if workload.kind() == Kind::Volume { ". Archive it, remove it and restore it there" } else { "" })]
     Stored { workload: Address, at: Address, to: Location },
     #[display("{workload} runs on {on}, and {volume}, which it mounts, stands on {held}. Place both together. To move the files, archive {volume}, remove it and restore it there")]
     Apart { workload: Address, on: Location, volume: Address, held: Location },
-    #[display("no open path joins {workload} on {machine} and {destination}{}", if *is_running { "" } else { " (not running)" })]
-    Unreachable { workload: Address, machine: Name, destination: Address, is_running: bool },
-    #[display("{}", fmt::from_fn(|out| {
-        let (wanted, shares, taken, holders) = (resource.total(needed), resource.shares(needed), resource.total(held), resource.shares(held));
-        match observed {
-            None => write!(out, "the {resource} of {machine} could not be read, and the definition states {wanted:#}{shares}"),
-            Some(amount) => {
-                write!(out, "{machine} is short of {resource}: {wanted:#} needed{shares}, {taken:#} held by its other workloads{holders}, {:#} observed", resource.amount(*amount))?;
-                others.iter().try_for_each(|&bytes| write!(out, " beside {:#} of other projects and programs", resource.amount(bytes)))
-            }
-        }
-    }))]
-    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u64>, held: BTreeMap<Address, u64>, observed: Option<u64>, others: Option<u64> },
-    #[display("{machine} has TCP port {port} once, and each of these takes it: {}", claims.iter().format(", "))]
-    Port { machine: Name, port: NonZero<u16>, claims: Vec<Site> },
-    #[display("{claim} needs TCP port {port} of {machine}, where another project or a program of the host listens on it")]
-    Taken { machine: Name, port: NonZero<u16>, claim: Site },
     #[display("quota {name} in {scope} has {remaining} left, and the orders need {required}")]
     Quota { scope: String, name: String, required: u64, remaining: u64 },
     #[display("{pool} has no member left that nobody uses, as {members} is its most")]
     Members { pool: Id<{ Kind::MachinePool }>, members: usize },
     #[display("the limit on what {pool} may cost pays for {members} of its members")]
     Spend { pool: Id<{ Kind::MachinePool }>, members: usize },
-    #[display("{machine} has no known price in {currency}, in which {pool} limits what its members may cost")]
-    Unpriced { pool: Id<{ Kind::MachinePool }>, machine: Name, currency: Currency },
     #[display("{database} has connections for {most} copies at once, and {copies} would run")]
     Connections { database: Address, copies: usize, most: usize },
     #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
@@ -139,29 +113,34 @@ pub enum PlacementConflict {
     Untried(Interruption),
 }
 
-impl PlacementConflict {
-    pub const fn machine(&self) -> Option<&Name> {
-        match self {
-            Self::Unknown(_)
-            | Self::Stranded(_)
-            | Self::Invalid(_)
-            | Self::Count { .. }
-            | Self::Stored { .. }
-            | Self::Apart { .. }
-            | Self::Quota { .. }
-            | Self::Members { .. }
-            | Self::Spend { .. }
-            | Self::Connections { .. }
-            | Self::Joint(_)
-            | Self::Untried(_) => None,
-            Self::Unsuitable { machine, .. }
-            | Self::Unreachable { machine, .. }
-            | Self::Capacity { machine, .. }
-            | Self::Port { machine, .. }
-            | Self::Taken { machine, .. }
-            | Self::Unpriced { machine, .. } => Some(machine),
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum MachineConflict {
+    #[display("is unsuitable for {workload}: {reason}")]
+    Unsuitable { workload: Address, reason: UnsuitableReason },
+    #[display("has no open path between {workload} and {destination}{}", if *is_running { "" } else { " (not running)" })]
+    Unreachable { workload: Address, destination: Address, is_running: bool },
+    #[display("{}", fmt::from_fn(|out| {
+        let (wanted, shares, taken, holders) = (resource.total(needed), resource.shares(needed), resource.total(held), resource.shares(held));
+        match observed {
+            None => write!(out, "gave no reading of its {resource}, and the definition states {wanted:#}{shares}"),
+            Some(amount) => {
+                write!(out, "is short of {resource}: {wanted:#} needed{shares}, {taken:#} held by its other workloads{holders}, {:#} observed", resource.amount(*amount))?;
+                others.iter().try_for_each(|&bytes| write!(out, " beside {:#} of other projects and programs", resource.amount(bytes)))
+            }
         }
-    }
+    }))]
+    Capacity { resource: Resource, needed: BTreeMap<Address, u64>, held: BTreeMap<Address, u64>, observed: Option<u64>, others: Option<u64> },
+    #[display("has TCP port {port} once, and each of these takes it: {}", claims.iter().format(", "))]
+    Port { port: NonZero<u16>, claims: Vec<Site> },
+    #[display("has another project or a program of its host on TCP port {port}, which {claim} needs")]
+    Taken { port: NonZero<u16>, claim: Site },
+    #[display("has no known price in {currency}, in which {pool} limits what its members may cost")]
+    Unpriced { pool: Id<{ Kind::MachinePool }>, currency: Currency },
+}
+
+impl MachineConflict {
+    pub fn on(self, machine: &Name) -> PlacementConflict { PlacementConflict::Machine { name: machine.clone(), conflict: self } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]

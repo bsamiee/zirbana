@@ -6,7 +6,7 @@ use sqlx::types::{Json, Text};
 use sqlx::{FromRow, Row};
 use sqlx_sqlite::SqliteRow;
 
-use super::{Line, Page, Query};
+use super::{Page, Query, field, line};
 use crate::Signal;
 use crate::storage::database::UnixNanos;
 use crate::storage::{StoreError, TelemetryStore};
@@ -15,7 +15,7 @@ use crate::storage::{StoreError, TelemetryStore};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueueFilter {
-    pub signal: Option<Signal>,
+    pub signal: Option<Signal> = None,
 }
 
 impl QueueFilter {
@@ -47,14 +47,14 @@ pub struct QueueStatus {
 
 impl fmt::Display for QueueStatus {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Line::new(out)
-            .with([format!("{} {}", self.destination, self.signal)])
-            .with([format!("{} pending ({} bytes, {} of them history), {} dropped, {} refused", self.pending, self.bytes, self.history, self.dropped, self.refused)])
-            .field("oldest", self.oldest)
-            .field("attempted", self.attempted)
-            .field("available", self.available)
-            .with(&self.failure)
-            .end()
+        out.write_str(&line([
+            Some(format!("{} {}", self.destination, self.signal)),
+            Some(format!("{} pending ({} bytes, {} of them history), {} dropped, {} refused", self.pending, self.bytes, self.history, self.dropped, self.refused)),
+            field("oldest", self.oldest),
+            field("attempted", self.attempted),
+            field("available", self.available),
+            self.failure.clone(),
+        ]))
     }
 }
 

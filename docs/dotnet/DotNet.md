@@ -184,45 +184,15 @@ Our .NET code runs the engine as a child process, and everything about it arrive
 
 ### [07.1]-[FRAMES]
 
-Pipes keep the order of bytes and no boundaries. One read can return half a line or many lines, and a character can start in one segment and end in the next.
+Pipes keep the order of bytes and no boundaries. One read can return half a line or many lines, and a character can start in one segment and end in the next. `ReadLineAsync` of a `StreamReader` joins them, decodes UTF-8 across reads and returns a line of any length.
 
-```csharp
-using System.Buffers;
-using System.IO.Pipelines;
-using System.Runtime.CompilerServices;
-using System.Text;
+- Lines also end at `\r`, which JSON text holds as an escape alone. U+2028 stays inside a line
+- Streams that end within a line give what is left as the last one. Objects and text of JSON have an end of their own, so a cut message fails to parse
+- Bytes that are not UTF-8 become U+FFFD. Read a `PipeReader` where a damaged line has to be told from a whole one
+- One read at a time. A second `ReadLineAsync` beside the first throws
+- `StandardInput` of a `Process` flushes after each write, so `WriteLineAsync` sends a whole message
 
-internal static class Lines
-{
-    public static async IAsyncEnumerable<string> ReadAsync(PipeReader pipe, [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        for (ReadResult read = default; !read.IsCompleted;)
-        {
-            read = await pipe.ReadAsync(cancellationToken).ConfigureAwait(false);
-            ReadOnlySequence<byte> rest = read.Buffer;
-            while (rest.PositionOf((byte)'\n') is { } end)
-            {
-                yield return Encoding.UTF8.GetString(rest.Slice(0, end));
-                rest = rest.Slice(rest.GetPosition(1, end));
-            }
-
-            bool isCut = read.IsCompleted && !rest.IsEmpty;
-            pipe.AdvanceTo(rest.Start, rest.End);
-            if (isCut) throw new EndOfStreamException();
-        }
-    }
-}
-```
-
-`AdvanceTo` releases the bytes before its first position and marks those before its second as examined. The next read waits for bytes behind the examined ones. Streams that end within a line lost their last message, which this reader reports.
-
-- Drain every complete line before you look at `IsCompleted`. The last read can hold lines
-- Mark the whole buffer as examined only after searching it, or a complete line waits for bytes that may never come
-- Copy what outlives `AdvanceTo`. The pipe reuses the memory
-- Cancel the token to end this reader. `CancelPendingRead` wakes it alone, and it reads on
-- Complete the pipe after leaving the loop early. Without `AdvanceTo`, it accepts no further read
-- Decode a complete frame at once. Decoding segments one by one splits characters
-- Write JSON lines with `SerializeAsyncEnumerable` and `topLevelValues: true`, which ends every value with a line feed
+With a `PipeReader`, drain every complete line before you look at `IsCompleted`, as the last read can hold lines. `AdvanceTo` releases the bytes before its first position and marks those before its second as examined, and the next read waits for bytes behind these. Copy what outlives that call, as the pipe reuses the memory.
 
 ### [07.2]-[SESSIONS]
 

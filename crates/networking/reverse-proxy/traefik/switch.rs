@@ -10,8 +10,7 @@ use tokio::time::Instant;
 use super::health::HealthRequest;
 use super::routes::Routes;
 use super::runtime::LoadedConfiguration;
-use super::startup::EntryPoint;
-use super::{Host, Proxy, RouteError, poll_until, rendered};
+use super::{Host, Proxy, RouteError, rendered};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,10 +25,11 @@ pub struct RouteState<K: Ord, R = Routes> {
 impl<K: Ord, R> RouteState<K, R> {
     pub const fn is_switching(&self) -> bool { !self.next.is_empty() }
     pub const fn is_returnable(&self) -> bool { !self.former.is_empty() }
+    pub const fn is_settled(&self) -> bool { !(self.is_switching() || self.is_returnable()) }
 
     pub fn completed(self) -> Self {
         let (serving, former) = replaced(self.serving, self.next);
-        Self { serving, next: BTreeMap::new(), former }
+        Self { serving, next: BTreeMap::new(), former: self.former.into_iter().chain(former).collect() }
     }
 
     pub fn reversed(self) -> Self {
@@ -108,13 +108,11 @@ impl<K> SwitchError<K> {
 pub struct Proxies<'group, K, H> {
     pub members: BTreeMap<K, Proxy<H>>,
     pub loads_within: Duration,
-    pub interchangeable: &'group [EntryPoint<'group>] = &[],
+    pub interchangeable: &'group [&'group str] = &[],
     pub loaded: BTreeMap<K, LoadedConfiguration> = BTreeMap::new(),
 }
 
 impl<K: Clone + Ord, H: Host> Proxies<'_, K, H> {
-    pub async fn answering(&self, within: Duration) -> (BTreeMap<K, LoadedConfiguration>, BTreeMap<K, RouteError>) { self.each(async |_, proxy| proxy.answering(within).await).await }
-
     pub async fn each<'group, T>(&'group self, work: impl AsyncFn(&'group K, &'group Proxy<H>) -> Result<T, RouteError>) -> (BTreeMap<K, T>, BTreeMap<K, RouteError>) {
         let outcomes = join_all(self.members.iter().map(async |(name, proxy)| (name.clone(), work(name, proxy).await))).await;
         outcomes.into_iter().partition_map(|(name, outcome)| match outcome {
@@ -201,8 +199,8 @@ impl<K: Clone + Ord, H: Host> Proxies<'_, K, H> {
             if changes.is_empty() {
                 return Ok(BTreeMap::new());
             }
-            let open = poll_until(answers_within, async || proxy.entry_points().await, |_| true).await?;
-            let former = changes.iter().map(|(file, [former, next])| ((*file).to_owned(), former.reachable(next, &open, self.interchangeable))).collect::<BTreeMap<_, _>>();
+            let loaded = proxy.answering(answers_within).await?;
+            let former = changes.iter().map(|(file, [former, next])| ((*file).to_owned(), former.reachable(next, &loaded.entry_points, self.interchangeable))).collect::<BTreeMap<_, _>>();
             let sides = changes.iter().zip(former.values()).map(|((file, [_, next]), former)| (*file, [*next, former])).collect::<Vec<_>>();
             proxy.replace(&sides, self.loads_within).await?;
             Ok(former)
@@ -220,12 +218,6 @@ impl<K: Clone + Ord, H: Host> Proxies<'_, K, H> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<H: Host> Proxy<H> {
-    pub async fn resume<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
-        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
-        self.install(files.iter().copied(), within).await?;
-        self.wait_healthy(&files.iter().map(|(_, routes)| *routes).collect::<Vec<_>>(), within.saturating_sub(started.elapsed())).await
-    }
-
     async fn prepare<'state>(
         &self,
         files: &BTreeSet<&str>,
@@ -260,7 +252,7 @@ impl<H: Host> Proxy<H> {
         if !(ceding.is_empty() || others.is_empty()) {
             self.upload(&rendered(others.iter().map(|(file, [_, next])| (*file, *next))), within).await?;
         }
-        self.load(&rendered(files.iter().map(|(file, [_, next])| (*file, *next))), within.saturating_sub(started.elapsed())).await
+        self.load(&rendered(files.iter().map(|(file, [_, next])| (*file, *next))), within.saturating_sub(started.elapsed())).await.map(drop)
     }
 }
 

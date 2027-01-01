@@ -7,20 +7,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use zirbana::filesystem::Server;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_accounts::ObjectReference;
 use zirbana_backup::ArchiveId;
 use zirbana_monitoring::contact::Contact;
 use zirbana_provisioning::errors::StepError;
 use zirbana_provisioning::record::{Request, Waiting};
 
 use crate::DeploymentError;
-use crate::errors::both;
+use crate::errors::failure::report;
 use crate::observation::Contacts;
 use crate::operator::Operator;
 use crate::releases::machines::MachineRequest;
@@ -34,48 +31,35 @@ use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(derive_more::Display)]
 #[display("Machines of {environment}\n{}", machines.iter().format_with("", |(machine, condition), out| out(&format_args!("  {machine} is {condition}"))))]
 pub struct MachineReport {
     pub environment: Name,
     pub machines: BTreeMap<Id<{ Kind::Machine }>, MachineStatus>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct MachineStatus {
     #[serde(flatten)]
     pub availability: Availability,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stage: Option<Cow<'static, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting: Option<Waiting>,
-    pub requires_action: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub successor: Option<NextServer>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fences: BTreeMap<Address, Fenced>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub awaiting: Vec<Data>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated: Option<HostUpdate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub contact: Option<Contact<Id<{ Kind::Machine }>, Id<{ Kind::Machine }>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entrance: Option<ClosedEntrance>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mounts: Vec<MountStatus>,
+    pub stage: Option<Cow<'static, str>> = None,
+    pub waiting: Option<Waiting> = None,
+    pub successor: Option<NextServer> = None,
+    pub fences: BTreeMap<Address, Fenced> = BTreeMap::new(),
+    pub awaiting: Vec<Data> = Vec::new(),
+    pub updated: Option<HostUpdate> = None,
+    pub contact: Option<Contact<Id<{ Kind::Machine }>, Id<{ Kind::Machine }>>> = None,
+    pub entrance: Option<ClosedEntrance> = None,
+    pub mounts: Vec<MountStatus> = Vec::new(),
     pub misses_controller: bool,
 }
 
 impl Display for MachineStatus {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        let Self { availability, stage, waiting, requires_action, successor, fences, awaiting, updated, contact, entrance, mounts, misses_controller } = self;
+        let Self { availability, stage, waiting, successor, fences, awaiting, updated, contact, entrance, mounts, misses_controller } = self;
         writeln!(out, "{availability}")?;
         stage.iter().try_for_each(|stage| writeln!(out, "    now {stage}"))?;
-        let waits = if *requires_action { "needs you" } else { "waits" };
-        waiting.iter().try_for_each(|Waiting { since, reason, .. }| writeln!(out, "    {waits} since {since}, as {reason}"))?;
+        waiting.iter().try_for_each(|waiting| writeln!(out, "    {} since {}, as {}", if waiting.requires_action() { "needs you" } else { "waits" }, waiting.since, waiting.reason))?;
         successor.iter().try_for_each(|successor| writeln!(out, "    {successor}"))?;
         fences.iter().try_for_each(|(writer, Fenced { evidence, at })| writeln!(out, "    {writer} is fenced since {at}, as {evidence}"))?;
         awaiting.iter().try_for_each(|data| writeln!(out, "    {data} waits for `zirbana backup restore`"))?;
@@ -87,8 +71,7 @@ impl Display for MachineStatus {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(derive_more::Display)]
 #[display("{filesystem} {} {server}{}, {encryption}", if *is_mounted { "is mounted from" } else { "waits for its mount from" }, address.map_or_default(|address| format!(" at {address}")))]
 pub struct MountStatus {
     pub filesystem: Address,
@@ -115,8 +98,7 @@ impl MountStatus {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(derive_more::Display)]
 #[display("its entrance is out of service since {since}, as {cause}. {returns}")]
 pub struct ClosedEntrance {
     pub cause: WithdrawalCause,
@@ -139,35 +121,21 @@ impl ClosedEntrance {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(derive_more::Display)]
 #[display("{} takes its place. Both are paid for until the former one is given back", id.as_ref().map_or_else(|| "a new server, on order now,".to_owned(), |id| format!("server {id}")))]
 pub struct NextServer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
 
-impl NextServer {
-    fn of(stage: &MachineStage, present: Option<&ObjectReference>) -> Option<Self> {
-        match stage {
-            MachineStage::Ordering => Some(Self { id: None }),
-            MachineStage::Dismissing { .. } => None,
-            stage => stage.successor().filter(|successor| present != Some(&successor.object)).map(|successor| Self { id: Some(successor.object.identity.id.clone()) }),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Replacement {
     pub environment: Name,
     pub machine: Id<{ Kind::Machine }>,
     #[serde(flatten)]
     pub status: MachineStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub archives: Vec<SelectedArchive>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub abandoned: BTreeSet<Address>,
+    pub archives: Vec<SelectedArchive> = Vec::new(),
+    pub abandoned: BTreeSet<Address> = BTreeSet::new(),
     pub is_only_entrance: bool,
     pub is_planned: bool,
     pub applied: bool,
@@ -194,16 +162,15 @@ impl Display for Replacement {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct SelectedArchive {
     pub data: Data,
     #[serde(flatten)]
     pub source: SelectedSource,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(derive_more::Display)]
+#[serde(tag = "kind")]
 pub enum SelectedSource {
     #[display("{taken}, archive {archive}")]
     Archive {
@@ -224,7 +191,7 @@ impl From<AwaitedSource> for SelectedSource {
     fn from(source: AwaitedSource) -> Self {
         match source {
             AwaitedSource::Archive(archive) => Self::Archive { archive: archive.id, taken: archive.captured },
-            AwaitedSource::Continuous { recovery, until } => Self::Continuous { until, timeline: recovery.timeline(), base_backup: recovery.backup().label.clone() },
+            AwaitedSource::Continuous { recovery } => Self::Continuous { until: recovery.until(), timeline: recovery.timeline(), base_backup: recovery.backup().label.clone() },
         }
     }
 }
@@ -242,12 +209,12 @@ impl Operator<'_> {
     }
 
     pub async fn fence_machine(&self, id: &Id<{ Kind::Machine }>, is_off: bool) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
-        let confirmation = Confirmation::Operator { holder: self.host.claimant(format_args!("fence {id}")), is_off };
+        let confirmation = Confirmation::Operator { holder: self.run.claimant(format_args!("fence {id}")), is_off };
         self.report_change(id, MachineLoss { since: Timestamp::now(), confirmation, .. }.into()).await
     }
 
     pub async fn readmit_machine(&self, id: &Id<{ Kind::Machine }>) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
-        self.report_change(id, MachineRequest::Withdrawal(format!("{} brought it back", self.host.claimant(format_args!("return {id}"))))).await
+        self.report_change(id, MachineRequest::Withdrawal(format!("{} brought it back", self.run.claimant(format_args!("return {id}"))))).await
     }
 
     pub async fn replace_server(&self, id: &Id<{ Kind::Machine }>, abandoned: BTreeSet<Address>, is_applied: bool) -> Result<(Replacement, Option<DeploymentError>), DeploymentError> {
@@ -255,8 +222,7 @@ impl Operator<'_> {
         let requested = self.replacement(&state, machine, &abandoned).await?;
         let open = state.machine_operation(id.name()).map(|open| open.operation);
         let is_planned = requested.as_ref().or(open).is_some_and(|operation| matches!(operation, MachineOperation::Change(MachineChange::Replacement { .. })));
-        let selected = self.select_archives(&state, id, &abandoned).await?.map_or_default(|(_, archives)| archives);
-        let archives = selected.into_iter().map(|(data, selected)| SelectedArchive { data, source: selected.source.into() }).collect();
+        let archives = self.select_archives(&state, id, &abandoned).await?.into_iter().map(|(data, (source, _))| SelectedArchive { data, source: source.into() }).collect();
         let is_only_entrance = state.is_only_entrance(id);
         let (status, failure) = if is_applied { self.observe_change(machine, requested.map_or_default(MachineRequest::from)).await? } else { (self.machine_status().await?(machine), None) };
         Ok((Replacement { environment: self.name().clone(), machine: id.clone(), status, archives, abandoned, is_only_entrance, is_planned, applied: is_applied }, failure))
@@ -267,16 +233,18 @@ impl Operator<'_> {
         Ok(move |machine: &Machine| {
             let address = Address::from(&machine.id);
             let (open, ordering) = (state.machine_operation(machine.id.name()), state.open(&address));
-            let successor = open.and_then(|open| NextServer::of(open.stage, state.object(&address)));
+            let successor = open.and_then(|open| match open.stage {
+                MachineStage::Ordering => Some(NextServer { id: None }),
+                MachineStage::Dismissing { .. } => None,
+                stage => stage.successor().filter(|successor| state.object(&address) != Some(&successor.object)).map(|successor| NextServer { id: Some(successor.object.identity.id.clone()) }),
+            });
             let condition = state.condition(machine.id.name()).clone();
             let waiting = ordering.into_iter().chain(open.map(|open| open.request)).filter_map(Request::waiting).max_by_key(Waiting::requires_action);
-            let requires_action = waiting.as_ref().is_some_and(Waiting::requires_action);
-            let withdrawal = state.entrance(&machine.id).and_then(|entrance| entrance.withdrawal.as_ref());
+            let withdrawal = state.withdrawal(&machine.id);
             MachineStatus {
                 availability: state.target(machine).availability,
                 stage: open.map(|open| open.stage.stage().into()),
                 waiting,
-                requires_action,
                 successor,
                 fences: condition.fences,
                 awaiting: condition.awaiting.into_keys().collect(),
@@ -298,12 +266,9 @@ impl Operator<'_> {
         let Contacts { roster, .. } = self.run.bounded(async || self.contacts().await).await?;
         let is_operated = roster.heartbeats().any(|(controller, _, at, _)| *controller != machine.id && roster.is_recent(at));
         let changed = if is_operated { self.turn_machine(machine, &mut request, Duration::ZERO).await } else { self.change_machine(machine, take(&mut request)).await };
-        let status = match self.machine_status().await {
-            Ok(status) => status(machine),
-            Err(unread) => return both(changed, Err(unread)).map(|((), status)| (status, None)),
-        };
+        let status = self.machine_status().await.map_err(|unread| changed.as_ref().err().into_iter().cloned().fold(unread, |unread, failure| failure.beside(unread)))?(machine);
         let is_behind = matches!(request, MachineRequest::Operation(_));
-        let failure = changed.err().and_then(|failure| match (failure.awaited().is_some(), status.requires_action) {
+        let failure = changed.err().and_then(|failure| match (failure.awaited().is_some(), status.waiting.as_ref().is_some_and(Waiting::requires_action)) {
             (true, true) => Some(DeploymentError::unresolved("the change of this machine")),
             (true, false) if is_behind => Some(failure.during("begin another change of this machine, as the present one goes first")),
             (true, false) if is_operated || status.waiting.is_some() => None,

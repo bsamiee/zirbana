@@ -105,7 +105,7 @@ async fn routes_traefik_refuses_leave_the_former_backend_at_the_entry_points_it_
     const SECURE: EntryPoint<'static> = EntryPoint { name: "websecure", port: 443, tls: Tls::Terminated, .. };
     let engine = connect()?;
     let (proxies, address, [old, new, ..]) = start_proxy_with_backends(&engine).await?;
-    let proxies = Proxies { loads_within: Duration::from_secs(5), interchangeable: &[HTTP, SECURE], ..proxies };
+    let proxies = Proxies { loads_within: Duration::from_secs(5), interchangeable: &[HTTP.name, SECURE.name], ..proxies };
     let secured = |path, backend| Route { entry_point: SECURE.into(), ..route_to(HOST, path, backend) };
     let serving = BTreeMap::from([("web".to_owned(), Routes::new([secured("/", old)])?)]);
     let stored = RefCell::new(BTreeMap::from([(FILE.to_owned(), RouteState { serving, ..RouteState::default() })]));
@@ -161,7 +161,7 @@ async fn an_upload_ends_at_its_backend_after_the_last_route_has_left_it() -> Res
     write!(upload, "POST / HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: 1\r\nexpect: 100-continue\r\nconnection: close\r\n\r\n")?;
     upload.read_exact(&mut [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()])?;
 
-    let routed = async || -> Result<BTreeSet<Endpoint>, Box<dyn Error>> { Ok(proxies.answering(WITHIN).await.0.values().flat_map(LoadedConfiguration::endpoints).collect()) };
+    let routed = async || -> Result<BTreeSet<Endpoint>, Box<dyn Error>> { Ok(proxies.each(async |_, proxy| proxy.loaded().await).await.0.values().flat_map(LoadedConfiguration::endpoints).collect()) };
     let ends = |backends: &[SocketAddr]| backends.iter().copied().map(Endpoint::from).collect::<BTreeSet<_>>();
     switch(&proxies, FILE, vec![route_to(HOST, "/", next)], &stored).await?;
     assert_eq!(routed().await?, ends(&[shared, next]), "the other file still leads to it");

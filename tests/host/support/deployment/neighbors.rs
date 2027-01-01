@@ -12,7 +12,7 @@ use super::{Deployment, Plan};
 use crate::support::checkout::Workspace;
 use crate::support::containers::Containers;
 use crate::support::machines::Machine;
-use crate::support::{Invocation, Report, unique};
+use crate::support::{Invocation, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,13 +26,6 @@ pub(crate) struct Neighbor<'case> {
 
 impl Neighbor<'_> {
     pub(crate) fn production(&self) -> Environment { environment("production").machines(self.machine) }
-    pub(crate) async fn apply(&self) -> Outcome<Report> { self.engine(&["apply", "production"]).report().await }
-    pub(crate) async fn converge(&self) -> Outcome { self.apply().await?.whole().map_err(|failure| format!("{}: {failure}", self.environment()).into()) }
-
-    pub(crate) async fn deploy(&self, backend: &Backend) -> Outcome {
-        self.declare(backend)?;
-        self.converge().await
-    }
 
     pub(crate) async fn borrows<const COUNT: usize>(&self, contracts: [String; COUNT], borrowing: impl Fn(&[String; COUNT]) -> Backend) -> Outcome {
         self.declare(&borrowing(&contracts))?;
@@ -62,7 +55,7 @@ impl Neighbor<'_> {
 
 impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) fn beside<'case>(&self, machine: &'case Machine, purpose: &str) -> Outcome<Neighbor<'case>> {
-        let name = Name::try_new(unique(purpose))?;
+        let name = unique(purpose).parse::<Name>()?;
         let workspace = Workspace {
             project: project(&name, &self.author.environment),
             credentials: self.credentials.clone(),

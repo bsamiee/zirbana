@@ -69,18 +69,12 @@ impl Probes {
     async fn ask<P: Programs>(&self, state: State, programs: &P, id: &str, process: &Process) -> Option<Result<(), CheckError<P::Error>>> {
         const PING: &[u8] = b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let until = Instant::now() + self.liveness.within;
-        let connect = async |address: IpAddr, port: NonZero<u16>| {
-            let address = SocketAddr::new(address, port.get());
-            Ok::<_, P::Error>((address, TcpStream::connect(address).await?))
-        };
+        let connect = async |server: SocketAddr| Ok::<_, P::Error>(TcpStream::connect(server).await?);
         match (state.stage, &self.readiness, &self.liveness.question) {
-            (Stage::Starting { .. }, Some(check), _) | (_, _, Question::Check(check)) => {
-                let asking = async |address| check.ask(until, async |port| connect(address, port).await, async |words| programs.execute(id, words).await).await;
-                Some(first_good_answer(process.address.or(check.address()), asking).await)
-            }
+            (Stage::Starting { .. }, Some(check), _) | (_, _, Question::Check(check)) => Some(check.ask(process.address, until, connect, async |words| programs.execute(id, words).await).await),
             (_, _, Question::Response(port)) => {
-                let asking = async |address| {
-                    let (_, mut stream) = timeout_at(until, connect(address, *port)).await?.map_err(CheckError::Reach)?;
+                let asking = async |server| {
+                    let mut stream = timeout_at(until, connect(server)).await?.map_err(CheckError::Reach)?;
                     let answering = async {
                         if stream.write_all(PING).await.is_ok() {
                             drop(stream.read_u8().await);
@@ -88,7 +82,7 @@ impl Probes {
                     };
                     Ok::<_, CheckError<P::Error>>(timeout_at(until, answering).await?)
                 };
-                Some(first_good_answer(process.address, asking).await).filter(|answer| !matches!(answer, Err(CheckError::Reach(_))))
+                Some(first_good_answer(process.address, *port, asking).await).filter(|answer| !matches!(answer, Err(CheckError::Reach(_))))
             }
         }
     }
@@ -275,7 +269,9 @@ impl Watchdog {
             let (now, former) = (Instant::now(), state);
             state = former.judged(answer.is_ok(), now);
             if state.has_passed && !former.has_passed {
-                self.pass::<P>(id, process, &probes.liveness);
+                let Process { name, labels, .. } = process;
+                let record = Record { name: name.clone(), labels: labels.clone(), restarts: 0, passed: probes.liveness.clone(), last: None };
+                self.records.send_modify(|records| records.change(P::KIND).entry(id.to_owned()).or_insert(record).passed = probes.liveness.clone());
             }
             let is_alone = self.watched.borrow().iter().all(|((kind, other), watched)| *kind == P::KIND && other == id || !watched.state.is_returning(now));
             let hung = answer.err().filter(|_| is_alone && probes.is_hung(state));
@@ -298,13 +294,6 @@ impl Watchdog {
             *watched = Watched { process, state: probes.started(watched.state, Instant::now()) };
         }
         Ok(watched.clone())
-    }
-
-    fn pass<P: Programs>(&self, id: &str, Process { name, labels, .. }: &Process, probe: &Liveness) {
-        self.records.send_modify(|records| {
-            let record = Record { name: name.clone(), labels: labels.clone(), restarts: 0, passed: probe.clone(), last: None };
-            records.change(P::KIND).entry(id.to_owned()).or_insert(record).passed = probe.clone();
-        });
     }
 
     async fn restart<P: Programs>(&self, programs: &P, id: String, reason: String) -> String {

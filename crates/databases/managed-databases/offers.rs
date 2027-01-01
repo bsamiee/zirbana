@@ -15,7 +15,6 @@ use crate::servers::{Engine, major_version};
 pub struct Terms<'input> {
     pub engine: Engine,
     pub size: &'input str,
-    pub tier: Option<&'input str>,
     pub major: Option<NonZero<u16>>,
     pub oldest_major: Option<NonZero<u16>> = None,
     pub admits: bool = false,
@@ -45,7 +44,7 @@ pub struct Offer {
 }
 
 impl Offer {
-    pub(crate) fn reviewed(self, Terms { size, major, oldest_major, .. }: &Terms<'_>) -> Self {
+    pub(crate) fn reviewed(self, Terms { major, oldest_major, .. }: &Terms<'_>) -> Self {
         let majors = self.versions.as_ref().map(|versions| versions.iter().filter_map(|version| major_version(version)).collect::<BTreeSet<_>>());
         let default_major = self.default_major.or_else(|| majors.as_ref()?.last().copied());
         let unavailable = majors.as_ref().and_then(|majors| match major {
@@ -55,8 +54,7 @@ impl Offer {
         });
         let ordered = major.or(default_major).zip(*oldest_major);
         let outdated = ordered.filter(|(major, oldest)| major < oldest).map(|(major, oldest)| Restriction::Outdated { major, oldest });
-        let unreported = self.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
-        Self { default_major, notes: self.notes.into_iter().chain(unreported).collect(), restrictions: self.restrictions.into_iter().chain(unavailable).chain(outdated).collect(), ..self }
+        Self { default_major, restrictions: self.restrictions.into_iter().chain(unavailable).chain(outdated).collect(), ..self }
     }
 }
 
@@ -69,8 +67,10 @@ impl fmt::Display for Offer {
             .try_for_each(|(name, values)| write!(formatter, ", {name} [{}]", values.iter().format(", ")))?;
         self.vcpus.iter().try_for_each(|count| write!(formatter, ", {count} vCPUs"))?;
         self.memory_bytes.iter().try_for_each(|bytes| write!(formatter, ", {} memory", ByteSize(*bytes)))?;
-        self.high_availability.iter().try_for_each(|enabled| write!(formatter, ", high availability {enabled}"))?;
-        self.replicas.iter().try_for_each(|enabled| write!(formatter, ", read replicas {enabled}"))?;
+        [("high availability", self.high_availability), ("read replicas", self.replicas)].into_iter().try_for_each(|(feature, support)| {
+            let support = support.map_or("unreported", |is_supported| if is_supported { "supported" } else { "unsupported" });
+            write!(formatter, ", {feature} {support}")
+        })?;
         self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;
         write!(formatter, ", {}", self.estimate)?;
         self.notes.iter().try_for_each(|note| write!(formatter, "\n  note: {note}"))?;

@@ -65,7 +65,7 @@ fn attached(_: &mut Entrance, publication: &mut Publication) {
 }
 
 const fn second(second: i64) -> Timestamp { Timestamp::constant(second, 0) }
-const fn reached(at: i64) -> Contact<&'static str, &'static str> { Contact::Reachable { boot: None, at: StoreTime(second(at)), missed_by: BTreeSet::new() } }
+const fn reached(at: i64) -> Contact<&'static str, &'static str> { Contact::Reachable { at: StoreTime(second(at)), missed_by: BTreeSet::new() } }
 const fn missed() -> Contact<&'static str, &'static str> { Contact::Silent(Silence { since: StoreTime(second(0)), observers: NonZero::<usize>::MIN, of: NonZero::<usize>::MIN }) }
 
 fn withdrawn(cached_until: Option<i64>) -> Withdrawal {

@@ -1,5 +1,5 @@
-use core::{cmp::Reverse, fmt, str::FromStr, time::Duration};
-use std::{error::Report, io, path::Path};
+use core::{cmp::Reverse, str::FromStr};
+use std::{error::Report, io, path::Path, time::SystemTime};
 
 use base64::{engine::general_purpose::STANDARD, read::DecoderReader, write::EncoderStringWriter};
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
@@ -17,14 +17,11 @@ use crate::stores::{Hold, Object};
 
 // --- [RECORDS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[display("{service}/{name}")]
 pub struct Subject {
     pub service: String,
     pub name: String,
-}
-
-impl fmt::Display for Subject {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}/{}", self.service, self.name) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -75,15 +72,9 @@ impl Archive {
         }
     }
 
-    pub const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id.uuid) }
+    pub(crate) const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id.uuid) }
 
-    pub fn started(&self) -> Timestamp {
-        let stamped = self.id.uuid.get_timestamp().and_then(|stamp| {
-            let (seconds, nanos) = stamp.to_unix();
-            Timestamp::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos)).ok()
-        });
-        stamped.unwrap_or(self.captured)
-    }
+    pub fn started(&self) -> Timestamp { self.id.uuid.get_timestamp().and_then(|stamp| Timestamp::try_from(SystemTime::from(stamp)).ok()).unwrap_or(self.captured) }
 
     pub fn is_same_copy(&self, other: &Self) -> bool { *self == Self { hold: self.hold, ..other.clone() } }
 
@@ -100,10 +91,12 @@ impl Archive {
 
 // --- [SELECTION]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, parse_display::Display, schemars::JsonSchema)]
+#[display("{uuid}{version}")]
 #[schemars(with = "String", description = "Archive UUID or UUID@VERSION")]
 pub struct ArchiveId {
     pub uuid: Uuid,
+    #[display("@{}", opt)]
     pub version: Option<String>,
 }
 
@@ -113,13 +106,6 @@ impl ArchiveId {
 
 impl From<Uuid> for ArchiveId {
     fn from(uuid: Uuid) -> Self { Self { uuid, version: None } }
-}
-
-impl fmt::Display for ArchiveId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.uuid)?;
-        self.version.iter().try_for_each(|version| write!(formatter, "@{version}"))
-    }
 }
 
 impl FromStr for ArchiveId {
@@ -191,7 +177,7 @@ impl FromIterator<Result<Archive, Unread>> for Listing {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
-#[error("cannot read the archive for `{subject}` ({id}), as {reason}")]
+#[error("cannot read the archive for `{subject}` ({id}), as {reason}. Remove it by its ID if nothing needs it")]
 pub struct Unread {
     pub subject: Subject,
     pub id: ArchiveId,

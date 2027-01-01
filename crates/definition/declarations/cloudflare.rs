@@ -10,7 +10,7 @@ crate::declaration::types! {
     Tunnel by tunnel;
     ObjectStorage by object_storage;
     R2 by r2;
-    Zone by zone;
+    Zone by zone at fixed;
 }
 
 impl Tunnel {
@@ -28,8 +28,6 @@ impl R2 {
 }
 
 impl Zone {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.

@@ -18,7 +18,7 @@ use kube::runtime::{WatchStreamExt, watcher};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, join, split};
 use tokio::time::{sleep, timeout};
 use tokio_util::bytes::Bytes;
-use tokio_util::io::{ReaderStream, StreamReader, simplex};
+use tokio_util::io::{ReaderStream, StreamReader};
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::console::{Console, OutputStream};
 use zirbana_terminal::logs::{Log, Opening};
@@ -54,15 +54,6 @@ struct ContainerLog {
 }
 
 impl ContainerLog {
-    async fn next(&self, opening: Opening, unread: Selection) -> Result<Option<Instance>, KubernetesError> {
-        let next = |pod: Option<Pod>| self.instance(pod.filter(|pod| pod.metadata.uid.as_ref() == Some(&self.uid)).as_ref(), opening, unread);
-        if unread.follow {
-            self.namespace.settle(&self.pod, None, |pod| next(pod).map_break(Ok).map_continue(|()| "its container has not started".to_owned())).await
-        } else {
-            Ok(next(self.namespace.objects().get_opt(&self.pod).await?).break_value().flatten())
-        }
-    }
-
     fn instance(&self, pod: Option<&Pod>, opening: Opening, unread: Selection) -> ControlFlow<Option<Instance>> {
         let Some(status) = pod.and_then(|pod| pod.status.as_ref()) else { return ControlFlow::Break(None) };
         let mut containers = iter::chain(&status.init_container_statuses, &status.container_statuses).flatten();
@@ -81,11 +72,6 @@ impl ContainerLog {
             (None, _) => ControlFlow::Continue(()),
         }
     }
-
-    fn failed(&self) -> impl Fn(kube::Error) -> KubernetesError + Send + use<> {
-        let (pod, container) = (self.pod.clone(), self.container.clone());
-        move |failure| KubernetesError::Log { pod: pod.clone(), container: container.clone(), source: Box::new(failure.into()) }
-    }
 }
 
 impl Log for ContainerLog {
@@ -93,7 +79,13 @@ impl Log for ContainerLog {
 
     async fn open(&mut self, opening: Opening, unread: Selection) -> Result<Option<BoxStream<'static, Result<Line, KubernetesError>>>, KubernetesError> {
         self.follow = unread.follow;
-        let Some(Instance { id, is_previous }) = self.next(opening, unread).await? else { return Ok(None) };
+        let next = |pod: Option<Pod>| self.instance(pod.filter(|pod| pod.metadata.uid.as_ref() == Some(&self.uid)).as_ref(), opening, unread);
+        let instance = if unread.follow {
+            self.namespace.settle(&self.pod, None, |pod| next(pod).map_break(Ok).map_continue(|()| "its container has not started".to_owned())).await?
+        } else {
+            next(self.namespace.objects().get_opt(&self.pod).await?).break_value().flatten()
+        };
+        let Some(Instance { id, is_previous }) = instance else { return Ok(None) };
         self.instance = Some(id);
         let Selection { since, tail, follow, .. } = unread;
         let params = LogParams {
@@ -105,9 +97,11 @@ impl Log for ContainerLog {
             timestamps: true,
             ..LogParams::default()
         };
-        match self.namespace.objects::<Pod>().log_stream(&self.pod, &params).await.map_err(self.failed()) {
+        let (pod, container) = (self.pod.clone(), self.container.clone());
+        let failed = move |failure: kube::Error| KubernetesError::Log { pod: pod.clone(), container: container.clone(), source: Box::new(failure.into()) };
+        match self.namespace.objects::<Pod>().log_stream(&self.pod, &params).await.map_err(&failed) {
             Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => Ok(Some(stream::empty().boxed())),
-            output => Ok(Some(lines(output?, since).map_err(self.failed()).boxed())),
+            output => Ok(Some(lines(output?, since).map_err(failed).boxed())),
         }
     }
 
@@ -165,12 +159,12 @@ impl<'client> Commands<'client> {
     async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<Process<KubernetesError>, KubernetesError> {
         let (words, [pod, subject]) = (owned(words), [self.pod; 2].map(str::to_owned));
         let mut attached = self.attach(&words, AttachParams::default().stdin(true)).await?;
-        let (input, output, (sink, stdout)) = (self.input_of(&mut attached)?, frames(&mut attached), simplex::new(Self::BUFFER));
-        let ended = async move {
+        let (input, output) = (self.input_of(&mut attached)?, frames(&mut attached));
+        let receiving = async move |sink| {
             _ = Console::new(sink, &mut diagnostics).relay(output).await?;
             Ok((exit_status(&pod, attached).await?, diagnostics))
         };
-        Ok(Process::new(line(&words), input, stdout, ended, move |source| KubernetesError::Failed { pod: subject.clone(), source }))
+        Ok(Process::new(line(&words), input, receiving, move |source| KubernetesError::Failed { pod: subject.clone(), source }))
     }
 
     async fn attach(self, words: &[String], params: AttachParams) -> Result<AttachedProcess, KubernetesError> {
@@ -190,17 +184,21 @@ impl<'client> Commands<'client> {
 
 impl Namespace {
     pub fn logs(&self, labels: &BTreeMap<String, String>, selection: Selection) -> impl Stream<Item = Result<PodLine, KubernetesError>> + Send + use<> {
-        let left = selection.left();
-        let selection = Selection { follow: selection.follow && !left.is_zero(), ..selection };
         let selector = self.owner.labels().into_iter().chain(labels.clone()).collect::<Selector>();
-        let pods = if selection.follow { self.changes(&selector).take_until(async move { sleep(left).await }).boxed() } else { self.listed(&selector).boxed() };
+        let left = selection.left();
+        let follows = selection.follow && !left.is_zero();
+        let pods = if follows {
+            let pods = watcher(self.objects::<Pod>(), watcher::Config::default().labels_from(&selector)).default_backoff().applied_objects().map_err(KubernetesError::from);
+            let pods = pods.inspect_err(|error| tracing::debug!(error = %Report::new(error), "lost the watch on pods"));
+            pods.filter(|pod| ready(pod.as_ref().err().is_none_or(|failure| !failure.is_transient()))).take_until(async move { sleep(left).await }).boxed()
+        } else {
+            self.listed(ListParams::default().labels_from(&selector)).boxed()
+        };
         self.lines(pods, selection)
     }
 
     pub fn pod_logs(&self, pod: &str, selection: Selection) -> impl Stream<Item = Result<PodLine, KubernetesError>> + Send + use<> {
-        let (api, name) = (self.objects::<Pod>(), pod.to_owned());
-        let reading = async move { Ok::<_, KubernetesError>(stream::iter(api.get_opt(&name).await?).map(Ok::<_, KubernetesError>)) };
-        self.lines(reading.try_flatten_stream().boxed(), selection)
+        self.lines(self.listed(ListParams::default().fields(&format!("metadata.name={pod}"))).boxed(), selection)
     }
 
     fn lines(&self, pods: BoxStream<'static, Result<Pod, KubernetesError>>, selection: Selection) -> impl Stream<Item = Result<PodLine, KubernetesError>> + Send + use<> {
@@ -220,23 +218,10 @@ impl Namespace {
         logs.try_flatten().try_flatten_unordered(None)
     }
 
-    fn listed(&self, selector: &Selector) -> impl Stream<Item = Result<Pod, KubernetesError>> + Send + use<> {
-        let (api, params) = (self.objects::<Pod>(), ListParams::default().labels_from(selector));
-        let listing = async move { Ok::<_, KubernetesError>(stream::iter(api.list(&params).await?.items).map(Ok::<_, KubernetesError>)) };
+    fn listed(&self, selection: ListParams) -> impl Stream<Item = Result<Pod, KubernetesError>> + Send + use<> {
+        let api = self.objects::<Pod>();
+        let listing = async move { Ok::<_, KubernetesError>(stream::iter(api.list(&selection).await?.items).map(Ok::<_, KubernetesError>)) };
         listing.try_flatten_stream()
-    }
-
-    fn changes(&self, selector: &Selector) -> impl Stream<Item = Result<Pod, KubernetesError>> + Send + use<> {
-        let pods = watcher(self.objects::<Pod>(), watcher::Config::default().labels_from(selector));
-        pods.default_backoff().applied_objects().filter_map(|pod| {
-            ready(match pod.map_err(KubernetesError::from) {
-                Err(failure) if failure.is_transient() => {
-                    tracing::debug!(error = %Report::new(failure), "lost the watch on pods, starting it again");
-                    None
-                }
-                pod => Some(pod),
-            })
-        })
     }
 }
 

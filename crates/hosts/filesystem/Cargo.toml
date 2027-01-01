@@ -44,12 +44,12 @@ tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 tokio-util = { workspace = true, features = ["io"], optional = true }
+walkdir.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "net"] }
-walkdir.workspace = true
 zirbana-faults.workspace = true
 
 [lints]

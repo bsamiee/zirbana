@@ -5,7 +5,6 @@ use std::sync::Arc;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -97,9 +96,7 @@ pub(super) struct Begun {
     replaces: BTreeSet<Uuid> = BTreeSet::new(),
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
-#[serde(default, deny_unknown_fields)]
+#[stored(Default, schemars::JsonSchema)]
 pub(super) struct Deployments {
     pending: Option<Begun>,
     completed: Arc<[Completion]>,
@@ -137,20 +134,17 @@ impl Releases {
     pub fn begin(&mut self, release: &DeploymentIdentity, covered: &BTreeSet<Address>) -> Result<(), StateFailure> {
         let id = release.revision.id;
         self.find(id).is_none_or(|known| known == release).ok_or_else(|| StateFailure::conflict(&format_args!("release {id}"), "belongs to another deployment"))?;
-        let former = self.0.iter().filter(|(address, _)| covers(covered, address)).filter_map(|(_, deployments)| deployments.pending.as_ref());
-        let replaces = former.flat_map(|begun| begun.replaces.iter().copied().chain([begun.release.revision.id])).filter(|replaced| *replaced != id).collect::<BTreeSet<_>>();
-        self.settle(covered);
-        let begun = Begun { release: release.clone(), awaits_rollouts: false, replaces };
+        let replaces = self.settle(covered).into_iter().flat_map(|begun| begun.replaces.into_iter().chain([begun.release.revision.id])).filter(|replaced| *replaced != id).collect();
+        let begun = Begun { release: release.clone(), replaces, .. };
         covered.iter().for_each(|address| self.0.entry(address.clone()).or_default().pending = Some(begun.clone()));
         Ok(())
     }
 
     pub(crate) fn find(&self, id: Uuid) -> Option<&DeploymentIdentity> {
-        let completed = self.0.values().flat_map(|deployments| deployments.completed.iter()).map(|completion| &completion.release);
-        self.unfinished().map(|(_, release)| release).chain(completed).find(|release| release.revision.id == id)
+        self.unfinished().map(|(_, release)| release).chain(self.completions().map(|completion| &completion.release)).find(|release| release.revision.id == id)
     }
 
-    pub(crate) fn get(&self, revision: Revision) -> Option<&DeploymentIdentity> { self.find(revision.id).filter(|release| release.revision == revision) }
+    pub(crate) fn revision(&self, id: Uuid) -> Revision { self.find(id).map_or(Revision { at: Timestamp::UNIX_EPOCH, id }, |release| release.revision) }
     pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.unfinished().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
     pub(crate) fn newest(&self) -> Option<&Completion> { self.latest().max_by_key(|completion| completion.at) }
     pub(crate) fn whole(&self) -> Option<&DeploymentIdentity> { self.last_whole().map(|completion| &completion.release) }
@@ -163,13 +157,9 @@ impl Releases {
         }
     }
 
-    pub(crate) fn unfinished(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> {
-        self.0.iter().filter_map(|(address, deployments)| Some((address, &deployments.pending.as_ref()?.release)))
-    }
+    pub(crate) fn unfinished(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> { self.open().map(|(address, begun)| (address, &begun.release)) }
 
-    pub(crate) fn rolling(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> {
-        self.0.iter().filter_map(|(address, deployments)| Some((address, &deployments.pending.as_ref().filter(|begun| begun.awaits_rollouts)?.release)))
-    }
+    pub(crate) fn rolling(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> { self.open().filter(|(_, begun)| begun.awaits_rollouts).map(|(address, begun)| (address, &begun.release)) }
 
     pub(crate) fn returning(&self) -> Option<(Uuid, BTreeSet<Address>)> {
         let newest = self.unfinished().map(|(_, release)| release).filter(|release| release.restores.is_some()).max_by_key(|release| release.revision)?;
@@ -194,7 +184,7 @@ impl Releases {
     }
 
     pub(crate) fn is_replaced(&self, release: Uuid) -> bool {
-        let replaced = self.0.values().flat_map(|deployments| deployments.pending.iter().map(|begun| &begun.replaces).chain(deployments.completed.iter().map(|completion| &completion.replaces)));
+        let replaced = self.open().map(|(_, begun)| &begun.replaces).chain(self.completions().map(|completion| &completion.replaces));
         replaced.flatten().any(|replaced| *replaced == release)
     }
 
@@ -208,7 +198,9 @@ impl Releases {
         self.unfinished().filter(move |(_, pending)| *pending == release).map(|(address, _)| address)
     }
 
+    fn open(&self) -> impl Iterator<Item = (&Address, &Begun)> { self.0.iter().filter_map(|(address, deployments)| Some((address, deployments.pending.as_ref()?))) }
     fn latest(&self) -> impl Iterator<Item = &Completion> { self.0.values().filter_map(|deployments| deployments.completed.last()) }
+    fn completions(&self) -> impl Iterator<Item = &Completion> { self.0.values().flat_map(|deployments| deployments.completed.iter()) }
 
     fn timeline(&self) -> Vec<Completed<'_>> {
         let recorded = self.0.iter().flat_map(|(address, deployments)| deployments.completed.iter().map(move |completion| (completion.key(), [(address, completion)])));
@@ -220,21 +212,6 @@ impl Releases {
             Some(Completed { addresses, completion, replaced, running: running.clone() })
         });
         releases.collect()
-    }
-
-    fn returned(&self, release: Uuid) -> impl Iterator<Item = (Id<{ Kind::App }>, String)> {
-        let completed = self.0.values().flat_map(|deployments| deployments.completed.iter()).filter(move |completion| completion.release.revision.id == release);
-        completed.flat_map(|completion| completion.returned.clone())
-    }
-
-    fn holds(&self, covered: &BTreeSet<Address>, release: &DeploymentIdentity, apps: &BTreeMap<Id<{ Kind::App }>, Uuid>) -> bool {
-        let is_last = |address| self.0.get(address).and_then(|deployments| deployments.completed.last()).is_some_and(|last| (&last.release, &last.apps) == (release, apps));
-        covered.iter().all(is_last)
-    }
-
-    fn following(&self) -> Timestamp {
-        let following = self.newest().and_then(|newest| newest.at.checked_add(SignedDuration::from_nanos(1)).ok());
-        following.map_or_else(Timestamp::now, |following| following.max(Timestamp::now()))
     }
 
     fn finish(&mut self, covered: &BTreeSet<Address>) -> Result<Begun, StateFailure> {
@@ -252,9 +229,10 @@ impl Releases {
         }
     }
 
-    fn settle(&mut self, covered: &BTreeSet<Address>) {
-        self.0.iter_mut().filter(|(address, _)| covers(covered, address)).for_each(|(_, deployments)| deployments.pending = None);
+    fn settle(&mut self, covered: &BTreeSet<Address>) -> Vec<Begun> {
+        let begun = self.0.iter_mut().filter(|(address, _)| covers(covered, address)).filter_map(|(_, deployments)| deployments.pending.take()).collect();
         self.0.retain(|_, deployments| *deployments != Deployments::default());
+        begun
     }
 
     fn forget(&mut self, needed: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
@@ -289,6 +267,11 @@ impl Snapshot {
         self.records.iter().filter(|(address, _)| address.kind() == Kind::Release).filter_map(|(address, record)| Some((Id::try_from(&address.parent()?).ok()?, record)))
     }
 
+    pub(crate) fn app_requests(&self) -> impl Iterator<Item = (Id<{ Kind::App }>, &Request<Infrastructure>)> {
+        let current = self.apps().filter_map(|(app, record)| Some((app, record.current.as_ref()?)));
+        current.chain(self.released().filter_map(|(app, request)| Some((Id::try_from(&app).ok()?, request))))
+    }
+
     pub(crate) fn running(&self) -> BTreeMap<Id<{ Kind::App }>, Uuid> { self.apps().filter_map(|(app, record)| Some((app, record.basis()?))).collect() }
     pub(crate) fn archived(&self) -> impl Iterator<Item = (Address, &Request<Infrastructure>)> { self.former_releases().map(|(app, request)| (app.clone().into(), request)) }
     pub(crate) fn released(&self) -> impl Iterator<Item = (Address, &Request<Infrastructure>)> { self.archived().filter(|(_, request)| request.outputs().is_some()) }
@@ -307,18 +290,21 @@ impl Snapshot {
 zirbana::Rewrite! { Infrastructure: Commit }
 
 impl Snapshot {
-    pub fn is_operated(&self) -> bool { !self.is_stopped() && self.releases.whole().is_some() }
+    pub fn operated(&self) -> Option<&DeploymentIdentity> { self.releases.whole().filter(|_| !self.is_stopped()) }
 
     pub fn commit_release(&mut self, covered: &BTreeSet<Address>) -> Result<DeploymentIdentity, StateFailure> {
         let Begun { release, replaces, .. } = self.releases.finish(covered)?;
         self.stopped = self.stopped.filter(|_| !covered.contains(&environment_address()));
         let apps = self.running().into_iter().filter(|(app, _)| covers(covered, &app.into())).collect::<BTreeMap<_, _>>();
-        if !self.releases.holds(covered, &release, &apps) {
+        let is_recorded = |address: &Address| self.releases.0.get(address).and_then(|deployments| deployments.completed.last()).is_some_and(|last| (&last.release, &last.apps) == (&release, &apps));
+        if !covered.iter().all(is_recorded) {
             let basis = release.reviewed.as_ref().map(|reviewed| Basis::of(self, reviewed.scope.clone())).transpose()?.map_or_default(|basis| basis.parts);
             let returned = self.returned(release.revision.id).into_iter().filter(|(app, _)| covers(covered, &app.into())).collect::<BTreeMap<_, _>>();
             let holds = release.source.is_some() && !returned.is_empty() && covered.contains(&environment_address());
             self.rollback_hold = self.rollback_hold.or(holds.then_some(release.revision.id));
-            self.releases.complete(covered, &Completion { release: release.clone(), at: self.releases.following(), apps, returned, replaces, basis });
+            let following = self.releases.newest().and_then(|newest| newest.at.checked_add(SignedDuration::from_nanos(1)).ok());
+            let at = following.map_or_else(Timestamp::now, |following| following.max(Timestamp::now()));
+            self.releases.complete(covered, &Completion { release: release.clone(), at, apps, returned, replaces, basis });
         }
         Ok(release)
     }
@@ -333,8 +319,7 @@ impl Snapshot {
     pub(crate) const fn is_stopped(&self) -> bool { self.stopped.is_some() }
 
     pub(crate) fn earlier(&self) -> Option<Committed> {
-        let recorded = self.apps().filter_map(|(_, record)| record.current.as_ref()).chain(self.released().map(|(_, request)| request));
-        let identities = recorded.filter_map(|request| Some((request.id, request.work_of::<Contents>()?.identity))).collect::<BTreeMap<_, _>>();
+        let identities = self.app_requests().filter_map(|(_, request)| Some((request.id, request.work_of::<Contents>()?.identity))).collect::<BTreeMap<_, _>>();
         let versions = |apps: BTreeMap<Id<{ Kind::App }>, Uuid>| apps.into_iter().map(|(app, id)| (app, identities.get(&id).copied().ok_or(id))).collect::<BTreeMap<_, _>>();
         let running = versions(self.running());
         self.releases.history().find(|committed| versions(committed.apps.clone()) != running)
@@ -345,7 +330,8 @@ impl Snapshot {
             let request = record.latest.as_ref().filter(|request| request.release == Some(release))?;
             Some((app, request.rejection()?.to_owned()))
         });
-        self.releases.returned(release).chain(own).collect()
+        let completed = self.releases.completions().filter(|completion| completion.release.revision.id == release);
+        completed.flat_map(|completion| completion.returned.clone()).chain(own).collect()
     }
 
     pub(crate) fn rolled_out(&self) -> Vec<BTreeSet<Address>> {
@@ -360,7 +346,7 @@ impl Snapshot {
     }
 
     pub(crate) fn abandon_release(&mut self) {
-        self.releases.settle(&BTreeSet::from([environment_address()]));
+        drop(self.releases.settle(&BTreeSet::from([environment_address()])));
         _ = self.stopped.get_or_insert_with(Timestamp::now);
     }
 }

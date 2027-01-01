@@ -1,7 +1,7 @@
-use core::{fmt, iter, net::IpAddr};
+use core::{iter, net::IpAddr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
@@ -13,9 +13,11 @@ use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::units::{DropIn, UnitOptions};
 
+use super::table::Entry;
 use super::{Access, SERVER, TRACKER, service};
-use crate::errors::ServerError;
+use crate::errors::VolumeError;
 use crate::export::Authentication;
+use crate::handshake::daemon;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -23,6 +25,8 @@ pub(super) const EXPORTS: &str = concat!("/etc/exports.d/", env!("CARGO_PKG_NAME
 pub(super) const SETTINGS: &str = concat!("/etc/nfs.conf.d/", env!("CARGO_PKG_NAME"), ".conf");
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub(super) type Exclusions = BTreeMap<Uuid, BTreeMap<String, NEBTreeSet<IpAddr>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,15 +58,16 @@ impl Disk {
     }
 
     pub(super) fn clients(&self) -> PathBuf { self.mount.join(".nfsd/clients") }
-    pub(super) fn exclude(&self, root: &Machine, exclusions: &[Exclusion]) -> Result<(PathBuf, Content), MachineError> { Ok((self.exclusions(), Content::file(encoded(root, &exclusions)?, 0o600))) }
+    pub(super) fn exclude(&self, exclusions: &Exclusions) -> Result<(PathBuf, Content), VolumeError> {
+        Ok((self.mount.join(".nfsd/exclusions.json"), Content::file(serde_json::to_vec(exclusions)?, 0o600)))
+    }
 
     fn scope(&self) -> PathBuf { self.clients().join("scope") }
-    fn exclusions(&self) -> PathBuf { self.mount.join(".nfsd/exclusions.json") }
 }
 
 pub(super) struct DiskRecords {
     scope: Option<Uuid>,
-    pub(super) exclusions: Option<Vec<Exclusion>>,
+    pub(super) exclusions: Option<Exclusions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,14 +83,6 @@ impl ClientRecords {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Exclusion {
-    pub(super) owner: Uuid,
-    pub(super) client: String,
-    pub(super) addresses: NEBTreeSet<IpAddr>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Directory {
     pub(super) owner: Uuid,
     pub(super) disk: Disk,
@@ -93,25 +90,11 @@ pub(super) struct Directory {
     pub(super) clients: BTreeMap<IpAddr, Access>,
 }
 
-pub(super) struct Row<'record> {
-    pub(super) path: &'record Path,
-    pub(super) directory: &'record Directory,
-    pub(super) client: IpAddr,
-    access: Access,
-}
-
-impl Row<'_> {
-    pub(super) fn rights(&self) -> BTreeSet<String> {
-        let Self { directory: Directory { disk, authentication, .. }, access: Access { write, root }, .. } = self;
-        let access = [if *write { "rw" } else { "ro" }, if *root { "no_root_squash" } else { "root_squash" }].map(str::to_owned);
-        access.into_iter().chain([format!("fsid={}", disk.filesystem)]).chain(authentication.map(|authentication| format!("xprtsec={authentication}"))).collect()
-    }
-}
-
-impl fmt::Display for Row<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { path, directory, client, .. } = self;
-        write!(formatter, "{} {client}({},no_subtree_check,mountpoint={})", escaped(path), self.rights().iter().format(","), escaped(&directory.disk.mount))
+impl Directory {
+    fn options(&self, Access { write, root }: Access) -> BTreeSet<String> {
+        let access = [if write { "rw" } else { "ro" }, if root { "no_root_squash" } else { "root_squash" }, "no_subtree_check"].map(str::to_owned);
+        let disk = [format!("fsid={}", self.disk.filesystem), format!("mountpoint={}", self.disk.mount.display())];
+        access.into_iter().chain(disk).chain(self.authentication.map(|authentication| format!("xprtsec={authentication}"))).collect()
     }
 }
 
@@ -120,7 +103,7 @@ impl fmt::Display for Row<'_> {
 pub(super) struct Record {
     pub(super) clients: ClientRecords,
     pub(super) directories: BTreeMap<PathBuf, Directory>,
-    pub(super) exclusions: BTreeMap<Uuid, Vec<Exclusion>>,
+    pub(super) exclusions: BTreeMap<Uuid, Exclusions>,
 }
 
 impl Record {
@@ -128,7 +111,7 @@ impl Record {
 
     pub(super) async fn read(root: &Machine) -> Result<Option<Self>, MachineError> { root.read(Self::RECORD).await?.map(|record| root.decode("exports of its NFS server", &record)).transpose() }
 
-    pub(super) async fn derive(root: &Machine, former: Option<&Self>, directories: BTreeMap<PathBuf, Directory>) -> Result<(Self, BTreeSet<Disk>), ServerError> {
+    pub(super) async fn derive(root: &Machine, former: Option<&Self>, directories: BTreeMap<PathBuf, Directory>) -> Result<(Self, BTreeSet<Disk>), VolumeError> {
         let disks = directories.values().map(|directory| &directory.disk).collect::<BTreeSet<_>>();
         let records = former.map(|former| &former.clients);
         let attached = Disk::attached(root, iter::chain(disks.iter().copied(), records.map(|records| &records.disk))).await?;
@@ -142,36 +125,37 @@ impl Record {
                 former.unwrap_or_else(|| ClientRecords { disk: (*first).clone(), scope: Uuid::new_v4() })
             }
             (None, []) =>
-                return Err(ServerError::Detached { mount: disks.first().map_or_default(|disk| disk.mount.clone()), owners: directories.values().map(|directory| directory.owner).collect() }),
+                return Err(VolumeError::Detached { mount: disks.first().map_or_default(|disk| disk.mount.clone()), owners: directories.values().map(|directory| directory.owner).collect() }),
         };
         let recorded = former.map_or_default(|former| former.exclusions.clone());
         let exclusions = iter::chain(recorded, attached.iter().filter_map(|(disk, records)| Some((disk.filesystem, records.exclusions.clone()?)))).collect();
         Ok((Self { clients, directories, exclusions }, attached.into_keys().collect()))
     }
 
-    pub(super) fn detached(&self, disk: &Disk) -> ServerError {
+    pub(super) fn detached(&self, disk: &Disk) -> VolumeError {
         let owners = self.directories.values().filter(|directory| directory.disk == *disk).map(|directory| directory.owner);
-        ServerError::Detached { mount: disk.mount.clone(), owners: owners.collect() }
+        VolumeError::Detached { mount: disk.mount.clone(), owners: owners.collect() }
     }
 
     pub(super) fn exported_by(&self, owner: Uuid) -> impl Iterator<Item = (&PathBuf, &Directory)> { self.directories.iter().filter(move |(_, directory)| directory.owner == owner) }
 
     pub(super) fn excluded_by(&self, owner: Uuid) -> BTreeMap<String, NEBTreeSet<IpAddr>> {
-        let own = self.exclusions.values().flatten().filter(|exclusion| exclusion.owner == owner);
-        own.map(|exclusion| (exclusion.client.clone(), exclusion.addresses.clone())).collect()
+        self.exclusions.values().filter_map(|owners| owners.get(&owner)).flatten().map(|(client, addresses)| (client.clone(), addresses.clone())).collect()
     }
 
-    pub(super) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
-        let rows = self.directories.iter().flat_map(|(path, directory)| directory.clients.iter().map(move |(client, access)| Row { path, directory, client: *client, access: *access }));
-        rows.filter(move |row| !self.is_excluded(row))
+    pub(super) fn entries(&self) -> impl Iterator<Item = (&Directory, Entry)> {
+        self.directories.iter().flat_map(move |(path, directory)| {
+            let admitted = directory.clients.iter().filter(move |(client, _)| !self.is_excluded(path, directory, client));
+            admitted.map(move |(client, access)| (directory, Entry { directory: path.clone(), client: client.to_string(), options: directory.options(*access) }))
+        })
     }
 
-    pub(super) fn file(&self, root: &Machine) -> Result<(PathBuf, Content), MachineError> {
-        let content = if self.directories.is_empty() { Content::Absent } else { Content::file(encoded(root, self)?, 0o600) };
+    pub(super) fn file(&self) -> Result<(PathBuf, Content), VolumeError> {
+        let content = if self.directories.is_empty() { Content::Absent } else { Content::file(serde_json::to_vec(self)?, 0o600) };
         Ok((Self::RECORD.into(), content))
     }
 
-    pub(super) fn exports(&self) -> (PathBuf, Content) { (EXPORTS.into(), Content::file(format!("{}\n", self.rows().format("\n")), 0o644)) }
+    pub(super) fn exports(&self) -> (PathBuf, Content) { (EXPORTS.into(), Content::file(format!("{}\n", self.entries().map(|(_, entry)| entry).format("\n")), 0o644)) }
 
     pub(super) fn settings(&self) -> (PathBuf, Content) {
         let ClientRecords { disk, scope } = &self.clients;
@@ -183,29 +167,16 @@ impl Record {
         let [server, tracker] = [SERVER, TRACKER].map(service);
         let records = BTreeSet::from([self.clients.disk.mount.clone()]);
         let mounts = self.directories.values().map(|directory| directory.disk.mount.clone()).collect();
-        let options = UnitOptions { requires: [tracker.clone()].into(), after: [tracker.clone(), service("tlshd")].into(), requires_mounts_for: records.clone(), wants_mounts_for: mounts, .. };
+        let options = UnitOptions { requires: [tracker.clone()].into(), after: [tracker.clone(), daemon()].into(), requires_mounts_for: records.clone(), wants_mounts_for: mounts, .. };
         [(server, options), (tracker, UnitOptions { requires_mounts_for: records, .. })].map(|(unit, options)| DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit, options, .. })
     }
 
-    fn is_excluded(&self, Row { path, directory, client, .. }: &Row<'_>) -> bool {
-        let excluding = self.exclusions.get(&directory.disk.filesystem).into_iter().flatten().filter(|exclusion| exclusion.addresses.contains(client));
-        excluding.flat_map(|exclusion| self.exported_by(exclusion.owner)).any(|(closed, _)| overlap(closed, path))
+    fn is_excluded(&self, path: &Path, Directory { disk, .. }: &Directory, client: &IpAddr) -> bool {
+        let owners = self.exclusions.get(&disk.filesystem).into_iter().flatten().filter(|(_, clients)| clients.values().any(|addresses| addresses.contains(client)));
+        owners.flat_map(|(owner, _)| self.exported_by(*owner)).any(|(closed, _)| overlap(closed, path))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn overlap(left: &Path, right: &Path) -> bool { left.starts_with(right) || right.starts_with(left) }
-
-fn encoded(root: &Machine, records: &impl Serialize) -> Result<Vec<u8>, MachineError> {
-    serde_json::to_vec(records).map_err(|source| root.failed("encode the records of its NFS server", Some(source.into())))
-}
-
-fn escaped(path: &Path) -> impl fmt::Display {
-    fmt::from_fn(move |formatter| {
-        path.as_os_str().as_bytes().iter().try_for_each(|byte| match byte {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' => write!(formatter, "{}", char::from(*byte)),
-            _ => write!(formatter, "\\{byte:03o}"),
-        })
-    })
-}

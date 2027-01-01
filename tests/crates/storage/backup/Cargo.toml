@@ -37,11 +37,9 @@ aws-sdk-s3.workspace = true
 google-cloud-gax.workspace = true
 google-cloud-storage.workspace = true
 google-cloud-wkt.workspace = true
-object_store.workspace = true
 percent-encoding.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util", "time"] }
 url.workspace = true

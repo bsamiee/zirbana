@@ -4,7 +4,7 @@ use zirbana::errors::grouped;
 use zirbana::reference::{Address, Segment};
 use zirbana_reverse_proxy::traefik::Proxy;
 
-use crate::changes::comparison::{Field, Reading, fields};
+use crate::changes::observation::{Field, Reading, fields};
 use crate::host::each;
 use crate::network::ingress::declared_fronts;
 use crate::plan::Draft;
@@ -25,7 +25,7 @@ impl Draft<'_> {
             .flat_map(|(workload, publication)| publication.routes.serving.iter().map(|(carrier, routes)| (carrier, [(workload.clone(), publication, routes)])).collect_vec());
         let compared = each(grouped::<_, _, Vec<_>>(served), bound, async |(carrier, publications)| {
             let comparing = async {
-                let docker = self.connections.engine(carrier.machine().name()).map(|engine| &engine.docker);
+                let docker = self.inventory.engine(carrier.machine().name()).map(|engine| &engine.docker);
                 let running = carrier.proxy(docker.ok_or_else(|| unread("its Docker engine could not be read"))?, &self.entrance(), state).await?;
                 let loaded = OptionFuture::from(running.as_ref().map(Proxy::loaded)).await.transpose()?;
                 let desired = match carrier {

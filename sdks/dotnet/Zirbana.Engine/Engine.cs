@@ -1,13 +1,78 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Microsoft.Win32.SafeHandles;
 
 namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-public class EngineException(string message, Exception? source = null) : Exception(message, source);
+public class EngineException(string message, Exception? source = null) : Exception(message, source)
+{
+    internal EngineException(string subject, ProcessExitStatus status, Exception? source = null, string diagnostics = "", Operations.RunFollowInput? follow = null)
+        : this($"{subject} ended with {status.Signal?.ToString() ?? $"status {status.ExitCode}"}. {(diagnostics is "" ? source?.Message ?? "It wrote the cause to standard error" : diagnostics)}", source) =>
+        (ExitStatus, Diagnostics, Follow) = (status, diagnostics, follow);
+
+    public ProcessExitStatus? ExitStatus { get; }
+
+    public string Diagnostics { get; } = "";
+
+    public Operations.RunFollowInput? Follow { get; }
+}
+
+internal sealed class Exchange(Process engine)
+{
+    internal Task<string?> ReadAsync() => engine.StandardOutput.ReadLineAsync(CancellationToken.None).AsTask();
+
+    internal async Task WriteAsync(string line)
+    {
+        try
+        {
+            await engine.StandardInput.WriteLineAsync(line).ConfigureAwait(false);
+        }
+        catch (Exception ended) when (ended is IOException or ObjectDisposedException)
+        {
+        }
+    }
+
+    internal T Decode<T>(string line, JsonTypeInfo<T> contract)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize(line, contract) ?? throw new JsonException();
+        }
+        catch (JsonException unread)
+        {
+            throw Refuse(line, unread);
+        }
+    }
+
+    internal EngineException Refuse(string line, Exception? cause = null)
+    {
+        engine.Signal(PosixSignal.SIGTERM);
+        return new($"The engine wrote a line this package cannot read: {line}", cause);
+    }
+
+    internal void Close() => engine.StandardInput.BaseStream.Dispose();
+
+    internal Task<ProcessExitStatus> WaitAsync()
+    {
+        Close();
+        return engine.WaitForExitStatusAsync(CancellationToken.None);
+    }
+
+    internal async Task<ProcessExitStatus> EndAsync(Task last)
+    {
+        using (engine)
+        {
+            await last.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            engine.StandardOutput.Dispose();
+            return await WaitAsync().ConfigureAwait(false);
+        }
+    }
+}
 
 public sealed partial class Engine
 {
@@ -57,22 +122,12 @@ public sealed partial class Engine
         return stream.CurrentEncoding.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 
-    private Process Attach(string exchange)
+    private Exchange Attach(string exchange)
     {
         ProcessStartInfo command = Command("internal", exchange);
         command.RedirectStandardInput = true;
         command.RedirectStandardOutput = true;
-        return Process.Start(command)!;
-    }
-
-    internal static async Task<ProcessExitStatus> EndAsync(Process engine)
-    {
-        using (engine)
-        {
-            engine.StandardInput.BaseStream.Dispose();
-            engine.StandardOutput.Dispose();
-            return await engine.WaitForExitStatusAsync(CancellationToken.None).ConfigureAwait(false);
-        }
+        return new(Process.Start(command)!);
     }
 
     private static string FindExecutable()

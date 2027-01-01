@@ -1,11 +1,9 @@
-use http::Request;
-use instant_acme::{BodyWrapper, Error, Key, NewAccount, RevocationRequest};
+use instant_acme::{Error, Key, NewAccount, RevocationRequest};
 use reqwest::Client;
-use reqwest::header::USER_AGENT;
 use serde::{Deserialize, Serialize};
-use serde_json::Deserializer;
 
-use self::requests::{HELD, PROVIDER, connect, exchange};
+use self::errors::ProblemKind;
+use self::requests::{HELD, PROVIDER, connect};
 use crate::certificate::{Certificate, ExternalAccountKey};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -54,28 +52,14 @@ impl Account {
     pub const fn credentials(&self) -> &AccountCredentials { &self.credentials }
     pub fn profiles(&self) -> impl Iterator<Item = &str> { self.session.profiles().map(|profile| profile.name) }
 
-    pub async fn admits_new_keys(client: &Client, directory: &str) -> Result<(), RequestError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Directory {
-            key_change: Option<String>,
-        }
-
-        let agent = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-        let request = Request::get(directory).header(USER_AGENT, agent).body(BodyWrapper::default()).map_err(Error::from)?;
-        let contents = exchange(client, request).await?.body.into_bytes().await.map_err(Error::Other)?;
-        let Directory { key_change } = serde_path_to_error::deserialize(&mut Deserializer::from_slice(&contents)).map_err(|error| Error::Other(error.into()))?;
-        key_change.map(drop).ok_or_else(|| RequestError::Unsupported("change of an account's key".to_owned()))
-    }
-
     pub async fn replace_key(&self, key: &AccountKey) -> Result<Self, RequestError> {
         let AccountCredentials { directory, id, .. } = &self.credentials;
         let session = match existing(&self.client, directory, key).await?.filter(|session| session.id() == id) {
             Some(session) => session,
             None => {
-                Self::admits_new_keys(&self.client, directory).await?;
                 let mut session = self.session.clone();
-                HELD.scope(key.clone(), session.update_key_with_provider(&PROVIDER)).await.map(drop)?;
+                let replaced = HELD.scope(key.clone(), session.update_key_with_provider(&PROVIDER)).await.map(drop);
+                replaced.map_err(|error| if let Error::Str(_) = error { RequestError::Unsupported("change of an account's key".to_owned()) } else { error.into() })?;
                 session
             }
         };
@@ -90,7 +74,7 @@ impl Account {
 
     pub async fn deactivate(self) -> Result<(), RequestError> {
         match self.session.deactivate().await.map_err(RequestError::from) {
-            Err(RequestError::Refused { problem, .. }) if matches!(problem.kind, Some(ProblemKind::AccountDoesNotExist | ProblemKind::Unauthorized)) => Ok(()),
+            Err(refusal) if refusal.is_refused_as(&[ProblemKind::AccountDoesNotExist, ProblemKind::Unauthorized]) => Ok(()),
             ended => ended,
         }
     }
@@ -101,15 +85,15 @@ impl Account {
 async fn existing(client: &Client, directory: &str, key: &AccountKey) -> Result<Option<instant_acme::Account>, RequestError> {
     let held = (Key::from_pkcs8_der(key.der()?, &PROVIDER)?, key.der()?.into());
     match connect(client)?.from_key(held, directory.to_owned()).await.map_err(RequestError::from) {
-        Err(RequestError::Refused { problem, .. }) if matches!(problem.kind, Some(ProblemKind::AccountDoesNotExist | ProblemKind::ExternalAccountRequired)) => Ok(None),
+        Err(refusal) if refusal.is_refused_as(&[ProblemKind::AccountDoesNotExist, ProblemKind::ExternalAccountRequired]) => Ok(None),
         known => Ok(Some(known?.0)),
     }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use errors::{Problem, ProblemKind, RequestError};
-pub use instant_acme::{LetsEncrypt, RevocationReason};
+pub use errors::RequestError;
+pub use instant_acme::{LetsEncrypt, Problem, RevocationReason};
 pub use orders::{Order, Progress};
 pub use renewal::{Basis, CertificateId, Renewal};
 pub use requests::AccountKey;

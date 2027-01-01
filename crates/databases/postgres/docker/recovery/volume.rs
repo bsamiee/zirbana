@@ -2,14 +2,13 @@ use core::{mem::DropGuard, time::Duration};
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
-use futures::future::join_all;
 use itertools::chain;
 use uuid::Uuid;
 use zirbana_docker::{Docker, ProjectClient, containers::temporary};
-use zirbana_registry::PinnedImage;
 
 use crate::docker::Container;
 use crate::docker::containers::Storage;
+use crate::docker::loading::image_id;
 use crate::docker::programs::{Session, with_container};
 use crate::errors::PostgresError;
 use crate::pgbackrest::BaseBackup;
@@ -54,10 +53,8 @@ impl DataVolume {
         }
     }
 
-    pub(super) const fn is_retained(&self) -> bool { self.mounts.is_some() }
-
     pub(super) async fn with_directory<T>(&self, directory: &str, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        with_container(&self.docker, self.body(directory), None, run).await
+        with_container(&self.docker, self.body(directory), run).await
     }
 
     fn name(&self) -> Option<&str> { self.mounts.iter().flatten().find_map(|mount| mount.source.as_deref()) }
@@ -77,9 +74,7 @@ impl DataVolume {
 
     pub(super) async fn runs(&self) -> Result<BTreeMap<String, String>, PostgresError> {
         let Some(name) = self.name() else { return Ok(BTreeMap::new()) };
-        let consumers = self.docker.volume_consumers(name).await?;
-        let containers = join_all(consumers.iter().map(|(id, _)| self.docker.container(id))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let temporary = containers.into_iter().flatten().filter(zirbana_docker::containers::Container::removes_itself);
+        let temporary = self.docker.volume_consumers(name).await?.into_iter().filter(zirbana_docker::containers::Container::removes_itself);
         Ok(temporary.filter_map(|container| Some((data_directory(&container)?, container.id))).collect())
     }
 
@@ -132,9 +127,8 @@ impl DataVolume {
 
 impl Container<'_> {
     pub(super) async fn recovery_image(&self, backup: &BaseBackup) -> Result<String, PostgresError> {
-        match backup.image.as_deref().map(|image| (image, image.parse::<PinnedImage>())) {
-            Some((_, Ok(pinned))) => Ok(self.docker.acquire(&pinned, None).await?.id.to_string()),
-            Some((image, Err(_))) => Ok(image.to_owned()),
+        match &backup.image {
+            Some(image) => image_id(self.docker, image).await,
             None => Ok(self.docker.image_of(&self.primary_name()).await?.id.to_string()),
         }
     }

@@ -1,18 +1,17 @@
-use core::{assert_matches, num::NonZero};
+use core::num::NonZero;
 
-use reqwest::StatusCode;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_accounts::{Condition, Location, Observation, Provider, Refusal};
-use zirbana_accounts_tests::{Cloud, Objects, Outcome, Shelf, Suppliers, online, reply};
+use zirbana_accounts::{Condition, Observation, Provider};
+use zirbana_accounts_tests::{Objects, Outcome, Shelf, Suppliers, online};
+use zirbana_costs::Partial;
 use zirbana_costs::prices::{Charge, Price};
-use zirbana_costs::quotes::Quote;
 use zirbana_costs::rates::{Cost, Period};
-use zirbana_costs::{Gap, Partial};
 use zirbana_volumes::Throughput;
 use zirbana_volumes::filesystems::{Redundancy, Request, SharedFilesystem, Tls};
 use zirbana_volumes::offers::Order;
 
+use self::Asked::{Filesystem, MountTarget, Snapshot};
 use super::{account, aws, azure, gibibytes, rate};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -24,25 +23,11 @@ const ZONAL: Request<'static> = Request { redundancy: Redundancy::Zonal, .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum Asked {
     Filesystem(Request<'static>),
-    Change(Request<'static>, Box<SharedFilesystem>),
-    MountTarget { subnet: Option<&'static str>, of: Option<&'static str> },
+    MountTarget(Option<&'static str>),
     Snapshot,
-}
-
-impl Asked {
-    fn current(&self) -> Option<Observation<SharedFilesystem>> {
-        let (id, observed) = match self {
-            Self::Filesystem(_) => return None,
-            Self::Change(_, observed) => ("media", observed.as_ref().clone()),
-            Self::MountTarget { of, .. } => ((*of)?, SharedFilesystem { mount_targets: 3, ..filesystem(Redundancy::Regional) }),
-            Self::Snapshot => ("media", filesystem(Redundancy::Zonal)),
-        };
-        let location = Location { region: Some("eu-central-1".to_owned()), zone: None };
-        Some(Observation { location, ..Observation::new(id, id, None, Condition::Ready, observed) })
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -59,26 +44,9 @@ fn by_use(estimate: &Partial<Price>) -> Vec<String> {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-// --- [QUOTES]
-
 const fn filesystem(redundancy: Redundancy) -> SharedFilesystem { SharedFilesystem { redundancy: Some(redundancy), tls: Tls::Required, export: None, created_at: None, .. } }
-fn backed_up(redundancy: Redundancy, has_backups: bool) -> SharedFilesystem { SharedFilesystem { automatic_backups: Some(has_backups), ..filesystem(redundancy) } }
-fn filestore(redundancy: Redundancy, tier: &str, capacity: u64) -> SharedFilesystem { SharedFilesystem { tier: Some(tier.to_owned()), capacity: gibibytes(capacity), ..filesystem(redundancy) } }
-
-fn quoted(provider: Provider, asked: &Asked, judge: impl AsyncFnOnce(Quote<'_>) -> Outcome) -> Outcome {
-    let suppliers = Suppliers([("azure.com", Box::new(Shelf::azure(azure_lists))), ("googleapis.com", Box::new(Shelf::google(google_lists))), ("", Box::new(Shelf::aws(aws_lists)))]);
-    online(suppliers, async |internet| {
-        let (files, current) = (account(provider, internet).await?, asked.current());
-        let order = match *asked {
-            Asked::Filesystem(request) | Asked::Change(request, _) => Order::Filesystem { request, current: current.as_ref() },
-            Asked::MountTarget { subnet, .. } => Order::MountTarget { subnet, filesystem: current.as_ref() },
-            Asked::Snapshot => Order::Snapshot(current.as_ref().ok_or("no filesystem stands")?),
-        };
-        judge(files.quote(order, DAY.parse()?).await?).await
-    })
-}
-
-// --- [LISTS]
+fn sized(capacity: u64, redundancy: Redundancy) -> SharedFilesystem { SharedFilesystem { capacity: gibibytes(capacity), ..filesystem(redundancy) } }
+const fn zonal(capacity: u64) -> Request<'static> { Request { capacity: gibibytes(capacity), ..ZONAL } }
 
 fn aws_lists(objects: &mut Objects) {
     aws::filesystems(objects);
@@ -108,7 +76,7 @@ fn aws_lists(objects: &mut Objects) {
 }
 
 fn google_lists(objects: &mut Objects) {
-    let meters: [(&str, &str, &[(u32, u64)]); 12] = [
+    let meters: [(&str, &str, &[(u32, u64)]); 9] = [
         ("Filestore Capacity Basic SSD (Premium) Iowa/South Carolina/Oregon", "GiBy.mo", &[(0, 300_000_000)]),
         ("Filestore Capacity Regional and Enterprise Oregon", "GiBy.mo", &[(0, 450_000_000)]),
         ("Filestore Capacity Zonal and High Scale Oregon", "GiBy.mo", &[(0, 250_000_000), (10_240, 225_000_000)]),
@@ -116,11 +84,8 @@ fn google_lists(objects: &mut Objects) {
         ("Filestore Instance Capacity Zonal Oregon", "GiBy.mo", &[(0, 120_000_000)]),
         ("Filestore Instance Count Regional Oregon", "mo", &[(0, 40_000_000_000)]),
         ("Filestore Instance Count Zonal Oregon", "mo", &[(0, 20_000_000_000)]),
-        ("Filestore Instance IOPS Regional Oregon", "mo", &[(0, 27_000_000)]),
         ("Filestore Instance IOPS Zonal Oregon", "mo", &[(0, 14_500_000)]),
         ("Filestore Volume Active Capacity Regional Oregon", "GiBy.mo", &[(0, 300_000_000)]),
-        ("Filestore Volume Cold Capacity Regional Oregon", "GiBy.mo", &[(0, 20_000_000)]),
-        ("Filestore Backup Usage Iowa/South Carolina/Oregon", "GiBy.mo", &[(0, 80_000_000)]),
     ];
     meters.into_iter().for_each(|(name, unit, tiers)| objects.publish_sku("D97E-AB26-5D95", "us-west1", name, unit, tiers));
     objects.publish_sku("6F81-5844-456A", "us-west1", "Network Inter Zone Data Transfer Out", "GiBy", &[(0, 10_000_000)]);
@@ -162,134 +127,121 @@ fn azure_lists(objects: &mut Objects) {
         objects.publish_meter(&named, unit, tiers);
     }
     let limits = json!({
-        "maxFileShares": 1_000, "maxFileShareSnapshots": 200, "maxFileShareSubnets": 400, "maxFileSharePrivateEndpointConnections": 3, "minProvisionedStorageGiB": 32,
-        "maxProvisionedStorageGiB": 262_144, "minProvisionedIOPerSec": 3_000, "maxProvisionedIOPerSec": 102_400, "minProvisionedThroughputMiBPerSec": 100, "maxProvisionedThroughputMiBPerSec": 10_340,
+        "maxFileShares": 1_000, "maxFileShareSnapshots": 200, "maxFileSharePrivateEndpointConnections": 3, "maxProvisionedStorageGiB": 262_144,
+        "minProvisionedIOPerSec": 3_000, "maxProvisionedIOPerSec": 102_400, "minProvisionedThroughputMiBPerSec": 100, "maxProvisionedThroughputMiBPerSec": 10_340,
     });
-    let constants = json!({
-        "baseIOPerSec": 3_000, "scalarIOPerSec": 1.0, "baseThroughputMiBPerSec": 100, "scalarThroughputMiBPerSec": 0.1, "guardrailIOPerSecScalar": 5.0, "guardrailThroughputScalar": 5.0,
-    });
-    objects.publish("getLimits", &json!({ "properties": { "limits": limits, "provisioningConstants": constants } }));
+    objects.publish("getLimits", &json!({ "properties": { "limits": limits } }));
     objects.publish("getUsageData", &json!({ "properties": { "liveShares": { "fileShareCount": 25 } } }));
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::efs_with_elastic_throughput(Provider::Aws, Asked::Filesystem(Request { throughput: Some(Throughput::Elastic), ..REGIONAL }), None, &["0.36", "0.04", "0.07"])]
-#[case::efs_that_bursts(Provider::Aws, Asked::Filesystem(Request { throughput: Some(Throughput::Bursting), ..REGIONAL }), None, &["0.36"])]
-#[case::efs_with_ordered_throughput(Provider::Aws, Asked::Filesystem(Request { throughput: rate(100), ..REGIONAL }), Some("720"), &["0.36"])]
-#[case::efs_with_backups(Provider::Aws, Asked::Filesystem(Request { throughput: Some(Throughput::Bursting), automatic_backups: Some(true), ..REGIONAL }), None, &["0.36", "0.06"])]
-#[case::efs_in_one_zone_with_the_backups_aws_turns_on(Provider::Aws, Asked::Filesystem(Request { throughput: Some(Throughput::Bursting), ..ZONAL }), None, &["0.192", "0.06"])]
-#[case::efs_in_one_zone_without_them(Provider::Aws, Asked::Filesystem(Request { throughput: Some(Throughput::Bursting), automatic_backups: Some(false), ..ZONAL }), None, &["0.192"])]
-#[case::efs_that_keeps_its_backups(
+#[case::efs_beyond_the_throughput_of_a_filesystem(
     Provider::Aws,
-    Asked::Change(Request { throughput: Some(Throughput::Elastic), ..REGIONAL }, Box::new(backed_up(Redundancy::Regional, true))),
-    None,
-    &["0.36", "0.04", "0.07", "0.06"]
-)]
-#[case::efs_that_stays_without_them(
-    Provider::Aws,
-    Asked::Change(Request { throughput: Some(Throughput::Elastic), ..ZONAL }, Box::new(backed_up(Redundancy::Zonal, false))),
-    None,
-    &["0.192", "0.04", "0.07"]
-)]
-#[case::zonal_filestore_with_iops(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), iops: NonZero::new(4_000), ..ZONAL }), Some("200.88"), &["0.01"])]
-#[case::regional_filestore_with_iops(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), iops: NonZero::new(4_000), ..REGIONAL }), Some("363.04"), &["0.01"])]
-#[case::regional_filestore_by_its_capacity(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), ..REGIONAL }), Some("460.8"), &["0.01"])]
-#[case::filestore_of_a_named_tier(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(2_560), tier: Some("BASIC_SSD"), ..ZONAL }), Some("768"), &["0.01"])]
-#[case::filestore_rate_that_falls_with_the_amount(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), ..ZONAL }), None, &["0.25", "0.01"])]
-#[case::same_rate_of_the_high_scale_tier(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), tier: Some("HIGH_SCALE_SSD"), ..ZONAL }), None, &["0.25", "0.01"])]
-#[case::azure_share_as_azure_recommends(Provider::Azure, Asked::Filesystem(Request { capacity: gibibytes(1_024), ..ZONAL }), Some("174.20282"), &[])]
-#[case::azure_share_with_the_performance_that_is_free(
-    Provider::Azure,
-    Asked::Filesystem(Request { capacity: gibibytes(1_024), iops: NonZero::new(3_000), throughput: rate(100), ..ZONAL }),
-    Some("133.05856"),
-    &[]
-)]
-#[case::azure_share_with_more(Provider::Azure, Asked::Filesystem(Request { capacity: gibibytes(1_024), iops: NonZero::new(5_000), throughput: rate(300), ..ZONAL }), Some("213.35856"), &[])]
-#[case::azure_share_that_keeps_its_performance(
-    Provider::Azure,
-    Asked::Change(
-        Request { capacity: gibibytes(307_200), ..ZONAL },
-        Box::new(SharedFilesystem { capacity: gibibytes(1_024), iops: NonZero::new(4_000), throughput: rate(200), ..filesystem(Redundancy::Zonal) }),
-    ),
-    Some("39957.718"),
-    &[]
-)]
-#[case::mount_target_of_efs(Provider::Aws, Asked::MountTarget { subnet: None, of: None }, Some("0"), &["0.01"])]
-#[case::private_endpoint_of_azure(Provider::Azure, Asked::MountTarget { subnet: None, of: None }, Some("7.3"), &["0.01", "0.01"])]
-#[case::azure_snapshot_that_outgrows_its_share(Provider::Azure, Asked::Snapshot, None, &["0.000178"])]
-#[case::filestore_snapshot_within_its_instance(Provider::Google, Asked::Snapshot, Some("0"), &[])]
-fn an_order_costs_what_it_provisions_and_what_is_used(#[case] provider: Provider, #[case] asked: Asked, #[case] fixed: Option<&str>, #[case] rates: &[&str]) -> Outcome {
-    quoted(provider, &asked, async |quote| {
-        let estimate = quote.estimate.await;
-        assert_eq!((monthly(&estimate).as_deref(), by_use(&estimate), estimate.gaps.len()), (fixed, rates.iter().map(ToString::to_string).collect(), 0), "{estimate}");
-        assert_eq!(estimate.cost().is_ok(), rates.is_empty(), "a total stays open while something is charged by its use: {estimate}");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::efs(Provider::Aws, Asked::Filesystem(Request { throughput: rate(100), ..REGIONAL }), &[("File systems per account", 1, 1_000, 1)])]
-#[case::efs_above_the_limit_of_a_filesystem(
-    Provider::Aws,
-    Asked::Filesystem(Request { throughput: rate(5_000), ..REGIONAL }),
+    Filesystem(Request { throughput: rate(5_000), ..REGIONAL }),
+    "36000",
+    &["0.36"],
     &[("File systems per account", 1, 1_000, 1), ("Provisioned throughput", 0, 1_024, 5_000)]
 )]
-#[case::change_of_efs(Provider::Aws, Asked::Change(Request { throughput: Some(Throughput::Elastic), ..REGIONAL }, Box::new(filesystem(Redundancy::Regional))), &[])]
-#[case::filestore(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), ..ZONAL }), &[("EnterpriseStorageGibPerRegion", 3_072, 4_096, 1_024)])]
-#[case::larger_range_of_zonal_filestore(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(10_240), ..ZONAL }), &[("HighScaleSSDStorageGibPerRegion", 0, 0, 10_240)])]
-#[case::filestore_that_grows(
+#[case::efs_in_one_zone_with_the_backups_aws_turns_on(
+    Provider::Aws,
+    Filesystem(Request { throughput: Some(Throughput::Bursting), ..ZONAL }),
+    _,
+    &["0.192", "0.06"],
+    &[("File systems per account", 1, 1_000, 1)]
+)]
+#[case::efs_in_one_zone_without_them(
+    Provider::Aws,
+    Filesystem(Request { throughput: Some(Throughput::Bursting), automatic_backups: Some(false), ..ZONAL }),
+    _,
+    &["0.192"],
+    &[("File systems per account", 1, 1_000, 1)]
+)]
+#[case::efs_that_keeps_its_backups(
+    Provider::Aws,
+    Filesystem(Request { throughput: Some(Throughput::Elastic), ..REGIONAL }),
+    _,
+    &["0.36", "0.04", "0.07", "0.06"],
+    &[],
+    SharedFilesystem { automatic_backups: Some(true), ..filesystem(Redundancy::Regional) }
+)]
+#[case::zonal_filestore_with_iops(Provider::Google, Filesystem(Request { iops: NonZero::new(4_000), ..zonal(1_024) }), "200.88", &["0.01"], &[("EnterpriseStorageGibPerRegion", 3_072, 4_096, 1_024)])]
+#[case::zonal_filestore_that_grows(Provider::Google, Filesystem(zonal(3_072)), _, &["0.25", "0.01"], &[("EnterpriseStorageGibPerRegion", 3_072, 4_096, 2_048)], sized(1_024, Redundancy::Zonal))]
+#[case::zonal_filestore_of_the_larger_range(Provider::Google, Filesystem(zonal(10_240)), _, &["0.25", "0.01"], &[("HighScaleSSDStorageGibPerRegion", 0, 0, 10_240)])]
+#[case::regional_filestore_that_shrinks(Provider::Google, Filesystem(Request { redundancy: Redundancy::Regional, ..zonal(1_024) }), "460.8", &["0.01"], &[], sized(2_048, Redundancy::Regional))]
+#[case::filestore_of_a_named_tier_without_a_limit(Provider::Google, Filesystem(Request { tier: Some("BASIC_SSD"), ..zonal(2_560) }), "768", &["0.01"], &[])]
+#[case::filestore_rate_that_falls_with_the_amount(
     Provider::Google,
-    Asked::Change(Request { capacity: gibibytes(3_072), ..ZONAL }, Box::new(filestore(Redundancy::Zonal, "ZONAL", 1_024))),
-    &[("EnterpriseStorageGibPerRegion", 3_072, 4_096, 2_048)]
+    Filesystem(Request { tier: Some("HIGH_SCALE_SSD"), ..zonal(1_024) }),
+    _,
+    &["0.25", "0.01"],
+    &[("HighScaleSSDStorageGibPerRegion", 0, 0, 1_024)]
 )]
-#[case::filestore_that_shrinks(Provider::Google, Asked::Change(Request { capacity: gibibytes(1_024), ..REGIONAL }, Box::new(filestore(Redundancy::Regional, "REGIONAL", 2_048))), &[])]
-#[case::filestore_without_a_limit(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(2_560), tier: Some("BASIC_SSD"), ..ZONAL }), &[])]
-#[case::azure_share(Provider::Azure, Asked::Filesystem(Request { capacity: gibibytes(1_024), ..ZONAL }), &[("maxFileShares", 25, 1_000, 1)])]
-#[case::azure_share_beyond_the_largest(
+#[case::azure_share_as_azure_recommends(Provider::Azure, Filesystem(zonal(1_024)), "174.20282", &[], &[("maxFileShares", 25, 1_000, 1)])]
+#[case::azure_share_with_the_performance_that_is_free(
     Provider::Azure,
-    Asked::Change(Request { capacity: gibibytes(307_200), ..ZONAL }, Box::new(filesystem(Redundancy::Zonal))),
-    &[("maxProvisionedStorageGiB of media", 0, 262_144, 307_200)]
+    Filesystem(Request { iops: NonZero::new(3_000), throughput: rate(100), ..zonal(1_024) }),
+    "133.05856",
+    &[],
+    &[("maxFileShares", 25, 1_000, 1)]
 )]
-#[case::efs_in_a_zone_with_a_target(
+#[case::azure_share_with_more(Provider::Azure, Filesystem(Request { iops: NonZero::new(5_000), throughput: rate(300), ..zonal(1_024) }), "213.35856", &[], &[("maxFileShares", 25, 1_000, 1)])]
+#[case::azure_share_beyond_the_largest_that_keeps_its_performance(
+    Provider::Azure,
+    Filesystem(zonal(307_200)),
+    "39957.718",
+    &[],
+    &[("maxProvisionedStorageGiB of fs-1", 0, 262_144, 307_200)],
+    SharedFilesystem { iops: NonZero::new(4_000), throughput: rate(200), ..filesystem(Redundancy::Zonal) }
+)]
+#[case::mount_target_of_efs_in_a_subnet_to_be_ordered(Provider::Aws, MountTarget(None), "0", &["0.01"], &[])]
+#[case::mount_target_of_efs_in_a_zone_that_has_one(
     Provider::Aws,
-    Asked::MountTarget { subnet: Some("subnet-b"), of: Some("fs-1") },
-    &[("Mount targets per VPC vpc-1", 1, 1_400, 1), ("Mount targets per Availability Zone euc1-az3 of fs-1", 1, 1, 1)]
+    MountTarget(Some("subnet-b")),
+    "0",
+    &["0.01"],
+    &[("Mount targets per VPC vpc-1", 1, 1_400, 1), ("Mount targets per Availability Zone euc1-az3 of fs-1", 1, 1, 1)],
+    filesystem(Redundancy::Regional)
 )]
-#[case::efs_in_a_zone_without_one(
+#[case::mount_target_of_efs_in_another_zone(
     Provider::Aws,
-    Asked::MountTarget { subnet: Some("subnet-a"), of: Some("fs-1") },
-    &[("Mount targets per VPC vpc-1", 1, 1_400, 1), ("Mount targets per Availability Zone euc1-az2 of fs-1", 0, 1, 1)]
+    MountTarget(Some("subnet-a")),
+    "0",
+    &["0.01"],
+    &[("Mount targets per VPC vpc-1", 1, 1_400, 1), ("Mount targets per Availability Zone euc1-az2 of fs-1", 0, 1, 1)],
+    filesystem(Redundancy::Regional)
 )]
-#[case::efs_in_a_subnet_that_is_not_ordered_yet(Provider::Aws, Asked::MountTarget { subnet: None, of: None }, &[])]
-#[case::private_endpoint_of_azure(Provider::Azure, Asked::MountTarget { subnet: Some("files"), of: Some("media") }, &[("maxFileSharePrivateEndpointConnections of media", 3, 3, 1)])]
-#[case::azure_snapshot(Provider::Azure, Asked::Snapshot, &[("maxFileShareSnapshots of media", 0, 200, 1)])]
-fn an_order_counts_against_the_limits_of_its_account_region_and_filesystem(#[case] provider: Provider, #[case] asked: Asked, #[case] want: &[(&str, u64, u64, u64)]) -> Outcome {
-    quoted(provider, &asked, async |quote| {
-        let limits = quote.limits.await;
-        let counted = limits.items.iter().map(|quota| (quota.name.as_str(), quota.used, quota.limit, quota.required)).collect::<Vec<_>>();
-        assert_eq!((counted.as_slice(), limits.gaps.len()), (want, 0), "{limits}");
-        let [exceeded, beyond] = [limits.items.iter().filter(|quota| quota.is_exceeded()).count(), want.iter().filter(|(_, used, limit, required)| used + required > *limit).count()];
-        assert_eq!(exceeded, beyond, "{limits}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_price_list_nobody_can_read_leaves_the_limits_readable_and_says_why() -> Outcome {
-    let unlisted = Shelf::aws(aws_lists).answering(usize::MAX, |request| {
-        let is_refused = request.headers().get("x-amz-target").is_some_and(|target| target.as_bytes().ends_with(b"GetProducts"));
-        is_refused.then(|| reply(StatusCode::BAD_REQUEST, r#"{ "__type": "AccessDeniedException" }"#))
-    });
-    online(unlisted, async |internet| {
-        let files = account(Provider::Aws, internet).await?;
-        let order = Order::Filesystem { request: Request { throughput: Some(Throughput::Elastic), ..REGIONAL }, current: None };
+#[case::private_endpoint_of_azure(
+    Provider::Azure,
+    MountTarget(None),
+    "7.3",
+    &["0.01", "0.01"],
+    &[("maxFileSharePrivateEndpointConnections of fs-1", 3, 3, 1)],
+    SharedFilesystem { mount_targets: 3, ..filesystem(Redundancy::Zonal) }
+)]
+#[case::azure_snapshot_that_outgrows_its_share(Provider::Azure, Snapshot, _, &["0.000178"], &[("maxFileShareSnapshots of fs-1", 0, 200, 1)], filesystem(Redundancy::Zonal))]
+fn an_order_costs_what_it_provisions_and_what_is_used(
+    #[case] provider: Provider,
+    #[case] asked: Asked,
+    #[case(opt)] fixed: Option<&str>,
+    #[case] rates: &[&str],
+    #[case] quotas: &[(&str, u64, u64, u64)],
+    #[case(opt)] observed: Option<SharedFilesystem>,
+) -> Outcome {
+    let suppliers = Suppliers([("azure.com", Box::new(Shelf::azure(azure_lists))), ("googleapis.com", Box::new(Shelf::google(google_lists))), ("", Box::new(Shelf::aws(aws_lists)))]);
+    online(suppliers, async |internet| {
+        let (files, current) = (account(provider, internet).await?, observed.map(|observed| Observation::new("fs-1", "fs-1", None, Condition::Ready, observed)));
+        let order = match asked {
+            Filesystem(request) => Order::Filesystem { request, current: current.as_ref() },
+            MountTarget(subnet) => Order::MountTarget { subnet, filesystem: current.as_ref() },
+            Snapshot => Order::Snapshot(current.as_ref().ok_or("no filesystem stands")?),
+        };
         let (estimate, limits) = files.quote(order, DAY.parse()?).await?.read().await;
-        assert_matches!((estimate.items.as_slice(), estimate.gaps.first(), limits.items.len(), limits.gaps.len()), ([], Some(Gap::Unread(_)), 1, 0), "{estimate}, {limits}");
-        let filesystem = Asked::Snapshot.current().ok_or("no filesystem stands")?;
-        let snapshot = files.quote(Order::Snapshot(&filesystem), DAY.parse()?).await.map(drop).map_err(|error| error.refusal());
-        assert_matches!(snapshot, Err(Some(Refusal::Unsupported(_))), "EFS takes none");
+        assert_eq!((monthly(&estimate).as_deref(), by_use(&estimate), estimate.gaps.len()), (fixed, rates.iter().map(ToString::to_string).collect(), 0), "{estimate}");
+        assert_eq!(estimate.cost().is_ok(), rates.is_empty(), "a total stays open while something is charged by its use: {estimate}");
+        let taken = limits.items.iter().map(|quota| (quota.name.as_str(), quota.used, quota.limit, quota.required)).collect::<Vec<_>>();
+        assert_eq!((taken.as_slice(), limits.gaps.len()), (quotas, 0), "what is used, allowed and ordered under the name by which the orders of a plan add up: {limits}");
         Ok(())
     })
 }

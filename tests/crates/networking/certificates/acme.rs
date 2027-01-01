@@ -17,7 +17,7 @@ use reqwest::Client;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
-use zirbana_certificates::acme::{Account, AccountCredentials, AccountKey, Basis, CertificateId, Order, Progress};
+use zirbana_certificates::acme::{Account, AccountCredentials, AccountKey, Basis, CertificateId, Order, Progress, Renewal};
 use zirbana_certificates::{Authority, Certificate, Domain, ExternalAccountKey, PrivateKey, Scope};
 use zirbana_faults::wire::served;
 
@@ -135,7 +135,8 @@ async fn an_order_goes_on_without_its_replacement_exactly_when_the_authority_ref
 #[case::a_window_that_passed(StatusCode::OK, ["2025-01-02T04:00:00Z", "2025-01-03T04:00:00Z"], "1", true, Duration::from_mins(1))]
 #[case::a_window_it_wants_to_be_asked_for_rarely(StatusCode::OK, ["2101-01-02T04:00:00Z", "2101-01-03T04:00:00Z"], "604800", true, DAY)]
 #[case::a_window_without_length(StatusCode::OK, ["2101-01-02T04:00:00Z", "2101-01-02T04:00:00Z"], "1", false, Duration::from_hours(6))]
-#[case::nothing(StatusCode::INTERNAL_SERVER_ERROR, ["2101-01-02T04:00:00Z", "2101-01-03T04:00:00Z"], "", false, Duration::from_hours(6))]
+#[case::nothing(StatusCode::INTERNAL_SERVER_ERROR, ["2101-01-02T04:00:00Z", "2101-01-03T04:00:00Z"], "", false, Duration::from_hours(1))]
+#[case::no_such_question(StatusCode::NOT_FOUND, ["2101-01-02T04:00:00Z", "2101-01-03T04:00:00Z"], "", false, Duration::from_hours(6))]
 #[tokio::test]
 async fn a_certificate_renews_at_one_moment_of_its_window_or_with_a_third_of_its_lifetime_left_when_its_authority_suggests(
     #[case] status: StatusCode,
@@ -149,7 +150,9 @@ async fn a_certificate_renews_at_one_moment_of_its_window_or_with_a_third_of_its
     let suggested = json!({ "suggestedWindow": { "start": start, "end": end } }).to_string();
     let (account, _server) = opened(Router::new().route("/renewal/{id}", any((status, [("retry-after", retry_after)], suggested)))).await?;
     let (certificate, earliest) = (issue(issued)?, Timestamp::now());
-    let [renewal, again] = [account.renewal(&certificate).await, account.renewal(&certificate).await];
+    let renewal = account.renewal(&certificate, None).await;
+    let (again, known) = (account.renewal(&certificate, Some(&renewal)).await, Renewal { at: issued + DAY, ..renewal.clone() });
+    assert_eq!(account.renewal(&certificate, Some(&known)).await.at, if is_followed { renewal.at } else { known.at }, "without an answer, an earlier moment that was given before stays");
     let moments = if is_followed { start..=end } else { issued + 60 * DAY..=issued + 60 * DAY };
     assert_eq!((matches!(renewal.basis, Basis::Window { .. }), moments.contains(&renewal.at), renewal.at), (is_followed, true, again.at), "{renewal:?}");
     assert!((earliest + interval..=Timestamp::now() + interval).contains(&renewal.ask_again), "{renewal:?}");

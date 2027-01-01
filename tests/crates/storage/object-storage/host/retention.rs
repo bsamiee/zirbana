@@ -11,7 +11,7 @@ use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Refusal, Scope, Supplier};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{BucketSpec, Versions};
-use zirbana_object_storage::servers::{Engine, Server};
+use zirbana_object_storage::{Engine, servers::Server};
 
 use super::{Failure, Started, every_fault};
 

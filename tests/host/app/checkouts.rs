@@ -7,27 +7,23 @@ use std::process::Output;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use redis::aio::MultiplexedConnection;
 use rustix::process::Signal;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{Container, app, expiring, image, kv, local};
+use zirbana_declarations::{Container, Lifetime, app, image, kv, local};
 use zirbana_deployment::development::cleanup::{Removed, collect};
 use zirbana_deployment::host::ownership::checkout;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::state::record::Instance;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker_tests::Engine;
 use zirbana_faults::Pause;
 use zirbana_state::StateFailure;
-use zirbana_valkey::PORT;
 
 use crate::support::checkout::Checkout;
 use crate::support::programs::idle_container;
-use crate::support::services::{credential, recorded_port};
-use crate::support::stores::{call, login};
+use crate::support::stores::{Login, call};
 use crate::support::{BUSYBOX, Invocation, WITHIN, succeeded, unique};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -56,13 +52,13 @@ async fn prune_ends_deleted_and_expired_checkouts_and_passes_by_one_that_applies
     let (deleted, expired, stored, docker, home) = (busy.beside()?, busy.beside()?, busy.beside()?, &busy.docker, EngineHome::User(busy.home.path()));
     let declare = |checkout: &Checkout, web: Container| checkout.declare(&checkout.backend().local(local().containers(web)));
     [&busy, &deleted].into_iter().try_for_each(|checkout| declare(checkout, idle_container("web")))?;
-    declare(&expired, idle_container("web").lifetime(expiring("1h")))?;
+    declare(&expired, idle_container("web").lifetime(Lifetime::new("1h")))?;
     stored.declare(&stored.backend().apps(app("notes", image(BUSYBOX)).resources("sessions", kv())))?;
     let converged: [_; 4] = tokio::join!(busy.converge(), deleted.converge(), expired.converge(), stored.converge()).into();
     converged.into_iter().collect::<Result<(), _>>()?;
-    let server = async || -> Outcome<Instance> { Ok(stored.state().await?.services.instances.into_values().exactly_one().map_err(|held| format!("{} services for one store", held.len()))?) };
-    let original = server().await?;
-    let keys = async || -> Outcome<MultiplexedConnection> { Ok(login(recorded_port(&server().await?, PORT)?, LOGIN, credential(&original, LOGIN)?).await?) };
+    let login = async || -> Outcome<Login> { Login::issued(&stored.state().await?, LOGIN) };
+    let original = login().await?;
+    let keys = async || -> Outcome<_> { Ok(login().await?.asked_by(&original).keys().await?) };
     call::<()>(&keys().await?, &["SET", KEY, "indigo"]).await?;
     let running = async || -> Outcome<[BTreeMap<Address, String>; 4]> {
         Ok([busy.docker.components().await?, deleted.docker.components().await?, expired.docker.components().await?, stored.docker.components().await?])

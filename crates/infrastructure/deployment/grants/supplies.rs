@@ -1,19 +1,18 @@
-use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ipnet::IpNet;
 use secrecy::SecretString;
 use url::Host;
 use zirbana::declaration::Lookup;
+use zirbana::grant::KnownSince;
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedAddress, Segment};
 use zirbana::resource::connection::Property;
-use zirbana_placement::connection::{self, DatabaseEndpoint, Endpoint, Serving, unbracketed};
+use zirbana_placement::connection::{self, DatabaseEndpoint, Endpoint, Serving};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::Hosting;
 use zirbana_postgres::connection::Pool;
-use zirbana_reachability::paths::{Path, Server};
+use zirbana_reachability::paths::{Path, Server, ip_host, unbracketed};
 use zirbana_state::exchange::{Connection, Home};
 
 use crate::DeploymentError;
@@ -41,16 +40,23 @@ impl ProgramConnection {
             Supply::PublicUrl(url) => return Ok(Self { values: BTreeMap::from([(Property::PublicUrl, url.as_str().into())]), certificate: None }),
             Supply::Host(host) => return Ok(Self { values: BTreeMap::from([(Property::Host, unbracketed(host).into())]), certificate: None }),
         };
-        let endpoint = path.and_then(|path| Endpoint::new(kind, &path.endpoints)).map(|endpoint| match (endpoint, credential) {
-            (Endpoint::Database(database), Some(Credential::Database { pool: Some(pool), .. })) => {
+        let (name, reader) = (format!("grant-{}", contract.revision.unwrap_or_default()).parse::<Name>()?, engine_role(object, EngineRole::Reader));
+        let (credentials, pool): (BTreeMap<&str, connection::Credential<'_>>, _) = match credential {
+            Some(Credential::Database { login, reader: reading, pool }) =>
+                (BTreeMap::from([(object.as_str(), login.into()), (reader.as_str(), reading.as_ref().unwrap_or(login).into())]), pool.as_ref()),
+            Some(Credential::KeyValue(login)) => (BTreeMap::from([(object.as_str(), login.into())]), None),
+            Some(Credential::Bucket { key, .. }) => (BTreeMap::from([(object.as_str(), key.into())]), None),
+            None => (BTreeMap::new(), None),
+        };
+        let endpoint = path.and_then(|path| Endpoint::new(kind, &path.endpoints)).map(|endpoint| match (endpoint, pool) {
+            (Endpoint::Database(database), Some(pool)) => {
                 let pool = Pool::Named(BTreeMap::from([(object.clone(), BTreeMap::from([(object.clone(), pool.clone())]))]));
                 Endpoint::Database(DatabaseEndpoint { pool: Some(pool), ..database })
             }
             (endpoint, _) => endpoint,
         });
-        let (name, reader) = (Name::try_new(format!("grant-{}", contract.revision.unwrap_or_default()))?, engine_role(object, EngineRole::Reader));
-        let serving = Serving { endpoint, credentials: credential.as_ref().map_or_default(|credential| credential.by_login(object, &reader)) };
-        let values = serving.values(&name, (object, object), authorities, terms.fields.keys().copied())?;
+        let serving = Serving { endpoint, credentials };
+        let values = serving.values(&name, (object, object), authorities, terms.fields.iter().copied())?;
         Ok(Self { values, certificate: serving.certificate(&name, authorities) })
     }
 }
@@ -61,14 +67,13 @@ impl ProgramConnection {
 
 pub(super) fn homes(connectivity: &Connectivity<'_>, objects: BTreeSet<&Address>) -> BTreeMap<Address, Home<Backends>> {
     let homes = objects.into_iter().filter_map(|object| {
-        let home = match object.kind() {
-            Kind::Database | Kind::Cache | Kind::Kv | Kind::Bucket => {
+        let home = match KnownSince::of(object.kind())? {
+            KnownSince::Login => {
                 let served = served(connectivity, object)?;
                 Home { supply: supplied(connectivity, &served), server: Some(served) }
             }
-            Kind::Process | Kind::Container => Home { server: None, supply: published(connectivity, object) },
-            Kind::Machine => Home { server: None, supply: located(connectivity, object) },
-            _ => return None,
+            KnownSince::Definition => Home { server: None, supply: published(connectivity, object) },
+            KnownSince::Order => Home { server: None, supply: located(connectivity, object) },
         };
         Some((object.clone(), home))
     });
@@ -95,16 +100,10 @@ fn located(connectivity: &Connectivity<'_>, object: &Address) -> Option<Supply> 
         Some(reserved) => state.outputs::<ReservedAddress>(&reserved)?.details?,
         None => {
             let host = hosts.host(object)?;
-            let is_translated = environment.subnets_for(machine).any(|(_, subnet)| subnet.nat.is_some());
-            let seen = host.egress.iter().flatten().filter(|_| !is_translated).map(IpNet::addr);
-            let public = host.addresses.iter().copied().filter(IpAddr::is_global).chain(seen);
-            public.chain(host.addresses.iter().copied()).next()?
+            *host.public.first().or_else(|| host.addresses.first())?
         }
     };
-    Some(Supply::Host(match address {
-        IpAddr::V4(address) => Host::Ipv4(address),
-        IpAddr::V6(address) => Host::Ipv6(address),
-    }))
+    Some(Supply::Host(ip_host(address)))
 }
 
 fn served(Connectivity { placement, state, .. }: &Connectivity<'_>, object: &Address) -> Option<ServedObject> {
@@ -119,7 +118,7 @@ fn supplied(connectivity: &Connectivity<'_>, ServedObject { instance, share, con
     let on = |machine: &Id<{ Kind::Machine }>| {
         let server = connectivity.state.services.member(instance.name(), Some(machine.name())).ok()?;
         let is_settled = [server.member.has_certificate, connectivity.certificate(instance, machine).is_some()] == [*has_certificate; 2];
-        connectivity.lending(instance, machine, &connectivity.state.host_rules(machine.name()).published).filter(|_| is_settled)
+        connectivity.lending(instance, machine).filter(|_| is_settled)
     };
     let (writer, standbys, is_hosted) = match (&instance.hosting, content) {
         (Hosting::Machines { .. }, _) => {
@@ -143,16 +142,6 @@ impl Supply {
         match self {
             Self::Service(LentService { writer, .. }) => Some(writer),
             Self::PublicUrl(_) | Self::Host(_) => None,
-        }
-    }
-}
-
-impl Credential {
-    fn by_login<'login>(&'login self, object: &'login str, reader: &'login str) -> BTreeMap<&'login str, connection::Credential<'login>> {
-        match self {
-            Self::Database { login, reader: reading, .. } => BTreeMap::from([(object, login.into()), (reader, reading.as_ref().unwrap_or(login).into())]),
-            Self::KeyValue(login) => BTreeMap::from([(object, login.into())]),
-            Self::Bucket { key, .. } => BTreeMap::from([(object, key.into())]),
         }
     }
 }

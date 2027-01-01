@@ -1,8 +1,8 @@
-use core::{future::ready, iter, slice};
+use core::{future::ready, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use reqwest::{Method, Url};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{PROVIDER, Reference, Resource, ResourceType, Revision, Subscription};
-use zirbana_accounts::{Condition, Discovery, Kind, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier};
+use zirbana_accounts::{Condition, Discovery, Kind, Lookup, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier};
 
 use super::{Content, Record, Visibility, Zone, ZoneProvider, apex, bare_name, check_unused, create_once, list_record_sets, own_zone};
 use crate::capabilities::{Capabilities, Capacity, TtlLimits, Unsupported};
@@ -23,22 +23,22 @@ use crate::records::{RecordKey, RecordSet, relative_name};
 
 const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: "2023-07-01-preview" };
 
-const TYPES: &[RecordType] = &[
-    RecordType::A,
-    RecordType::AAAA,
-    RecordType::CAA,
-    RecordType::CNAME,
-    RecordType::DS,
-    RecordType::MX,
-    RecordType::NAPTR,
-    RecordType::NS,
-    RecordType::PTR,
-    RecordType::SRV,
-    RecordType::TLSA,
-    RecordType::TXT,
+const LAYOUTS: [(RecordType, &str, &[&str]); 12] = [
+    (RecordType::A, "ARecords", &["ipv4Address"]),
+    (RecordType::AAAA, "AAAARecords", &["ipv6Address"]),
+    (RecordType::CAA, "caaRecords", &["flags", "tag", "value"]),
+    (RecordType::CNAME, "CNAMERecord", &["cname"]),
+    (RecordType::DS, "DSRecords", &["keyTag", "algorithm", "algorithmType", "value"]),
+    (RecordType::MX, "MXRecords", &["preference", "exchange"]),
+    (RecordType::NAPTR, "NAPTRRecords", &["order", "preference", "flags", "services", "regexp", "replacement"]),
+    (RecordType::NS, "NSRecords", &["nsdname"]),
+    (RecordType::PTR, "PTRRecords", &["ptrdname"]),
+    (RecordType::SRV, "SRVRecords", &["priority", "weight", "port", "target"]),
+    (RecordType::TLSA, "TLSARecords", &["usage", "selector", "matchingType", "certAssociationData"]),
+    (RecordType::TXT, "TXTRecords", &["value"]),
 ];
 
-const CAPABILITIES: Capabilities = Capabilities { types: Some(TYPES), ownership: Ownership::Writable, ttl: TtlLimits { minimum: 1, lowest: 1, .. }, texts: Some(400), .. };
+const CAPABILITIES: Capabilities = Capabilities { ownership: Ownership::Writable, ttl: TtlLimits { minimum: 1, lowest: 1, .. }, texts: Some(400), .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -147,11 +147,14 @@ impl ZoneProvider for Subscription {
             RecordType::SOA => key.kind == kind,
             kind => key.concerns(&RecordKey { name: key.name.clone(), kind }),
         };
-        let kinds = |key| iter::chain(TYPES, &[RecordType::SOA]).copied().filter(move |kind| answers(*kind, key));
+        let kinds = |key| LAYOUTS.into_iter().map(|(kind, ..)| kind).chain([RecordType::SOA]).filter(move |kind| answers(*kind, key));
         let sets = keys.map(|keys| keys.iter().flat_map(|key| kinds(key).map(|kind| set_url(self, id, &apex, &key.name, kind))).collect::<Result<BTreeSet<_>, _>>());
-        let whole = self.client.rows::<Resource<RecordProperties>>(self.below(ZONES, id, &["all"])?);
-        let read = async |set: Url| self.client.resource::<RecordProperties>(&set).await.map(Vec::from_iter);
-        let rows = list_record_sets(self.limits(), sets.transpose()?, 100, whole, read).await?;
+        let whole = self.below(ZONES, id, &["all"])?;
+        let rows = |set: Option<Url>| match set {
+            None => self.client.rows(whole.clone()),
+            Some(set) => stream::once(async move { self.client.resource(&set).await }).try_filter_map(|found| ready(Ok(found))).boxed(),
+        };
+        let rows = list_record_sets(self.limits(), sets.transpose()?, 100, rows).await?;
         let observe = |row: Resource<RecordProperties>| {
             let kind = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next());
             let (name, kind) = row.name.as_deref().zip(kind).ok_or_else(|| row.incomplete())?;
@@ -167,16 +170,14 @@ impl ZoneProvider for Subscription {
 
     async fn send(&self, zone: &Observation<Zone>, writes: &[Write<'_>], owner: Option<Uuid>) -> Result<Operation, DnsError> {
         let apex = zone.observed.apex()?;
-        let requests = writes.iter().map(|Write { key, current, desired }| {
+        let requests = writes.iter().map(async |Write { key, current, desired }| {
             let revision = current.map_or(Ok(Revision::New), |row| row.revision.as_deref().map(Revision::Match).ok_or_else(|| ProviderError::incomplete(PROVIDER, key)))?;
             let body = desired.as_ref().map(|set| body(set, *current, owner)).transpose()?;
-            Ok((set_url(self, &zone.identity.id, &apex, &key.name, key.kind)?, revision, body))
-        });
-        let requests = requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(async |(url, revision, body)| {
             let method = body.as_ref().map_or(Method::DELETE, |_| Method::PUT);
-            self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await
+            let url = set_url(self, &zone.identity.id, &apex, &key.name, key.kind)?;
+            Ok::<_, DnsError>(self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await?)
         });
-        Ok(Mutations::new().then_each(requests).await?)
+        join_all(requests).await.into_iter().collect()
     }
 
     async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, ttl: u32) -> Result<Operation, ProviderError> {
@@ -208,23 +209,10 @@ fn body(set: &RecordSet, current: Option<&Observation<Record>>, owner: Option<Uu
         _ => encode(set, names)?.into_iter().map(Value::Object).collect::<Vec<_>>(),
     };
     let records = if key.kind == RecordType::CNAME { rows.into_iter().next().into() } else { Value::Array(rows) };
-    Ok(json!({ "properties": { "TTL": set.seconds()?, "metadata": metadata, (property): records } }))
+    Ok(json!({ "properties": { "TTL": set.ttl().seconds(), "metadata": metadata, (property): records } }))
 }
 
 fn layout(key: &RecordKey) -> Result<(&'static str, &'static [&'static str]), DnsError> {
-    Ok(match key.kind {
-        RecordType::A => ("ARecords", &["ipv4Address"]),
-        RecordType::AAAA => ("AAAARecords", &["ipv6Address"]),
-        RecordType::CAA => ("caaRecords", &["flags", "tag", "value"]),
-        RecordType::CNAME => ("CNAMERecord", &["cname"]),
-        RecordType::DS => ("DSRecords", &["keyTag", "algorithm", "algorithmType", "value"]),
-        RecordType::MX => ("MXRecords", &["preference", "exchange"]),
-        RecordType::NAPTR => ("NAPTRRecords", &["order", "preference", "flags", "services", "regexp", "replacement"]),
-        RecordType::NS => ("NSRecords", &["nsdname"]),
-        RecordType::PTR => ("PTRRecords", &["ptrdname"]),
-        RecordType::SRV => ("SRVRecords", &["priority", "weight", "port", "target"]),
-        RecordType::TLSA => ("TLSARecords", &["usage", "selector", "matchingType", "certAssociationData"]),
-        RecordType::TXT => ("TXTRecords", &["value"]),
-        _ => return Err(DnsError::unsupported(key)(Unsupported::Type)),
-    })
+    let fields = LAYOUTS.into_iter().find(|(kind, ..)| *kind == key.kind).map(|(_, property, names)| (property, names));
+    fields.ok_or_else(|| DnsError::unsupported(key)(Unsupported::Type))
 }

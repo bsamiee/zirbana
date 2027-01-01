@@ -3,7 +3,7 @@ use core::time::Duration;
 use jiff::{SignedDuration, Span};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::value::RawValue;
-use serde_with::{As, DeserializeAs};
+use serde_with::{As, DefaultOnError, DeserializeAs};
 use uuid::Uuid;
 
 use crate::errors::ErrorCode;
@@ -91,18 +91,14 @@ pub enum Action {
     Read,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Answer {
     Opened(Reservation),
     Recorded(Box<RawValue>),
 }
 
-impl Answer {
-    pub(crate) fn null() -> Self { Self::Recorded(RawValue::NULL.to_owned()) }
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Reservation {
     pub key: Uuid,
     pub unknown: bool = false,
@@ -114,7 +110,7 @@ pub struct Reservation {
 #[serde(default, deny_unknown_fields)]
 pub struct Failure {
     pub reason: Option<String>,
-    #[serde(deserialize_with = "ErrorCode::deserialize_state")]
+    #[serde(deserialize_with = "As::<DefaultOnError>::deserialize")]
     #[schemars(with = "Option<String>")]
     pub code: Option<ErrorCode>,
 }

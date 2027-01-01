@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgColumn, PgErrorPosition, PgStatement, PgTypeInfo, PgTypeKind};
 use sqlx::{AssertSqlSafe, Connection, Either, Executor, PgConnection, SqlSafeStr, Statement, TypeInfo, types::Json};
 
-use self::query_tree::{Definitions, Nullability, Query, Target};
+use self::query_tree::{Attribute, Definitions, Nullability, Query};
 use crate::errors::{PostgresError, format_query_error, kind, postgres_error};
 use crate::installation::QualifiedName;
 use crate::server::{execute, rolled_back};
@@ -150,10 +150,10 @@ impl Description {
         let tree = query_tree(&mut *connection, &statement).await?;
         let catalog = Catalog::read(connection, &statement, tree.as_deref()).await?;
         let query = tree.as_deref().map(Query::parse).transpose().map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-        let targets = query.iter().flat_map(|query| query.described(&catalog.definitions)).chain(iter::repeat(Target::default()));
-        let columns = iter::zip(statement.columns(), targets).map(|(column, Target { type_modifier, nullability })| {
+        let targets = query.iter().flat_map(|query| query.described(&catalog.definitions)).chain(iter::repeat(Attribute::default()));
+        let columns = iter::zip(statement.columns(), targets).map(|(column, Attribute { modifier, nullability })| {
             let origin = || catalog.definitions.attribute(column.relation_id()?.0, column.relation_attribute_no()?)?.modifier;
-            let data_type = catalog.data_type(sqlx::Column::type_info(column), type_modifier.or_else(origin))?;
+            let data_type = catalog.data_type(sqlx::Column::type_info(column), modifier.or_else(origin))?;
             Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type, is_nullable: nullability != Nullability::Nonnullable })
         });
         let columns = columns.collect::<Result<_, sqlx::Error>>()?;
@@ -198,7 +198,6 @@ pub struct DescribeError {
 
 #[derive(Deserialize)]
 struct CatalogType {
-    #[serde(flatten)]
     name: QualifiedName,
     modifier: Option<i32>,
     is_nullable: bool,

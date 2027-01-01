@@ -27,51 +27,46 @@ const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-macro_rules! text {
-    (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
-    (@verbatim($expected:literal, $text:ident)) => { $crate::errors::InvalidValue { expected: $expected.into(), found: Some($text.to_owned()) } };
-    (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
-    ($($name:ident $(in $owner:ident)? ($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(where $held:expr)?;)+) => {$(
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
-        #[as_ref(str)]
-        pub struct $name(String);
-
-        impl $name {
-            pub fn try_new(text: impl Into<String>) -> Result<Self, $crate::errors::InvalidValue> {
-                let text = text.into();
-                Self::check(&text).map(|()| Self(text))
-            }
-
-            fn check(text: &str) -> Result<(), $crate::errors::InvalidValue> {
-                $(
-                    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| $crate::names::pattern($pattern));
-                )?
-                let held = true $(&& PATTERN.is_match(text) $(&& text.len() <= $longest)?)? $(&& ($held)(text))?;
-                held.ok_or_else(|| $crate::names::text!(@$found($expected, text)))
-            }
-        }
+macro_rules! parsed {
+    (@named($expected:expr, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
+    (@verbatim($expected:expr, $text:ident)) => { $crate::errors::InvalidValue { expected: $expected.into(), found: Some($text.to_owned()) } };
+    (@withheld($expected:expr, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
+    attr($found:ident $(in $owner:ident)? $expected:expr $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis struct $name:ident $($shape:tt)* } => {
+        #[derive(Debug, Clone, PartialEq, Eq, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, schemars::JsonSchema $(, $derive)*)]
+        #[schemars(with = "String")]
+        $(#[$attr])*
+        $vis struct $name $($shape)*
 
         $crate::Rewrite! { $($owner:)? $name }
 
         impl core::str::FromStr for $name {
             type Err = $crate::errors::InvalidValue;
 
-            fn from_str(text: &str) -> Result<Self, Self::Err> { Self::try_new(text) }
+            fn from_str(text: &str) -> Result<Self, Self::Err> { Self::read(text).ok_or_else(|| $crate::names::parsed!(@$found($expected, text))) }
+        }
+    };
+}
+
+macro_rules! text {
+    ($($name:ident $(in $owner:ident)? ($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(where $held:expr)?;)+) => {$(
+        #[$crate::names::parsed($found $(in $owner)? $expected, PartialOrd, Ord, Hash, derive_more::AsRef, derive_more::Display)]
+        #[as_ref(str)]
+        #[schemars(inline, transform = |schema: &mut schemars::Schema| $crate::schema::exemplify(schema, $expected))]
+        $(#[schemars(extend("pattern" = $crate::names::pattern($pattern).as_str() $(, "maxLength" = $longest)?))])?
+        pub struct $name(String);
+
+        impl $name {
+            fn read(text: &str) -> Option<Self> {
+                $(
+                    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| $crate::names::pattern($pattern));
+                )?
+                let held = true $(&& PATTERN.is_match(text) $(&& text.len() <= $longest)?)? $(&& ($held)(text))?;
+                held.then(|| Self(text.to_owned()))
+            }
         }
 
         impl core::borrow::Borrow<str> for $name {
             fn borrow(&self) -> &str { &self.0 }
-        }
-
-        impl schemars::JsonSchema for $name {
-            fn inline_schema() -> bool { true }
-            fn schema_name() -> std::borrow::Cow<'static, str> { stringify!($name).into() }
-
-            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                let mut schema = schemars::json_schema!({ "type": "string" $(, "pattern": $crate::names::pattern($pattern).as_str() $(, "maxLength": $longest)?)? });
-                $crate::schema::exemplify(&mut schema, $expected);
-                schema
-            }
         }
     )+};
 }
@@ -82,7 +77,7 @@ text! {
         where |domain: &str| !domain.rsplit('.').next().is_some_and(is_number);
     Hostname(named "a hostname such as `shop.example.com`, or `*.example.com` for every name one level below `example.com`", &format!(r"(?:\*\.)?{}", domain()), 253);
     Host(withheld "a host: an IP address, or a lowercase name such as `web.example.com`, with no port and no brackets")
-        where |host: &str| host.parse::<IpAddr>().is_ok() || Domain::check(host).is_ok();
+        where |host: &str| host.parse::<IpAddr>().is_ok() || host.parse::<Domain>().is_ok();
     UserName(withheld "a user name such as `deploy`: no `:` or `/`, no space at either end, and no number alone", r"[^\x00-\x1F\x7F:/]+")
         where |name: &str| !matches!(name, "." | "..") && name.trim_matches(' ') == name && !is_number(name.strip_prefix('-').unwrap_or(name));
     Key(named "a key such as `mainDb` or `main_db`: an ASCII letter, then ASCII letters, digits and single underscores between them", KEY);
@@ -103,8 +98,8 @@ text! {
 impl Name {
     pub fn derived(prefix: &Self, claim: &str, suffix: Option<&str>) -> Result<Self, InvalidValue> {
         let named = |end: &str| {
-            let name = Self::try_new(format!("{prefix}-{end}"))?;
-            suffix.map_or(Ok(()), |suffix| Self::check(&format!("{name}-{suffix}"))).map(|()| name)
+            let name = format!("{prefix}-{end}").parse::<Self>()?;
+            suffix.map_or(Ok(()), |suffix| format!("{name}-{suffix}").parse::<Self>().map(drop)).map(|()| name)
         };
         named(claim).or_else(|_| named(&hex::encode(&Sha256::digest(claim.as_bytes()).0[..16])))
     }
@@ -177,10 +172,10 @@ impl RoutePath {
 pub struct PrivateText(String);
 
 macro_rules! endpoint {
-    ($($name:ident($($scheme:literal)|+, $expected:literal) $(where $held:expr)?;)+) => {$(
+    ($($name:ident($($scheme:literal)|+, $expected:literal) as $($shown:ident)::+ $(where $held:expr)?;)+) => {$(
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::AsRef, derive_more::Debug, derive_more::Display, $crate::Rewrite)]
         #[schemars(with = "Url")]
-        #[display("{}", redacted_url(_0))]
+        #[display("{}", $($shown)::+(_0))]
         #[debug("{self}")]
         pub struct $name(Url);
 
@@ -197,9 +192,14 @@ macro_rules! endpoint {
 }
 
 endpoint! {
-    Endpoint("http" | "https", "an HTTP or HTTPS URL such as `https://otel.example.com:4318`");
-    HttpsEndpoint("https", "an HTTPS URL such as `https://netbird.example.com/api`");
-    BuildkitEndpoint("tcp" | "unix", "the address of a BuildKit server such as `tcp://builder.internal:1234` or `unix:///run/buildkit/buildkitd.sock`") where |url: &Url| {
+    DatabaseUrl("postgres" | "postgresql", "a PostgreSQL URI such as `postgresql://zirbana@state.internal/deployments`, with its password in the variable `PGPASSWORD`") as Url::as_str
+        where |url: &Url| {
+            let is_open = url.password().is_none() && url.query_pairs().all(|(name, _)| !["pass", "secret", "scram"].iter().any(|word| name.to_ascii_lowercase().contains(word)));
+            is_open && url.has_host() && !url.path().trim_start_matches('/').is_empty()
+        };
+    Endpoint("http" | "https", "an HTTP or HTTPS URL such as `https://otel.example.com:4318`") as redacted_url;
+    HttpsEndpoint("https", "an HTTPS URL such as `https://netbird.example.com/api`") as redacted_url;
+    BuildkitEndpoint("tcp" | "unix", "the address of a BuildKit server such as `tcp://builder.internal:1234` or `unix:///run/buildkit/buildkitd.sock`") as redacted_url where |url: &Url| {
         let is_hosted = url.host_str().is_some_and(|host| !host.is_empty());
         match url.scheme() {
             "unix" => !is_hosted && url.path().len() > 1,
@@ -208,8 +208,8 @@ endpoint! {
     };
 }
 
-impl BuildkitEndpoint {
-    pub fn is_socket(&self) -> bool { self.0.scheme() == "unix" }
+impl DatabaseUrl {
+    pub fn database(&self) -> &str { self.0.path().trim_start_matches('/') }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -252,4 +252,5 @@ fn is_number(text: &str) -> bool { text.bytes().all(|byte| byte.is_ascii_digit()
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+pub(crate) use parsed;
 pub(crate) use text;

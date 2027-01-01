@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::unix::net::SocketAddr;
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -79,9 +79,9 @@ pub struct Capabilities {
 
 #[derive(Debug, Clone)]
 pub struct Lima {
-    program: PathBuf,
-    home: Option<PathBuf>,
-    search_path: Option<OsString>,
+    pub program: PathBuf,
+    pub home: Option<PathBuf> = None,
+    pub search_path: Option<OsString> = None,
 }
 
 impl Lima {
@@ -101,17 +101,6 @@ impl Lima {
             _ => None,
         }
     };
-
-    pub fn new(program: &Path) -> io::Result<Self> {
-        let program = match program.components().count() {
-            1 => program.to_owned(),
-            _ => path::absolute(program)?,
-        };
-        Ok(Self { program, home: None, search_path: None })
-    }
-
-    pub fn with_home(self, home: &Path) -> io::Result<Self> { Ok(Self { home: Some(path::absolute(home)?), ..self }) }
-    pub fn with_search_path(self, path: OsString) -> Self { Self { search_path: Some(path), ..self } }
 
     // --- [INSTALLATION]
 

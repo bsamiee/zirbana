@@ -1,32 +1,29 @@
 use core::iter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use oci_spec::image::Arch;
+use secrecy::SecretString;
 use tokio::sync::OnceCell;
 use zirbana::daemon::HostDuty;
 use zirbana::reference::{Id, Kind};
 use zirbana_machine::Machine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::Instance;
-use zirbana_service_manager::supervision::Restart;
-use zirbana_service_manager::{Service, ServiceManager, Trigger};
+use zirbana_service_manager::{Service, ServiceManager};
 
 use super::collection;
 use super::metrics::Sources;
 use super::monitoring::Monitor;
-use super::monitoring::roles::Roles;
+use super::monitoring::roles::Role;
+use super::supervisor::Settings;
 use crate::DeploymentError;
-use crate::containers::volumes::shared;
-use crate::host::duty::Duty;
-use crate::host::paths::{EngineHome, Location};
 use crate::machines::daemons::{UnitName, settings_path};
-use crate::machines::supervisor::Settings;
 use crate::operator::Operator;
-use crate::services::postgres::queues::exchange::{messaging, uses_messaging};
 use crate::services::postgres::queues::relays::Relay;
+use crate::services::postgres::queues::{messaging, uses_messaging};
 use crate::state::Snapshot;
-use crate::state::work::continuity::Database;
+use crate::state::work::duties::Assignment;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,20 +32,23 @@ pub(crate) struct HostDuties<'run> {
     pub placement: &'run Placement,
     pub state: &'run Snapshot,
     pub machine: &'run Id<{ Kind::Machine }>,
-    pub roles: Roles<'run>,
+    pub entrances: &'run BTreeSet<Id<{ Kind::Machine }>>,
     pub hosted: Option<&'run [Instance]>,
 }
 
 impl HostDuties<'_> {
     pub(crate) fn is_needed(&self) -> bool {
-        let Self { operator, placement, state, machine, roles, hosted } = self;
-        let is_written_here = |database: Database| state.writes_on(&database.instance, Some(machine.name()));
-        let relays = |instances: &[Instance]| {
-            instances.iter().any(|instance| uses_messaging(instance, &state.services)) || messaging(&state.services).any(is_written_here) || placement.relays.values().any(|on| on.contains(*machine))
-        };
-        hosted.is_some_and(|instances| relays(instances) || operator.has_archive_services(placement, instances, machine, state))
-            || Settings::new(operator, placement, machine).is_some()
-            || roles.is_needed(machine)
+        let Self { operator, placement, state, machine, entrances, hosted } = self;
+        let relays = messaging(&state.services).any(|database| state.writes_on(&database.instance, Some(machine.name()))) || placement.relays.values().any(|on| on.contains(*machine));
+        hosted.is_some_and(|instances| relays || instances.iter().any(|instance| uses_messaging(instance, &state.services)) || operator.has_archive_services(placement, instances, machine, state))
+            || Settings::new(operator, placement, state, machine).is_some()
+            || Role::new(operator.environment, entrances, machine).is_some()
+    }
+
+    pub(crate) fn assignments(&self, key: &SecretString) -> Result<Vec<Assignment>, DeploymentError> {
+        let supervised = Settings::new(self.operator, self.placement, self.state, self.machine).map(|_| Assignment::Supervise(self.operator.project.name.clone()));
+        let monitored = self.monitor()?.map(|monitor| monitor.recorded(key)).transpose()?.map(|settings| Assignment::Monitor(Box::new(settings)));
+        Ok(supervised.into_iter().chain(monitored).collect())
     }
 
     pub(crate) async fn read(&self, relay: Result<Option<Relay>, DeploymentError>, architecture: &Arch) -> BTreeMap<HostDuty, Result<Option<Service>, DeploymentError>> {
@@ -63,8 +63,7 @@ impl HostDuties<'_> {
             let (relay, archives) = tokio::join!(relay(), operator.archive_services(placement, instances, machine, state));
             iter::once((HostDuty::OutboxRelay, relay)).chain(archives)
         }));
-        let settings = Settings::new(operator, placement, machine).map(|settings| Settings { volumes: shared::assigned(state, machine), ..settings });
-        let supervisor = OptionFuture::from(settings.map(async |settings| settings.service(project, version().await?)));
+        let supervisor = OptionFuture::from(Settings::new(operator, placement, state, machine).map(async |settings| settings.service(project, version().await?)));
         let (hosted, supervisor) = tokio::join!(hosted, supervisor);
         hosted.into_iter().flatten().chain([(HostDuty::Supervisor, supervisor.transpose())]).collect()
     }
@@ -72,25 +71,21 @@ impl HostDuties<'_> {
     pub(crate) async fn planned_monitor(&self, machine: &Machine, architecture: &Arch) -> Result<Option<Service>, DeploymentError> {
         let Some(monitor) = self.monitor()? else { return Ok(None) };
         let installed = machine.root().read(&settings_path(&self.operator.project, HostDuty::Monitor)).await?;
-        let sources = installed.and_then(|contents| Some(zirbana::decoding::read::<Monitor>(&contents).ok()?.collecting?.sources));
+        let sources = installed.and_then(|contents| zirbana::decoding::read::<Monitor>(&contents).ok()?.sources);
         let release = self.operator.host.engine.release(self.machine.name(), architecture).await?;
-        self.monitor_unit(&release.version, &monitor.sampling(Some(sources.unwrap_or_default()))).map(Some)
+        UnitName::from(HostDuty::Monitor).continuous(&monitor.sampling(Some(sources.unwrap_or_default()))?, &self.operator.project, &release.version).map(Some)
     }
 
     pub(crate) async fn assigned_monitor(&self, manager: &ServiceManager, version: &str, beside: &[Service], is_complete: bool) -> Result<Option<Service>, DeploymentError> {
         let Some(monitor) = self.monitor()? else { return Ok(None) };
         let daemons = collection::daemons(&self.operator.project, manager, beside, is_complete).await?;
+        let monitor = monitor.sampling(Some(Sources::placed(self, daemons)))?;
         monitor.enroll(self.operator, &manager.machine).await?;
-        self.monitor_unit(version, &monitor.sampling(Some(Sources::placed(self, daemons)))).map(Some)
+        UnitName::from(HostDuty::Monitor).continuous(&monitor, &self.operator.project, version).map(Some)
     }
 
     fn monitor(&self) -> Result<Option<Monitor>, DeploymentError> {
         let database = settings_path(&self.operator.project, HostDuty::Monitor).with_file_name("observations.sqlite3");
-        Monitor::assigned(self.operator, self.placement, &self.roles, self.machine, database)
-    }
-
-    fn monitor_unit(&self, version: &str, monitor: &Monitor) -> Result<Service, DeploymentError> {
-        let unit = monitor.unit(UnitName::from(HostDuty::Monitor).place(&self.operator.project), &EngineHome::System.path(Location::Engine { version }))?;
-        Ok(Service { trigger: Trigger::Continuous { restart: Restart::Always, .. }, ..unit })
+        Monitor::new(self.operator, self.placement, self.entrances, self.machine, database)
     }
 }

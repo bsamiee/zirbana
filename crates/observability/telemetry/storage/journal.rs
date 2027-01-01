@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::records::body;
 use super::stack_traces::goes_on;
 use super::{StoreError, TelemetryStore};
-use crate::signals::{Batch, OutputStream, ServiceIdentity, Severity, log_record, resource_logs, text};
+use crate::signals::{Batch, OutputStream, Record, ServiceIdentity, Severity, log_record, text};
 use crate::{Payload, Provenance};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -25,17 +25,10 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
-    fn reduced(self, received: Timestamp, error: &StoreError) -> Self {
+    fn reduced(self, error: &StoreError) -> Self {
+        let LogRecord { severity_number, severity_text, body, attributes, .. } = log_record(Timestamp::UNIX_EPOCH, SeverityNumber::Error, "", error.to_string(), []);
         let record = self.record.and_then(|(origin, record)| {
-            let LogRecord { time_unix_nano, observed_time_unix_nano, trace_id, span_id, event_name, .. } = &record;
-            let (trace_id, span_id) = (trace_id.clone(), span_id.clone());
-            let notice = LogRecord {
-                time_unix_nano: *time_unix_nano,
-                observed_time_unix_nano: *observed_time_unix_nano,
-                trace_id,
-                span_id,
-                ..log_record(received, SeverityNumber::Error, event_name, error.to_string(), [])
-            };
+            let notice = LogRecord { severity_number, severity_text, body, attributes, ..record.clone() };
             (notice != record).then_some((origin, notice))
         });
         Self { record, ..self }
@@ -45,21 +38,19 @@ impl JournalEntry {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl TelemetryStore {
-    pub async fn position(&self, journal: &str) -> Result<Option<String>, StoreError> {
-        Ok(sqlx::query_scalar("SELECT position FROM telemetry_checkpoint WHERE source = ?").bind(journal).fetch_optional(&self.database.reader().await?).await?)
-    }
+    pub async fn position(&self, journal: &str) -> Result<Option<String>, StoreError> { self.database.position(journal).await }
 
-    pub async fn follow_journal<E: From<StoreError>>(&self, journal: &str, entries: impl Stream<Item = Result<JournalEntry, E>>, destinations: &[&str]) -> Result<(), E> {
+    pub async fn follow_journal<E: From<StoreError>>(&self, journal: &str, entries: impl Stream<Item = Result<JournalEntry, E>>) -> Result<(), E> {
         let mut written_together = pin!(tokio_stream::StreamExt::chunks_timeout(entries, 1024, Duration::from_millis(100)));
         while let Some(read) = written_together.next().await {
             let (read, failures): (Vec<_>, Vec<_>) = read.into_iter().partition_result();
-            self.record_journal(journal, &read, Timestamp::now(), destinations).await?;
+            self.record_journal(journal, &read, Timestamp::now()).await?;
             failures.into_iter().next().map_or(Ok(()), Err)?;
         }
         Ok(())
     }
 
-    pub async fn record_journal(&self, journal: &str, entries: &[JournalEntry], received: Timestamp, destinations: &[&str]) -> Result<(), StoreError> {
+    pub async fn record_journal(&self, journal: &str, entries: &[JournalEntry], received: Timestamp) -> Result<(), StoreError> {
         let saved = self.position(journal).await?;
         let behind = entries.iter().rposition(|entry| entry.position.is_some() && entry.position == saved).map_or(entries, |last| entries.split_at(last + 1).1);
         let mut parts = vec![whole_records(behind)];
@@ -67,13 +58,13 @@ impl TelemetryStore {
             let checkpoint = part.iter().rev().find_map(|entry| entry.position.as_deref()).map(|position| (journal, position));
             let batch = batch(part.iter().filter_map(|entry| entry.record.as_ref()));
             let provenance = Some(Provenance { id: Uuid::now_v7(), recorded: received, received: Some(received) });
-            let stored = self.write(&batch, Payload { provenance, ..Payload::from(&batch) }, received, checkpoint, destinations).await;
+            let stored = self.write(&batch, Payload { provenance, ..Payload::from(&batch) }, received, checkpoint, &self.destinations).await;
             match stored {
                 Err(StoreError::Oversized { .. }) if part.len() > 1 => {
                     let later = part.split_off(part.len() / 2);
                     parts.extend([later, part]);
                 }
-                Err(error @ StoreError::Oversized { .. }) => parts.push(part.into_iter().map(|entry| entry.reduced(received, &error)).collect()),
+                Err(error @ StoreError::Oversized { .. }) => parts.push(part.into_iter().map(|entry| entry.reduced(&error)).collect()),
                 Err(error) => return Err(error),
                 Ok(_) => (),
             }
@@ -82,7 +73,7 @@ impl TelemetryStore {
     }
 
     pub async fn forget_journals(&self, journals: &[String]) -> Result<(), StoreError> {
-        let forget = sqlx::query("DELETE FROM telemetry_checkpoint WHERE source IN (SELECT value FROM json_each(?))");
+        let forget = sqlx::query("delete from checkpoint where source in (select value from json_each(?))");
         forget.bind(Json(journals)).execute(self.database.writer().await?).await?;
         Ok(())
     }
@@ -109,15 +100,12 @@ fn whole_records(entries: &[JournalEntry]) -> Vec<JournalEntry> {
 fn batch<'entry>(records: impl IntoIterator<Item = &'entry (ServiceIdentity, LogRecord)>) -> Batch {
     let mut origins = BTreeMap::<_, Vec<_>>::new();
     records.into_iter().for_each(|(origin, record)| origins.entry(origin).or_default().push(record.clone()));
-    origins.into_iter().map(|(origin, logs)| resource_logs(origin.attributes(), logs)).collect()
+    origins.into_iter().map(|(origin, logs)| LogRecord::of_resource(origin.attributes(), logs)).collect()
 }
 
 fn with_severity(record: LogRecord) -> LogRecord {
-    let stream = text(&record.attributes, LOG_IOSTREAM).and_then(|name| name.parse::<OutputStream>().ok());
-    match (record.severity_number(), stream) {
-        (SeverityNumber::Unspecified, Some(stream)) => LogRecord { severity_number: Severity::from(stream) as i32, ..record },
-        _ => record,
-    }
+    let stream = text(&record.attributes, LOG_IOSTREAM).filter(|_| record.severity_number() == SeverityNumber::Unspecified).and_then(|name| name.parse::<OutputStream>().ok());
+    LogRecord { severity_number: stream.map_or(record.severity_number, |stream| Severity::from(stream) as i32), ..record }
 }
 
 fn append(record: &mut LogRecord, next: &LogRecord) -> bool {

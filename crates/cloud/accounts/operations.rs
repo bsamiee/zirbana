@@ -36,7 +36,6 @@ impl FromIterator<Self> for Operation {
 pub enum Progress {
     Finished,
     Expired,
-    Ending,
     Pending { after: Option<Duration> },
     Awaiting(String),
     Failed { reason: String },

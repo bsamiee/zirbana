@@ -26,7 +26,7 @@ pub(crate) enum Request {
     Acquire {
         #[serde(flatten)]
         subject: Subject,
-        instance: Isolation,
+        instance: &'static str,
     },
     Perform {
         handle: u64,
@@ -43,13 +43,6 @@ pub(crate) enum Request {
 pub enum Subject {
     App(&'static str),
     Resources(#[serde(serialize_with = "documents")] Vec<zirbana_resources::Request>),
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Isolation {
-    Shared,
-    Own,
 }
 
 #[derive(Serialize)]

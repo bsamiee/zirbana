@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep, timeout};
 use super::Declaration;
 use super::backfill::{Backfill, Batch};
 use super::catalog::{Catalog, Compatibility, Id, Scope, Work};
-use super::changes::{Blocks, Disposition, Effect, Mode, Step};
+use super::changes::{Disposition, Effect, Mode, Step};
 use super::renames::Limitation;
 use super::versions::{LOCK, Records, SCHEMA, State, Version};
 use crate::errors::PostgresError;
@@ -22,7 +22,7 @@ use crate::hazards::Hazard;
 use crate::installation::{LOCK_TIMEOUT, QualifiedName};
 use crate::partitions::{Partitioning, Table};
 use crate::roles::Login;
-use crate::server::{SESSION_SETTINGS, Server, execute, literal, milliseconds};
+use crate::server::{Hosting, SESSION_SETTINGS, Server, execute, literal, milliseconds};
 use crate::statistics;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -32,13 +32,6 @@ pub(crate) const RUN_SETTINGS: &[(&str, &str)] = &[("check_function_bodies", "of
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [PROPOSALS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Space {
-    pub needed_bytes: u64 = 0,
-    pub unmeasured: BTreeSet<String> = BTreeSet::new(),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,7 +49,7 @@ pub struct Proposal {
     pub compatibility: BTreeMap<String, Compatibility>,
     pub(crate) kept_for: BTreeSet<String> = BTreeSet::new(),
     pub adopted: BTreeSet<Id> = BTreeSet::new(),
-    pub space: Space = Space { .. },
+    pub needed_bytes: u64 = 0,
     pub partitions: BTreeMap<String, String>,
     #[serde(skip)]
     pub limitations: Vec<Limitation>,
@@ -90,14 +83,15 @@ pub struct Limits {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Environment {
-    pub(crate) scope: String,
+    pub(crate) hosting: Hosting,
+    pub(crate) scope: Scope,
     pub(crate) inputs: String,
 }
 
 #[cfg(not(feature = "docker"))]
 impl Environment {
     async fn observe(&self, connection: &mut PgConnection) -> Result<(State, String), PostgresError> {
-        let state = State::read_within(connection, self.scope.clone()).await?;
+        let state = State::read(connection, &self.scope).await?;
         let basis = super::digest([self.inputs.clone(), state.digest()]);
         Ok((state, basis))
     }
@@ -123,14 +117,10 @@ impl Approved<'_> {
         self.stages.iter().position(|reached| *reached == stage).filter(|_| is_recorded).ok_or_else(|| self.refused("changed after its schema was compared with the declared one"))
     }
 
-    fn remaining(&self, position: usize, live: &Catalog) -> impl Iterator<Item = (&Step, Budget)> {
-        let is_blocking = |step: &Step| step.effects.iter().any(|effect| effect.blocks != Blocks::Nothing);
+    fn remaining(&self, position: usize, live: &Catalog) -> impl Iterator<Item = &Step> {
         let invalid = live.unusable_indexes().cloned().collect::<BTreeSet<_>>();
         let is_due = move |place: usize, step: &Step| place + 1 >= position || matches!(&step.mode, Mode::Index(index) if invalid.contains(index));
-        self.steps.iter().enumerate().filter(move |(place, step)| is_due(*place, step)).map(move |(_, step)| match Budget::from(&step.mode) {
-            Budget::Whole if !is_blocking(step) => (step, Budget::Waits),
-            budget => (step, budget),
-        })
+        self.steps.iter().enumerate().filter(move |(place, step)| is_due(*place, step)).map(|(_, step)| step)
     }
 
     fn confirm(&self, reached: &State, declared: &Catalog) -> Result<(), PostgresError> {
@@ -169,7 +159,6 @@ pub struct Session<'session> {
     role: String,
     database: String,
     limits: Limits,
-    patience: Duration,
     report: &'session (dyn Fn(Progress<'_>) + Sync),
 }
 
@@ -188,10 +177,27 @@ impl<'session> Session<'session> {
         let (locked, blockers) = watched(LOCK.acquire(owner), limits.lock_timeout / 2, &mut *companion, backend, &|_| ()).await;
         let mut owner = locked.map_err(|failure| failed_statement(&database, "SELECT pg_advisory_lock", failure.into(), blockers))?;
         execute(owner.as_mut(), "SET lock_timeout = 0".to_owned()).await?;
-        Ok(Self { owner, companion, backend, role, database, limits, patience: limits.patience.saturating_sub(started.elapsed()), report })
+        let limits = Limits { patience: limits.patience.saturating_sub(started.elapsed()), ..limits };
+        Ok(Self { owner, companion, backend, role, database, limits, report })
     }
 
-    pub async fn run(&mut self, steps: impl IntoIterator<Item = &Step>) -> Result<(), PostgresError> { self.perform(steps.into_iter().map(|step| (step, Budget::from(&step.mode)))).await }
+    pub async fn run(&mut self, steps: impl IntoIterator<Item = &Step>) -> Result<(), PostgresError> {
+        let steps = steps.into_iter().collect_vec();
+        let formats = sqlx::query_scalar::<_, String>(include_str!("formats.sql")).bind(&self.role).fetch_optional(&mut *self.companion).await?;
+        if let Some(formats) = formats {
+            execute(self.owner.as_mut(), formats.clone()).await?;
+            execute(&mut *self.companion, formats).await?;
+        }
+        let (observer, total) = (self.report, steps.len());
+        for (position, &step) in iter::zip(1.., &steps) {
+            let report = |event: Event<'_>| observer(Progress { step, position, total, event });
+            report(Event::Started);
+            let advanced = self.advance(step, &report).await;
+            advanced.map_err(|failure| failure.with_remaining_steps(steps.iter().skip(position - 1).copied()))?;
+            report(Event::Completed);
+        }
+        Ok(())
+    }
 
     pub(crate) async fn settle(mut self, approved: &Approved<'_>, preparation: Option<&Step>) -> Result<(), PostgresError> {
         let Approved { environment, declaration: Declaration { partitions, needed_versions, .. }, .. } = approved;
@@ -201,10 +207,9 @@ impl<'session> Session<'session> {
             let is_done = state.settled(&approved.version, &basis, needed_versions).is_some_and(|recorded| preparation.is_none() || planned != Some(recorded));
             if !is_done {
                 let position = approved.position(&state)?;
-                let preparing = preparation.filter(|_| position == 0).map(|step| (step, Budget::Waits));
-                self.perform(preparing).await?;
+                self.run(preparation.filter(|_| position == 0)).await?;
                 SCHEMA.reconcile(self.owner.as_mut()).await?;
-                self.perform(approved.remaining(position, &state.catalog)).await?;
+                self.run(approved.remaining(position, &state.catalog)).await?;
                 let (reached, basis) = environment.observe(&mut *self.companion).await?;
                 approved.confirm(&reached, declared)?;
                 self.record(approved, declared, basis).await?;
@@ -224,41 +229,23 @@ impl<'session> Session<'session> {
         Ok(transaction.commit().await?)
     }
 
-    async fn perform<'step>(&mut self, steps: impl IntoIterator<Item = (&'step Step, Budget)>) -> Result<(), PostgresError> {
-        let steps = steps.into_iter().collect_vec();
-        let formats = sqlx::query_scalar::<_, String>(include_str!("formats.sql")).bind(&self.role).fetch_optional(&mut *self.companion).await?;
-        if let Some(formats) = formats {
-            execute(self.owner.as_mut(), formats.clone()).await?;
-            execute(&mut *self.companion, formats).await?;
-        }
-        let (observer, total) = (self.report, steps.len());
-        for (position, &(step, budget)) in iter::zip(1.., &steps) {
-            let report = |event: Event<'_>| observer(Progress { step, position, total, event });
-            report(Event::Started);
-            let advanced = self.advance(step, budget, &report).await;
-            advanced.map_err(|failure| failure.with_remaining_steps(steps.iter().skip(position - 1).map(|(step, _)| *step)))?;
-            report(Event::Completed);
-        }
-        Ok(())
-    }
-
-    async fn advance(&mut self, step: &Step, budget: Budget, report: &(dyn Fn(Event<'_>) + Sync)) -> Result<(), PostgresError> {
+    async fn advance(&mut self, step: &Step, report: &(dyn Fn(Event<'_>) + Sync)) -> Result<(), PostgresError> {
         let Step { mode, statements, .. } = step;
         match mode {
             Mode::Alone | Mode::Index(_) => {
                 let running = async |session: &mut Self| {
                     for statement in statements {
-                        session.send(slice::from_ref(statement), budget, report).await?;
+                        session.send(slice::from_ref(statement), mode, report).await?;
                     }
                     Ok::<_, Halt>(())
                 };
                 match (self.persist(running).await, mode, statements.as_slice()) {
                     (Err(failure), Mode::Index(_), [discard, _]) =>
-                        PostgresError::cleaned(Err(failure), self.persist(async |session| session.send(slice::from_ref(discard), budget, report).await).await),
+                        PostgresError::cleaned(Err(failure), self.persist(async |session| session.send(slice::from_ref(discard), mode, report).await).await),
                     (settled, ..) => settled,
                 }
             }
-            Mode::Transaction(_) | Mode::Build => self.persist(async |session| session.send(statements, budget, report).await).await,
+            Mode::Transaction(_) | Mode::Build => self.persist(async |session| session.send(statements, mode, report).await).await,
             Mode::Backfill { relation, columns } => {
                 let Self { companion, database, limits, .. } = self;
                 let mut backfill = Backfill::new(relation, columns, limits.lock_timeout);
@@ -279,30 +266,30 @@ impl<'session> Session<'session> {
                 Err(Halt::Failed(failure)) => break Err(failure),
                 Ok(()) => break Ok(()),
             };
-            let next = pauses.next().and_then(|pause| Some((pause, self.patience.checked_sub(started.elapsed() + pause)?)));
+            let next = pauses.next().and_then(|pause| Some((pause, self.limits.patience.checked_sub(started.elapsed() + pause)?)));
             let Some((pause, patience)) = next else { break Err(contended) };
-            self.patience = patience;
+            self.limits.patience = patience;
             sleep(pause).await;
         }
     }
 
-    async fn send(&mut self, statements: &[String], budget: Budget, report: &(dyn Fn(Event<'_>) + Sync)) -> Result<(), Halt> {
+    async fn send(&mut self, statements: &[String], mode: &Mode, report: &(dyn Fn(Event<'_>) + Sync)) -> Result<(), Halt> {
         let Self { owner, companion, backend, database, limits: Limits { lock_timeout, .. }, .. } = self;
-        let started = Instant::now();
-        let mut answers = sqlx::raw_sql(AssertSqlSafe(budget.message(statements, *lock_timeout))).fetch_many(owner.as_mut());
+        let (is_limited, started) = (*mode == Mode::Transaction(Some(Work::Definition)), Instant::now());
+        let mut answers = sqlx::raw_sql(AssertSqlSafe(mode.message(statements, *lock_timeout))).fetch_many(owner.as_mut());
         let (mut begun, mut blocking) = (0_usize, Vec::new());
         loop {
-            let limit = if budget == Budget::Whole { lock_timeout.saturating_sub(started.elapsed()) } else { *lock_timeout };
+            let limit = if is_limited { lock_timeout.saturating_sub(started.elapsed()) } else { *lock_timeout };
             let (answer, blockers) = watched(answers.next(), limit / 4, companion, *backend, report).await;
             blocking = if blockers.is_empty() { blocking } else { blockers };
             match answer {
-                Some(Ok(answer)) => begun += usize::from(answer.right().is_some_and(|row| row.try_column(Budget::MARK).is_ok())),
+                Some(Ok(answer)) => begun += usize::from(answer.right().is_some_and(|row| row.try_column(Mode::MARK).is_ok())),
                 Some(Err(failure)) => {
                     let failure = PostgresError::from(failure);
                     let blockers = if failure.kind() == ErrorKind::ResourceBusy { blocking } else { Vec::new() };
                     let statement = statements.get(begun.saturating_sub(1)).map_or("COMMIT", String::as_str);
                     let failure = failed_statement(database, statement, failure, blockers);
-                    let is_spent = budget == Budget::Whole && started.elapsed() >= *lock_timeout / 2;
+                    let is_spent = is_limited && started.elapsed() >= *lock_timeout / 2;
                     let is_cancelled = failure.code() == Some("57014") && !is_spent;
                     break Err(if is_cancelled { Halt::Failed(failure) } else { failure.into() });
                 }
@@ -330,43 +317,6 @@ impl Debug for Session<'_> {
     }
 }
 
-// --- [BUDGETS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Budget {
-    Alone,
-    Unlimited,
-    Waits,
-    Whole,
-}
-
-impl Budget {
-    const MARK: &str = "next statement";
-
-    fn message(self, statements: &[String], lock_timeout: Duration) -> String {
-        let limit = setting(lock_timeout);
-        let mark = match self {
-            Self::Alone => return statements.concat(),
-            Self::Unlimited => "true".to_owned(),
-            Self::Waits => format!("set_config('lock_timeout', '{limit}', true)"),
-            Self::Whole => format!("set_config('statement_timeout', greatest(1, ceil({limit} - 1000 * extract(epoch FROM clock_timestamp() - now())))::int::text, true)"),
-        };
-        let mark = format!("SELECT {mark} AS \"{}\"", Self::MARK);
-        iter::once(mark.as_str()).chain(statements.iter().flat_map(|statement| [statement.as_str(), mark.as_str()])).join("\n;\n")
-    }
-}
-
-impl From<&Mode> for Budget {
-    fn from(mode: &Mode) -> Self {
-        match mode {
-            Mode::Alone | Mode::Index(_) | Mode::Backfill { .. } => Self::Alone,
-            Mode::Build => Self::Unlimited,
-            Mode::Transaction(Work::Definition) => Self::Whole,
-            Mode::Transaction(Work::Scan | Work::Build | Work::Rewrite | Work::Backfill) => Self::Waits,
-        }
-    }
-}
-
 enum Halt {
     Contended(PostgresError),
     Failed(PostgresError),
@@ -378,17 +328,34 @@ impl From<PostgresError> for Halt {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Mode {
+    const MARK: &str = "next statement";
+
+    fn message(&self, statements: &[String], lock_timeout: Duration) -> String {
+        let limit = setting(lock_timeout);
+        let mark = match self {
+            Self::Alone | Self::Index(_) | Self::Backfill { .. } => return statements.concat(),
+            Self::Build => "true".to_owned(),
+            Self::Transaction(Some(Work::Definition)) => format!("set_config('statement_timeout', greatest(1, ceil({limit} - 1000 * extract(epoch FROM clock_timestamp() - now())))::int::text, true)"),
+            Self::Transaction(None | Some(Work::Scan | Work::Build | Work::Rewrite | Work::Backfill)) => format!("set_config('lock_timeout', '{limit}', true)"),
+        };
+        let mark = format!("SELECT {mark} AS \"{}\"", Self::MARK);
+        iter::once(mark.as_str()).chain(statements.iter().flat_map(|statement| [statement.as_str(), mark.as_str()])).join("\n;\n")
+    }
+}
+
 impl Server<'_> {
     pub async fn schema_compatibility(&self, database: &str, versions: &BTreeSet<String>) -> Result<BTreeMap<String, Compatibility>, PostgresError> {
-        let scope = Scope { reserved: self.reserved_schemas, .. };
+        let scope = Scope { reserved: self.reserved_schemas.iter().map(|&schema| schema.to_owned()).collect(), .. };
         self.with_cluster(database, async |connection| Ok(State::read(connection, &scope).await?.compatibility(versions))).await
     }
 
     pub(crate) async fn settle_schema(&self, approved: &Approved<'_>, preparation: Option<&Step>, report: &(dyn Fn(Progress<'_>) + Sync)) -> Result<(), PostgresError> {
         let Approved { login: Login { user, password }, declaration, .. } = approved;
-        let options = self.login(user, password, &approved.database).maintenance_options(Duration::ZERO)?.extra_float_digits(None);
+        let owner = self.login(user, password, &approved.database);
+        let options = owner.maintenance_options(Duration::ZERO)?.extra_float_digits(None);
         let settling = self.with_cluster(&approved.database, async |companion| {
-            let running = self.with_options(options, async |connection| {
+            let running = owner.with_options(options, async |connection| {
                 let opened = Session::open(connection, companion, declaration.limits, report).await;
                 let session = opened.map_err(|failure| failure.with_remaining_steps(approved.steps.iter()))?;
                 session.settle(approved, preparation).await

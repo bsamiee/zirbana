@@ -1,4 +1,4 @@
-#![feature(associated_type_defaults, default_field_values, error_reporter, mut_restriction, nonpoison_mutex, once_cell_try, sync_nonpoison, type_changing_struct_update)]
+#![feature(associated_type_defaults, default_field_values, error_reporter, mut_restriction, nonpoison_mutex, once_cell_try, sync_nonpoison, trait_alias, type_changing_struct_update)]
 #![cfg_attr(feature = "google-compute", feature(macro_metavar_expr_concat))]
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -44,6 +44,6 @@ pub use operations::{Mutations, Operation, Progress, gone};
 pub use orders::{Act, Awaiting, Conclusion, Evidence, Guarantees, Idempotency, Intent, Journal, Order, Submission};
 pub use polling::{Deadline, Limits, Pending, PollingBackoff, uncontended};
 pub use provider::{Login, Provider};
-pub use resource::{Condition, Discovery, Holder, Identity, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, Ownership, Resource, SecretVersion};
+pub use resource::{Condition, Discovery, Identity, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, Ownership, Resource, SecretVersion};
 pub use supplier::{Scope, Supplier};
-pub use survey::{Records, Survey, Surveyed};
+pub use survey::{Holder, Records, Survey, Surveyed};

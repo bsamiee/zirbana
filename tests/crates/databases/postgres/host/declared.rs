@@ -5,16 +5,18 @@ use std::path::PathBuf;
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
 use zirbana_docker::DockerError;
-use zirbana_postgres::PostgresError;
-use zirbana_postgres::databases::{Contents, Effect, Refusal};
+use zirbana_postgres::databases::{Acquisition, Contents, Effect, Refusal};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::hazards::{HazardKind, Renamed};
+use zirbana_postgres::installation::{ADMINISTRATOR, RoleNames};
+use zirbana_postgres::schema::Desired;
 use zirbana_postgres::schema::catalog::Work;
 use zirbana_postgres::schema::changes::{self, Blocks, Conflict};
-use zirbana_postgres_tests::stated;
+use zirbana_postgres::{Connection, DatabaseSpec, Hosting, PostgresError, Server, ServerSpec};
+use zirbana_postgres_tests::{SharedServer, replicated_server, stated};
 use zirbana_terminal::process::CommandError;
 
-use super::{App, Folder, hazards, planned, renames, same, unapproved};
+use super::{Administrator, App, Folder, hazards, left, planned, renames, same, unapproved};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -209,7 +211,7 @@ async fn an_index_from_before_an_update_of_its_extension_is_listed_until_it_is_r
     let app = App { extensions: [("pg_trgm".to_owned(), Some("1.5".to_owned()))].into(), ..App::new("tests")? };
     let updated = [("pg_trgm".to_owned(), None)].into();
     let outdated = async |updates: &[ExtensionChange]| {
-        let indexes = app.server().outdated_indexes(&app.name, updates).await?;
+        let indexes = app.server().outdated_indexes(&app.name, updates).await?.map_or_default(|outdated| outdated.indexes);
         Ok::<_, PostgresError>(indexes.into_iter().map(|index| (index.name, index.extensions)).collect::<Vec<_>>())
     };
     app.reconcile(app.with(&folder)).await?;
@@ -221,6 +223,14 @@ async fn an_index_from_before_an_update_of_its_extension_is_listed_until_it_is_r
     assert_eq!(outdated(&[]).await?, by_words, "the index once its extension was updated, and after a change that rebuilds nothing");
     app.server().rebuild_indexes(&app.name, &["by_words".to_owned()]).await?;
     assert_eq!(outdated(&[]).await?, [], "the index after its rebuild");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_database_gets_its_schema_where_the_template_belongs_to_the_supplier() -> Result<(), Box<dyn Error>> {
+    let (app, folder) = (App::new("tests")?.administered_by(Administrator::Supplied).await?, Folder::new("CREATE TABLE note (body text);"));
+    app.reconcile(app.with(&folder)).await?;
+    assert_eq!(app.left(app.with(&folder)).await?, None, "the plan of a database whose administrator owns neither its template nor the schema `public` there");
     Ok(())
 }
 
@@ -241,6 +251,37 @@ async fn a_folder_postgresql_refuses_leaves_the_schema_and_is_told_the_reason() 
 }
 
 #[tokio::test]
+async fn a_folder_that_declares_a_schema_of_the_library_is_refused() -> Result<(), Box<dyn Error>> {
+    let app = App::new("tests")?;
+    let refused = app.left(app.with(&Folder::new("CREATE SCHEMA observed;"))).await;
+    let is_named = matches!(&refused, Err(PostgresError::Conflict { conflict: deref!(Conflict::Reserved(schemas)), .. }) if schemas.first() == "observed");
+    assert!(is_named, "{refused:?} for a schema that the server reserves");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_schema_is_compared_by_an_image_of_the_same_major_version_alone() -> Result<(), Box<dyn Error>> {
+    let (current, folder) = (SharedServer::of_this_run()?, Folder::new("CREATE TABLE note (body text);"));
+    let app = App::on(&SharedServer::of_the_oldest_version()?, "tests").administered_by(Administrator::Supplied).await?;
+    let schema = Some(Desired::Declared(folder.declaration(current.evaluation())));
+    let refused = app.left(app.creating(Contents { schema, ..app.contents() })).await;
+    assert!(matches!(&refused, Err(PostgresError::Refused { reason, .. }) if reason.contains("runs on PostgreSQL 18")), "{refused:?} for a server older than its image");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_standby_takes_no_change_of_a_schema() -> Result<(), Box<dyn Error>> {
+    let ([_, standby], shared, folder) = (replicated_server()?, SharedServer::of_this_run()?, Folder::new("CREATE TABLE note (body text);"));
+    let (roles, schema) = (RoleNames::single(ADMINISTRATOR), Some(Desired::Declared(folder.declaration(shared.evaluation()))));
+    let database = DatabaseSpec { name: ADMINISTRATOR, roles: &roles, acquisition: Acquisition::Contents(Contents { schema, .. }), .. };
+    let spec = ServerSpec { databases: vec![database], credentials: [(ADMINISTRATOR, shared.password)].into(), .. };
+    let server = Server { administrator: Connection { port: standby, password: shared.password, .. }, hosting: Hosting::Managed, ..*shared.server("tests") };
+    let refused = left(&server, &spec).await;
+    assert!(matches!(&refused, Err(PostgresError::Refused { reason, .. }) if reason.contains("stands on a standby")), "{refused:?} for a server that follows another");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_before_and_after_the_first_schema() -> Result<(), Box<dyn Error>> {
     const DECLARING: &str =
         "CREATE SEQUENCE ticket; CREATE TABLE note (body text); CREATE TABLE shape AS SELECT body FROM note WITH NO DATA; CREATE TEMP TABLE draft (n int); INSERT INTO draft VALUES (1);
@@ -256,12 +297,12 @@ async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_befo
         ("30.sql", "DO $$ BEGIN PERFORM fill(); PERFORM fill(); END $$;", &[("DO $$ BEGIN PERFORM fill(); PERFORM fill(); END $$", Effect::Rows)]),
         ("40.sql", "CREATE TABLE copied AS SELECT 'row' AS body;", &[("CREATE TABLE copied AS SELECT 'row' AS body", Effect::Rows)]),
         ("50.sql", "GRANT CONNECT ON DATABASE NAME TO PUBLIC;", &[("GRANT ON DATABASE NAME", Effect::Privileges)]),
-        ("60.sql", "ALTER DATABASE NAME SET timezone = 'Asia/Tehran';", &[("ALTER DATABASE NAME SET", Effect::Settings)]),
         ("it's.sql", "GRANT SELECT ON note TO PUBLIC; REVOKE ALL ON FUNCTION fill() FROM PUBLIC; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;", &[
             ("GRANT SELECT ON note TO PUBLIC", Effect::Privileges),
             ("REVOKE ALL ON FUNCTION fill() FROM PUBLIC", Effect::Privileges),
             ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC", Effect::Privileges),
         ]),
+        ("later/60.SQL", "ALTER DATABASE NAME SET timezone = 'Asia/Tehran';", &[("ALTER DATABASE NAME SET", Effect::Settings)]),
     ];
     let app = App::new("tests")?;
     let plain = Folder { files: BTreeMap::from([("00.sql".into(), DECLARING.as_bytes().to_vec())]), .. };

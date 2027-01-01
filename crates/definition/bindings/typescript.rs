@@ -22,14 +22,16 @@ impl Spelling {
     pub fn annotation(self, annotation: &Type) -> String { self.spelled(annotation, &str::to_owned) }
 
     pub fn declarations(self, types: &Types) -> String {
-        let declared = types.declarations.iter().map(|(name, Declaration { description, is_generic, body, .. })| {
-            let target = if *is_generic { format!("{name}<T>") } else { name.clone() };
-            let content = self.body(types, body, &str::to_owned);
+        let declared = types.declarations.iter().filter(|(name, _)| wrapper(types, name).is_none()).map(|(name, Declaration { description, body })| {
+            let target = if body.is_generic() { format!("{name}<T>") } else { name.clone() };
+            let content = self.body(types, body, &|name| self.declared(types, name));
             let declared = if body.fields().is_some() { format!("interface {target} {content}") } else { format!("type {target} = {content};") };
             format!("{}export {declared}\n", documentation("", description.as_deref()))
         });
         declared.collect_vec().join("\n")
     }
+
+    fn declared(self, types: &Types, name: &str) -> String { wrapper(types, name).map_or_else(|| name.to_owned(), |body| self.body(types, body, &|name| self.declared(types, name))) }
 
     pub(crate) fn spelled(self, annotation: &Type, named: &impl Fn(&str) -> String) -> String {
         annotation.render(&|shape| match shape {
@@ -90,6 +92,12 @@ impl Spelling {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn wrapper<'types>(types: &'types Types, name: &str) -> Option<&'types Body> {
+    let Declaration { description: None, body } = types.declarations.get(name)? else { return None };
+    let is_part = types.union_of(name).is_some_and(|(union, _)| name.starts_with(union)) && !types.roots.iter().filter_map(Type::declared).any(|root| root == name);
+    Some(body).filter(|body| is_part && !body.is_generic() && matches!(body.fields(), Some([Field { description: None, .. }])))
+}
+
 // --- [LAYOUT]
 
 pub fn documentation(indentation: &str, text: Option<&str>) -> String {
@@ -118,7 +126,7 @@ pub(crate) fn indented(text: &str) -> String { text.lines().map(|line| if line.i
 pub fn identifier(name: String) -> String {
     const RESERVED: &str = "arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in \
         instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
-    unreserved(name, RESERVED)
+    unreserved(name, RESERVED, |name| format!("{name}_"))
 }
 
 // --- [LITERALS]

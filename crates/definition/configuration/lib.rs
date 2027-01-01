@@ -23,6 +23,6 @@ mod typescript;
 pub use access::Library;
 pub use descriptions::{Interface, Variables};
 pub use discovery::SourceTree;
-pub use errors::{ProjectError, RenderError, WriteError};
+pub use errors::{ProjectError, RenderError, RenderErrors, WriteError};
 pub use generated_files::Written;
 pub use reader::{Inputs, Language, Reader};

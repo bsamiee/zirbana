@@ -1,11 +1,12 @@
-use core::{assert_matches, num::NonZero, time::Duration};
+use core::{assert_matches, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 
 use http::StatusCode;
 use jiff::Timestamp;
 use rstest::rstest;
 use tempfile::NamedTempFile;
-use zirbana_accounts::{ProviderError, Refusal, Status};
+use zirbana_accounts::{ProviderError, Status};
 use zirbana_accounts_tests::reply;
 use zirbana_object_storage::{BucketChanges, BucketError, Enforcement, ObjectStorage};
 
@@ -18,7 +19,7 @@ fn holding(objects: impl IntoIterator<Item = String>) -> Contents { Contents { o
 
 async fn archived(storage: &ObjectStorage) -> Result<NamedTempFile, BucketError> {
     let archive = NamedTempFile::new()?;
-    storage.snapshot_bucket(BUCKET, |_| false).await?.capture(archive.reopen()?).await?.complete()?;
+    storage.snapshot_bucket(BUCKET, |_| false).await?.capture(archive.reopen()?).await?;
     Ok(archive)
 }
 
@@ -41,14 +42,12 @@ async fn an_emptied_bucket_keeps_only_what_was_replaced_since_its_listing(#[case
 }
 
 #[rstest]
-#[case::object_that_is_gone("NoSuchKey", (false, None))]
-#[case::bucket_that_is_gone("NoSuchBucket", (true, Some(Refusal::Invalid("its bucket does not exist"))))]
+#[case::object_that_is_gone("NoSuchKey", Ok(()))]
+#[case::bucket_that_is_gone("NoSuchBucket", Err(ErrorKind::InvalidInput))]
 #[tokio::test]
-async fn a_deletion_is_done_where_the_object_is_gone_and_refused_where_its_bucket_is(#[case] code: &str, #[case] want: (bool, Option<Refusal>)) {
-    let answer = format!("<Error><Code>{code}</Code></Error>");
-    let storage = storage(STORE, move |_| Some(reply(StatusCode::NOT_FOUND, answer.clone())));
-    let deleted = storage.object(BUCKET, "row").delete().await;
-    assert_eq!((deleted.is_err(), deleted.as_ref().err().and_then(ProviderError::refusal)), want, "{deleted:?}");
+async fn a_deletion_is_done_where_the_object_is_gone_and_refused_where_its_bucket_is(#[case] code: &'static str, #[case] want: Result<(), ErrorKind>) {
+    let storage = storage(STORE, move |_| Some(reply(StatusCode::NOT_FOUND, format!("<Error><Code>{code}</Code></Error>"))));
+    assert_eq!(storage.object(BUCKET, "row").delete().await.map_err(|error| error.kind()), want, "a store that answers {code}");
 }
 
 #[tokio::test]
@@ -57,7 +56,7 @@ async fn an_upload_is_aborted_once_it_is_selected_and_receives_nothing_more() ->
     let uploads = [("idle", "video", 10, 20), ("receiving", "video", 10, 50), ("late", "video", 60, 60), ("another", "audio", 10, 20)];
     let uploads = uploads.map(|(id, key, begun, received)| (id, OpenUpload { key, begun: at(begun), received: at(received) }));
     let store = Store::from(Contents { uploads: uploads.into(), ..Contents::default() });
-    let failed = store.open(STORE).abort_uploads(BUCKET, "", |key, received| key == "video" && received <= at(40), NonZero::<usize>::MIN).await?;
+    let failed = store.open(STORE).abort_uploads(BUCKET, "", |key, received| key == "video" && received <= at(40)).await?;
     assert_matches!(failed.as_slice(), []);
     assert_eq!(store.change(|contents| contents.uploads.keys().copied().collect::<BTreeSet<_>>()), ["another", "late", "receiving"].into());
     Ok(())
@@ -82,6 +81,20 @@ async fn a_removal_the_store_cannot_guard_is_refused_unless_it_can_be_undone(#[c
     };
     assert_eq!((plan.changes(), plan.conditions().remove), (BucketChanges { removed: 1, ..BucketChanges::default() }, Some(remove)), "what the reviewer reads");
     assert_eq!(store.objects().contains_key("row"), is_left, "whether the object is still there");
+    Ok(())
+}
+
+#[rstest]
+#[case::its_tags(|contents: &mut Contents| contents.tags = "<Tag><Key>owner</Key><Value>editor</Value></Tag>")]
+#[case::its_legal_hold(|contents: &mut Contents| contents.is_held = true)]
+#[tokio::test]
+async fn an_edit_that_leaves_the_etag_invalidates_a_reviewed_restore(#[case] edit: fn(&mut Contents)) -> Result<(), BucketError> {
+    let store = Store::from(holding(["row".to_owned()]));
+    let (storage, archive) = (store.open(STORE), archived(&Store::default().open(STORE)).await?);
+    let plan = storage.stage_bucket(BUCKET, archive.path()).await?;
+    store.change(edit);
+    assert_matches!(storage.install_bucket(archive.path(), &plan).await, Err(BucketError::Changed(key)) if key == "row");
+    assert!(store.objects().contains_key("row"), "the edit of somebody else is still there");
     Ok(())
 }
 

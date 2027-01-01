@@ -21,7 +21,7 @@ use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
 use zirbana_ssh::Client;
 use zirbana_volumes::mounts::Mount;
-use zirbana_volumes::{Tree, VersionId};
+use zirbana_volumes::{Pause, Tree, VersionId};
 
 use super::data::{Captured, Contents, Opened, summary};
 use super::{Archives, volumes};
@@ -32,7 +32,6 @@ use crate::state::Snapshot;
 use crate::state::volumes::{Layout, Published};
 use crate::state::work::continuity::{Data, Selector};
 use crate::state::work::duties::ArchiveFolder;
-use crate::state::work::filesystems::DiskExport;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,11 +56,9 @@ impl<'run> ArchivedVersion<'run> {
     }
 
     pub(crate) async fn download(&self) -> Result<NamedTempFile, DeploymentError> {
-        let Self { archives, archive, .. } = self;
-        let downloading = async || Ok::<_, DeploymentError>(archives.repository().await?.download(archive, NamedTempFile::new()?).await?.file);
-        let file = archives.operator.run.bounded(downloading).await?;
-        archives.finished().await;
-        Ok(file)
+        let (run, repository) = (self.archives.operator.run, self.archives.repository().await?);
+        let downloading = run.bounded(async || Ok::<_, DeploymentError>(repository.download(&self.archive, NamedTempFile::new()?).await?.file));
+        run.settling(downloading, repository.finished()).await
     }
 }
 
@@ -109,10 +106,9 @@ impl SharedVolume<'_> {
     }
 
     async fn server(&self) -> Result<Option<(Machine, &Path)>, DeploymentError> {
-        let serving = self.state.file_server(self.filesystem).filter(|on| !self.state.target(on.name()).is_down());
-        let exported = self.state.outputs::<DiskExport>(&self.filesystem.into());
-        let Some((on, exported)) = serving.zip(exported) else { return Ok(None) };
-        Ok(Some((self.client(on).await?.into(), exported.directory.as_path())))
+        let serving = self.state.export(&self.filesystem.into()).filter(|export| !self.state.target(export.work.on.name()).is_down());
+        let opening = serving.map(async |export| Ok::<_, DeploymentError>((self.client(&export.work.on).await?.into(), export.disk.directory.as_path())));
+        OptionFuture::from(opening).await.transpose()
     }
 
     async fn sites(&self) -> Result<Vec<Site>, DeploymentError> {
@@ -185,7 +181,6 @@ impl SharedVolume<'_> {
     }
 
     async fn archive_data(&self, file: &NamedTempFile) -> Result<Timestamp, DeploymentError> {
-        const COPY: Duration = Duration::from_hours(12);
         const ATTEMPTS: usize = 2;
         let sites = self.sites().await?;
         let first = sites.first().ok_or_else(|| self.refuse("is mounted on no machine that answers"))?;
@@ -205,7 +200,7 @@ impl SharedVolume<'_> {
                 standstill = Some(self.standstill(&sites).await?);
                 Ok::<_, DeploymentError>(())
             };
-            let captured = data.capture(id, &writers, PAUSE, COPY, pausing).await;
+            let captured = data.capture(id, Pause { writers: &writers, limit: PAUSE, .. }, pausing).await;
             let resumed = self.resume(standstill).await;
             let (tree, (at, left)) = (captured?, resumed?);
             ran = left;

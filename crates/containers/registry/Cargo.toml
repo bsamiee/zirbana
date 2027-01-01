@@ -17,12 +17,11 @@ bench = false
 [[test]]
 name = "registry"
 path = "../../../tests/crates/containers/registry/main.rs"
-required-features = ["layout", "server"]
+required-features = ["server"]
 
 [features]
-default = ["layout", "server"]
-layout = ["dep:digest-io", "dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "fs-err/tokio", "tokio/fs", "tokio/io-util"]
-server = ["layout", "dep:axum", "tokio/net"]
+default = ["server"]
+server = ["dep:axum", "tokio/net"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio"], optional = true }
@@ -30,10 +29,10 @@ backon.workspace = true
 base64.workspace = true
 bytes.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
-digest-io = { workspace = true, optional = true }
+digest-io.workspace = true
 docker_credential.workspace = true
-flate2 = { workspace = true, optional = true }
-fs-err.workspace = true
+flate2.workspace = true
+fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 hex.workspace = true
 http.workspace = true
@@ -51,23 +50,23 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 sha2.workspace = true
-tar = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
+tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["io"], optional = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
 tower.workspace = true
 tracing.workspace = true
-url.workspace = true
 
 [dev-dependencies]
-axum = { workspace = true, features = ["json", "query"] }
+axum = { workspace = true, features = ["json"] }
 rcgen.workspace = true
 rstest.workspace = true
 tls-listener.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true

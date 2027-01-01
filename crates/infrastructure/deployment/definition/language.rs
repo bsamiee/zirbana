@@ -11,11 +11,10 @@ use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::{io::stderr, process::Command, task::spawn_blocking};
-use zirbana_build::{Application, Content, Ecosystem};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{self, CommandError, ExitStatus, line};
+use zirbana_terminal::process::{self, CommandOutput, line};
 
 use super::starter::Starter;
 use super::{EvaluationError, unread};
@@ -55,15 +54,6 @@ impl Language {
     pub const fn file(self) -> &'static str { self.runtime().file }
 
     pub(crate) const fn sdk_variable(self) -> &'static str { self.runtime().sdk_variable }
-
-    pub(super) const fn of(content: &Content) -> Self {
-        match content {
-            Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Self::Python,
-            Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Self::CSharp,
-            Content::Application(Application { ecosystem: Ecosystem::Rust { .. }, .. }) => Self::Rust,
-            Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files(_) => Self::TypeScript,
-        }
-    }
 
     pub(super) async fn detect(folder: &Path) -> Result<Self, DeploymentError> { Self::in_folder(folder).await?.ok_or_else(|| EvaluationError::Missing.into()) }
 
@@ -140,10 +130,8 @@ pub(crate) async fn install(host: Host, withheld: &[&str]) -> Result<Host, Deplo
     });
     command.current_dir(&host.root).env("PATH", &host.path);
     let ended = process::run(command, Some(Console::new(stderr(), stderr())), Duration::ZERO, pending::<!>()).await.map_err(|source| DeploymentError::reported(FailureClass::Unavailable, source));
-    let installed = ended.and_then(|Ok(status)| match status {
-        ExitStatus::Exited(0) => Ok(()),
-        ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(DeploymentError::reported(FailureClass::Refused, CommandError { command: words, status, diagnostic: String::new() })),
-    });
+    let installed =
+        ended.and_then(|Ok(status)| CommandOutput { status, stdout: Vec::new(), stderr: Vec::new() }.success(words).map_err(|failed| DeploymentError::reported(FailureClass::Refused, failed)));
     installed.map_err(during("install the packages of the definition"))?;
     Ok(Host { path, ..host })
 }

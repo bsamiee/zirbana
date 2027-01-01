@@ -78,6 +78,6 @@ pub struct Held<T> {
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Held<T> {
     pub async fn perform<V: DeserializeOwned>(&mut self, action: &impl Serialize) -> Result<V, LeaseError> { self.client.perform(&self.handle, action).await }
-    pub async fn release(mut self) -> Result<(), LeaseError> { self.client.release(self.handle).await }
+    pub async fn release(&mut self) -> Result<(), LeaseError> { self.client.release(self.handle.clone()).await }
     pub async fn closed(&mut self) -> LeaseError { self.client.closed().await }
 }

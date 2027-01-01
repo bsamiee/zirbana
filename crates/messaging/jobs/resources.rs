@@ -77,9 +77,7 @@ senders!(Queue: queue, Jobs; QueueSender: queue, Jobs; Stream: stream, Records);
 macro_rules! receivers {
     ($($connection:ty),+) => {$(
         impl Receiver for $connection {
-            async fn worker(&self, config: WorkerConfig) -> Result<Worker, JobsError> {
-                Ok(Postgres::open(self.url.parse()?, self.pool_url.parse()?).await?.queue(self.name.clone(), with_origin(config)))
-            }
+            async fn worker(&self, config: WorkerConfig) -> Result<Worker, JobsError> { open(&self.url, &self.pool_url, self.name.clone(), None, config).await }
         }
     )+};
 }
@@ -88,13 +86,14 @@ receivers!(Queue, QueueReceiver);
 
 impl Subscriber for Stream {
     async fn subscribe(&self, worker: &str, from: InitialPosition, config: WorkerConfig) -> Result<Worker, JobsError> {
-        Ok(Postgres::open(self.url.parse()?, self.pool_url.parse()?).await?.stream(self.name.clone(), format!("{}/{worker}", self.app), from, with_origin(config)))
+        open(&self.url, &self.pool_url, self.name.clone(), Some((format!("{}/{worker}", self.app), from)), config).await
     }
 }
 
-fn with_origin(config: WorkerConfig) -> WorkerConfig {
+pub(crate) async fn open(direct: &str, pooled: &str, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Result<Worker, JobsError> {
     let (origin, replica) = ORIGIN.read().ok().map(|Origin { process, release, replica }| (WorkerOrigin { process, release }, replica)).unzip();
-    WorkerConfig { origin: config.origin.or(origin), replica: config.replica.or(replica.flatten()), ..config }
+    let config = WorkerConfig { origin: config.origin.or(origin), replica: config.replica.or(replica.flatten()), ..config };
+    Ok(Postgres::open(direct.parse()?, pooled.parse()?).await?.worker(name, group, config))
 }
 
 fn schema<M: Message>() -> Result<MessageSchema, JobsError> {

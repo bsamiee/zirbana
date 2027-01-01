@@ -2,7 +2,6 @@ use core::ops::Deref;
 use std::collections::BTreeMap;
 
 use crate::engine::Lease;
-use crate::protocol::Isolation;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -35,20 +34,16 @@ impl<C> Deref for Fixture<C> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn fixture<S: Selection>(selection: S) -> Result<Fixture<S::Connections>, FixtureError> { Engine::default().fixture(selection).await }
-pub async fn own_fixture<S: Selection>(selection: S) -> Result<Fixture<S::Containers>, FixtureError> { Engine::default().own_fixture(selection).await }
+pub async fn fixture<S: Selection>(selection: S) -> Result<Fixture<S::Contents<Shared>>, FixtureError> { Engine::default().fixture(selection).await }
+pub async fn own_fixture<S: Selection>(selection: S) -> Result<Fixture<S::Contents<Own>>, FixtureError> { Engine::default().own_fixture(selection).await }
 
 impl Engine {
-    pub async fn fixture<S: Selection>(&self, selection: S) -> Result<Fixture<S::Connections>, FixtureError> {
-        let Fixture { contents, lease } = self.lease(selection, Isolation::Shared).await?;
-        Ok(Fixture { contents: S::connections(contents), lease })
-    }
+    pub async fn fixture<S: Selection>(&self, selection: S) -> Result<Fixture<S::Contents<Shared>>, FixtureError> { self.lease::<S, Shared>(selection).await }
+    pub async fn own_fixture<S: Selection>(&self, selection: S) -> Result<Fixture<S::Contents<Own>>, FixtureError> { self.lease::<S, Own>(selection).await }
 
-    pub async fn own_fixture<S: Selection>(&self, selection: S) -> Result<Fixture<S::Containers>, FixtureError> { self.lease(selection, Isolation::Own).await }
-
-    async fn lease<S: Selection>(&self, selection: S, instance: Isolation) -> Result<Fixture<S::Containers>, FixtureError> {
-        let lease = self.acquire(selection.subject(), instance).await?;
-        Ok(Fixture { contents: selection.containers(&lease)?, lease })
+    async fn lease<S: Selection, I: Isolation>(&self, selection: S) -> Result<Fixture<S::Contents<I>>, FixtureError> {
+        let lease = self.acquire(selection.subject(), I::INSTANCE).await?;
+        Ok(Fixture { contents: selection.contents::<I>(&lease)?, lease })
     }
 }
 
@@ -57,4 +52,4 @@ impl Engine {
 pub use container::Container;
 pub use engine::Engine;
 pub use errors::{FailureClass, FixtureError};
-pub use selection::{OwnApp, RunningApp, Selection};
+pub use selection::{Isolation, Own, RunningApp, Selection, Shared};

@@ -27,19 +27,11 @@ pub struct AppProcess<T> {
 }
 
 impl<T> AppProcess<T> {
-    pub const fn new(app: &'static str, name: &'static str) -> Self {
-        Self {
-            app,
-            name,
-            value: PhantomData,
-        }
-    }
+    pub const fn new(app: &'static str, name: &'static str) -> Self { Self { app, name, value: PhantomData } }
 }
 
 impl<T> Clone for AppProcess<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
+    fn clone(&self) -> Self { *self }
 }
 
 impl<T> Copy for AppProcess<T> {}
@@ -59,14 +51,7 @@ pub const ORIGIN: Resource<Origin> = Resource::new("zirbana", "ZIRBANA");
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<T> Resource<T> {
-    pub const fn with_request(self, request: Request) -> Resource<T, Request> {
-        Resource {
-            app: self.app,
-            variable: self.variable,
-            request,
-            value: PhantomData,
-        }
-    }
+    pub const fn with_request(self, request: Request) -> Resource<T, Request> { Resource { app: self.app, variable: self.variable, request, value: PhantomData } }
 }
 
 macro_rules! queues {
@@ -87,7 +72,5 @@ queues! {
 }
 
 impl Value for () {
-    fn read(_: &mut dyn FnMut(&str) -> Option<OsString>, _: &str) -> Result<Self, Vec<Fault>> {
-        Ok(())
-    }
+    fn read(_: &mut dyn FnMut(&str) -> Option<OsString>, _: &str) -> Result<Self, Vec<Fault>> { Ok(()) }
 }

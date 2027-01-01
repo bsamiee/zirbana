@@ -1,16 +1,18 @@
 import postgres from 'postgres';
-import type { Queue, RelationalDatabase } from 'zirbana/connections';
+import type { Fixture, Queue, RelationalDatabase } from 'zirbana/connections';
 import { Engine } from 'zirbana/engine';
 import { send, work } from 'zirbana/jobs';
-import { fixture, type Fixture, type Reader } from 'zirbana/testing';
+import { fixture } from 'zirbana/testing';
 
 interface Leases {
     readonly db: Fixture<RelationalDatabase>;
     readonly signed: Fixture<Queue<string>>;
 }
 
+type Process<Connection> = Pick<Fixture<Connection>, 'key' | 'read'>;
+
 interface Shop extends Leases {
-    readonly app: { readonly app: string; readonly resources: Readonly<Record<'db' | 'signed', Fixture>>; readonly processes: { readonly web: Reader<{ readonly url: string }>; readonly 'order-worker': Reader } };
+    readonly app: { readonly app: string; readonly resources: Readonly<Record<'db' | 'signed', Fixture<object>>>; readonly processes: { readonly web: Process<{ readonly url: string }>; readonly 'order-worker': Process<object> } };
 }
 
 const [, , executable = ''] = process.argv;

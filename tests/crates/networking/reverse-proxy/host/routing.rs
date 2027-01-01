@@ -32,7 +32,7 @@ async fn requests_match_their_host_and_path_and_cannot_reach_administration() ->
         ("a.example.com", "/api{{v1}}", braces),
     ];
     let routes = Routes::new(routes.map(|(host, path, backend)| route_to(host, path, backend)))?;
-    proxy.install([("shop", &routes)], WITHIN).await?;
+    proxy.install(&proxy.loaded().await?, [("shop", &routes)], WITHIN).await?;
     let requests = [
         ("A.Example.com", "/", Some(shop)),
         ("a.example.com", "/orders/archive", Some(shop)),
@@ -48,7 +48,7 @@ async fn requests_match_their_host_and_path_and_cannot_reach_administration() ->
     let reached = requests.iter().map(|&(host, path, _)| Ok((host, path, get_backend(&address, host, path)?))).collect::<io::Result<Vec<_>>>()?;
     assert_eq!(reached, requests, "responses through proxy {address}");
     let listens = |port: u16| proxy.host.exec(&format!("nc -z -w 3 {} {port}", proxy.host.address)).is_ok();
-    assert_eq!((listens(80), listens(proxy.administration.port.get())), (true, false), "the network reaches the entry point alone");
+    assert_eq!((listens(80), listens(proxy.administration.get())), (true, false), "the network reaches the entry point alone");
     Ok(())
 }
 
@@ -61,7 +61,7 @@ async fn a_backend_is_reached_by_the_name_docker_gives_its_container() -> Result
     let endpoint = Container::endpoint(&running, &network, NonZero::new(backend.port()).ok_or("no port")?).ok_or("no name in its network")?;
     let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [Backend { endpoint, .. }].into(), .. })]);
     let route = Route { entry_point: HTTP.into(), http: Some(Http { .. }), revisions };
-    proxy.install([("shop", &Routes::new([route])?)], WITHIN).await?;
+    proxy.install(&proxy.loaded().await?, [("shop", &Routes::new([route])?)], WITHIN).await?;
     assert_eq!(get_backend(&address, "any.example.com", "/")?, Some(backend));
     Ok(())
 }

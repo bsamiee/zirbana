@@ -24,7 +24,7 @@ mod replaceable;
 #[async_trait]
 pub trait Store: Debug + Display + Send + Sync {
     async fn read(&self, key: &Path) -> Result<Option<Stored>>;
-    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Since> { Ok(Since::new(known, self.read(key).await?)) }
+    async fn read_since(&self, key: &Path, _known: Option<&UpdateVersion>) -> Result<Option<Stored>> { self.read(key).await }
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>>;
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>>;
 
@@ -40,7 +40,8 @@ pub trait Store: Debug + Display + Send + Sync {
     async fn remove(&self, key: &Path) -> Result<()>;
     async fn watch(&self, _prefix: &Path) -> Result<BoxStream<'static, ()>> { Ok(stream::empty().boxed()) }
     async fn time(&self) -> Result<Option<Timestamp>> { Ok(None) }
-    fn locks(&self) -> Option<&dyn Locks> { None }
+    async fn lock(&self, _key: &Path) -> Result<Option<Box<dyn Any + Send + Sync>>> { Ok(None) }
+    async fn is_locked(&self, _key: &Path) -> Result<Option<bool>> { Ok(None) }
 }
 
 impl dyn Store + '_ {
@@ -74,27 +75,11 @@ impl dyn Store + '_ {
     }
 }
 
-#[async_trait]
-pub trait Locks: Send + Sync {
-    async fn lock(&self, key: &Path) -> Result<Box<dyn Any + Send + Sync>>;
-    async fn is_locked(&self, key: &Path) -> Result<bool>;
-}
-
 #[derive(Debug, Clone)]
 pub struct Stored {
     pub version: UpdateVersion,
     pub modified: Timestamp,
     pub bytes: Bytes,
-}
-
-#[derive(Debug, Clone)]
-pub enum Since {
-    Unchanged,
-    Changed(Option<Stored>),
-}
-
-impl Since {
-    pub fn new(known: Option<&UpdateVersion>, current: Option<Stored>) -> Self { if current.as_ref().map(|stored| &stored.version) == known { Self::Unchanged } else { Self::Changed(current) } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -103,11 +88,8 @@ impl Since {
 impl<T: ObjectStore> Store for T {
     async fn read(&self, key: &Path) -> Result<Option<Stored>> { fetch(self, key, GetOptions::new()).await }
 
-    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Since> {
-        match fetch(self, key, GetOptions::new().with_if_none_match(known.and_then(|version| version.e_tag.as_deref()))).await {
-            Err(Error::NotModified { .. }) => Ok(Since::Unchanged),
-            current => Ok(Since::new(known, current?)),
-        }
+    async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Option<Stored>> {
+        fetch(self, key, GetOptions::new().with_if_none_match(known.and_then(|version| version.e_tag.as_deref()))).await
     }
 
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> {

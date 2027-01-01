@@ -56,7 +56,7 @@ impl StreamPage {
 #[derive(Debug, Clone)]
 pub struct Changes {
     heard: watch::Receiver<bool>,
-    _listening: Postgres,
+    postgres: Postgres,
 }
 
 impl Changes {
@@ -82,20 +82,20 @@ impl<M> Stream<'_, M> {
 }
 
 impl Postgres {
-    pub fn changes(&self, queue: &str) -> Changes { Changes { heard: self.subscribe(queue), _listening: self.clone() } }
+    pub fn changes(&self, queue: &str) -> Changes { Changes { heard: self.subscribe(queue), postgres: self.clone() } }
 
     pub fn follow(&self, stream: String, after: Cursor, limit: NonZero<u16>) -> impl futures::Stream<Item = Result<StreamPage, JobsError>> + Send + use<> {
-        let postgres = self.clone();
         let changes = self.changes(&stream);
-        stream::try_unfold((postgres, stream, after, limit, changes), async |(postgres, stream, after, limit, mut changes)| {
+        stream::try_unfold((stream, after, limit, changes), async |(stream, after, limit, mut changes)| {
             loop {
+                let Changes { postgres, .. } = &changes;
                 let reading =
                     retry_transient(async || with_connection(postgres.pool(), REQUEST_LIMIT, async |connection| postgres.schema().stream(&stream).records(connection, &after, limit).await).await);
                 match reading.await? {
                     StreamPage::Records(records) if records.is_empty() => changes.changed().await,
                     page => {
                         let next = page.next(after);
-                        break Ok(Some((page, (postgres, stream, next, limit, changes))));
+                        break Ok(Some((page, (stream, next, limit, changes))));
                     }
                 }
             }

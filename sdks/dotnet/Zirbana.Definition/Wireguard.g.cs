@@ -7,12 +7,6 @@ using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
-/// <summary>WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it.</summary>
-public sealed partial class WireguardNetwork : Declaration
-{
-    internal WireguardNetwork(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Wireguard
 {
@@ -21,6 +15,6 @@ public static class Wireguard
     /// <param name="port">UDP port at which machines reach each other. <c>apply</c> opens it in the networks it creates, and on machines with <c>upkeep.firewall</c> for the others alone.</param>
     /// <param name="range">Private IPv4 range that numbers the machines, such as <c>10.77.0.0/24</c>. By default, the engine picks one that no machine and no declared network uses, and keeps it.</param>
     /// <param name="relay">Machine that forwards between two others when neither has an address that the other reaches. It can read what it forwards.</param>
-    public static WireguardNetwork Network(long? mtu = null, long? port = null, string? range = null, Machine? relay = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Mesh Network(long? mtu = null, long? port = null, string? range = null, Machine? relay = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Wireguard.Network", new(sourceFilePath, sourceLineNumber)) { Tag = "wireguard.network", Fields = [("mtu", mtu), ("port", port), ("range", range), ("relay", relay)] });
 }

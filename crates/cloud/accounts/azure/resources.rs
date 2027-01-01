@@ -1,5 +1,5 @@
 use core::net::{IpAddr, Ipv4Addr};
-use core::{future::ready, iter};
+use core::{future::ready, iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -9,12 +9,12 @@ use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use reqwest::{Method, Url};
 use serde::de::{DeserializeOwned, Error};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser};
 use serde_json::{Map, Value, json};
 use serde_path_to_error::Track;
 use uuid::Uuid;
 
-use super::{Client, PROVIDER, location_name, progress, provisioning};
+use super::{Client, PROVIDER, location_name, progress};
 use crate::errors::{ProviderError, Refusal, Status, present};
 use crate::natives::{Endpoint, Kind, Natives};
 use crate::operations::{Operation, Progress};
@@ -82,7 +82,7 @@ pub struct Resource<P> {
     pub managed_by: Option<String>,
     pub managed_by_extended: Option<Vec<String>>,
     #[serde(skip)]
-    pub provisioning: Option<PollerStatus>,
+    pub received: Map<String, Value>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -90,12 +90,13 @@ pub struct Resource<P> {
 impl<P> Resource<P> {
     pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
     pub fn owner(&self) -> Option<Owner> { self.tag(Owner::KEY).map_or_else(|| Owner::named(NAME, self.id.as_deref()?.rsplit('/').next()?), Owner::parse) }
+    pub fn guid(&self) -> Option<&str> { self.received.get("resourceGuid")?.as_str() }
     pub fn created_at(&self) -> Option<&str> { self.rest.get("systemData")?.get("createdAt")?.as_str() }
     pub fn path(&self) -> Result<&str, ProviderError> { self.id.as_deref().ok_or_else(|| self.incomplete()) }
     pub fn incomplete(&self) -> ProviderError { ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource")) }
 
     pub fn condition(&self) -> Condition {
-        match &self.provisioning {
+        match self.received.get("provisioningState").and_then(Value::as_str).map(PollerStatus::from) {
             Some(PollerStatus::Succeeded) => Condition::Ready,
             Some(ended @ (PollerStatus::Failed | PollerStatus::Canceled)) => Condition::Failed(format!("its provisioning ended as {ended:?}")),
             Some(PollerStatus::UnknownValue(step)) if step.eq_ignore_ascii_case("deleting") => Condition::Leaving,
@@ -115,15 +116,22 @@ impl<P> Resource<P> {
 
 impl<'wire, P: DeserializeOwned> Deserialize<'wire> for Resource<P> {
     fn deserialize<D: Deserializer<'wire>>(wire: D) -> Result<Self, D::Error> {
-        let (native, mut track) = (Value::deserialize(wire)?, Track::new());
-        let provisioning = provisioning(&native);
-        let resource = Self::deserialize(serde_path_to_error::Deserializer::new(native, &mut track));
-        resource.map(|resource| Self { provisioning, ..resource }).map_err(|error| D::Error::custom(format_args!("{}: {error}", track.path())))
+        let (mut native, mut track) = (Map::<String, Value>::deserialize(wire)?, Track::new());
+        let received = native.entry("properties").or_insert_with(|| json!({})).as_object().cloned().unwrap_or_default();
+        let resource = Self::deserialize(serde_path_to_error::Deserializer::new(Value::Object(native), &mut track));
+        resource.map(|resource| Self { received, ..resource }).map_err(|error| D::Error::custom(format_args!("{}: {error}", track.path())))
     }
 }
 
 impl<P: Serialize> Serialize for Resource<P> {
-    fn serialize<S: Serializer>(&self, wire: S) -> Result<S::Ok, S::Error> { Self::serialize(self, wire) }
+    fn serialize<S: Serializer>(&self, wire: S) -> Result<S::Ok, S::Error> {
+        let mut native = Self::serialize(self, serde_json::value::Serializer).map_err(<S::Error as ser::Error>::custom)?;
+        if let Some(Value::Object(properties)) = native.get_mut("properties") {
+            let is_stated = |(name, value): &(String, Value)| self.received.contains_key(name) || !value.is_null() && value.as_array().is_none_or(|values| !values.is_empty());
+            *properties = iter::chain(self.received.clone(), mem::take(properties).into_iter().filter(is_stated)).collect();
+        }
+        native.serialize(wire)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +176,7 @@ pub enum Revision<'revision> {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NetworkProfile {
-    pub network_interfaces: Vec<Resource<Option<InterfaceSettings>>>,
+    pub network_interfaces: Vec<Resource<InterfaceSettings>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,8 +201,6 @@ pub struct NetworkInterface {
     pub virtual_machine: Option<Reference>,
     #[serde(default)]
     pub ip_configurations: Vec<Resource<InterfaceAddress>>,
-    #[serde(flatten)]
-    pub rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -208,8 +214,6 @@ pub struct InterfaceAddress {
     pub private_ip_address: Option<String>,
     #[serde(rename = "privateIPAddressVersion")]
     pub private_ip_address_version: Option<String>,
-    #[serde(flatten)]
-    pub rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -270,13 +274,11 @@ impl Subscription {
         Ok(url)
     }
 
-    pub fn resources<P>(&self, kind: ResourceType) -> BoxStream<'_, Result<Resource<P>, ProviderError>>
-    where P: DeserializeOwned + Send + 'static {
+    pub fn resources<P: DeserializeOwned + Send + 'static>(&self, kind: ResourceType) -> BoxStream<'_, Result<Resource<P>, ProviderError>> {
         stream::iter([self.provider_url(kind, [kind.name])]).map_ok(|first| self.client.rows(first)).try_flatten().boxed()
     }
 
-    pub async fn related<P>(&self, kind: ResourceType, ids: BTreeSet<String>) -> Result<ResourceIndex<P>, ProviderError>
-    where P: DeserializeOwned + Send + 'static {
+    pub async fn related<P: DeserializeOwned + Send + 'static>(&self, kind: ResourceType, ids: BTreeSet<String>) -> Result<ResourceIndex<P>, ProviderError> {
         match ids.iter().filter_map(|id| self.url(kind, id).ok()).collect::<Vec<_>>().as_slice() {
             [] => Ok(ResourceIndex::default()),
             [only] => stream::once(self.client.resource(only)).try_filter_map(|found| ready(Ok(found))).try_collect().await,
@@ -310,9 +312,8 @@ impl Subscription {
         self.client.change(Method::PATCH, &url, found.revision.as_deref().map(Revision::Match), request, Some(&body)).await
     }
 
-    pub async fn act<T: Kind<Self>>(&self, id: &str, step: &str, query: &[(&str, &str)], request: Uuid, body: Option<&Value>) -> Result<Operation, ProviderError>
-    where Self: Natives<T::Native, Endpoint = ResourceType> {
-        let mut url = self.below(T::ENDPOINT, id, &[step])?;
+    pub async fn act(&self, kind: ResourceType, id: &str, step: &str, query: &[(&str, &str)], request: Uuid, body: Option<&Value>) -> Result<Operation, ProviderError> {
+        let mut url = self.below(kind, id, &[step])?;
         url.query_pairs_mut().extend_pairs(query);
         self.client.change(Method::POST, &url, None, request, body).await
     }
@@ -360,6 +361,7 @@ impl Scope for Subscription {
 
 impl<P: DeserializeOwned + Clone + Send + Sync + 'static> Natives<Resource<P>> for Subscription {
     type Endpoint = ResourceType;
+    type Order = Value;
 
     fn guarantees(endpoint: ResourceType) -> Guarantees { Guarantees { ownership: endpoint.ownership(), idempotency: Idempotency::Name } }
 
@@ -375,6 +377,10 @@ impl<P: DeserializeOwned + Clone + Send + Sync + 'static> Natives<Resource<P>> f
     }
 
     fn id(&self, endpoint: ResourceType, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(self.url(endpoint, &Owner::name(NAME, owner))?.path().to_owned())) }
+
+    async fn submit(&self, endpoint: ResourceType, id: Option<String>, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
+        self.place(endpoint, &id.ok_or_else(|| PROVIDER.uncreatable(owner))?, owner, body).await
+    }
 
     async fn tag<T: Sync>(&self, endpoint: ResourceType, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         self.merge_tags(endpoint, &found.identity.id, &json!({ (Owner::KEY): owner }), owner).await

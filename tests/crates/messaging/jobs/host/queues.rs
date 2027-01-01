@@ -31,21 +31,24 @@ fn nightly() -> Result<WorkerConfig, Box<dyn Error>> { Ok(WorkerConfig { schedul
 // --- [PURPOSE]
 
 #[rstest]
-#[case::beside_a_send(local(ORDERS), stream(ORDERS, StreamStorage::default()), "COMMIT", Some(ErrorCode::WrongQueueKind))]
-#[case::beside_a_send_that_rolls_back(local(ORDERS), stream(ORDERS, StreamStorage::default()), "ROLLBACK", None)]
-#[case::to_another_receiver_it_never_met(remote(ORDERS), relayed_to("main/spare", ORDERS), "COMMIT", None)]
+#[case::beside_a_send(local(ORDERS), stream(ORDERS, StreamStorage::default()), "COMMIT", Some(ErrorCode::WrongQueueKind), &["1"])]
+#[case::beside_a_send_that_rolls_back(local(ORDERS), stream(ORDERS, StreamStorage::default()), "ROLLBACK", None, &[])]
+#[case::to_another_receiver_it_never_met(remote(ORDERS), relayed_to("main/spare", ORDERS), "COMMIT", None, &[])]
+#[case::to_a_store_of_its_own(remote(ORDERS), local(ORDERS), "COMMIT", None, &["1"])]
 #[tokio::test]
 async fn a_queue_changes_its_purpose_once_no_open_send_remains_and_none_it_would_lose(
     #[case] former: QueueDefinition,
     #[case] next: QueueDefinition,
     #[case] ending: &'static str,
     #[case] refusal: Option<ErrorCode>,
+    #[case] stored: &[&str],
 ) -> Result<(), Box<dyn Error>> {
     let jobs = Jobs::of(slice::from_ref(&former)).await?;
     let mut sending = jobs.pool().begin().await?;
     jobs.queue(ORDERS).typed().send(&mut *sending, &NewJob::new(&1)?).await?;
     let answer = jobs.blocked_by(&mut sending, ending, jobs.schema().define(jobs.pool(), &next)).await?;
     assert_eq!(code(answer), refusal, "{former:?} to {next:?}");
+    assert_eq!(jobs.payloads(ORDERS).await?, stored, "what workers of this database get");
     let defined = jobs.queue(ORDERS).find(jobs.pool()).await?.map(|queue| queue.definition);
     assert_eq!(defined, Some(refusal.map_or(next, |_| former)), "the definition afterwards");
     Ok(())
@@ -54,7 +57,11 @@ async fn a_queue_changes_its_purpose_once_no_open_send_remains_and_none_it_would
 #[rstest]
 #[case::a_dead_letter("INSERT INTO jobs.job (id, queue, message, visible_at, enqueued_at, finished_at, outcome) VALUES (uuidv7(), 'orders', '1', now(), now(), now(), 'failed')", false)]
 #[case::a_signal("SELECT jobs.signal('orders', 'paid', '1')", false)]
-#[case::the_receipt_of_a_relayed_message("INSERT INTO jobs.inbox (id, origin, queue, outbox_position, digest) VALUES (uuidv7(), uuidv7(), 'orders', 1, '')", false)]
+#[case::the_receipt_of_a_relayed_message(
+    "WITH sender AS (INSERT INTO jobs.inbox_position (origin, queue) VALUES (uuidv7(), 'orders') RETURNING *)
+    INSERT INTO jobs.inbox (id, origin, queue, outbox_position, digest) SELECT uuidv7(), origin, queue, 1, '' FROM sender",
+    false
+)]
 #[case::the_position_of_a_schedule("INSERT INTO jobs.schedule (queue, name, last_scheduled_at) VALUES ('orders', 'nightly', now())", true)]
 #[tokio::test]
 async fn what_a_queue_still_holds_keeps_its_purpose_and_a_retired_schedule_does_not(#[case] remains: &'static str, #[case] is_released_by_retirement: bool) -> Result<(), Box<dyn Error>> {
@@ -129,7 +136,7 @@ async fn a_pause_waits_for_the_lease_under_way_and_lets_none_follow_until_the_qu
     let lease = async || Ok::<_, sqlx::Error>(jobs.lease(ORDERS, None, &WorkerConfig::default()).await?.map(|lease| lease.id));
     jobs.send_all(ORDERS, 0..2).await?;
     let mut leasing = jobs.pool().begin().await?;
-    let taken = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.lease($1, ARRAY[uuidv7()], 5, '1 min', NULL)").bind(ORDERS).fetch_one(&mut *leasing).await?;
+    let taken = sqlx::query_scalar::<_, Uuid>("SELECT (jobs.lease($1, ARRAY[uuidv7()], 5, '1 min', NULL) #>> '{grants,0,envelope,id}')::uuid").bind(ORDERS).fetch_one(&mut *leasing).await?;
     let beside = async {
         until(jobs.pool(), "EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))").await?;
         let next = lease().await?;
@@ -217,7 +224,7 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     }
     jobs.send_all(EVENTS, 0..2).await?;
     jobs.send(MAIL, 1).await?;
-    jobs.execute("SELECT jobs.append_records('events'); UPDATE jobs.queue SET retention = '7 days' WHERE name = 'mail'; UPDATE jobs.outbox SET acknowledged_at = now()").await?;
+    jobs.execute("SELECT jobs.append_records('events'); UPDATE jobs.queue SET retention = '7 days' WHERE name = 'mail'; UPDATE jobs.outbox SET settled_at = now()").await?;
     jobs.age(age).await?;
     let letters = jobs.queue(ORDERS).dead_letters(jobs.pool(), NonZero::<u16>::MAX.into()).await?;
     let [letter] = letters.as_array().ok_or_else(|| format!("expected one failure after maintenance, got {letters:?}"))?;
@@ -347,9 +354,9 @@ async fn an_origin_that_leaves_takes_only_what_nobody_else_can_and_keeps_its_mar
 
 #[tokio::test]
 async fn open_work_names_the_last_origin_of_a_suspended_run_after_its_process_was_scaled_to_zero() -> Result<(), Box<dyn Error>> {
-    const OTHERS: &str = "INSERT INTO jobs.worker (id, queue, process, release, version, slots, settled, handled, handling, settling, leasing, present_until)
-        SELECT uuidv7(), 'orders', process, release, 'v1', 1, 1, '1 s', '{}', '{}', false, jobs.now() + presence::interval
-        FROM (VALUES ('work', 'r0', '-1 day'), (NULL, NULL, '1 day')) other (process, release, presence)";
+    const OTHERS: &str = "INSERT INTO jobs.worker (id, queue, origin, version, report, present_until)
+        SELECT uuidv7(), 'orders', origin, 'v1', json_object('settled': 1, 'handled': '1 s'), jobs.now() + presence::interval
+        FROM (VALUES (ROW('work', 'r0')::jobs.origin, '-1 day'), (NULL, '1 day')) other (origin, presence)";
     let jobs = Jobs::of(&[local(ORDERS)]).await?;
     let (pool, schema) = (jobs.pool(), jobs.schema());
     let origin = WorkerOrigin { process: "work".to_owned(), release: "r1".to_owned() };
@@ -375,8 +382,8 @@ async fn open_work_names_the_last_origin_of_a_suspended_run_after_its_process_wa
 
 #[tokio::test]
 async fn a_backlog_counts_up_to_its_limit_and_knows_the_time_of_an_attempt_without_a_worker() -> Result<(), Box<dyn Error>> {
-    const ENDED: &str = "INSERT INTO jobs.worker (id, queue, process, release, version, slots, settled, handled, handling, settling, leasing, present_until)
-        SELECT uuidv7(), 'orders', 'work', release, version, 1, settled, handled::interval, '{}', '{}', false, jobs.now() - age::interval
+    const ENDED: &str = "INSERT INTO jobs.worker (id, queue, origin, version, report, present_until)
+        SELECT uuidv7(), 'orders', ROW('work', release)::jobs.origin, version, json_object('settled': settled, 'handled': handled), jobs.now() - age::interval
         FROM (VALUES ('r1', 'v1', 10, '100 s', '1 hour'), ('r2', 'v2', 2, '4 s', '1 min'), ('r2', 'v2', 0, '0', '1 s')) ended (release, version, settled, handled, age)";
     let jobs = Jobs::of(&[local(ORDERS)]).await?;
     let backlog = async || {
@@ -461,9 +468,10 @@ async fn a_batch_of_large_messages_stays_within_the_memory_of_one_operation() ->
     let large = NewJob::new(&"a".repeat(100_000))?;
     jobs.schema().send_batch(jobs.pool(), [ORDERS, MAIL].into_iter().cycle().take(200).map(|queue| (queue, &large))).await?;
     let sizes = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT (SELECT sum(octet_length(payload::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)),
+        "SELECT (SELECT sum(octet_length(lease #>> '{envelope,payload}'))
+                 FROM json_array_elements(jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)->'grants') lease),
                 (SELECT octet_length(batch::text) FROM jobs.queue q CROSS JOIN LATERAL jobs.next_batch(
-                    q.destination, json_build_object('routes', json_build_array(json_build_object('queue', q.name, 'route', q.route, 'answer', 'served', 'accepted', 0, 'pruned', 0))))
+                    q.destination, json_build_array(json_build_object('queue', q.name, 'route', q.route, 'answer', 'served', 'accepted', 0, 'pruned', 0)))
                  WHERE q.name = 'mail')::bigint,
                 pg_size_bytes(current_setting('work_mem'))",
     );

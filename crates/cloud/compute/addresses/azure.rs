@@ -1,14 +1,14 @@
 use core::{iter, net::IpAddr};
 
 use itertools::Itertools;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{
     InterfaceAddress, NETWORK_INTERFACES, NetworkInterface, PROVIDER, PUBLIC_ADDRESSES, PublicAddress, Reference, Resource, ResourceId, ResourceIndex, ResourceType, Subscription,
 };
-use zirbana_accounts::{Kind, Mutations, Observation, Operation, ProviderError, Refusal, Submission, gone};
+use zirbana_accounts::{Kind, Mutations, Observation, Operation, ProviderError, Refusal, gone};
 
-use super::{Address, AddressFamily, Request, require_interface};
+use super::{Address, AddressFamily, require_interface};
 use crate::attachments::{Attachment, Change, Placement};
 use crate::machines::Machine;
 use crate::machines::azure::interfaces::Interfaces;
@@ -52,18 +52,16 @@ impl Kind<Subscription> for Address {
         native.observe(resource_guid, Self { ip, attached, replaces })
     }
 
-    fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> { request.check_regional(PROVIDER) }
-
-    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn order(_: &Subscription, request: &Self::Request<'_>, _: Uuid) -> Result<Option<Value>, ProviderError> {
+        request.check_regional(PROVIDER)?;
         let version = match request.family {
             AddressFamily::Ipv4 => "IPv4",
             AddressFamily::Ipv6(_) => "IPv6",
         };
-        let body = json!({
+        Ok(Some(json!({
             "sku": { "name": "Standard", "tier": "Regional" },
             "properties": { "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version, "deleteOption": "Detach" }
-        });
-        subscription.put::<Self>(&request, owner, body).await
+        })))
     }
 
     async fn apply(subscription: &Subscription, address: &Observation<Self>, change: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {

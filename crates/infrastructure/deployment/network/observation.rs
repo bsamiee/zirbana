@@ -1,50 +1,63 @@
-use core::fmt;
-use core::net::Ipv4Addr;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::future::join_all;
 use futures::{StreamExt, stream};
-use ipnet::IpNet;
 use itertools::{Either, Itertools};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zirbana::errors::Site;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::provider::ProviderName;
 use zirbana::reference::{Address, Origin};
-use zirbana_accounts::{Comparison, Condition, Identity, ObjectReference};
+use zirbana_accounts::{Comparison, Difference, Identity, ObjectReference};
 use zirbana_compute::machines;
 use zirbana_machine::{forwarding, sysctl};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
-use zirbana_virtual_networks::resources::{ExplicitRoutes, InternetAccess, Ipv6Access, NetworkRanges, Resource, RouteTable};
+use zirbana_virtual_networks::resources::{ExplicitRoutes, InternetAccess};
 use zirbana_virtual_networks::topology::{self, NetworkSpec, Observed, Part, PartSpec, ResourceKey, RouteTarget};
 
 use super::{Topology, specification};
 use crate::DeploymentError;
 use crate::accounts::providers::network_capabilities;
-use crate::changes::comparison::{Field, Reading};
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, Reading, ResourceObservation};
+use crate::errors::failure::report;
 use crate::state::work::networks::NetworkPart;
 use crate::state::work::steps::StepKind;
 use crate::state::{Identities, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
 pub struct Network {
     pub observed: Observed,
     pub changes: Vec<(ResourceKey, Action)>,
     #[serde(skip)]
     comparisons: BTreeMap<ResourceKey, Comparison>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub internet_access: Option<InternetAccess>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip)]
+    drifted: BTreeMap<ResourceKey, Vec<Difference>>,
+    pub internet_access: Option<InternetAccess> = None,
     #[schemars(with = "BTreeMap<Name, Vec<String>>")]
-    pub guarded: BTreeMap<Name, Vec<ProviderName>>,
+    pub guarded: BTreeMap<Name, Vec<ProviderName>> = BTreeMap::new(),
+}
+
+impl Network {
+    fn evidence(&self, key: &ResourceKey, part: &NetworkPart, recorded: Option<&NetworkPart>, identity: Option<&Identity>) -> Vec<Field> {
+        let Some(observation) = self.observed.get(key) else {
+            let lost = Field::compared("resource", [json!(true).into(), recorded.map(|_| json!(true)).into(), Reading::Absent]);
+            return Vec::from_iter(lost.filter(|_| !part.is_empty_table()));
+        };
+        let closing = (key.part == Part::Firewall).then(|| ResourceKey { part: Part::Ingress, network: key.network.clone() });
+        let keys = || iter::once(key).chain(&closing);
+        let changes = keys().filter_map(|key| self.comparisons.get(key)).flat_map(|comparison| &comparison.differences).collect_vec();
+        let drift = recorded.into_iter().flat_map(|_| keys()).filter_map(|key| self.drifted.get(key)).flatten().collect_vec();
+        let fields = compared_fields(&part.spec, recorded.map(|recorded| &recorded.spec), &[changes, drift]);
+        let identity = identity.filter(|_| part.origin.is_some()).and_then(|recorded| Field::of("identity", (), recorded, &observation.identity));
+        fields.into_iter().flatten().chain(identity).collect()
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -52,20 +65,35 @@ pub struct Network {
 // --- [NETWORKS]
 
 impl Topology<'_> {
-    pub(crate) async fn observe(&self) -> Result<BTreeMap<Name, Result<Network, DeploymentError>>, DeploymentError> {
+    pub(crate) async fn observe(&self) -> BTreeMap<Name, Result<Network, DeploymentError>> {
         let networks = self.operator.environment.networks.iter().filter(|network| network.provider.is_some() || network.subnets.iter().any(|subnet| !subnet.routes.is_empty()));
         let clients = join_all(networks.map(async |network| (network, self.client(network).await))).await;
         let (opened, unavailable): (Vec<_>, Vec<_>) = clients.into_iter().partition_map(|(network, client)| match client {
             Ok(client) => Either::Left((network, client)),
-            Err(error) => Either::Right((network.id.name().clone(), Err(error))),
+            Err(error) => Either::Right((network.id.name().clone(), Err(error.at(&network.id)))),
         });
         let is_unknown = |host: &&Machine| matches!(host.origin, Origin::Existing(_)) && self.state.server(&host.id).is_none() && self.forwards(host.id.name());
         let borrowed = self.operator.environment.machines.iter().filter(is_unknown);
         let borrowed = borrowed.map(async |host| Some((&host.id, ObjectReference::new::<machines::Machine>(self.operator.server(host, self.state.into()).await.ok()??.identity, None))));
         let borrowed = join_all(borrowed).await.into_iter().flatten().collect::<BTreeMap<_, _>>();
-        let native = self.native(&opened, |host| Identities::from(self.state).server(host).ok()?.or_else(|| borrowed.get(&host.id).cloned()))?;
-        let observed = stream::iter(&opened).map(async |(network, _)| (network.id.name().clone(), self.observe_network(&native, network).await));
-        Ok(observed.buffer_unordered(self.operator.run.parallel.get()).chain(stream::iter(unavailable)).collect().await)
+        let native = self.native(&opened, |host| Identities::from(self.state).server(host).ok()?.or_else(|| borrowed.get(&host.id).cloned()));
+        let observed = stream::iter(&opened).map(async |(network, _)| {
+            let observed = match self.review(&native, network) {
+                Ok(()) => self.observe_network(&native, network).await.map_err(|error| error.at(&network.id)),
+                Err(refused) => Err(refused),
+            };
+            (network.id.name().clone(), observed)
+        });
+        observed.buffer_unordered(self.operator.run.parallel.get()).chain(stream::iter(unavailable)).collect().await
+    }
+
+    fn review(&self, native: &topology::Topology, network: &Vpc) -> Result<(), DeploymentError> {
+        let whole = Address::from(&network.id);
+        let refused = native.refusals(network.id.name().as_ref()).into_iter().map(|(key, refusal)| {
+            let part = self.parts.keys().find(|part| whole.contains(part) && self.operator.network_keys(part).contains(&key));
+            Site::from(part.unwrap_or(&whole).clone()).refuse(refusal.to_string()).into()
+        });
+        DeploymentError::all(refused)
     }
 
     async fn observe_network(&self, native: &topology::Topology, network: &Vpc) -> Result<Network, DeploymentError> {
@@ -77,10 +105,14 @@ impl Topology<'_> {
         let parts = native.compare(native.keys_of(name), &observed).filter(|(_, action, comparison)| action.is_some() || comparison.refusal.is_some()).collect_vec();
         let changes = parts.iter().filter_map(|(key, action, _)| Some((key.clone(), (*action)?))).chain(removals).collect();
         let comparisons = parts.into_iter().map(|(key, _, comparison)| (key, comparison)).collect();
+        let recorded = self.parts.keys().filter_map(|address| Some((address, &self.state.work_of::<NetworkPart>(address)?.spec)));
+        let recorded = native.with_parts(recorded.flat_map(|(address, spec)| self.operator.network_keys(address).into_iter().map(move |key| (key, spec.clone()))));
+        let drifted = recorded.compare(native.keys_of(name), &observed).filter(|(_, action, _)| !matches!(action, Some(Action::Adopt | Action::Read)));
+        let drifted = drifted.map(|(key, _, comparison)| (key, comparison.differences)).collect();
         let internet_access = native.internet_access(name, &observed, self.operator.operator_rules(network));
         let members = self.operator.environment.members(network, None).filter(|_| network.provider.is_some() && network.origin == Origin::Create);
         let guarded = members.map(|member| (member.id.name().clone(), member.capacity.security_groups().to_vec())).filter(|(_, groups)| !groups.is_empty());
-        Ok(Network { observed, changes, comparisons, internet_access, guarded: guarded.collect() })
+        Ok(Network { observed, changes, comparisons, drifted, internet_access, guarded: guarded.collect() })
     }
 }
 
@@ -121,7 +153,7 @@ impl Topology<'_> {
         let evidence = read.iter().filter_map(|(key, network)| {
             let subject = matches!(key.part, Part::Peering(_) | Part::IpForwarding(_)).then(|| key.network.clone());
             let identity = state.outputs::<NetworkPart>(address).map(|outputs| &outputs.object.identity);
-            let fields = self.evidence(key, network, part?, state.work_of::<NetworkPart>(address), identity);
+            let fields = network.evidence(key, part?, state.work_of::<NetworkPart>(address), identity);
             Some(fields.into_iter().map(move |field| Field { subject: subject.clone(), ..field }))
         });
         let fields = evidence.flatten().chain(guest.iter().cloned()).collect();
@@ -148,77 +180,31 @@ impl Topology<'_> {
         let profile = compared("profile".to_owned(), sysctl::profile(&settings).map_or(Value::Null, text), kernel.profile.clone().map(text));
         Ok(live.chain([profile]).flatten().collect())
     }
-
-    fn evidence(&self, key: &ResourceKey, network: &Network, part: &NetworkPart, recorded: Option<&NetworkPart>, identity: Option<&Identity>) -> Vec<Field> {
-        let Some(observation) = network.observed.get(key) else {
-            let lost = Field::compared("resource", [json!(true).into(), recorded.map(|_| json!(true)).into(), Reading::Absent]);
-            return Vec::from_iter(lost.filter(|_| !part.is_empty_table()));
-        };
-        let former = recorded.map(|recorded| &recorded.spec);
-        let fields = match (&part.spec, &observation.observed) {
-            (PartSpec::Network { prefixes, ipv6 }, Resource::Network(space)) => {
-                let former = if let Some(PartSpec::Network { prefixes, ipv6 }) = former { Some((prefixes, *ipv6)) } else { None };
-                let ranges = self.outline.capabilities(&key.network).unwrap_or_default().ranges;
-                let covering = former.into_iter().chain([(prefixes, *ipv6)]).find(|(prefixes, ipv6)| space.covers(prefixes, *ipv6, ranges));
-                let own = || ((ranges != NetworkRanges::OfSubnets).then_some(&space.prefixes), space.prefixes.iter().any(|range| range.addr().is_ipv6()));
-                let (ranges, is_dual) = covering.map_or_else(own, |(prefixes, ipv6)| (Some(prefixes), ipv6));
-                let (known, was_dual) = former.unzip();
-                vec![Field::of("prefixes", prefixes, known, ranges), Field::of("ipv6", ipv6, was_dual, is_dual)]
-            }
-            (PartSpec::Subnet { ipv6, .. }, Resource::Subnet(live)) => {
-                let is_borrowed = matches!(part.origin, Some(Origin::Existing(_)));
-                let reading = |ipv6: Option<Ipv6Access>| if ipv6.is_none() && is_borrowed { Reading::Unknown } else { json!(ipv6).into() };
-                let former = if let Some(PartSpec::Subnet { ipv6, .. }) = former { reading(*ipv6) } else { Reading::Unknown };
-                vec![Field::compared("ipv6", [reading(*ipv6), former, json!(live.ipv6).into()])]
-            }
-            (PartSpec::Firewall { ingress }, Resource::Firewall(firewall)) => {
-                let former = if let Some(PartSpec::Firewall { ingress }) = former { Some(ingress) } else { None };
-                let open = network.internet_access.as_ref().map_or_else(|| firewall.ingress.clone(), |access| access.effective(former));
-                vec![Field::of("ingress", ingress, former, open)]
-            }
-            (PartSpec::NatGateway { uplink, size, addresses, .. }, Resource::NatGateway(gateway)) => {
-                let former = if let Some(PartSpec::NatGateway { uplink, size, addresses, .. }) = former { Some((*uplink, *size, addresses)) } else { None };
-                let is_made = matches!(part.origin, Some(Origin::Create));
-                let reading = |uplink: Option<IpNet>| if uplink.is_none() && !is_made { Reading::Unknown } else { uplink.map(|range| json!(range)).into() };
-                let live = gateway.uplink.as_ref().map(|id| {
-                    let subnet = |range: &IpNet| network.observed.get(&ResourceKey { part: Part::Subnet(*range), network: key.network.clone() });
-                    let mut stated = former.and_then(|(uplink, ..)| uplink).into_iter().chain(*uplink);
-                    stated.find(|range| subnet(range).is_some_and(|subnet| subnet.identity.id == *id)).map_or_else(|| json!(id), |range| json!(range))
-                });
-                let stated = |addresses: &BTreeSet<Ipv4Addr>| (!addresses.is_empty()).then(|| addresses.clone());
-                vec![
-                    Field::compared("uplink", [reading(*uplink), former.map_or(Reading::Unknown, |(uplink, ..)| reading(uplink)), live.into()]),
-                    Field::of("size", size, former.and_then(|(_, size, _)| size), gateway.size),
-                    Field::of("addresses", stated(addresses), former.and_then(|(.., addresses)| stated(addresses)), &gateway.addresses),
-                ]
-            }
-            (PartSpec::RouteTable { routes }, Resource::RouteTable(table)) => {
-                let former = if let Some(PartSpec::RouteTable { routes }) = former { Some(routes) } else { None };
-                routes_of(key, &network.observed, table, routes, former)
-            }
-            (PartSpec::Peering, Resource::Peering(_)) => vec![Field::of("condition", Condition::Ready, former.map(|_| Condition::Ready), &observation.condition)],
-            (PartSpec::IpForwarding, Resource::IpForwarding(forwarding)) => vec![Field::of("enabled", true, former.map(|_| true), forwarding.enabled)],
-            _ => Vec::new(),
-        };
-        let identity = identity.filter(|_| part.origin.is_some()).and_then(|recorded| Field::of("identity", (), recorded, &observation.identity));
-        fields.into_iter().flatten().chain(identity).collect()
-    }
 }
 
-fn routes_of(key: &ResourceKey, observed: &Observed, table: &RouteTable, declared: &BTreeMap<IpNet, RouteTarget>, recorded: Option<&BTreeMap<IpNet, RouteTarget>>) -> Vec<Option<Field>> {
-    let Part::RouteTable(subnet) = key.part else { return Vec::new() };
-    let owned = table.routes.iter().chain(&table.inherited).filter(|route| route.owned).map(|route| route.destination);
-    let destinations = declared.keys().chain(recorded.into_iter().flat_map(BTreeMap::keys)).copied().chain(owned).collect::<BTreeSet<_>>();
-    let compared = destinations.into_iter().map(|destination| {
-        let [desired, former] = [Some(declared), recorded].map(|routes| routes.and_then(|routes| routes.get(&destination)));
-        let live = table.at(destination).filter(|route| route.ready).and_then(|route| route.next_hop.as_ref()).map(|hop| {
-            let leads_there = |target: &&RouteTarget| observed.next_hop(&key.network, subnet, destination, target).as_ref() == Some(hop);
-            desired.into_iter().chain(former).find(leads_there).map_or_else(|| json!(hop), |target| json!(target))
-        });
-        let former = recorded.map_or(Reading::Unknown, |_| former.map(|target| json!(target)).into());
-        Field::compared(format!("routes.{destination}"), [desired.map(|target| json!(target)).into(), former, live.into()])
+fn compared_fields(declared: &PartSpec, recorded: Option<&PartSpec>, compared: &[Vec<&Difference>; 2]) -> Vec<Option<Field>> {
+    let settings = |part: &PartSpec| match part {
+        PartSpec::RouteTable { routes } => routes.iter().map(|(destination, target)| (format!("routes.{destination}"), json!(target))).collect(),
+        part => json!(part).as_object().cloned().unwrap_or_default(),
+    };
+    let (declared, recorded) = (settings(declared), recorded.map_or_default(settings));
+    let differing = compared.iter().flatten().map(|difference| difference.field.to_string());
+    let names = declared.keys().chain(recorded.keys()).cloned().chain(differing).collect::<BTreeSet<_>>();
+
+    let present = |value: &Value| Reading::present(Some(value).filter(|value| !value.is_null()));
+    let is_stated = |value: &&Value| !value.is_null() && value.as_array().is_none_or(|values| !values.is_empty());
+    let reading = |value: Option<&Value>, difference: Option<&Difference>| match value.filter(is_stated) {
+        Some(value) => present(value),
+        None => difference.map_or(Reading::Unknown, |difference| present(&difference.desired)),
+    };
+    let fields = names.into_iter().map(|name| {
+        let [change, drift] = compared.each_ref().map(|differences| differences.iter().copied().find(|difference| difference.field == *name));
+        let (declared, recorded) = (reading(declared.get(&name), change), reading(recorded.get(&name), drift));
+        let satisfied = [(drift, &recorded), (change, &declared)].into_iter().find(|(difference, reading)| difference.is_none() && **reading != Reading::Unknown);
+        let observed = satisfied.map(|(_, reading)| reading.clone()).or_else(|| drift.or(change).map(|difference| present(&difference.observed)));
+        Field::compared(name, [declared, recorded, observed.unwrap_or(Reading::Unknown)])
     });
-    compared.collect()
+    fields.collect()
 }
 
 // --- [REPORTS]

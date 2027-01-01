@@ -14,10 +14,9 @@ use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use uuid::Uuid;
 use zirbana_telemetry::export::{Destination, Destinations};
-use zirbana_telemetry::metrics::{Instrument, Observation, number};
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
 use zirbana_telemetry::storage::{Forwarding, Page, Query};
 use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Protocol, TelemetryServer, TelemetryStore};
 
@@ -26,6 +25,7 @@ use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Protocol, TelemetryServ
 pub(crate) const PROTOBUF: &str = "application/x-protobuf";
 pub(crate) const ACCEPTED: Acceptance = Acceptance { store: None, rejected: 0, message: None };
 pub(crate) const SECOND: u64 = 1_000_000_000;
+pub(crate) const READ: u64 = 200;
 pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -48,6 +48,14 @@ pub(crate) async fn empty_store() -> Result<TelemetryStore, Failure> {
     let store = OPEN.with(|open| open.get_or_try_init(temporary_store).map(|(_, store)| store.clone()))?;
     for destination in RECEIVERS {
         store.abandon(destination, Timestamp::MAX).await?;
+    }
+    Ok(store)
+}
+
+pub(crate) async fn holding(batches: impl IntoIterator<Item = Batch>) -> Result<TelemetryStore, Failure> {
+    let store = empty_store().await?;
+    for batch in batches {
+        store.record(&batch, at(READ), Some(Uuid::now_v7())).await?;
     }
     Ok(store)
 }
@@ -75,9 +83,9 @@ pub(crate) fn everything<F>(filter: F) -> Query<F> { Query { since: Some(Timesta
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 
 pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> { Attributes::from(resource_attributes(pairs)).0 }
-pub(crate) fn metrics(labels: &[(&'static str, &str)], records: Vec<Metric>) -> Batch { resource_metrics(resource_attributes(labels), records).into() }
-pub(crate) fn logs(labels: &[(&'static str, &str)], records: Vec<LogRecord>) -> Batch { resource_logs(resource_attributes(labels), records).into() }
-pub(crate) fn traces(labels: &[(&'static str, &str)], records: Vec<Span>) -> Batch { resource_spans(resource_attributes(labels), records).into() }
+pub(crate) fn metrics(labels: &[(&'static str, &str)], records: impl IntoIterator<Item = Metric>) -> Batch { Batch::new(resource_attributes(labels), records) }
+pub(crate) fn logs(labels: &[(&'static str, &str)], records: Vec<LogRecord>) -> Batch { Batch::new(resource_attributes(labels), records) }
+pub(crate) fn traces(labels: &[(&'static str, &str)], records: Vec<Span>) -> Batch { Batch::new(resource_attributes(labels), records) }
 
 pub(crate) fn line(second: u64, text: &str) -> LogRecord {
     LogRecord { time_unix_nano: second * SECOND, body: Some(AnyValue { value: Some(Value::StringValue(text.to_owned())) }), ..LogRecord::default() }
@@ -95,11 +103,6 @@ pub(crate) fn request(id: u64, route: &str, millis: u64, is_failed: bool) -> Spa
         status: is_failed.then(|| Status { message: String::new(), code: StatusCode::Error.into() }),
         ..Span::default()
     }
-}
-
-pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
-    let points = Observation { time: at(1), start: None }.points([], [("jobs", "{job}", Instrument::Gauge, Some(number(3)))]);
-    metrics(described, zirbana_telemetry::metrics::metrics(points))
 }
 
 fn resource_attributes(pairs: &[(&'static str, &str)]) -> impl Iterator<Item = KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())) }

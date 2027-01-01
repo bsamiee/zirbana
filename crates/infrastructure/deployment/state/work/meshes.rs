@@ -5,18 +5,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use nonempty_collections::NEBTreeSet;
 use uuid::Uuid;
-use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::network::Mesh;
 use zirbana::reference::{Address, Id, Kind, Rewriter, Segment};
 use zirbana_mesh_networks::Membership;
+use zirbana_provisioning::procedure::{Cause, Stage, Undo};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_reachability::networks::Host;
 
 use super::steps::StepKind;
 use super::{Infrastructure, stored};
+use crate::DeploymentError;
 use crate::state::Snapshot;
 use crate::state::availability::Availability;
 
@@ -56,6 +56,16 @@ pub enum MembershipStage {
     Leaving { request: Uuid, membership: Option<Membership> },
 }
 
+impl Stage<Infrastructure> for MembershipStage {
+    fn undo(self, request: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+        match (cause, self) {
+            (Cause::Failed(_), _) => Undo::Irreversible,
+            (Cause::Withdrawn(_), _) if request.basis.is_some() => Undo::Nothing,
+            (Cause::Withdrawn(_), Self::Joining { request, membership } | Self::Leaving { request, membership }) => Undo::Stage(Self::Leaving { request, membership }),
+        }
+    }
+}
+
 // --- [NETWORKS]
 
 #[stored]
@@ -71,12 +81,6 @@ pub struct WireguardNetwork {
     pub mtu: NonZero<u16>,
     pub relay: Option<Id<{ Kind::Machine }>> = None,
     pub members: BTreeMap<Id<{ Kind::Machine }>, Ipv4Addr> = BTreeMap::new(),
-}
-
-#[stored]
-pub struct MeshHost {
-    pub host: Host<Address>,
-    pub public: BTreeSet<IpAddr> = BTreeSet::new(),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,14 +112,13 @@ impl<'state> RecordedMesh<'state> {
         record.is_some_and(|record| record.outputs_of::<MembershipRequest>().is_some() && !matches!(record.stage::<MembershipStage>(), Some(MembershipStage::Leaving { .. })))
     }
 
-    pub(crate) fn assigned_addresses(self) -> BTreeMap<String, NEBTreeSet<Ipv4Addr>> {
+    pub(crate) fn assigned_addresses(self) -> BTreeMap<Ipv4Addr, String> {
         let requested = self.requests().filter_map(|(machine, request)| Some((machine, IpAddr::V4(request.address?))));
         let joined = self.members().flat_map(|(machine, joined)| joined.membership.addresses.iter().map(move |address| (machine, *address)));
-        let numbered = requested.chain(joined).filter_map(|(machine, address)| if let IpAddr::V4(address) = address { Some((machine.to_string(), Some(address))) } else { None });
-        grouped::<_, _, BTreeSet<_>>(numbered).into_iter().filter_map(|(machine, addresses)| Some((machine, NEBTreeSet::try_from_set(addresses)?))).collect()
+        requested.chain(joined).filter_map(|(machine, address)| if let IpAddr::V4(address) = address { Some((address, machine.to_string())) } else { None }).collect()
     }
 
-    pub(crate) fn connected(self) -> Option<(&'state MeshConfiguration, &'state BTreeMap<Id<{ Kind::Machine }>, MeshHost>)> {
+    pub(crate) fn connected(self) -> Option<(&'state MeshConfiguration, &'state BTreeMap<Id<{ Kind::Machine }>, Host<Address>>)> {
         let current = self.current()?;
         Some((current.work_of::<MeshConfiguration>()?, current.outputs_of::<MeshConfiguration>()?))
     }

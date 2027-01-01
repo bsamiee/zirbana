@@ -28,6 +28,8 @@ pub mod policies;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub trait OperationError = ProvideErrorMetadata + error::Error + Send + Sync + 'static;
+
 #[derive(derive_more::Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessKey<'credential> {
     pub id: &'credential str,
@@ -130,8 +132,7 @@ pub fn status(code: &str) -> Option<Status> {
     }
 }
 
-pub fn read_error<E>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
-where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
+pub fn read_error<E: OperationError>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError {
     move |source| {
         let answer = Answer::of(&source);
         let status = match (response_status(&source), answer.status) {
@@ -143,18 +144,23 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     }
 }
 
-pub fn write_error<E>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
-where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
+pub fn write_error<E: OperationError>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError {
     let failed = read_error(provider);
     move |source| failed(source).mutation()
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let failure = cause.downcast_ref::<CredentialsError>()?;
-    let is_refused = causes(failure).filter_map(<dyn error::Error>::downcast_ref).any(|failure: &CredentialsError| {
-        matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_))
-    });
-    Some(if is_refused { Status::Unauthenticated } else { Status::Unsent }.into())
+    cause.downcast_ref::<CredentialsError>()?;
+    let refused = cfg_select! {
+        feature = "aws" => causes(cause).find_map(crate::aws::role_status),
+        _ => None::<Status>,
+    };
+    let holds = |is_kind: fn(&CredentialsError) -> bool| causes(cause).filter_map(<dyn error::Error>::downcast_ref::<CredentialsError>).any(is_kind);
+    let is_missing = holds(|failure| matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_)));
+    let is_unusable = is_missing || holds(|failure| matches!(failure, CredentialsError::InvalidConfiguration(_)));
+    let status = if is_unusable { Status::Unauthenticated } else { refused.filter(|status| !status.is_open()).unwrap_or(Status::Unsent) };
+    let remedy = (is_missing && refused.is_none()).then_some("Run `aws login` or `aws sso login`, or set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`");
+    Some(Answer { status, remedy, .. })
 }
 
 pub(crate) fn response_status<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<Status> {

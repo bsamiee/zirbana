@@ -56,7 +56,7 @@ pub struct Id {
 }
 
 impl Id {
-    fn column(&self, name: &str) -> Self { Self { kind: Kind::Column, path: format!("{}.{name}", self.path) } }
+    pub(crate) fn column(&self, name: &str) -> Self { Self { kind: Kind::Column, path: format!("{}.{name}", self.path) } }
 }
 
 impl FromStr for Id {
@@ -95,27 +95,21 @@ pub(crate) enum Origin {
     Managed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub(crate) struct Object {
     pub(crate) parent: Option<Id>,
-    #[serde(default)]
     pub(crate) needs: BTreeSet<Id>,
-    #[serde(default)]
     pub(crate) origin: Origin,
-    #[serde(default)]
     pub(crate) is_inline: bool,
-    #[serde(default)]
     pub(crate) is_unfinished: bool,
-    #[serde(default)]
     pub(crate) is_reset: bool,
-    #[serde(default)]
     pub(crate) ordinal: i16,
     pub(crate) name: Option<String>,
     pub(crate) role: Option<String>,
     pub(crate) loss: Option<HazardKind>,
     pub(crate) definition: String,
     pub(crate) create: Option<String>,
-    #[serde(default)]
     pub(crate) work: Work,
     pub(crate) following: Option<Alteration>,
     pub(crate) online: Option<Step>,
@@ -125,15 +119,12 @@ pub(crate) struct Object {
     pub(crate) privileges: Option<String>,
     pub(crate) alter: Option<Alteration>,
     pub(crate) drop: Option<String>,
-    pub(crate) rename: Option<Rename>,
+    pub(crate) rename: Option<String>,
     #[serde(skip)]
     pub(crate) renaming: Option<String>,
     pub(crate) rights: Option<Rights>,
-    #[serde(default)]
     pub(crate) opens: BTreeSet<String>,
-    #[serde(default)]
     pub(crate) hides: BTreeSet<String>,
-    #[serde(default)]
     pub(crate) detail: Detail,
 }
 
@@ -170,12 +161,6 @@ pub(crate) struct Retirement {
     pub(crate) drop: Step,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Rename {
-    pub(crate) name: String,
-    pub(crate) statement: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Rights {
@@ -196,16 +181,6 @@ pub(crate) enum RuleClass {
     RowSecurity,
     Permissive,
     Restrictive,
-}
-
-impl RuleClass {
-    const fn reasons(self) -> [Option<Reason>; 2] {
-        match self {
-            Self::NotNull | Self::Check | Self::Key | Self::Exclusion | Self::ForeignKey => [Some(Reason::Restricts), Some(Reason::Widens)],
-            Self::Trigger | Self::Rewrite | Self::RowSecurity | Self::Restrictive => [Some(Reason::Restricts), None],
-            Self::Permissive => [None, Some(Reason::Restricts)],
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -372,28 +347,34 @@ pub(crate) struct ViewColumn {
 
 // --- [CATALOG]
 
-#[derive(Debug, Clone, Copy)]
-pub struct Scope<'scope> {
-    pub reserved: &'scope [&'scope str] = &[],
-    pub schema: Option<&'scope str> = None,
-    pub partitioned: &'scope [&'scope str] = &[],
+#[derive(Debug, Clone, Serialize)]
+pub struct Scope {
+    pub reserved: Vec<String> = Vec::new(),
+    pub schema: Option<String> = None,
+    pub partitioned: Vec<String> = Vec::new(),
 }
 
-impl Scope<'_> {
+impl Scope {
     pub(crate) fn settings(&self) -> String {
         const FORMATS: &str = "SET LOCAL search_path = ''; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL intervalstyle = 'postgres'; \
             SET LOCAL bytea_output = 'hex'; SET LOCAL extra_float_digits = 1";
-        let Self { reserved, schema, partitioned } = self;
-        let own = SCHEMAS.iter().filter(|_| schema.is_none());
-        let scope = serde_json::json!({ "reserved": own.chain(*reserved).collect_vec(), "schema": schema, "partitioned": partitioned });
-        format!("{FORMATS}; SET LOCAL catalog.scope = {}", literal(&scope.to_string()))
+        let own = SCHEMAS.iter().filter(|_| self.schema.is_none()).map(|&schema| schema.to_owned());
+        let scope = Self { reserved: own.chain(self.reserved.iter().cloned()).collect(), ..self.clone() };
+        format!("{FORMATS}; SET LOCAL catalog.scope = {}", literal(&serde_json::json!(scope).to_string()))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Holder {
+    pub(crate) owner: String,
+    pub(crate) admits: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Catalog {
-    pub(super) objects: BTreeMap<Id, Object>,
+    pub(crate) objects: BTreeMap<Id, Object>,
+    pub(crate) foreign: BTreeMap<Id, Holder>,
     pub reserved: Vec<String>,
     pub unsupported: Vec<String>,
 }
@@ -401,12 +382,20 @@ pub struct Catalog {
 impl Catalog {
     pub(crate) const QUERY: &str = include_str!("catalog.sql");
 
-    pub async fn read(connection: &mut PgConnection, scope: &Scope<'_>) -> Result<Self, sqlx::Error> { Self::read_within(connection, scope.settings()).await }
+    pub async fn read(connection: &mut PgConnection, scope: &Scope) -> Result<Self, sqlx::Error> {
+        let mut transaction = connection.begin().await?;
+        let reading = async {
+            execute(&mut transaction, scope.settings()).await?;
+            sqlx::query_scalar(Self::QUERY).fetch_one(&mut *transaction).await.map(|Json(catalog)| catalog)
+        };
+        let catalog = reading.await;
+        rolled_back(transaction, catalog).await
+    }
 
     pub fn is_empty(&self) -> bool { self.objects.iter().all(|(id, object)| id.kind == Kind::External || object.parent.as_ref().is_some_and(|parent| parent.kind == Kind::Schema)) }
     pub fn ids(&self) -> impl Iterator<Item = &Id> { self.objects.keys() }
     pub fn digest(&self) -> String { digest(self.definitions()) }
-    pub fn interface(&self) -> Interface { Interface::new(self.objects.iter()) }
+    pub fn interface(&self) -> Interface { Interface::new(self.objects.iter(), BTreeSet::new()) }
 
     pub(crate) fn get(&self, id: &Id) -> Option<&Object> { self.objects.get(id) }
     pub(crate) fn unusable_indexes(&self) -> impl Iterator<Item = &Id> { self.objects.iter().filter(|(id, object)| id.kind == Kind::Index && object.is_unfinished).map(|(id, _)| id) }
@@ -420,16 +409,6 @@ impl Catalog {
         let is_ours = |id: &Id| !lineage(|id| self.objects.get(id), id).any(|held| excluded.contains(held));
         let is_reached = |id: &Id, object: &Object| object.origin == Origin::Declared && (id.kind != Kind::Index || !object.is_unfinished) && is_ours(id);
         digest(self.objects.iter().filter(|(id, object)| is_reached(id, object)).map(|(id, object)| object.signature(id)))
-    }
-
-    pub(super) async fn read_within(connection: &mut PgConnection, scope: String) -> Result<Self, sqlx::Error> {
-        let mut transaction = connection.begin().await?;
-        let reading = async {
-            execute(&mut transaction, scope).await?;
-            sqlx::query_scalar(Self::QUERY).fetch_one(&mut *transaction).await.map(|Json(catalog)| catalog)
-        };
-        let catalog = reading.await;
-        rolled_back(transaction, catalog).await
     }
 
     pub(super) fn definitions(&self) -> impl Iterator<Item = String> { self.objects.iter().filter(|(_, object)| object.origin != Origin::Managed).map(|(id, object)| object.signature(id)) }
@@ -473,43 +452,51 @@ pub enum Compatibility {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Interface(BTreeMap<Id, Term>);
+#[serde(transparent)]
+pub struct Interface {
+    terms: BTreeMap<Id, Term>,
+    #[serde(skip)]
+    renamed: BTreeSet<Id>,
+}
 
 impl Interface {
     pub fn names(&self, id: &Id) -> bool { self.entry(id).is_some_and(|(_, term)| !matches!(term, Term::Rule { .. } | Term::Sequence { is_owned: true })) }
 
-    pub fn compatibility(&self, database: &Self, renamed: &BTreeSet<Id>) -> Compatibility {
-        let reached = self.0.keys().filter_map(|id| database.entry(id)).flat_map(|(id, term)| iter::once(id.clone()).chain(term.source())).collect::<BTreeSet<_>>();
+    pub fn compatibility(&self, database: &Self) -> Compatibility {
+        let reached = self.terms.keys().filter_map(|id| database.entry(id)).flat_map(|(id, term)| iter::once(id.clone()).chain(term.source())).collect::<BTreeSet<_>>();
         let is_held = |id: &Id| id.kind != Kind::Column || split_path(&id.path).is_some_and(|[relation, ..]| database.entry(&Id { kind: Kind::Table, path: relation.to_owned() }).is_some());
-        let changed = self.0.iter().filter(|(id, _)| is_held(id)).filter_map(|(id, known)| Some((id, known.reason(database.entry(id).map(|(_, term)| term))?)));
+        let changed = self.terms.iter().filter(|(id, _)| is_held(id)).filter_map(|(id, known)| Some((id, known.reason(database.entry(id).map(|(_, term)| term))?)));
 
-        let (former, current) = (self.judgements(database, renamed), database.judgements(database, renamed));
-        let is_omitted = |id: &Id| !reached.contains(id) && matches!(database.0.get(id), Some(Term::Column { column: Column { is_not_null: false, value: ColumnValue::Absent, .. }, .. }));
+        let (former, current) = (self.judgements(database), database.judgements(database));
+        let is_omitted = |id: &Id| !reached.contains(id) && matches!(database.terms.get(id), Some(Term::Column { column: Column { is_not_null: false, value: ColumnValue::Absent, .. }, .. }));
         let added = lacking(&current, &former).filter_map(|(table, &Judgement { id, rule, .. })| {
             let is_concerned = rule.columns.is_empty() && reached.contains(table) || rule.columns.iter().any(|column| reached.contains(&table.column(column)));
             let passes = !rule.rejects_null && rule.keys.iter().any(|column| is_omitted(&table.column(column)));
             let refers = rule.references.as_ref().is_some_and(|reference| reached.contains(&reference.table));
-            let [reason, _] = rule.class.reasons();
-            Some((id, reason.filter(|_| is_concerned && !passes).or_else(|| refers.then_some(Reason::Widens))?))
+            let restricts = is_concerned && !passes && rule.class != RuleClass::Permissive;
+            Some((id, restricts.then_some(Reason::Restricts).or_else(|| refers.then_some(Reason::Widens))?))
         });
         let withdrawn = lacking(&former, &current).filter_map(|(table, &Judgement { id, rule, .. })| {
-            let is_missed = rule.class != RuleClass::Permissive || database.0.contains_key(&Id { kind: Kind::RowSecurity, path: table.path.clone() });
-            let [_, reason] = rule.class.reasons();
-            Some((id, reason.filter(|_| is_missed)?))
+            let reason = match rule.class {
+                RuleClass::NotNull | RuleClass::Check | RuleClass::Key | RuleClass::Exclusion | RuleClass::ForeignKey => Reason::Widens,
+                RuleClass::Permissive if database.terms.contains_key(&Id { kind: Kind::RowSecurity, path: table.path.clone() }) => Reason::Restricts,
+                RuleClass::Trigger | RuleClass::Rewrite | RuleClass::RowSecurity | RuleClass::Permissive | RuleClass::Restrictive => return None,
+            };
+            Some((id, reason))
         });
-        let required = database.0.iter().filter_map(|(id, term)| {
+        let required = database.terms.iter().filter_map(|(id, term)| {
             let Term::Column { table, column: Column { name, is_not_null: true, value: ColumnValue::Absent, .. } } = term else { return None };
             (*id == table.column(name) && reached.contains(table) && !reached.contains(id)).then_some((id, Reason::Restricts))
         });
 
-        let obstacles = chain!(changed, added, withdrawn, required).filter(|(object, _)| !renamed.contains(*object)).sorted_by_key(|(object, _)| *object);
+        let obstacles = chain!(changed, added, withdrawn, required).filter(|(object, _)| !database.renamed.contains(*object)).sorted_by_key(|(object, _)| *object);
         let obstacles = obstacles.map(|(object, reason)| Obstacle { object: object.clone(), reason });
-        let is_widened = |Obstacle { object, reason }: &Obstacle| *reason == Reason::Widens || self.0.get(object) == Some(&Term::Sequence { is_owned: true });
+        let is_widened = |Obstacle { object, reason }: &Obstacle| *reason == Reason::Widens || self.terms.get(object) == Some(&Term::Sequence { is_owned: true });
         let (widened, blocking) = obstacles.partition::<Vec<_>, _>(is_widened);
         NEVec::try_from_vec(blocking).map_or(Compatibility::Compatible { widened }, Compatibility::Incompatible)
     }
 
-    pub(super) fn new<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> Self {
+    pub(super) fn new<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>, renamed: BTreeSet<Id>) -> Self {
         let objects = objects.filter(|(_, object)| object.origin != Origin::Managed).collect::<BTreeMap<_, _>>();
         let refusing = objects.values().filter(|object| object.rule().is_some_and(|rule| rule.class == RuleClass::NotNull)).filter_map(|object| object.parent.as_ref()).collect::<BTreeSet<_>>();
         let column = |id: &Id| {
@@ -536,24 +523,24 @@ impl Interface {
             };
             chain!(term.map(|term| (id.clone(), term)), object.view_columns().iter().map(move |column| shown(id, base, column)))
         });
-        Self(terms.collect())
+        Self { terms: terms.collect(), renamed }
     }
 
-    pub(super) fn holds(&self, id: &Id) -> bool { self.0.contains_key(id) }
+    pub(super) fn holds(&self, id: &Id) -> bool { self.terms.contains_key(id) }
 
     fn entry(&self, id: &Id) -> Option<(&Id, &Term)> {
         const RELATIONS: [Kind; 3] = [Kind::Table, Kind::View, Kind::MaterializedView];
         let others = RELATIONS.into_iter().filter(|_| RELATIONS.contains(&id.kind));
-        iter::once(id.kind).chain(others).find_map(|kind| self.0.get_key_value(&Id { kind, path: id.path.clone() }))
+        iter::once(id.kind).chain(others).find_map(|kind| self.terms.get_key_value(&Id { kind, path: id.path.clone() }))
     }
 
-    fn judgements<'schema>(&'schema self, database: &Self, renamed: &BTreeSet<Id>) -> HashMap<Id, Vec<Judgement<'schema>>> {
+    fn judgements<'schema>(&'schema self, database: &Self) -> HashMap<Id, Vec<Judgement<'schema>>> {
         let source = |column: &Id| {
-            let Some(Term::Column { table, column }) = database.0.get(column) else { return None };
+            let Some(Term::Column { table, column }) = database.terms.get(column) else { return None };
             let source = table.column(&column.name);
-            Some(if renamed.contains(&source) { table.clone() } else { source })
+            Some(if database.renamed.contains(&source) { table.clone() } else { source })
         };
-        let judgements = self.0.iter().filter_map(|(id, term)| {
+        let judgements = self.terms.iter().filter_map(|(id, term)| {
             let Term::Rule { table, definition, rule } = term else { return None };
             let sources = |names: &BTreeSet<String>| names.iter().map(|name| source(&table.column(name))).collect::<Option<BTreeSet<_>>>();
             let (columns, keys) = (sources(&rule.columns)?, sources(&rule.keys)?);

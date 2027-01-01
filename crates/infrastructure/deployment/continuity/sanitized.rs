@@ -2,17 +2,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::chain;
+use itertools::{Itertools, chain};
 use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
+use zirbana::View;
 use zirbana::app::App;
-use zirbana::reference::Address;
+use zirbana::environment::Environment;
+use zirbana::errors::{Refusal, Site};
+use zirbana::hosting::HostedService;
+use zirbana::names::Name;
+use zirbana::quantities::Interval;
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::secrets;
-use zirbana::values::View;
 use zirbana_backup::{Archive, Expiry, Problem, Repository, RepositoryError, Selection, Subject};
-use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
+use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::errors::StepError;
 use zirbana_state::{Claim, Scope};
 
@@ -20,7 +26,7 @@ use super::data::Captured;
 use super::sources::{ArchiveSource, Sources, is_past};
 use super::{Archives, CreatedArchives, branches};
 use crate::accounts::Secrets;
-use crate::accounts::requirements::sanitizing;
+use crate::accounts::credentials::Secret;
 use crate::operator::Operator;
 use crate::state::controllers::Fleet;
 use crate::state::work::duties::ArchiveFolder;
@@ -41,13 +47,41 @@ struct Attempt {
 pub(super) fn subjects(view: &View<'_>) -> BTreeSet<Subject> { view.apps().flat_map(App::copied).map(|owner| subject(&owner)).collect() }
 pub(super) fn subject(owner: &Address) -> Subject { Subject { service: owner.to_string(), name: owner.kind().to_string() } }
 
-pub(super) fn copied<'placed, P>(view: &View<'_>, instances: &'placed [Instance<P>]) -> impl Iterator<Item = (&'placed Instance<P>, Vec<&'placed Address>)> + use<'placed, P> {
+pub(super) fn copied<'placed, P>(view: &View<'_>, instances: &'placed [Instance<P>]) -> impl Iterator<Item = (&'placed Instance<P>, Vec<&'placed Share>)> + use<'placed, P> {
     let subjects = subjects(view);
-    let owners = move |instance: &'placed Instance<P>| {
-        let databases = instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Database { .. }));
-        databases.map(|share| &share.owner).filter(|owner| subjects.contains(&subject(owner))).collect::<Vec<_>>()
-    };
-    instances.iter().map(move |instance| (instance, owners(instance))).filter(|(_, owners)| !owners.is_empty())
+    let is_copied = move |share: &&'placed Share| matches!(share.kind, ShareKind::Database { .. }) && subjects.contains(&subject(&share.owner));
+    instances.iter().map(move |instance| (instance, instance.shares.iter().filter(&is_copied).collect::<Vec<_>>())).filter(|(_, shares)| !shares.is_empty())
+}
+
+// --- [CONTROLLERS]
+
+pub fn sanitizing<'placement>(
+    environment: &Environment,
+    servers: impl IntoIterator<Item = (&'placement Name, Option<&'placement HostedService>)>,
+    controllers: &BTreeMap<Id<{ Kind::Machine }>, Option<Secrets>>,
+) -> Result<(), NEVec<Refusal>> {
+    let (id, at) = (&environment.id, Site::from(&environment.id).keys(&["backup", "sanitized"]));
+    let servers = servers.into_iter().map(|(name, offering)| (Address::from(Segment::Instance(name.clone())), offering)).collect::<BTreeMap<_, _>>();
+    let absent = controllers.is_empty().then(|| {
+        at.clone().refuse(format!(
+            "a controller makes the archives and branches of {} on this schedule, and {id} has none. Enroll one with `zirbana controller install`, which needs a shared `state`, \
+            or leave this out and run `backup create {} --sanitized` yourself",
+            servers.keys().format(" and "),
+            id.name()
+        ))
+    });
+    let stores = environment.backup.iter().flat_map(|backups| chain!([Secret::from(&backups.store)], backups.branches.as_ref().and_then(Secret::of_service)));
+    let logins = servers.iter().filter_map(|(server, offering)| Some((Secret::of_service((*offering)?)?, server.clone())));
+    let logins = logins.chain(stores.map(|login| (login, Address::from(id)))).collect::<BTreeSet<_>>();
+    let known = controllers.iter().filter_map(|(machine, held)| Some((machine, held.as_ref()?)));
+    let lacking = known.cartesian_product(&logins).filter(|((_, held), (login, _))| !login.is_supplied(held)).map(|((machine, _), (login, reader))| {
+        let reason = format!(
+            "the controller on {machine} makes archives and branches on this schedule and does not get the {login} of {reader}. Put it into the file that `zirbana controller install` takes \
+            with `--credentials`, or into the source that `secrets` names for suppliers"
+        );
+        Refusal { related: vec![Site::from(machine), Site::from(reader.clone())], ..at.clone().refuse(reason) }
+    });
+    NEVec::try_from_vec(absent.into_iter().chain(lacking).collect()).map_or(Ok(()), Err)
 }
 
 // --- [SCHEDULE]
@@ -91,27 +125,20 @@ impl Operator<'_> {
             return Ok(());
         }
         let servers = found.chunk_by(ArchiveSource::is_made_with).filter_map(|sources| Some((sources.first()?.data.server(state)?, sources))).collect::<BTreeMap<_, _>>();
-        let (root, holder) = (branches::root(), self.host.claimant("make sanitized archives on schedule"));
-        let attempts = operator.partition().await?.child(ATTEMPTS);
-        let attempts = attempts.claim::<Address, Attempt>(Scope::everything(), &holder);
+        let (root, holder) = (branches::root(), self.run.claimant("make sanitized archives on schedule"));
+        let attempts = operator.partition().await?.child(ATTEMPTS).claim::<Address, Attempt>(Scope::everything(), &holder).await?;
         let working = attempts.during(async |claim| {
-            let may_repeat = |subject: &Address| claim.found().get(subject).is_none_or(|failed| is_past(failed.at, schedule.every));
             let making = archives.with_archiver(ArchiveFolder::Sanitized, Expiry::Scheduled, async |archiver| {
                 let copying = stream::iter(&servers).then(async |(server, &sources)| {
                     let run = &limited();
-                    if !may_repeat(server) || !archiver.is_due(run, sources, state, schedule.every).await? {
-                        return Ok(());
-                    }
-                    attempted(claim, server, operator.with_run(run).make(archiver, sources, state)).await
+                    attempt(claim, server, schedule.every, archiver.is_due(run, sources, state, schedule.every), operator.with_run(run).make(archiver, sources, state)).await
                 });
                 let copied = copying.collect::<Vec<_>>().await;
                 let renewing = async {
                     let run = &limited();
                     let archives = Archives::open(&operator.with_run(run))?;
-                    if !is_branched || !may_repeat(&root) || !archives.are_branches_behind(&archiver.repository, state, &instances, schedule.every).await? {
-                        return Ok(());
-                    }
-                    attempted(claim, &root, Box::pin(archives.renew_branches(&instances))).await
+                    let is_behind = archives.are_branches_behind(&archiver.repository, state, &instances, schedule.every);
+                    attempt(claim, &root, schedule.every, is_behind, Box::pin(archives.renew_branches(&instances))).await
                 };
                 Ok::<_, DeploymentError>(copied.into_iter().chain([renewing.await]).filter_map(Result::err).collect::<Vec<_>>())
             });
@@ -127,7 +154,16 @@ impl Operator<'_> {
     }
 }
 
-async fn attempted(claim: &Claim<Address, Attempt>, subject: &Address, making: impl Future<Output = CreatedArchives>) -> Result<(), DeploymentError> {
+async fn attempt(
+    claim: &Claim<Address, Attempt>,
+    subject: &Address,
+    every: Interval,
+    is_due: impl Future<Output = Result<bool, DeploymentError>>,
+    making: impl Future<Output = CreatedArchives>,
+) -> Result<(), DeploymentError> {
+    if claim.found().get(subject).is_some_and(|failed| !is_past(failed.at, every)) || !is_due.await? {
+        return Ok(());
+    }
     let begun = Attempt { at: Timestamp::now(), failures: BTreeSet::from(["the controller ended while it made sanitized archives".to_owned()]) };
     claim.set(subject.clone(), Some(begun.clone())).await?;
     let is_unattempted = |failure: &DeploymentError| failure.is_postponed() && failure.pending().is_none();

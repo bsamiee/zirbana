@@ -1,16 +1,9 @@
 #![feature(array_try_map, default_field_values)]
 
-use core::assert_matches;
-use core::error::Error;
-use core::future::pending;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
-use core::time::Duration;
+use core::net::{Ipv4Addr, Ipv6Addr};
+use core::{assert_matches, error::Error, future::pending, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
-use std::io;
-use std::path::Path;
-use std::process::Command;
-use std::sync::LazyLock;
+use std::{io, process::Command, sync::LazyLock};
 
 use jiff::Timestamp;
 use nonempty_collections::nev;
@@ -25,7 +18,7 @@ use tokio::time::sleep;
 use url::Host;
 use zirbana_docker::{ContainerSpec, Namespace, Project};
 use zirbana_valkey::container::{ServerConfig, Storage};
-use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Engine, Grant, Login, Scope, Server, ServerSample, Snapshot, Tls, ValkeyError, key_prefix};
+use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Engine, Grant, Login, Scope, Server, ServerSample, Snapshot, Transport, Trust, ValkeyError, key_prefix};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -38,19 +31,6 @@ const CLOCK: &str = "+OK\r\n*2\r\n$10\r\n1767000000\r\n$3\r\n250\r\n";
 static PASSWORD: LazyLock<SecretString> = LazyLock::new(|| "zirbana-trial".into());
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn plant(folder: &Path, files: &[(&str, &str)]) -> io::Result<()> {
-    files.iter().map(|(file, content)| (folder.join(file), content)).try_for_each(|(file, content)| {
-        fs_err::create_dir_all(file.parent().unwrap_or(folder))?;
-        fs_err::write(file, content)
-    })
-}
-
-fn planted(folder: &Path) -> io::Result<BTreeMap<String, String>> {
-    let found = Command::new("find").args([".", "-type", "f"]).current_dir(folder).output()?;
-    let files = str::from_utf8(&found.stdout).map_err(io::Error::other)?.lines().filter_map(|file| file.strip_prefix("./"));
-    files.map(|file| Ok((file.to_owned(), fs_err::read_to_string(folder.join(file))?))).collect()
-}
 
 async fn copied(replies: &str, timeout: Option<Duration>, transfer: impl AsyncFnOnce(&mut DuplexStream) -> io::Result<()>) -> Result<(Timestamp, Vec<u8>), ValkeyError> {
     let (client, mut server) = duplex(64);
@@ -111,14 +91,14 @@ fn a_prefix_ends_at_its_only_colon_and_holds_no_wildcard() {
 
 #[rstest]
 #[case::domain(Host::Domain("carts.example.com".to_owned()), "carts.example.com")]
-#[case::ipv6(Host::Ipv6(core::net::Ipv6Addr::LOCALHOST), "::1")]
+#[case::ipv6(Host::Ipv6(Ipv6Addr::LOCALHOST), "::1")]
 fn a_client_reads_from_a_url_what_the_endpoint_and_its_login_state(#[case] host: Host<String>, #[case] address: &str) -> Result<(), Box<dyn Error>> {
     const SYMBOLS: &str = "p%25 /?#[@]:+\u{e9}";
     let (port, password) = (NonZero::new(6380).ok_or("no port")?, SecretString::from(SYMBOLS));
     let login = Login { user: "shop:cart", password: &password };
-    let schemes = [Tls::Disabled, Tls::Platform, Tls::Authority(String::new()), Tls::Unverified].map(|tls| Endpoint { host: host.clone(), port, tls }.url(login).map(|url| url.scheme().to_owned()));
-    assert_eq!(schemes, ["redis", "rediss", "rediss", "rediss"].map(|scheme| Ok(scheme.to_owned())));
-    let read = Endpoint { host, port, tls: Tls::Disabled }.url(login)?.into_connection_info()?;
+    let schemes = [Transport::Plain, Transport::Tls(Trust::Public)].map(|transport| Endpoint { host: host.clone(), port, transport }.url(login).map(|url| url.scheme().to_owned()));
+    assert_eq!(schemes, ["redis", "rediss"].map(|scheme| Ok(scheme.to_owned())));
+    let read = Endpoint { host, port, transport: Transport::Plain }.url(login)?.into_connection_info()?;
     assert_eq!((read.addr(), read.redis_settings().username(), read.redis_settings().password()), (&ConnectionAddr::Tcp(address.to_owned(), port.get()), Some("shop:cart"), Some(SYMBOLS)));
     Ok(())
 }
@@ -152,47 +132,32 @@ fn an_option_the_configuration_writes_itself_cannot_be_written_twice() -> Result
     Ok(())
 }
 
-#[rstest]
-#[case::of_its_first_start(&[], "appendonlydir", &[("datasets", "appendonlydir\n")])]
-#[case::that_another_server_saved(&[("dump.rdb", "saved")], "appendonlydir", &[("appendonly.aof", "saved"), ("datasets", "appendonlydir\n")])]
-#[case::that_another_server_logged(
-    &[("appendonly.aof", "logged"), ("dump.rdb", "saved")], "appendonlydir",
-    &[("appendonly.aof", "logged"), ("datasets", "appendonlydir\n"), ("dump.rdb", "saved")]
-)]
-#[case::that_replaces_another(
-    &[("appendonlydir/keys", "former"), ("datasets", "restore-1 appendonlydir\n\n"), ("dump.rdb", "saved")], "restore-1",
-    &[("appendonlydir/keys", "former"), ("datasets", "restore-1 appendonlydir\n\n"), ("dump.rdb", "saved")]
-)]
-fn a_server_loads_the_dataset(#[case] before: &[(&str, &str)], #[case] dataset: &str, #[case] after: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+#[test]
+fn a_durable_server_loads_the_log_of_another_one_beside_its_older_dump() -> Result<(), Box<dyn Error>> {
     let command = container(BTreeMap::new())?.body.0.cmd.unwrap_or_default();
     let script = command.get(2).ok_or("the container has no start script")?.replace("exec docker-entrypoint.sh", "echo");
     let trial = TempDir::new()?;
     let [data, login, users] = ["data", "login", "users"].map(|name| trial.path().join(name));
+    let log = data.join("appendonly.aof");
     fs_err::create_dir(&data)?;
-    plant(&data, before)?;
+    fs_err::write(&log, "logged")?;
+    fs_err::write(data.join("dump.rdb"), "saved")?;
     fs_err::write(&login, "default\nzirbana-trial\nuser default on ~* &* +@all\n")?;
     let mut shell = Command::new("sh");
     let started = shell.args(["-ec", &format!("chown() {{ :; }}\n{script}"), "sh"]).args([&data, &login]).arg("yes").arg(&users).arg("valkey-server").output()?;
-    let expected = after.iter().map(|&(file, content)| (file.to_owned(), content.to_owned())).collect();
-    assert_eq!((String::from_utf8(started.stdout)?, planted(&data)?), (format!("valkey-server --appenddirname {dataset}\n"), expected));
+    assert_eq!((String::from_utf8(started.stdout)?.trim_end(), &*fs_err::read_to_string(&log)?), ("valkey-server --appenddirname appendonlydir", "logged"));
     Ok(())
 }
 
 // --- [STATISTICS]
 
-#[rstest]
-#[case::of_valkey("keys_with_volatile_items")]
-#[case::of_redis("subexpiry")]
-fn a_report_of_a_server_becomes_counts_health_and_counters_since_its_start(#[case] expiring: &str) -> Result<(), Box<dyn Error>> {
-    let report = format!(
-        "# Server\r\nuptime_in_seconds:60\r\nserver_time_usec:1767000000000000\r\nmaxmemory:1048576\r\nmaster_link_status:down\r\naof_last_write_status:ok\r\n\
-        evicted_keys:7\r\ndb0:keys=12,expires=0,avg_ttl=0\r\ndb3:keys=1,expires=1,avg_ttl=900,{expiring}=1\r\n"
-    );
-    let sample = ServerSample::from_info(&report, Timestamp::UNIX_EPOCH);
+#[test]
+fn a_report_of_a_server_becomes_counts_health_and_counters_since_its_start() -> Result<(), Box<dyn Error>> {
+    const REPORT: &str = "# Server\r\nuptime_in_seconds:60\r\nserver_time_usec:1767000000000000\r\nmaxmemory:1048576\r\nmaster_link_status:down\r\naof_last_write_status:ok\r\n\
+        evicted_keys:7\r\ndb0:keys=12,expires=0,avg_ttl=0\r\ndb3:keys=1,expires=1,avg_ttl=900\r\n";
+    let sample = ServerSample::from_info(REPORT, Timestamp::UNIX_EPOCH);
     assert_eq!((sample.time, sample.keys(), sample.max_memory()), ("2025-12-29T09:20:00Z".parse()?, 13, Some(1 << 20)));
-    assert_eq!(sample.databases.values().map(|database| database.hashes_with_expiring_fields).collect::<Vec<_>>(), [0, 1]);
-
-    let read = |name: &str| match sample.metrics().find(|metric| metric.name == name)?.data? {
+    let read = |name: &str| match sample.metrics().into_iter().find(|metric| metric.name == name)?.data? {
         Data::Gauge(Gauge { data_points }) | Data::Sum(Sum { data_points, .. }) => data_points.into_iter().next().map(|point| (point.value, point.start_time_unix_nano)),
         Data::Histogram(_) | Data::ExponentialHistogram(_) | Data::Summary(_) => None,
     };

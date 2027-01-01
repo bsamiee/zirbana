@@ -1,52 +1,60 @@
-use core::future::pending;
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::{num::NonZero, time::Duration};
-#[cfg(target_os = "linux")]
-use std::io;
+use core::{future::pending, net::SocketAddr, pin::pin, time::Duration};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
+use futures::future::{self, Either};
 use nonempty_collections::NEVec;
-#[cfg(target_os = "linux")]
-use rustix::io::Errno;
-#[cfg(target_os = "linux")]
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
-#[cfg(target_os = "linux")]
-use tokio::net::unix::pipe::Receiver;
 use tokio::time::{self, Instant};
 use zirbana_machine::{Machine, MachineError};
 
-use crate::checks::{CheckError, first_good_answer};
+use crate::checks::CheckError;
 use crate::errors::ServiceError;
-use crate::service::Readiness;
+use crate::service::{Readiness, ServiceId};
 use crate::supervision::{Check, Scope};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
-    let ended = async { if machine.is_local() { wait_for_main_process_exit().await } else { pending().await } };
-    wait_until_ready_or_exit(ended, machine, scope, name, readiness).await
-}
+impl Readiness {
+    pub async fn wait(&self, machine: &Machine, id: &ServiceId) -> Result<(), ServiceError> {
+        let ended = async { if machine.is_local() { wait_for_main_process_exit().await } else { pending().await } };
+        self.wait_or_exit(ended, machine, id).await
+    }
 
-pub(crate) async fn wait_until_ready_or_exit(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
-    let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
-    let within = *within;
-    let limit = |left| check.address().map_or_else(|| probe_timeout(within), |_| left);
-    let outcome = tokio::select! {
-        biased;
-        () = ended => Err(CheckError::ProcessEnded),
-        outcome = first_good_answer(check.address(), async |address| retry(machine, within, async |left| ask(machine, scope, check, address, limit(left)).await).await) => outcome,
-    };
-    outcome.map_err(not_ready(name, check, within))
-}
+    pub(crate) async fn wait_or_exit(&self, ended: impl Future<Output = ()>, machine: &Machine, id: &ServiceId) -> Result<(), ServiceError> {
+        const SHORTEST: Duration = Duration::from_millis(10);
+        let Self::Check { check, within, .. } = self else { return Ok(()) };
+        let asked = async {
+            let (deadline, mut last) = (Instant::now() + *within, CheckError::Stalled);
+            let asking = async {
+                let mut pauses = ExponentialBuilder::default().with_min_delay(SHORTEST).with_max_delay(Duration::from_secs(1)).without_max_times().build();
+                loop {
+                    let until = if matches!(check, Check::Command(_)) { deadline } else { Instant::now() + probe_timeout(*within) };
+                    match ask(machine, id.scope, check, until).await {
+                        Err(CheckError::Stalled) if last.is_answer() || matches!(last, CheckError::Reach(MachineError::Command { .. })) => (),
+                        Err(error) if !error.is_final(machine) => last = error,
+                        outcome => break outcome,
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    time::sleep(pauses.next().unwrap_or_default().min(left / 2).max(SHORTEST)).await;
+                }
+            };
+            time::timeout_at(deadline, asking).await.unwrap_or(Err(last))
+        };
+        let outcome = match future::select(pin!(ended), pin!(asked)).await {
+            Either::Left(_) => Err(CheckError::ProcessEnded),
+            Either::Right((outcome, _)) => outcome,
+        };
+        outcome.map_err(not_ready(id, check, *within))
+    }
 
-pub(crate) async fn is_ready(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<bool, ServiceError> {
-    let probe = match readiness {
-        Readiness::Check { check: check @ Check::Command(_), within, .. } => Ok(ask(machine, scope, check, Ipv4Addr::LOCALHOST.into(), *within).await.map_err(not_ready(name, check, *within))),
-        Readiness::Notify { within } | Readiness::Check { within, .. } => time::timeout(probe_timeout(*within), wait_until_ready_or_exit(pending(), machine, scope, name, readiness)).await,
-    };
-    match probe {
-        Ok(Err(error)) if error.is_connection_lost() => Err(error),
-        outcome => Ok(matches!(outcome, Ok(Ok(())))),
+    pub(crate) async fn is_ready(&self, machine: &Machine, id: &ServiceId) -> Result<bool, ServiceError> {
+        let asked = match self {
+            Self::Check { check: check @ Check::Command(_), within, .. } => Ok(ask(machine, id.scope, check, Instant::now() + *within).await.map_err(not_ready(id, check, *within))),
+            Self::Notify { within } | Self::Check { within, .. } => time::timeout(probe_timeout(*within), self.wait_or_exit(pending(), machine, id)).await,
+        };
+        match asked {
+            Ok(Err(error)) if error.is_connection_lost() => Err(error),
+            outcome => Ok(matches!(outcome, Ok(Ok(())))),
+        }
     }
 }
 
@@ -61,36 +69,30 @@ impl CheckError<MachineError> {
     }
 }
 
-fn not_ready(service: &str, check: &Check, within: Duration) -> impl FnOnce(CheckError<MachineError>) -> ServiceError {
-    move |source| ServiceError::NotReady { service: service.to_owned(), check: check.clone(), within, source: Box::new(source) }
+fn not_ready(id: &ServiceId, check: &Check, within: Duration) -> impl FnOnce(CheckError<MachineError>) -> ServiceError {
+    move |source| ServiceError::NotReady { service: id.name.clone(), check: check.clone(), within, source: Box::new(source) }
 }
 
 fn probe_timeout(within: Duration) -> Duration { (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)) }
 
-async fn retry(machine: &Machine, within: Duration, attempt: impl AsyncFn(Duration) -> Result<(), CheckError<MachineError>>) -> Result<(), CheckError<MachineError>> {
-    const SHORTEST: Duration = Duration::from_millis(10);
-    let started = Instant::now();
-    let left = || within.saturating_sub(started.elapsed());
-    let mut last = CheckError::Stalled;
-    let repeating = async {
-        let mut pauses = ExponentialBuilder::default().with_min_delay(SHORTEST).with_max_delay(Duration::from_secs(1)).without_max_times().build();
-        loop {
-            match attempt(left()).await {
-                Err(CheckError::Stalled) if last.is_answer() || matches!(last, CheckError::Reach(MachineError::Command { .. })) => (),
-                Err(error) if !error.is_final(machine) => last = error,
-                outcome => break outcome,
-            }
-            time::sleep(pauses.next().unwrap_or_default().min(left() / 2).max(SHORTEST)).await;
-        }
+async fn ask(machine: &Machine, scope: Scope, check: &Check, until: Instant) -> Result<(), CheckError<MachineError>> {
+    let run = async |words: &NEVec<String>| {
+        let left = until.saturating_duration_since(Instant::now()).as_secs().saturating_add(1);
+        let reaper = (!machine.is_local()).then(|| ["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), left.to_string()]);
+        machine.with_privilege(scope.into()).exec(reaper.into_iter().flatten().chain(words.iter().cloned())).await.map(drop)
     };
-    time::timeout(within, repeating).await.unwrap_or(Err(last))
+    check.ask(None, until, |server: SocketAddr| machine.connect(server), run).await
 }
 
 async fn wait_for_main_process_exit() {
     cfg_select! {
         target_os = "linux" => {
+            use rustix::io::Errno;
+            use rustix::process::{Pid, PidfdFlags, pidfd_open};
+            use tokio::net::unix::pipe::Receiver;
+
             let main = std::env::var("MAINPID").ok().and_then(|pid| Pid::from_raw(pid.parse().ok()?));
-            let watched = main.map(|pid| pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(io::Error::from).and_then(Receiver::from_owned_fd_unchecked));
+            let watched = main.map(|pid| pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(std::io::Error::from).and_then(Receiver::from_owned_fd_unchecked));
             match watched {
                 Some(Ok(process)) => drop(process.readable().await),
                 Some(Err(gone)) if Errno::from_io_error(&gone) == Some(Errno::SRCH) => (),
@@ -99,16 +101,4 @@ async fn wait_for_main_process_exit() {
         }
         _ => pending().await,
     }
-}
-
-async fn ask(machine: &Machine, scope: Scope, check: &Check, address: IpAddr, left: Duration) -> Result<(), CheckError<MachineError>> {
-    let connect = async |port: NonZero<u16>| {
-        let address = SocketAddr::new(address, port.get());
-        Ok((address, machine.connect(address).await?))
-    };
-    let run = async |words: &NEVec<String>| {
-        let reaper = (!machine.is_local()).then(|| ["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), left.as_secs().saturating_add(1).to_string()]);
-        machine.with_privilege(scope.into()).exec(reaper.into_iter().flatten().chain(words.iter().cloned())).await.map(drop)
-    };
-    check.ask(Instant::now() + left, connect, run).await
 }

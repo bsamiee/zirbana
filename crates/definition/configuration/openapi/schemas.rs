@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use zirbana::resource::message::{Form, JsonTypeSet, Reference, Scalar, Subschema};
+use zirbana::resource::message::{Form, JsonTypeSet, Reference, Subschema};
 use zirbana_bindings::messages::{Contract, Direction};
 use zirbana_bindings::unique_name;
 
+use crate::openapi::Omission;
 use crate::openapi::documents::Node;
-use crate::openapi::{Omission, Schema};
 use crate::reachability::reachable;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -100,13 +100,11 @@ impl<'doc> Schemas<'doc> {
 
     // --- [PLACES]
 
-    pub(super) fn define<'token>(&mut self, place: impl IntoIterator<Item = &'token str>, schema: Subschema) -> Schema {
+    pub(super) fn define<'token>(&mut self, place: impl IntoIterator<Item = &'token str>, schema: Subschema) -> Reference {
         let reference = Reference::new(place);
         self.places.insert(reference.clone(), schema);
-        Schema { direction: self.direction, reference }
+        reference
     }
-
-    pub(super) fn text(&mut self) -> Schema { self.define(["text"], Form::Scalar(Scalar::String).into()) }
 
     pub(super) fn complete(&self, places: Vec<BTreeMap<Reference, Subschema>>) -> BTreeMap<Reference, Subschema> {
         let definitions = self.reached(places.iter().flat_map(BTreeMap::values)).into_iter().filter_map(|reference| self.definitions.get_key_value(reference));

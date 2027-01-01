@@ -21,11 +21,13 @@ use futures::TryStreamExt;
 use jiff::Timestamp;
 use zirbana_accounts::azure::PROVIDER;
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
+use zirbana_object_storage::transfers::Uploaded;
 
-use super::{Backend, CONCURRENT_PARTS, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, part_bytes, write_to};
+use super::{Backend, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, streams::write_to};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const CONCURRENT_PARTS: NonZero<usize> = NonZero::new(4).unwrap();
 const LOCK: &str = "lock the archive";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -97,13 +99,14 @@ impl Backend for Azure {
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, bytes, content_type, record, retain_until }: Upload<'_>) -> Result<Option<String>, ProviderError> {
-        const BLOCK_BYTES: NonZero<u64> = NonZero::new(4 << 20).unwrap();
-        const MAX_BLOCKS: NonZero<u64> = NonZero::new(50_000).unwrap();
+    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until }: Upload<'_>) -> Result<Uploaded, ProviderError> {
+        const MIN_BLOCK_BYTES: u64 = 4 << 20;
+        const MAX_BLOCKS: u64 = 50_000;
         const MAX_METADATA_BYTES: usize = 8 << 10;
         let is_admitted = record.as_ref().is_none_or(|record| RECORD.len() + record.len() <= MAX_METADATA_BYTES);
         is_admitted.ok_or_else(|| PROVIDER.refuse(key, Refusal::Invalid("its description does not fit into the 8 KiB of metadata of a blob")))?;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
+        let bytes = file.metadata().await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?.len();
         let body = FileStream::builder(file.into_parts().0).build().await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let options = BlobClientUploadOptions {
             blob_content_type: Some(content_type.to_owned()),
@@ -111,18 +114,18 @@ impl Backend for Azure {
             immutability_policy_expiry: retain_until.map(date).transpose()?,
             immutability_policy_mode: retain_until.map(|_| ImmutabilityPolicyMode::Locked),
             parallel: Some(CONCURRENT_PARTS),
-            partition_size: Some(part_bytes(bytes, BLOCK_BYTES, MAX_BLOCKS)),
+            partition_size: NonZero::new(bytes.div_ceil(MAX_BLOCKS).max(MIN_BLOCK_BYTES)),
             ..Default::default()
         };
         let answer = self.container.blob_client(key).upload(Body::from(body).into(), Some(options.if_not_exists())).await;
-        answer.map(|stored| stored.version_id).map_err(|source| ProviderError::sdk(PROVIDER, UPLOAD)(source).mutation())
+        answer.map(|stored| Uploaded::Stored { version: stored.version_id }).map_err(|source| ProviderError::sdk(PROVIDER, UPLOAD)(source).mutation())
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> {
         let options = BlobClientDownloadOptions { version_id: version.map(str::to_owned), parallel: Some(CONCURRENT_PARTS), ..Default::default() };
         let answer = self.container.blob_client(key).download(Some(options)).await;
         let Some(blob) = present(answer.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)))? else { return Ok(false) };
-        write_to(file, blob.body.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await
+        write_to(file, blob.body, PROVIDER).await
     }
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {

@@ -30,6 +30,8 @@ Credentials come from the environment of the server. Many clients start a server
 
 Tool names replace spaces in command names with hyphens (`state-repair`). Use the argument names in each tool's input schema, such as `keepUntil` for `backup-restore`. Unknown names are refused, and so are options that exclude each other or lack one that they need. `logs` returns a snapshot.
 
+In a client that attaches resources, you can add them to a conversation yourself. `zirbana://document` is the evaluated definition of the server's project, as `config` returns it, `zirbana://schema` the JSON Schema of a definition and `zirbana://sessions` what [runs here](#02-running_work).
+
 Every tool takes `in`, which says where the call works. Its `directory` selects another project, by a path from the server's folder or an absolute one, in which `~` is not expanded. `timeout` ends the call after a time, and `definition` is a [compiled definition](../../../docs/design/definition.md#011-compiled_definitions) to use in place of the folder's own:
 
 ```json
@@ -57,7 +59,7 @@ Hints confine nobody:
 
 ## [02]-[RUNNING_WORK]
 
-Pass a progress token to receive changes under `_meta["zirbana/progress"]`. A `run` event names the environment and run ID. In a Rust client on rmcp 3.17, take `NotificationMetaObject` from `extensions` of the `NotificationContext`, as its `meta` is always empty. Each `runEvent` includes a persistent `sequence`. If notifications fall behind or delivery fails, the tool result sets `_meta["zirbana/progressIncomplete"]` to `true`. To replay missed events, call `run-follow` with `after` set to the last sequence before the gap, or zero if you received none.
+Pass a progress token to receive changes under `_meta["zirbana/progress"]`. A `run` event names the environment and run ID. In a Rust client on rmcp 3.17, take `NotificationMetaObject` from `extensions` of the `NotificationContext`, as its `meta` is always empty. Each `runEvent` includes a persistent `sequence`. All notifications of a call come before its result. After a lost connection, call `run-follow` with `after` set to the last sequence you received, or zero if you received none.
 
 Closing the connection requests cancellation of an attached `apply`. Use `submission: "detach"` to start a worker on the submitting machine or `submission: "handoff"` to leave the run for the controller. Both return a receipt. Save `result.value.environment` and `result.value.id` before closing the connection.
 

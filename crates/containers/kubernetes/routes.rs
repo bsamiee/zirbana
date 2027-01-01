@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
 use crate::proposal::Finding;
-use crate::services::{Backend, Origin, StableService};
+use crate::traffic::{Backend, Origin, StableService};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,31 +53,11 @@ pub struct ListenerStatus {
     pub unready: Option<String>,
 }
 
-impl ListenerStatus {
-    fn new(gateway: Gateway, listener: &str) -> Option<Self> {
-        let declared = gateway.spec.listeners.into_iter().find(|declared| declared.name == listener)?;
-        let status = gateway.status.unwrap_or_default();
-        let conditions = status.listeners.into_iter().flatten().find(|status| status.name == listener).map(|status| status.conditions);
-        let unready = [status.conditions, conditions].iter().find_map(|conditions| unmet(conditions.iter().flatten(), GatewayConditionType::Programmed, gateway.metadata.generation));
-        Some(Self { scheme: declared.protocol.to_ascii_lowercase().parse().ok(), port: declared.port, addresses: status.addresses.iter().flatten().filter_map(Address::read).collect(), unready })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum Address {
     Ip(IpAddr),
     Hostname(String),
-}
-
-impl Address {
-    fn read(GatewayStatusAddresses { r#type, value }: &GatewayStatusAddresses) -> Option<Self> {
-        match r#type.as_deref() {
-            None | Some("IPAddress") => value.parse().ok().map(Self::Ip),
-            Some("Hostname") => Some(Self::Hostname(value.clone())),
-            Some(_) => None,
-        }
-    }
 }
 
 // --- [ROUTES]
@@ -128,10 +108,8 @@ impl Route {
     }
 
     pub(crate) fn externals(&self, name: &str) -> impl Iterator<Item = (String, StableService)> {
-        self.shares(name).filter_map(|(service, port, Share { backend, .. })| match backend {
-            Backend::Service { .. } => None,
-            Backend::External { .. } => Some((service, StableService { origin: Origin::Created { port }, backend })),
-        })
+        let externals = self.shares(name).filter(|(.., share)| share.backend.service().is_none());
+        externals.map(|(service, port, Share { backend, .. })| (service, StableService { origin: Origin::Created { port }, backend }))
     }
 
     fn shares(&self, route: &str) -> impl Iterator<Item = (String, NonZero<u16>, Share)> {
@@ -172,8 +150,17 @@ impl Namespace {
         let Listener { namespace, gateway, name } = listener;
         let home = self.cluster.namespace(namespace, self.owner.clone());
         let absent = || KubernetesError::Absent { object: ObjectName::of::<Gateway>(format!("{namespace}/{gateway}")) };
-        let gateway = home.objects::<Gateway>().get_opt(gateway).await?.ok_or_else(absent)?;
-        ListenerStatus::new(gateway, name).ok_or_else(|| KubernetesError::Absent { object: listener.object() })
+        let Gateway { metadata, spec, status } = home.objects::<Gateway>().get_opt(gateway).await?.ok_or_else(absent)?;
+        let declared = spec.listeners.into_iter().find(|declared| declared.name == *name).ok_or_else(|| KubernetesError::Absent { object: listener.object() })?;
+        let status = status.unwrap_or_default();
+        let conditions = status.listeners.into_iter().flatten().find(|status| status.name == *name).map(|status| status.conditions);
+        let unready = [status.conditions, conditions].iter().find_map(|conditions| unmet(conditions.iter().flatten(), GatewayConditionType::Programmed, metadata.generation));
+        let addresses = status.addresses.into_iter().flatten().filter_map(|GatewayStatusAddresses { r#type, value }| match (r#type.as_deref(), value.parse::<IpAddr>()) {
+            (None | Some("IPAddress"), Ok(address)) => Some(Address::Ip(address)),
+            (Some("Hostname"), _) => Some(Address::Hostname(value)),
+            (None | Some(_), _) => None,
+        });
+        Ok(ListenerStatus { scheme: declared.protocol.to_ascii_lowercase().parse().ok(), port: declared.port, addresses: addresses.collect(), unready })
     }
 
     pub async fn propose_routes(&self, routes: &BTreeMap<String, Route>) -> Result<BTreeMap<String, Vec<Finding>>, KubernetesError> {
@@ -186,7 +173,7 @@ impl Namespace {
             };
             let taken = route.rival(name, self, current).map(|rival| format!("{} has the same hostname and path, and came first", ObjectName::of::<HttpRoute>(rival.name_any())));
             let taken = taken.map(|reason| KubernetesError::Refused { object: ObjectName::of::<HttpRoute>(name), reason });
-            let refused = self.rehearse(route.object(name)).await.into_iter().map(Finding::of);
+            let refused = self.rehearse(route.object(name), &[]).await.into_iter().map(Finding::of);
             Ok::<_, KubernetesError>((name.clone(), unready.into_iter().chain(taken).map(Finding::Refused).map(Ok).chain(refused).collect::<Result<_, _>>()?))
         });
         join_all(proposing).await.into_iter().collect()
@@ -200,17 +187,14 @@ impl Namespace {
 
 fn acceptance(route: &HttpRoute) -> ControlFlow<Result<(), KubernetesError>, String> {
     let conditions = route.status.iter().flat_map(|status| &status.parents).flat_map(|parent| &parent.conditions);
-    let generation = route.metadata.generation;
-    let invalid = reported(conditions.clone(), RouteConditionType::PartiallyInvalid, generation).filter(|condition| condition.status == TRUE);
-    let refused = reported(conditions.clone(), RouteConditionType::Accepted, generation);
-    let refused = refused.filter(|condition| condition.status == "False" && condition.reason != RouteConditionReason::Pending.to_string());
-    match invalid.or(refused) {
-        Some(refusal) => ControlFlow::Break(Err(KubernetesError::Refused { object: ObjectName::of::<HttpRoute>(route.name_any()), reason: explain(refusal) })),
-        None => {
-            let mut needed = [RouteConditionType::Accepted, RouteConditionType::ResolvedRefs].into_iter();
-            needed.find_map(|kind| unmet(conditions.clone(), kind, generation)).map_or(ControlFlow::Break(Ok(())), ControlFlow::Continue)
-        }
+    let report = |kind| reported(conditions.clone(), kind, route.metadata.generation);
+    let invalid = report(RouteConditionType::PartiallyInvalid).filter(|condition| condition.status == TRUE);
+    let refused = || report(RouteConditionType::Accepted).filter(|condition| condition.status == "False" && condition.reason != RouteConditionReason::Pending.to_string());
+    if let Some(refusal) = invalid.or_else(refused) {
+        return ControlFlow::Break(Err(KubernetesError::Refused { object: ObjectName::of::<HttpRoute>(route.name_any()), reason: explain(refusal) }));
     }
+    let mut needed = [RouteConditionType::Accepted, RouteConditionType::ResolvedRefs].into_iter();
+    needed.find_map(|kind| unmet(conditions.clone(), kind, route.metadata.generation)).map_or(ControlFlow::Break(Ok(())), ControlFlow::Continue)
 }
 
 fn unmet<'status>(conditions: impl IntoIterator<Item = &'status Condition>, kind: impl Display, generation: Option<i64>) -> Option<String> {

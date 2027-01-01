@@ -5,8 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference, Segment};
@@ -20,6 +18,7 @@ use super::release::{Contents, ReleaseVersion, release_id};
 use super::volumes::VolumeSource;
 use super::work::workloads::Generation;
 use super::work::{Infrastructure, Rewrite, stored};
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,7 +74,7 @@ pub struct Member {
 
 impl Member {
     pub(crate) fn starting(run: &Run<()>, release: Uuid, on: ComputeTarget, copies: Copies, ports: BTreeMap<NonZero<u16>, NonZero<u16>>) -> Self {
-        let until = copies.deadline(run.keep.starts_within());
+        let until = copies.deadline(run.keep.start_timeout);
         Self {
             release,
             settings: release,
@@ -153,8 +152,8 @@ impl Copies {
     pub(crate) fn scaled(self, wanted: usize, until: Timestamp) -> Self { Self { wanted, until: (wanted > self.ready).then_some(until), ..self } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[report(Clone, Copy, PartialEq, Eq, Rewrite)]
+#[serde(tag = "state")]
 pub enum Service {
     Starting {
         #[schemars(with = "String")]

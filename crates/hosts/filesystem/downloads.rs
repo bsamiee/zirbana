@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, copy};
 use tokio_util::io::{InspectReader, StreamReader};
 
 use crate::locks::{Access, Lock, LockFile};
-use crate::replacement::{Occupied, clear, commit, move_synced, parent, prepare_parent, sync, sync_folder};
+use crate::replacement::{Occupied, clear, commit, parent, prepare_parent, rename};
 use crate::{blocking, digest, existing, replace};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ impl Download<'_> {
                 let Some((archive, release)) = blocking(move || release.prepare()).await? else { return Ok(()) };
                 self.fetch(&archive).await?;
                 let url = self.url.to_owned();
-                blocking(move || Ok(release.unpack(archive, url))).await?
+                blocking(move || Ok(release.publish(archive, url))).await?
             }
         }
     }
@@ -135,51 +135,30 @@ impl Release {
 
     async fn open(root: &Path, executable: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
         let root = path::absolute(root)?;
-        root.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
         let [lock, staged] = ["lock", "staged"].map(|name| root.with_added_extension(name));
         Ok(Self { root, staged, executable, sha256, _lock: LockFile::new(lock).lock_async(Access::Exclusive).await? })
     }
 
-    fn is_complete(folder: &Path, executable: &Path, sha256: [u8; 32]) -> io::Result<bool> {
-        let receipt = folder.join(Self::RECEIPT);
-        Ok(existing(fs_err::symlink_metadata(folder))?.is_some_and(|metadata| metadata.is_dir())
-            && existing(fs_err::symlink_metadata(&receipt))?.is_some_and(|metadata| metadata.is_file() && metadata.len() == sha256.len() as u64)
-            && existing(fs_err::read(receipt))?.as_deref() == Some(sha256.as_slice())
-            && contains_executable(folder, executable)?)
+    fn is_complete(root: &Path, executable: &Path, sha256: [u8; 32]) -> io::Result<bool> {
+        Ok(existing(fs_err::symlink_metadata(root))?.is_some_and(|metadata| metadata.is_dir())
+            && existing(fs_err::read(root.join(Self::RECEIPT)))?.as_deref() == Some(sha256.as_slice())
+            && contains_executable(root, executable)?)
     }
 
     fn prepare(self) -> io::Result<Option<(File, Self)>> {
-        let is_complete = |folder: &Path| Self::is_complete(folder, &self.executable, self.sha256);
-        match is_complete(&self.root)? {
-            true => {
-                drop(self.discard());
-                Ok(None)
-            }
-            false if is_complete(&self.staged)? => self.publish().map(|()| None),
-            false => {
-                self.discard()?;
-                tempfile::tempfile_in(parent(&self.root)).map(|archive| Some((archive, self)))
-            }
-        }
+        clear(&self.staged)?;
+        let is_complete = Self::is_complete(&self.root, &self.executable, self.sha256)?;
+        let archive = (!is_complete).then(|| tempfile::tempfile_in(parent(&self.root))).transpose()?;
+        Ok(archive.map(|archive| (archive, self)))
     }
 
-    fn unpack(&self, mut archive: File, url: String) -> Result<(), DownloadError> {
-        let unfinished = DropGuard::new(self, |release| drop(release.discard()));
+    fn publish(self, mut archive: File, url: String) -> Result<(), DownloadError> {
+        let release = DropGuard::new(self, |release| drop(clear(&release.staged)));
         archive.rewind()?;
-        Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&self.staged)?;
-        contains_executable(&self.staged, &self.executable)?.ok_or_else(|| DownloadError::MissingExecutable { url, executable: self.executable.clone() })?;
-        sync_folder(&self.staged)?;
-        replace(&self.staged.join(Self::RECEIPT), Some(0o644), self.sha256.as_slice())?;
-        DropGuard::dismiss(unfinished);
-        Ok(self.publish()?)
-    }
-
-    fn publish(&self) -> io::Result<()> { move_synced(&self.staged, &self.root, Occupied::Exchange).inspect(|()| drop(self.discard())) }
-
-    fn discard(&self) -> io::Result<()> {
-        clear(&self.staged.join(Self::RECEIPT))?;
-        existing(sync(&self.staged))?;
-        clear(&self.staged)
+        Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&release.staged)?;
+        contains_executable(&release.staged, &release.executable)?.ok_or_else(|| DownloadError::MissingExecutable { url, executable: release.executable.clone() })?;
+        replace(&release.staged.join(Self::RECEIPT), Some(0o644), release.sha256.as_slice())?;
+        Ok(rename(&release.staged, &release.root, Occupied::Exchange)?)
     }
 }
 
@@ -196,27 +175,26 @@ async fn transfer<W: AsyncWrite + Unpin>(url: &str, target: impl Fn() -> io::Res
         let builder = builder.connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(30));
         builder.no_decompression().build()
     };
-    let client = CLIENT.get_or_try_init(build).map_err(|source| DownloadError::Request { url: url.to_owned(), source })?;
-    let may_succeed_later = |failure: &DownloadError| matches!(failure.kind(), ErrorKind::HostUnreachable | ErrorKind::ResourceBusy | ErrorKind::TimedOut);
-    (|| attempt(client, url, &target)).retry(ExponentialBuilder::default().with_jitter()).when(may_succeed_later).await
-}
-
-async fn attempt<W: AsyncWrite + Unpin>(client: &Client, url: &str, target: &impl Fn() -> io::Result<W>) -> Result<(W, [u8; 32]), DownloadError> {
     let request_error = |source| DownloadError::Request { url: url.to_owned(), source };
-    let response = client.get(url).send().await.map_err(request_error)?;
-    let status = response.status();
-    let content = StreamReader::new(Box::pin(response.bytes_stream().map_err(io::Error::other)));
-    if status != StatusCode::OK {
-        const LIMIT: u64 = 4096;
-        let mut body = Vec::new();
-        drop(content.take(LIMIT).read_to_end(&mut body).await);
-        return Err(DownloadError::Status { url: url.to_owned(), status, body: String::from_utf8_lossy_owned(body) });
-    }
-    let (mut target, mut hash) = (target()?, Sha256::new());
-    let copied = copy(&mut InspectReader::new(content, |bytes| hash.update(bytes)), &mut target).await;
-    copied.map_err(|failure| failure.downcast().map_or_else(DownloadError::Io, request_error))?;
-    target.flush().await?;
-    Ok((target, hash.finalize().into()))
+    let client = CLIENT.get_or_try_init(build).map_err(request_error)?;
+    let attempt = async || {
+        let response = client.get(url).send().await.map_err(request_error)?;
+        let status = response.status();
+        let content = StreamReader::new(Box::pin(response.bytes_stream().map_err(io::Error::other)));
+        if status != StatusCode::OK {
+            const LIMIT: u64 = 4096;
+            let mut body = Vec::new();
+            drop(content.take(LIMIT).read_to_end(&mut body).await);
+            return Err(DownloadError::Status { url: url.to_owned(), status, body: String::from_utf8_lossy_owned(body) });
+        }
+        let (mut target, mut hash) = (target()?, Sha256::new());
+        let copied = copy(&mut InspectReader::new(content, |bytes| hash.update(bytes)), &mut target).await;
+        copied.map_err(|failure| failure.downcast().map_or_else(DownloadError::Io, request_error))?;
+        target.flush().await?;
+        Ok((target, hash.finalize().into()))
+    };
+    let may_succeed_later = |failure: &DownloadError| matches!(failure.kind(), ErrorKind::HostUnreachable | ErrorKind::ResourceBusy | ErrorKind::TimedOut);
+    attempt.retry(ExponentialBuilder::default().with_jitter()).when(may_succeed_later).await
 }
 
 // --- [EXECUTABLES]

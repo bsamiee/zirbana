@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero};
+use core::{iter, num::NonZero, time::Duration};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,7 +8,7 @@ use itertools::Itertools;
 use reqwest::{Method, Url};
 use rstest::rstest;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{
     Condition, Guarantees, Idempotency, Kind, Lookup, Natives, ObjectReference, Observation, Operation, Owner, Provider, ProviderError, Scope, Submission, Supplier, digitalocean, http,
@@ -28,6 +28,7 @@ use crate::machines::powered;
 
 const DISK: disks::Request<'static> = disks::Request { bytes: NonZero::<u64>::MIN, kind: None, snapshot: None };
 const HARBOR: Provider = Provider::Other("Harbor");
+const WITHIN: Duration = Duration::from_mins(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,11 +58,18 @@ impl Scope for Harbor {
 }
 
 impl Natives<Moored> for Harbor {
+    type Order = Value;
+
     fn guarantees((): ()) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Moored, ProviderError>> { self.0.rows(["machines"], []) }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<Moored>, ProviderError> { self.0.find(["machines", id]).await }
+
+    async fn submit(&self, (): (), _: Option<String>, owner: Uuid, stated: Value) -> Result<Submission, ProviderError> {
+        let name = Owner::name("harbor", owner);
+        self.0.submit(Method::PUT, ["machines", &name], Some(&stated)).await.map(|operation| Submission::new(name, operation))
+    }
 
     async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         self.0.submit(Method::PATCH, ["machines", &found.identity.id], Some(&json!({ "owner": owner }))).await
@@ -88,10 +96,9 @@ impl Kind<Harbor> for Machine {
         Ok(Observation::new(name, uid.to_string(), owner, Condition::Ready, Self { state: power.to_string(), power, size: Some(size), hardware: Hardware::default(), .. }))
     }
 
-    async fn create(harbor: &Harbor, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (pier, name) = (request.launch::<u32>(HARBOR)?, Owner::name("harbor", owner));
-        let stated = json!({ "owner": owner, "size": request.order.size.name(HARBOR)?, "pier": pier, "setup": request.login.user_data(request.port) });
-        harbor.0.submit(Method::PUT, ["machines", &name], Some(&stated)).await.map(|operation| Submission::new(name, operation))
+    fn order(_: &Harbor, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Value>, ProviderError> {
+        let pier = request.launch::<u32>(HARBOR)?;
+        Ok(Some(json!({ "owner": owner, "size": request.order.size.name(HARBOR)?, "pier": pier, "setup": request.login.user_data(request.port) })))
     }
 
     async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
@@ -105,18 +112,18 @@ impl Kind<Harbor> for Machine {
 }
 
 async fn gives_back_what_it_attached(internet: &Internet, account: &dyn Compute, order: &MachineOrder, larger: &Size) -> Outcome {
-    let (machines, Suppliers { disks, addresses, .. }, within): (&dyn Supplier<Machine>, _, _) = (account, account.suppliers(), account.limits().step);
+    let (machines, Suppliers { disks, addresses, .. }): (&dyn Supplier<Machine>, _) = (account, account.suppliers());
     let disks = disks.ok_or("the account supplies no disks")?;
     let change = async |Bought { web, data, front }: &Bought, is_attached: bool| {
         let place = Placement { machine: web, interface: None };
         let from = place.into();
         let change = if is_attached { attachments::Change::Attach { to: place, .. } } else { attachments::Change::Detach { from: &from, .. } };
         for change in [Change::Resize(larger), Change::Power(if is_attached { Power::On } else { Power::Off })] {
-            machines.settle(&owned(web), &change, Uuid::new_v4(), within).await?;
+            machines.change(&owned(web), &change, Uuid::new_v4(), WITHIN).await?;
         }
-        disks.settle(data, &disks::Change::Attachment(change), Uuid::new_v4(), within).await?;
+        disks.change(data, &disks::Change::Attachment(change), Uuid::new_v4(), WITHIN).await?;
         if let Some((addresses, front)) = addresses.zip(front.as_ref()) {
-            addresses.settle(front, &change, Uuid::new_v4(), within).await?;
+            addresses.change(front, &change, Uuid::new_v4(), WITHIN).await?;
         }
         Outcome::Ok(())
     };
@@ -252,7 +259,7 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
         assert!(refused.as_ref().is_err_and(ProviderError::is_rejected) && internet.written() == 0, "launch settings of another company answered {refused:?}");
         let web = owned(&bought(machines, request(order), OWNER).await?);
         for change in [Change::Resize(&large), Change::Power(Power::On)] {
-            machines.change(&web, &change, Uuid::new_v4()).await?;
+            machines.change(&web, &change, Uuid::new_v4(), WITHIN).await?;
         }
         let changed = machines.require(&web).await?.observed;
         assert_eq!((changed.size.as_deref(), changed.power), (Some("large"), PowerState::Running));
@@ -261,18 +268,17 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
 }
 
 #[test]
-fn an_object_has_one_owner_and_leaves_the_marks_of_all_others_alone() -> Outcome {
+fn a_takeover_and_a_release_take_every_mark_off_their_volume_and_none_off_another() -> Outcome {
     const FORMER: Uuid = Uuid::from_u128(8);
     let shelf = Shelf::digitalocean(|objects| {
-        for (id, owners) in [("data", vec![FORMER]), ("logs", vec![FORMER]), ("archive", vec![OWNER, FORMER])] {
-            let tags = owners.into_iter().map(digitalocean::owner_tag).collect::<Vec<_>>();
-            objects.stock(&format!("volumes/{id}"), &json!({ "id": id, "region": { "slug": "fra1" }, "tags": tags }));
+        for (place, owners) in [("volumes/data", vec![FORMER]), ("volumes/logs", vec![FORMER]), ("volumes/archive", vec![OWNER, FORMER])] {
+            objects.stock(place, &json!({ "region": { "slug": "fra1" }, "tags": owners.into_iter().map(digitalocean::owner_tag).collect::<Vec<_>>() }));
         }
     });
     online(shelf, async |_| {
         let disks: &dyn Supplier<Disk> = &accounts::digitalocean(Some("fra1"))?;
-        disks.adopt(&owned(&found(disks, "data").await?), Some(FORMER)).await?;
-        disks.release(&owned(&found(disks, "archive").await?)).await?;
+        disks.adopt(&found(disks, "data").await?, OWNER, Some(FORMER), WITHIN).await?;
+        disks.release(&owned(&found(disks, "archive").await?), WITHIN).await?;
         let owners = [found(disks, "data").await?, found(disks, "logs").await?, found(disks, "archive").await?].map(|volume| volume.owning_request());
         assert_eq!(owners, [Some(OWNER), Some(FORMER), None], "one taken over, one of the former owner, and one given up after its takeover was interrupted");
         Ok(())
@@ -291,9 +297,7 @@ fn a_volume_copied_from_a_snapshot_gets_the_ordered_size_after_any_lost_reply() 
         let stage = async || Outcome::Ok((found::<Snapshot>(team, "daily").await?, Uuid::new_v4()));
         let run = async |(snapshot, owner): &(Observation<Snapshot>, Uuid)| {
             let request = disks::Request { bytes: ORDERED, snapshot: Some(snapshot), ..DISK };
-            let ordered = OptionFuture::from(disks.recover(&request, *owner).await?.is_none().then(|| disks.create(request, *owner))).await;
-            ordered.transpose()?;
-            Outcome::Ok(())
+            Outcome::Ok(disks.order(&request, *owner, None, WITHIN).await.map(drop)?)
         };
         let sizes = async || Outcome::Ok(census(disks).await?.into_iter().map(|disk| disk.observed.bytes).collect::<Vec<_>>());
         converges(internet, stage, run, async |_| sizes().await).await?;

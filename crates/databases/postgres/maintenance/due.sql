@@ -1,38 +1,37 @@
-with recursive retired(oid, name, source, refreshed) as (
-    select c.oid, jsonb_build_object('schema', n.nspname, 'name', c.relname), to_regclass(format('%I.%I', mark #>> '{retired_from,schema}', mark #>> '{retired_from,name}'))::oid, coalesce(mark -> 'refreshed', '[]')
-    from pg_description d join pg_class c on d.classoid = 'pg_class'::regclass and c.oid = d.objoid and d.objsubid = 0 join pg_namespace n on n.oid = c.relnamespace
-    cross join lateral (select case when d.description is json object then d.description::jsonb end) comment(mark) where mark ? 'retired_from' and not c.relispartition
+with recursive retired(oid, source, refreshed) as (
+    select oid, to_regclass(mark ->> 'retired_from')::oid, mark -> 'refreshed' from pg_description join pg_class on classoid = 'pg_class'::regclass and oid = objoid and objsubid = 0
+    cross join lateral (select case when description is json object then description::jsonb end) comment(mark) where mark ? 'retired_from' and not relispartition
 ), retiring(oid) as (
-    select to_regclass(format('%I.%I', declared #>> '{0,schema}', declared #>> '{0,name}'))::oid from jsonb_array_elements($1) declared where declared -> 1 ? 'keep' union select source from retired
-), readers(source, reader) as (
+    select to_regclass(declared ->> 0)::oid from jsonb_array_elements($1) declared where declared -> 1 ? 'keep' union select source from retired
+), reader(source, oid) as (
     select oid, oid from pg_class where relkind = 'm' or oid in (select oid from retiring)
     union
-    select r.source, v.oid from readers r join pg_depend d on d.classid = 'pg_rewrite'::regclass and d.refclassid = 'pg_class'::regclass and d.refobjid = r.reader
-    join pg_rewrite w on w.oid = d.objid join pg_class v on v.oid = w.ev_class and v.oid <> r.reader and v.relkind in ('v', 'm')
-), views(oid, name, is_identified, partitions) as (
-    select c.oid, view, exists (select from pg_index where indrelid = c.oid and indisunique and indimmediate and indisvalid and indpred is null and 0 <> all(indkey::int2[])),
-           array(select t.oid::regclass from retired t join readers r on (r.source, r.reader) = (t.source, c.oid) where not t.refreshed @> jsonb_build_array(view))
-    from pg_class c join pg_namespace n on n.oid = c.relnamespace cross join lateral jsonb_build_object('schema', n.nspname, 'name', c.relname) view
-    where c.relkind = 'm' and c.relispopulated and c.oid in (select reader from readers where source in (select oid from retiring))
-), outdated(oid, name, partitions) as (
-    select oid, name, partitions from views where is_identified and partitions <> '{}'
-), work(action, place, oid, relation, statement, needs, obstacle) as (
-    select 'refresh', (select count(*) from readers where reader = v.oid), v.oid, v.name,
-           format('REFRESH MATERIALIZED VIEW CONCURRENTLY %s; DO %L', v.oid::regclass, format(
-               $$BEGIN EXECUTE (SELECT string_agg(format('COMMENT ON TABLE %%s IS %%L', partition, jsonb_set(mark, '{refreshed}', coalesce(mark -> 'refreshed', '[]') || %L)), '; ')
-                   FROM unnest(%L::regclass[]) partition CROSS JOIN LATERAL (SELECT obj_description(partition, 'pg_class')::jsonb) comment(mark)); END$$, v.name, v.partitions)),
-           array(select o.name from outdated o join readers r on (r.source, r.reader) = (o.oid, v.oid) where o.oid <> v.oid), case when not is_identified then '"missing_index"'::jsonb end
-    from views v where not is_identified or oid in (select oid from outdated)
+    select source, ev_class from reader join pg_depend on classid = 'pg_rewrite'::regclass and refclassid = 'pg_class'::regclass and refobjid = reader.oid
+    join pg_rewrite w on w.oid = objid where ev_type = '1' and ev_class <> reader.oid
+), view(oid, is_identified, partitions) as (
+    select oid, exists (select from pg_index where indrelid = oid and indisunique and indimmediate and indisvalid and indpred is null and 0 <> all(indkey::int2[])),
+           array(select retired.oid::regclass from retired join reader using (source) where reader.oid = v.oid and not refreshed ? v.oid::regclass::text)
+    from pg_class v where relkind = 'm' and relispopulated and oid in (select oid from reader where source in (select oid from retiring))
+), stale as (
+    select * from view where is_identified and partitions <> '{}'
+), work(place, action, rank, oid, statement, needs, obstacle) as (
+    select 1, 'refresh', 0, oid, null, '{}'::regclass[], '"missing_index"'::jsonb from view where not is_identified
     union all
-    select 'drop', 1, oid, name, format('DROP TABLE IF EXISTS %s', oid::regclass), array(select o.name from outdated o where t.oid = any(o.partitions)), null from retired t
+    select 1, 'refresh', (select count(*) from reader where oid = stale.oid), oid, format('REFRESH MATERIALIZED VIEW CONCURRENTLY %s; DO %L', oid::regclass, format(
+               $$BEGIN EXECUTE (SELECT string_agg(format('COMMENT ON TABLE %%s IS %%L', partition, jsonb_insert(mark, '{refreshed, -1}', to_jsonb(%L::text), true)), '; ')
+                   FROM unnest(%L::regclass[]) partition CROSS JOIN LATERAL CAST(obj_description(partition, 'pg_class') AS jsonb) mark); END$$, oid::regclass, partitions)),
+           array(select source::regclass from reader join stale earlier on earlier.oid = source where reader.oid = stale.oid and source <> stale.oid), null from stale
     union all
-    select 'analyze', 1, c.oid, jsonb_build_object('schema', n.nspname, 'name', c.relname), format('ANALYZE ONLY %s', c.oid::regclass), '{}', null from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    cross join lateral (select max(greatest(pg_stat_get_last_analyze_time(relid), pg_stat_get_last_autoanalyze_time(relid))) from pg_partition_tree(c.oid) where isleaf) leaves(analyzed_at)
-    where c.relkind = 'p' and leaves.analyzed_at > coalesce(greatest(pg_stat_get_last_analyze_time(c.oid), pg_stat_get_last_autoanalyze_time(c.oid)), '-infinity')
+    select 2, 'drop', 0, oid, format('DROP TABLE IF EXISTS %s', oid::regclass), array(select stale.oid::regclass from stale where retired.oid = any(partitions)), null from retired
     union all
-    select 'vacuum', row_number() over (order by score desc), relid, jsonb_build_object('schema', schemaname, 'name', relname), null, '{}', jsonb_build_object('autovacuum', jsonb_build_object('times', trunc(score)))
-    from pg_stat_autovacuum_scores join pg_stat_all_tables using (relid, schemaname, relname) where score >= 2 and relid not in (select relid from pg_stat_progress_vacuum)
+    select 3, 'analyze', 0, oid, format('ANALYZE ONLY %s', oid::regclass), '{}', null from pg_class cross join lateral (
+        select max(greatest(pg_stat_get_last_analyze_time(relid), pg_stat_get_last_autoanalyze_time(relid))) from pg_partition_tree(oid) where isleaf) leaves(analyzed_at)
+    where relkind = 'p' and analyzed_at > coalesce(greatest(pg_stat_get_last_analyze_time(oid), pg_stat_get_last_autoanalyze_time(oid)), '-infinity')
+    union all
+    select 4, 'vacuum', -score, relid, null, '{}', jsonb_build_object('autovacuum', jsonb_build_object('times', trunc(score)))
+    from pg_stat_autovacuum_scores join pg_stat_all_tables using (relid) where score >= 2 and (do_vacuum or do_analyze or for_wraparound)
+        and not exists (select from pg_stat_progress_vacuum running where datid = current_database()::regdatabase and running.relid = pg_stat_all_tables.relid)
         and coalesce(greatest(last_vacuum, last_autovacuum, last_analyze, last_autoanalyze) < now() - 2 * current_setting('autovacuum_naptime')::interval, true)
 )
-select jsonb_build_object('action', action, 'relation', relation, 'statements', array_remove(array[statement], null), 'needs', needs, 'obstacle', obstacle) from work
-order by array_position(array['refresh', 'drop', 'analyze', 'vacuum'], action), place, oid
+select json_object('action': action, 'relation': format('%s.%I', relnamespace::regnamespace, relname), 'statements': json_array(statement), 'needs': needs, 'obstacle': obstacle)
+from work join pg_class using (oid) order by place, rank, oid

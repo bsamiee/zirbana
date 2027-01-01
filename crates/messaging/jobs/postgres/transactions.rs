@@ -8,15 +8,19 @@ use tokio::time::timeout;
 use zirbana_postgres::errors::kind;
 
 use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, consumer::Consumer, with_request_timeout, with_timeout};
-use crate::errors::{JobsError, StepError};
+use crate::errors::JobsError;
 use crate::job::{CancellationReason, Lease};
 use crate::operation::{Action, Answer, Operation, Reservation};
-use crate::worker::delivery::{Delivery, LeaseGuard, Steps};
+use crate::worker::delivery::{Delivery, LeaseGuard, StepError, Steps};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Steps {
-    pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&mut self, name: &str, effect: impl AsyncFnOnce(&mut Self, &mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
+    pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E: From<JobsError>>(
+        &mut self,
+        name: &str,
+        effect: impl AsyncFnOnce(&mut Self, &mut PgConnection) -> Result<R, E>,
+    ) -> Result<R, E> {
         let recorded = self.perform(Operation::Step { name: name.to_owned() }, async |call, Reservation { key, .. }| {
             let lease = &call.guard().envelope.lease;
             let committed = call.guard().transaction(async |postgres, connection| {
@@ -34,7 +38,7 @@ impl Steps {
 }
 
 impl Delivery<'_> {
-    pub async fn complete_in_transaction<E>(mut self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
+    pub async fn complete_in_transaction<E: From<JobsError>>(mut self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), E> {
         let call = self.call();
         let (guard, lease) = (call.guard(), &call.guard().envelope.lease);
         let completing = async {

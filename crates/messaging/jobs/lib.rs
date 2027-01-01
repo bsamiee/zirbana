@@ -1,5 +1,5 @@
 #![feature(default_field_values)]
-#![cfg_attr(feature = "runtime", feature(error_reporter, nonpoison_mutex, sync_nonpoison))]
+#![cfg_attr(feature = "runtime", feature(error_reporter, nonpoison_mutex, sync_nonpoison, type_changing_struct_update))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ pub use schedule::{Cron, DurationError, MissedTimes, PositiveDuration, Schedule,
 cfg_select! {
     feature = "runtime" => {
         pub use configuration::{RetryPolicy, WorkerConfig, WorkerOrigin};
-        pub use errors::{ErrorCode, JobsError, StepError};
+        pub use errors::{ErrorCode, JobsError};
         pub use job::{
             CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, IntoOutcome, JobStatus, Jobs, Lease, NewJob, NewRecord, Occurrence, Outcome,
             ParseError, PendingEffect, Records, Replay, StreamOrigin,

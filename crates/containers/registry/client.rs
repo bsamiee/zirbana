@@ -1,23 +1,19 @@
-use core::{fmt::Display, time::Duration};
+use core::{fmt::Display, slice, time::Duration};
 use std::collections::{BTreeMap, btree_map::Entry};
-#[cfg(feature = "layout")]
-use std::io;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::sync::{Arc, nonpoison::Mutex};
 
+use futures::future;
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Descriptor, Digest, Os, Platform};
 use serde::de::DeserializeOwned;
-use tokio::time::sleep;
-#[cfg(feature = "layout")]
-use {futures::future, tokio::task};
+use tokio::{task, time::sleep};
 
 use crate::connection::{Connection, Registry};
-use crate::content::{Content, StandIn, all, first_of};
+use crate::content::{Content, all, first_of};
 use crate::credentials::{AuthConfig, Credential, Credentials, Host};
 use crate::errors::RegistryError;
-#[cfg(feature = "layout")]
 use crate::layout::{self, Layout};
 use crate::manifest::{Document, Variant};
 use crate::reference::PinnedImage;
@@ -59,11 +55,11 @@ impl Client {
     pub fn connection(&self, host: &Host) -> Option<&Connection> { self.connections.get(host).or_else(|| host.is_loopback().then_some(&Connection::Http)) }
     pub fn credentials(&self) -> Arc<dyn Credentials> { self.credentials.clone().unwrap_or_else(|| Arc::new(AuthConfig::default())) }
 
-    pub(crate) fn open(&self, reference: &Reference) -> Result<Repository, RegistryError> { Ok(Repository::new(self.registry(Host::from(reference))?, reference.clone())) }
+    pub(crate) fn open(&self, reference: &Reference) -> Result<Repository, RegistryError> { Ok(Repository::new(self.registry(Host::from(reference))?, reference.clone(), Vec::new())) }
 
     fn source(&self, image: &PinnedImage) -> Result<Repository, RegistryError> {
-        let others = self.others(image).into_iter().map(|(place, other)| Ok((place, self.open(&other.reference)?))).collect::<Result<_, RegistryError>>()?;
-        Ok(self.open(&image.reference)?.or(others))
+        let others = self.others(image).into_iter().map(|(follows, other)| Ok((follows, self.open(&other.reference)?))).collect::<Result<_, RegistryError>>()?;
+        Ok(Repository::new(self.registry(Host::from(&image.reference))?, image.reference.clone(), others))
     }
 
     fn registry(&self, host: Host) -> Result<Arc<Registry>, RegistryError> {
@@ -74,14 +70,15 @@ impl Client {
         }
     }
 
-    fn others(&self, image: &PinnedImage) -> Vec<(StandIn, PinnedImage)> {
-        let PinnedImage { reference, digest } = image;
+    fn others(&self, PinnedImage { reference, digest }: &PinnedImage) -> Vec<(fn(ErrorKind) -> bool, PinnedImage)> {
         let host = Host::from(reference);
-        let mirror = self.mirrors.get(&host).cloned().or_else(|| host.mirror());
-        let mirror = mirror.map(|mirror| (StandIn::Mirror, Reference::with_digest(mirror.to_string(), reference.repository().to_owned(), digest.to_string())));
-        let copy = self.copies.iter().map(|repository| (StandIn::Copy, repository.clone_with_digest(digest.to_string())));
-        let others = mirror.into_iter().chain(copy).filter(|(_, other)| (other.registry(), other.repository()) != (reference.registry(), reference.repository()));
-        others.map(|(place, other)| (place, PinnedImage::new(&other, digest.clone()))).collect()
+        let is_unanswered = |refusal: ErrorKind| !matches!(refusal, ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported);
+        let mirror = self.mirrors.get(&host).or_else(|| (host == Host::DOCKER_HUB).then_some(const { &Host::DOCKER_HUB_MIRROR }));
+        let mirror = mirror.map(|mirror| Reference::with_digest(mirror.to_string(), reference.repository().to_owned(), digest.to_string()));
+        let copy = self.copies.as_ref().map(|repository| repository.clone_with_digest(digest.to_string()));
+        let places: [(fn(ErrorKind) -> bool, _); 2] = [(is_unanswered, mirror), (|_| true, copy)];
+        let others = places.into_iter().filter_map(|(follows, other)| Some((follows, PinnedImage::new(&other?, digest.clone()))));
+        others.filter(|(_, other)| (other.reference.registry(), other.reference.repository()) != (reference.registry(), reference.repository())).collect()
     }
 
     // --- [READING]
@@ -135,7 +132,6 @@ impl Client {
         source.configuration(config).await
     }
 
-    #[cfg(feature = "layout")]
     pub async fn unpack<C: DeserializeOwned + Send + 'static, T: Send + 'static>(
         &self,
         image: &PinnedImage,
@@ -156,7 +152,6 @@ impl Client {
 
     // --- [WRITING]
 
-    #[cfg(feature = "layout")]
     pub async fn publish(&self, layout: &Layout, target: &Reference) -> Result<PinnedImage, RegistryError> { self.open(target)?.receive(layout, layout.digest()).await }
 
     pub async fn copy(&self, image: &PinnedImage, target: &Reference) -> Result<PinnedImage, RegistryError> {
@@ -182,14 +177,14 @@ impl Client {
         Ok(target.find(tag).await?.unwrap_or(written))
     }
 
-    pub async fn join(&self, repository: &Reference, images: &[Digest], annotations: BTreeMap<String, String>) -> Result<PinnedImage, RegistryError> {
+    pub async fn join(&self, repository: &Reference, images: &[(Platform, Digest)], annotations: BTreeMap<String, String>) -> Result<PinnedImage, RegistryError> {
         let target = self.open(repository)?;
-        let parts = all(images.iter().map(async |id| {
+        let parts = all(images.iter().map(async |(platform, id)| {
             let document = target.manifest(id).await?;
-            let variants = target.variants(&document).await?;
-            Ok::<_, RegistryError>((document, variants))
+            let variant = Variant::best(&target.variants(&document).await?, platform)?.clone();
+            Ok::<_, RegistryError>((document, variant))
         }));
-        let index = Document::join(parts.await?.iter().map(|(document, variants)| (document, variants.as_slice())), annotations)?;
+        let index = Document::join(parts.await?.iter().map(|(document, variant)| (document, slice::from_ref(variant))), annotations)?;
         target.write(index.digest.as_ref(), &index).await?;
         Ok(PinnedImage::new(&target.at_digest(&index.digest), index.digest))
     }

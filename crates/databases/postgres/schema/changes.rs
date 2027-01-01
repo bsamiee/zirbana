@@ -8,20 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use self::comparison::Comparison;
 use self::names::with_declared_names;
-use super::catalog::{Catalog, Column, Compatibility, Detail, Id, Interface, Kind, Object, Obstacle, Origin, Sequence, Work, lineage};
+use super::catalog::{Catalog, Column, ColumnValue, Compatibility, Detail, Id, Interface, Kind, Object, Obstacle, Origin, RuleClass, Sequence, Work, lineage};
 use crate::hazards::Hazard;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod comparison;
-mod exposures;
-pub(super) mod names;
-mod retention;
+pub(crate) mod names;
 mod steps;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-type Objects = BTreeMap<Id, Object>;
 
 // --- [CHANGES]
 
@@ -63,7 +59,7 @@ impl Display for Step {
 pub enum Mode {
     Alone,
     Index(Id),
-    Transaction(Work),
+    Transaction(Option<Work>),
     Build,
     Backfill { relation: String, columns: Vec<Fill> },
 }
@@ -118,8 +114,6 @@ pub enum Disposition {
 
 impl Disposition {
     pub(super) const fn hazard(&self) -> Option<&Hazard> { if let Self::Deferred { hazard, .. } = self { hazard.as_ref() } else { None } }
-
-    const fn is_kept(&self) -> bool { !matches!(self, Self::Relaxed | Self::Dropped) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -141,13 +135,13 @@ pub enum Conflict {
 // --- [LIVE_SCHEMA]
 
 struct Live<'schema> {
-    objects: &'schema Objects,
+    objects: &'schema BTreeMap<Id, Object>,
     dependents: HashMap<&'schema Id, Vec<&'schema Id>>,
     copies: HashMap<&'schema Id, Vec<&'schema Id>>,
 }
 
 impl<'schema> Live<'schema> {
-    fn new(objects: &'schema Objects) -> Self {
+    fn new(objects: &'schema BTreeMap<Id, Object>) -> Self {
         let copied = objects.iter().flat_map(|(id, held)| held.givers().map(move |giver| (giver, id)));
         Self { objects, dependents: dependents(objects.iter()), copies: copied.into_group_map() }
     }
@@ -161,6 +155,45 @@ impl<'schema> Live<'schema> {
         let is_within = || chain!(&held.parent, owner).any(|holder| lineage(|id| self.objects.get(id), holder).any(&is_leaving));
         let loss = held.loss.filter(|_| !(is_within() || is_computed(held) && desired.is_some_and(is_computed)));
         loss.map(|kind| Hazard { kind, path: id.path.clone() })
+    }
+
+    fn dispositions(&self, declared: &BTreeMap<Id, Object>, retention: &Retention<'_>) -> Result<BTreeMap<&'schema Id, Disposition>, Conflict> {
+        let objects = self.objects;
+        let is_lacking = |id: &Id, held: &Object| !declared.contains_key(id) && held.is_declared(|link| declared.contains_key(link));
+        let lacking = objects.iter().filter(|(id, held)| is_lacking(id, held)).map(|(id, _)| id).collect::<BTreeSet<_>>();
+        let next = |id: &'schema Id| {
+            let is_part = move |part: &&Id| objects[*part].parent.as_ref() == Some(id) || id.kind == Kind::Column && part.kind.follows_columns();
+            let copies = reach([id], |held| self.copies.get(held).into_iter().flatten().copied().filter(|copy| copy.kind == Kind::Column && !lacking.contains(copy)));
+            let defaults = copies.into_iter().flat_map(|copy| self.dependents(copy).filter(move |part| part.kind == Kind::Default && objects[*part].parent.as_ref() == Some(copy)));
+            chain!(objects[id].requirements(), objects[id].inherited().map(|(link, _)| link), self.dependents(id).filter(is_part), defaults).filter(|id| lacking.contains(*id))
+        };
+        let starting = |is_start: &dyn Fn(&Id) -> bool| reach(lacking.iter().copied().filter(|id| is_start(id)), next);
+        let excluded = starting(&|id| lineage(|id| objects.get(id), id).any(|held| retention.excluded.contains(held)));
+        let compatible = starting(&|id| retention.renamed.contains(id));
+        let versions = retention.versions.iter().flat_map(|(version, interface)| starting(&|id| interface.names(id)).into_iter().map(move |id| (id, version.clone()))).into_group_map();
+
+        let is_relaxed = |id: &Id| {
+            let is_open = |column: &Id| versions.contains_key(column) && !compatible.contains(column) && objects[column].parent.as_ref().is_some_and(|table| declared.contains_key(table));
+            let is_filled = |column: &Id| objects[column].column().is_some_and(|column| column.value != ColumnValue::Absent);
+            let refuses = objects[id].rule().filter(|rule| rule.rejects_null);
+            refuses.is_some_and(|rule| objects[id].requirements().any(|need| need.kind == Kind::Column && is_open(need) && !(rule.class == RuleClass::NotNull && is_filled(need))))
+        };
+        let names = declared.iter().filter_map(|(id, object)| Some((object.name.as_deref()?, id))).collect::<BTreeMap<_, _>>();
+        let is_leaving = |id: &Id| lacking.contains(id) && !excluded.contains(id) && !compatible.contains(id);
+        let disposed = lacking.iter().map(|&id| {
+            let disposition = match versions.get(id).cloned().and_then(NEVec::try_from_vec) {
+                _ if excluded.contains(id) => Disposition::Excluded,
+                _ if compatible.contains(id) => Disposition::Compatibility,
+                Some(_) if is_relaxed(id) => Disposition::Relaxed,
+                Some(versions) => match objects[id].name.as_deref().and_then(|name| names.get(name)) {
+                    Some(&rival) => return Err(Conflict::Occupied { object: id.clone(), declared: rival.clone(), versions }),
+                    None => Disposition::Deferred { versions, hazard: self.loss(id, None, is_leaving) },
+                },
+                None => Disposition::Dropped,
+            };
+            Ok((id, disposition))
+        });
+        disposed.collect()
     }
 }
 
@@ -203,13 +236,13 @@ impl Catalog {
         let live = with_declared_names(&self.objects, &declared.objects);
         let live = Live::new(&live);
         let dispositions = live.dispositions(&declared.objects, retention)?;
-        let kept = dispositions.iter().filter(|(_, disposition)| disposition.is_kept()).filter_map(|(&id, _)| live.objects.get_key_value(id));
+        let kept = dispositions.iter().filter(|(_, disposition)| !matches!(disposition, Disposition::Relaxed | Disposition::Dropped)).filter_map(|(&id, _)| live.objects.get_key_value(id));
         let desired = declared.objects.iter().chain(kept).collect::<BTreeMap<_, _>>();
-        let left = Interface::new(desired.iter().map(|(&id, &object)| (id, object)));
-        if let Compatibility::Incompatible(obstacles) = declared.interface().compatibility(&left, retention.renamed) {
+        let left = Interface::new(desired.iter().map(|(&id, &object)| (id, object)), retention.renamed.clone());
+        if let Compatibility::Incompatible(obstacles) = declared.interface().compatibility(&left) {
             return Err(Conflict::Obstructed(obstacles));
         }
-        let compatibility = retention.versions.iter().map(|(version, interface)| (version.clone(), interface.compatibility(&left, retention.renamed))).collect();
+        let compatibility = retention.versions.iter().map(|(version, interface)| (version.clone(), interface.compatibility(&left))).collect();
         let compared = Comparison::new(&live, &desired, dispositions)?;
         Ok(Changes {
             steps: compared.steps()?,

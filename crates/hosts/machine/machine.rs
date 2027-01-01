@@ -55,18 +55,6 @@ pub enum Endpoint {
     Unix(PathBuf),
 }
 
-impl Endpoint {
-    async fn open(&self) -> io::Result<Box<dyn Duplex>> {
-        let connected = match self {
-            Self::Tcp(address) => TcpStream::connect(address).await?,
-            Self::Named { host, port } => TcpStream::connect((host.as_str(), *port)).await?,
-            Self::Unix(path) => return Ok(Box::new(UnixStream::connect(path).await?)),
-        };
-        let connected = Some(connected).filter(|stream| stream.local_addr().ok() != stream.peer_addr().ok());
-        Ok(Box::new(connected.ok_or(ErrorKind::ConnectionRefused)?))
-    }
-}
-
 #[derive(derive_more::Debug)]
 #[must_use = "nothing answers at the address once this is dropped"]
 pub struct Forward {
@@ -79,7 +67,8 @@ impl Forward {
     pub fn new(address: SocketAddr, serving: impl Send + Sync + 'static) -> Self { Self { address, _serving: Box::new(serving) } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
 pub enum Privilege {
     User,
     Root,
@@ -222,7 +211,16 @@ impl Connection for ThisComputer {
     }
 
     async fn connect(&self, endpoint: Endpoint) -> Result<Box<dyn Duplex>, MachineError> {
-        endpoint.open().await.map_err(|source| Machine::LOCAL.failed(format!("connect to {endpoint}"), Some(source.into())))
+        let connecting = async {
+            let stream = match &endpoint {
+                Endpoint::Tcp(address) => TcpStream::connect(address).await?,
+                Endpoint::Named { host, port } => TcpStream::connect((host.as_str(), *port)).await?,
+                Endpoint::Unix(path) => return Ok::<Box<dyn Duplex>, io::Error>(Box::new(UnixStream::connect(path).await?)),
+            };
+            (stream.local_addr().ok() != stream.peer_addr().ok()).ok_or(ErrorKind::ConnectionRefused)?;
+            Ok(Box::new(stream))
+        };
+        connecting.await.map_err(|source| Machine::LOCAL.failed(format!("connect to {endpoint}"), Some(source.into())))
     }
 
     async fn expose(&self, target: SocketAddr) -> Result<Forward, MachineError> { Ok(Forward::new(target, ())) }

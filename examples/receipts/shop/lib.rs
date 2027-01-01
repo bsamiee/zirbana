@@ -2,7 +2,7 @@ use core::num::NonZero;
 
 use sqlx::{PgPool, types::Uuid};
 use zirbana_jobs::resources::{Receiver, Sender};
-use zirbana_jobs::{Delivery, JobsError, NewJob, StepError, WorkerConfig};
+use zirbana_jobs::{Delivery, JobsError, NewJob, WorkerConfig};
 use zirbana_resources::{Channel, Queue, RelationalDatabase};
 
 use crate::resources::messages::ReceiptsMessage;
@@ -40,10 +40,13 @@ impl Orders {
         worker.run(const { NonZero::new(10).unwrap() }, stop, async |delivery| self.receive(delivery).await).await
     }
 
-    async fn receive(&self, delivery: Delivery<'_>) -> Result<(), StepError<sqlx::Error>> {
+    async fn receive(&self, delivery: Delivery<'_>) -> Result<(), JobsError> {
         let ReceiptsMessage { order, .. } = delivery.message(&self.receipts)?;
         let receipt = delivery.envelope().lease.id;
-        let completed = delivery.complete_in_transaction(async |connection| sqlx::query("UPDATE orders SET receipt = $2 WHERE id = $1").bind(order).bind(receipt).execute(connection).await.map(drop));
+        let completed = delivery.complete_in_transaction(async |connection| {
+            sqlx::query("UPDATE orders SET receipt = $2 WHERE id = $1").bind(order).bind(receipt).execute(connection).await?;
+            Ok(())
+        });
         completed.await
     }
 }

@@ -1,9 +1,11 @@
 use core::fmt::{self, Display, Formatter};
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use futures::StreamExt;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -11,24 +13,27 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::{Alert, Coverage, Evaluation, History, Occurrence, Receiver, Silence};
+use zirbana_monitoring::objectives::ObjectiveReport;
+use zirbana_monitoring::probes::{Check, ProbeIdentity};
 use zirbana_monitoring::thresholds::ThresholdState;
+use zirbana_monitoring::{MonitoringStore, Probe, ServiceLevelObjective};
 use zirbana_telemetry::TelemetryStore;
 
-use super::monitoring::{Request, metric, receivers};
-use crate::DeploymentError;
+use super::monitoring::{Request, metric, receiver};
 use crate::accounts::Secrets;
-use crate::changes::comparison::Field;
+use crate::changes::observation::Field;
+use crate::errors::failure::report;
 use crate::host::Run;
 use crate::host::progress::Progress;
 use crate::operator::Operator;
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MONITORS]
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[report]
 pub struct AlertListReport {
     pub machines: BTreeMap<Name, History>,
 }
@@ -48,13 +53,13 @@ impl Display for AlertListReport {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[report(derive_more::Display)]
 #[display("{}", machines.iter().format_with("", |(machine, silence), out| out(&format_args!("{machine}  {silence}\n"))))]
 pub struct AlertSilenceReport {
     pub machines: BTreeMap<Name, Silence>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[report(derive_more::Display)]
 #[display("{machine}  {}  acknowledged\n", alert.id)]
 pub struct AlertAcknowledgeReport {
     pub machine: Name,
@@ -62,13 +67,6 @@ pub struct AlertAcknowledgeReport {
 }
 
 // --- [EVALUATION]
-
-#[derive(Debug)]
-pub struct Dispatch {
-    pub ended: BTreeMap<String, String>,
-    pub receiver: Option<Receiver>,
-    pub timeout: Duration,
-}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
@@ -89,8 +87,7 @@ impl Display for ThresholdReport {
 // --- [MONITORS]
 
 impl Operator<'_> {
-    pub async fn alerts(&self, machine: Option<&Name>, active: bool, since: Option<Timestamp>, limit: Option<NonZero<u32>>) -> Result<(AlertListReport, Vec<DeploymentError>), DeploymentError> {
-        let limit = limit.unwrap_or(const { NonZero::new(100).unwrap() });
+    pub async fn alerts(&self, machine: Option<&Name>, active: bool, since: Option<Timestamp>, limit: NonZero<u32>) -> Result<(AlertListReport, Vec<DeploymentError>), DeploymentError> {
         let (machines, unread) = self.monitors(&self.state().await?).ask_all(machine, Request::List { active, since, limit }).await?;
         Ok((AlertListReport { machines }, unread))
     }
@@ -112,58 +109,96 @@ impl Operator<'_> {
 // --- [EVALUATION]
 
 impl Operator<'_> {
-    pub async fn judge_alerts(&self, history: &Path, through: Timestamp, dispatch: Option<Dispatch>) -> Result<(ThresholdReport, Vec<DeploymentError>), DeploymentError> {
-        let (telemetry, monitoring) = (TelemetryStore::new(history), MonitoringStore::new(history));
+    pub async fn judge_alerts(
+        &self,
+        history: &Path,
+        until: Option<Timestamp>,
+        ended: BTreeMap<String, String>,
+        receiver: Option<Receiver>,
+        timeout: Duration,
+    ) -> Result<(ThresholdReport, Vec<DeploymentError>), DeploymentError> {
+        let (telemetry, monitoring, through) = (TelemetryStore::new(history), MonitoringStore::new(history), until.unwrap_or_else(Timestamp::now));
         let definition = format!("{}/{}/manual/metrics", self.document.backend, self.name());
+        let ending = (until.is_none() && !ended.is_empty()).then(|| Evaluation::<()> { definition: definition.clone(), through, coverage: Coverage::Only(ended), .. });
         let judging = async || {
-            let ended = dispatch.as_ref().map(|dispatch| &dispatch.ended).filter(|subject| !subject.is_empty());
-            let ending = ended.map(|labels| Evaluation::<()> { coverage: Coverage::Only(labels.clone()), ..Evaluation::default() });
-            OptionFuture::from(ending.as_ref().map(|ending| monitoring.observe(&definition, ending, through, &[]))).await.transpose()?;
+            OptionFuture::from(ending.as_ref().map(|ending| monitoring.observe(ending, &[]))).await.transpose()?;
             let origin = self.origin();
             let metrics = self.environment.alerts.iter().map(|alert| metric(alert, &origin)).collect::<Vec<_>>();
-            let (evaluation, unread) = monitoring.evaluate_metrics(&definition, &metrics, &telemetry, through).await?;
+            let (evaluation, unread) = monitoring.evaluate_metrics(&definition, &metrics, &telemetry, BTreeSet::new(), through).await?;
             DeploymentError::all(unread.into_iter().map(DeploymentError::from))?;
             Ok::<_, DeploymentError>(evaluation)
         };
         let evaluation = self.run.bounded(judging).await?;
-        let telling = dispatch.map(async |Dispatch { receiver, timeout, .. }| {
-            let telling = async || {
-                let (receivers, refused) = match receiver {
-                    Some(receiver) => (vec![receiver], Vec::new()),
-                    None => self.alert_receivers(timeout).await,
-                };
-                let told = self.run.tell(&monitoring, &definition, &evaluation, through, &receivers).await;
-                DeploymentError::all(refused.into_iter().chain(told.err()))
+        let telling = async || {
+            let (receivers, refused) = match receiver {
+                Some(receiver) => (vec![receiver], Vec::new()),
+                None => self.alert_receivers(timeout).await,
             };
-            self.run.bounded(telling).await
-        });
-        let failure = OptionFuture::from(telling).await.and_then(Result::err);
-        Ok((ThresholdReport(evaluation.alerts), failure.into_iter().collect()))
+            let told = self.run.tell(&monitoring, &evaluation, &receivers).await;
+            DeploymentError::all(refused.into_iter().chain(told.err()))
+        };
+        let told = if until.is_none() { self.run.bounded(telling).await } else { Ok(()) };
+        Ok((ThresholdReport(evaluation.alerts), told.err().into_iter().collect()))
     }
 
     async fn alert_receivers(&self, timeout: Duration) -> (Vec<Receiver>, Vec<DeploymentError>) {
         let needs_secrets = self.environment.alert_receivers().any(|receiver| receiver.variables().next().is_some());
         let (secrets, unread) = match Secrets::application_if(self, self.run, self.host, needs_secrets).await {
             Ok(secrets) => (secrets, None),
-            Err(source) => (Secrets::default(), Some(DeploymentError::from(source))),
+            Err(source) => (Secrets::default(), Some(source)),
         };
-        let (receivers, refused): (Vec<_>, Vec<_>) = receivers(self.environment.alert_receivers(), &secrets.names, timeout).partition_result();
+        let (receivers, refused): (Vec<_>, Vec<_>) = self.environment.alert_receivers().map(|declared| receiver(declared, &secrets.names, timeout)).partition_result();
         (receivers, unread.into_iter().chain(refused).collect())
     }
 }
 
 impl Run {
-    pub(crate) async fn tell<Evidence: Serialize>(
+    pub(crate) async fn tell<Evidence: Serialize>(&self, store: &MonitoringStore, evaluation: &Evaluation<Evidence>, receivers: &[Receiver]) -> Result<(), DeploymentError> {
+        store.observe(evaluation, receivers).await?;
+        let delivering = receivers.iter().map(async |receiver| {
+            let report = store.deliver_to(&evaluation.definition, receiver, Timestamp::now()).await?;
+            report.resent.into_iter().for_each(|resend| self.progressed(Progress::Resend(resend)));
+            DeploymentError::all(report.failures.into_iter().map(|failure| DeploymentError::reported(failure.source.kind().into(), failure)))
+        });
+        DeploymentError::settled(delivering).await
+    }
+
+    pub(crate) async fn probe(&self, store: &MonitoringStore, probe: Probe<'_>, watch: bool, reply: &mut dyn FnMut(&Check<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let mut record = async |check: Check<'_>| {
+            let sent = reply(&check);
+            store.record_checks(check.probe, [&check]).await?;
+            sent.map(|()| check.failure.is_none())
+        };
+        if watch {
+            let watching = async || {
+                let mut checks = pin!(probe.checks());
+                while let Some(check) = checks.next().await {
+                    record(check).await?;
+                }
+                Ok::<_, DeploymentError>(())
+            };
+            self.serve(watching).await
+        } else {
+            let unanswered = || DeploymentError::reported(FailureClass::Unavailable, "the endpoint did not answer as the probe expects");
+            self.bounded(async || record(probe.check().await).await?.ok_or_else(unanswered)).await
+        }
+    }
+
+    pub(crate) async fn judge_objective(
         &self,
         store: &MonitoringStore,
-        definition: &str,
-        evaluation: &Evaluation<Evidence>,
-        through: Timestamp,
-        receivers: &[Receiver],
+        probe: ProbeIdentity<'_>,
+        objective: &ServiceLevelObjective,
+        until: Option<Timestamp>,
+        receiver: Option<Receiver>,
+        reply: &mut dyn FnMut(&ObjectiveReport<'_>) -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
-        store.observe(definition, evaluation, through, receivers).await?;
-        let report = store.deliver_to(definition, receivers, Timestamp::now()).await?;
-        report.resent.into_iter().for_each(|resend| self.progressed(Progress::Resend(resend)));
-        DeploymentError::all(report.failures.into_iter().map(|failure| DeploymentError::reported(failure.source.kind().into(), failure)))
+        let judging = async || {
+            let report = store.evaluate(probe, objective, until.unwrap_or_else(Timestamp::now)).await?;
+            let sent = reply(&report);
+            let telling = receiver.filter(|_| until.is_none()).map(async |receiver| self.tell(store, &report.evaluation(), &[receiver]).await);
+            DeploymentError::all(sent.err().into_iter().chain(OptionFuture::from(telling).await.and_then(Result::err)))
+        };
+        self.bounded(judging).await
     }
 }

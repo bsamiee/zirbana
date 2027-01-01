@@ -8,14 +8,14 @@ use proptest::{property_test, sample::Index};
 use rstest::rstest;
 use zirbana::errors::grouped;
 use zirbana::reference::{Address, Kind};
-use zirbana_declarations::{Backend, ContainerRun, Process, ProcessRun, ResourceKind, Schedule, Unnamed, VolumeAccess};
-use zirbana_declarations::{app, aws, backend, bucket, cache, container, daemon, instance, local, node, postgres, queue, receive, shared_filesystem, volume};
+use zirbana_declarations::{Backend, ContainerRun, Process, ProcessRun, ResourceKind, Schedule, Unnamed};
+use zirbana_declarations::{app, backend, bucket, cache, container, daemon, instance, local, node, postgres, queue, receive};
+use zirbana_placement::PlanError;
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::dependencies::Relation;
 use zirbana_placement::placement::Intent;
-use zirbana_placement::selection::{Change, Role, Target};
+use zirbana_placement::selection::{Role, Target};
 use zirbana_placement::services::NativeNames;
-use zirbana_placement::{PlacementConflict, PlanError};
 use zirbana_placement_tests::backends;
 use zirbana_project_tests::document;
 use zirbana_service_manager::supervision::Manager;
@@ -38,7 +38,7 @@ fn sharing() -> Result<Fleet, Failure> {
 
 fn standing(fleet: Fleet, apps: BTreeSet<Address>) -> Result<Fleet, PlanError> {
     let Some(chosen) = NEBTreeSet::try_from_set(apps) else { return Ok(fleet) };
-    let placement = fleet.changed(Change { chosen: Some(chosen), .. })?;
+    let placement = fleet.changed(Some(chosen))?;
     Ok(fleet.deployed(&placement))
 }
 
@@ -86,13 +86,15 @@ fn a_change_supplies_what_it_needs_and_leaves_all_others_in_place(#[strategy = b
     let fleet = standing(fleet, running.clone())?;
     let chosen = chosen.get(&apps);
     let placement = fleet.applied(chosen.clone())?;
-    let unlisted = running.iter().fold(fleet.clone(), Fleet::unlisted).applied(chosen.clone())?;
-    prop_assert_eq!(&unlisted.selection, &placement.selection, "without a list of what the running apps own");
+    let mut unlisted = fleet.clone();
+    let owned = unlisted.evidence.workloads.iter_mut().filter(|(workload, _)| running.iter().any(|app| app.contains(workload)));
+    owned.for_each(|(_, known)| drop(known.running.take_if(|on| on.0.is_empty())));
+    prop_assert_eq!(&unlisted.applied(chosen.clone())?.selection, &placement.selection, "without a list of what the running apps own");
     let before = fleet.evidence.workloads.iter().filter_map(|(workload, known)| Some((workload.clone(), known.running.clone()?))).collect::<BTreeMap<_, _>>();
     let stood = |address: &Address| before.iter().any(|(workload, on)| if on.0.is_empty() { workload == address } else { address.contains(workload) });
     prop_assert_eq!(&placement.refused, &BTreeMap::new());
 
-    let needed = placement.dependencies.links().iter().filter(|link| placement.selection.includes(&link.from) && !matches!(link.relation, Relation::RunsOn | Relation::Serves));
+    let needed = placement.dependencies.links().iter().filter(|link| placement.selection.includes(&link.from) && !matches!(link.relation, Relation::Reads | Relation::RunsOn | Relation::Serves));
     let missing = needed.map(|link| &link.to).filter(|address| !stood(address) && !placement.selection.includes(address)).collect_vec();
     prop_assert_eq!(missing, Vec::<&Address>::new(), "for {}\n{}", chosen, placement.selection);
 
@@ -109,43 +111,6 @@ fn a_change_supplies_what_it_needs_and_leaves_all_others_in_place(#[strategy = b
 }
 
 #[rstest]
-#[case::an_app_without_its_data(&["app:shop"], Ok(&[
-    "app:api/process:web", "app:blog/process:web", "instance:bucket-shared-media", "instance:main-app-api-db", "instance:main-app-blog-mail", "instance:main-app-shop-db",
-    "instance:reverse-proxy-web"
-][..]))]
-#[case::an_app_with_a_database_named_beside_it(&["app:shop", "app:shop/database:db"], Ok(&[
-    "app:api/process:web", "app:blog/process:web", "instance:bucket-shared-media", "instance:main-app-api-db", "instance:main-app-blog-mail", "instance:reverse-proxy-web"
-][..]))]
-#[case::no_app_that_another_calls(&["app:api"], Err("app:shop"))]
-#[case::no_app_that_another_sends_to(&["app:blog"], Err("app:shop/database:db"))]
-fn a_removal_takes(#[case] chosen: &[&str], #[case] want: Result<&[&str], &str>) -> Result<(), Failure> {
-    let fleet = standing(sharing()?, addresses(&["app:api", "app:blog", "app:shop"])?)?;
-    let removed = match fleet.changed(Change { chosen: NEBTreeSet::try_from_set(addresses(chosen)?), removed: true }) {
-        Err(PlanError::Conflicts(conflicts)) => Err(conflicts.into_iter().filter_map(|conflict| if let PlacementConflict::Stranded(link) = conflict { Some(link.from) } else { None }).collect()),
-        removed => Ok(removed?.allocations.into_iter().map(|held| held.workload).collect()),
-    };
-    let want = match want {
-        Ok(left) => Ok(addresses(left)?),
-        Err(user) => Err(addresses(&[user])?),
-    };
-    assert_eq!(removed, want);
-    Ok(())
-}
-
-#[test]
-fn an_app_leaves_the_shared_filesystem_of_its_volume_behind() -> Result<(), Failure> {
-    let media = shared_filesystem("media", aws::efs("eu-central-1").subnets("subnet-1"));
-    let files = volume("files").storage(&media).access(VolumeAccess::shared());
-    let shop = program("shop", Process::new().mounts("/media", &files));
-    let fleet = Fleet::new(&studio(production(["web"]).shared_filesystems(&media).volumes(files)).apps(&shop))?;
-    let dependencies = Intent::named(&fleet.view(), &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
-    let selection = dependencies.select(&Change { chosen: NEBTreeSet::try_from_set(addresses(&["app:shop"])?), removed: true }, &fleet.evidence)?;
-    let [shop, media] = [shop.address(), media.address()].try_map(|address| address.parse::<Address>())?;
-    assert_eq!([shop, media].map(|address| selection.role(&address)), [Some(Role::Included), None], "{selection}");
-    Ok(())
-}
-
-#[rstest]
 #[case::nothing(Some(&[][..]), &[])]
 #[case::the_queue(Some(&["mail"][..]), &["queue:mail"])]
 #[case::nobody_knows_what(None, &["queue:mail"])]
@@ -156,7 +121,7 @@ fn a_database_outside_the_change_keeps_the_messages_it_holds(#[case] held: Optio
     let primary = instance(ResourceKind::Postgres, "primary").serves([&api, &shop]);
     let database = "app:shop/database:db".parse::<Address>()?;
     let fleet = standing(Fleet::new(&studio(production(["box"]).instances(primary)).apps([api, blog, shop]))?, addresses(&["app:shop"])?)?;
-    let fleet = held.into_iter().fold(fleet, |fleet, held| fleet.holding(database.clone(), held));
+    let fleet = held.into_iter().fold(fleet, |fleet, held| fleet.known(database.clone(), |known| known.messages = Some(held.iter().map(ToString::to_string).collect())));
     let placement = fleet.applied("app:api".parse()?)?;
     let shares = placement.resources.instances.iter().flat_map(|instance| &instance.shares).filter(|share| share.owner == database);
     assert_eq!(shares.flat_map(|share| share.kind.messages()).map(|message| message.name.clone()).collect::<BTreeSet<_>>(), addresses(forwarded)?);

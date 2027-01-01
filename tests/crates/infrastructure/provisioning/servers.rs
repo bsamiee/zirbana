@@ -9,8 +9,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana_accounts::{
-    Comparison, Condition, Difference, Discovery, Guarantees, Idempotency, ObjectReference, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Resource, Scope,
-    Submission, Supplier,
+    Comparison, Condition, Difference, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier,
 };
 use zirbana_faults::Failpoint;
 
@@ -107,14 +106,13 @@ struct Account {
 impl Account {
     fn has_room(&self, size: u32) -> bool { self.capacity.is_none_or(|capacity| size <= capacity) }
 
-    fn insert(&mut self, size: u32, owner: Option<Owner>, answer: Answer) -> ObjectReference {
+    fn insert(&mut self, size: u32, owner: Option<Owner>, answer: Answer) -> String {
         self.created += 1;
         let id = format!("object-{}", self.created);
         let condition = if self.has_room(size) && answer != Answer::Failed { Condition::Ready } else { Condition::Failed(NO_CAPACITY.to_owned()) };
         let server = Observation::new(id.clone(), format!("{id}-first"), owner, condition, Server { size, .. });
-        let reference = ObjectReference::new::<Server>(server.identity.clone(), server.owning_request());
-        self.held.insert(id, Held { server, ordered: Instant::now(), answer });
-        reference
+        self.held.insert(id.clone(), Held { server, ordered: Instant::now(), answer });
+        id
     }
 
     fn note(&mut self) {
@@ -144,7 +142,7 @@ impl Servers {
 
     pub(super) fn answer(&self, answers: impl IntoIterator<Item = Answer>) { self.account.lock().answers = answers.into_iter().collect(); }
     pub(super) fn limit(&self, size: u32) { self.account.lock().capacity = Some(size); }
-    pub(super) fn insert(&self, owner: Option<Owner>) -> ObjectReference { self.account.lock().insert(1, owner, Answer::Done) }
+    pub(super) fn insert(&self) { drop(self.account.lock().insert(1, None, Answer::Done)); }
 
     pub(super) fn alter(&self, change: impl FnMut(&mut Observation<Server>)) {
         let mut account = self.account.lock();
@@ -209,7 +207,7 @@ impl Supplier<Server> for Servers {
         let is_repeatable = self.guarantees.idempotency != Idempotency::None;
         let creating = |account: &mut Account, answer| {
             let known = account.held.iter().find(|(_, held)| is_repeatable && held.server.is_owned_by(owner)).map(|(id, _)| id.clone());
-            Ok(Some(known.unwrap_or_else(|| account.insert(size, Some(Owner::Request(owner)), answer).identity.id)))
+            Ok(Some(known.unwrap_or_else(|| account.insert(size, Some(Owner::Request(owner)), answer))))
         };
         self.send(creating).await
     }

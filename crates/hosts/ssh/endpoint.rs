@@ -26,14 +26,25 @@ impl Endpoint {
 
     pub(crate) async fn connect(&self) -> io::Result<Either<TcpStream, UnixStream>> {
         match self {
-            Self::Tcp { host, port } => connect_first(lookup_host((host.as_ref(), *port)).await?).await.map(configure).map(Either::Left),
+            Self::Tcp { host, port } => {
+                let socket = connect_first(lookup_host((host.as_ref(), *port)).await?).await?;
+                let options = socket.set_nodelay(true).and_then(|()| Ok(sockopt::set_socket_keepalive(&socket, true)?));
+                options.unwrap_or_else(|error| tracing::debug!(%error, "could not tune a socket of an SSH connection"));
+                Ok(Either::Left(socket))
+            }
             Self::Unix(path) => UnixStream::connect(path).await.map(Either::Right),
         }
     }
 }
 
 impl From<SocketAddr> for Endpoint {
-    fn from(address: SocketAddr) -> Self { Self::Tcp { host: scoped_host(address).into(), port: address.port() } }
+    fn from(address: SocketAddr) -> Self {
+        let host = match address {
+            SocketAddr::V6(ipv6) if ipv6.scope_id() > 0 => format!("{}%{}", ipv6.ip(), ipv6.scope_id()),
+            _ => address.ip().to_string(),
+        };
+        Self::Tcp { host: host.into(), port: address.port() }
+    }
 }
 
 impl fmt::Display for Endpoint {
@@ -60,18 +71,5 @@ async fn connect_first(addresses: impl IntoIterator<Item = SocketAddr>) -> io::R
             Ok(None) => break Err(failure),
             Err(_) => (),
         }
-    }
-}
-
-fn configure(socket: TcpStream) -> TcpStream {
-    let options = socket.set_nodelay(true).and_then(|()| Ok(sockopt::set_socket_keepalive(&socket, true)?));
-    options.unwrap_or_else(|error| tracing::debug!(%error, "could not tune a socket of an SSH connection"));
-    socket
-}
-
-fn scoped_host(address: SocketAddr) -> String {
-    match address {
-        SocketAddr::V6(ipv6) if ipv6.scope_id() > 0 => format!("{}%{}", ipv6.ip(), ipv6.scope_id()),
-        _ => address.ip().to_string(),
     }
 }

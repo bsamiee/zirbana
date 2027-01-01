@@ -14,13 +14,12 @@ use zirbana_costs::Gap;
 use zirbana_costs::prices::{Charge, Measure, Tier, UnitPrice};
 use zirbana_costs::rates::{Currency, Period, Rate};
 use zirbana_declarations::{Backend, google, json};
-use zirbana_declarations::{app, disk, disk_snapshot, environment, machine_image, node, postgres, reserved_address};
+use zirbana_declarations::{app, disk, disk_snapshot, environment, machine_image, node, postgres, reserved_address, shared_filesystem};
 use zirbana_deployment::accounts::{BilledAccount, BillingScope, Secrets};
 use zirbana_deployment::observation::cost::Listing;
 
 use super::{droplet, main, tools};
 use crate::environments::Checkout;
-use crate::plan::media;
 use crate::suppliers::suppliers;
 use crate::{closed, server, supplied};
 
@@ -49,7 +48,8 @@ fn exported(request: &Request<Bytes>) -> Option<Value> {
 fn stocked() -> Backend {
     let web = server("web", droplet()).existing("7");
     let data = disk("data", &web).size("50GiB");
-    let production = media("1TiB").snapshots(disk_snapshot("before", &data)).images(machine_image("base", &web)).addresses(reserved_address("edge", &web));
+    let media = shared_filesystem("media", google::filestore("shop", google::Location::region("europe-west3")).size("1TiB").network("projects/shop/global/networks/default"));
+    let production = environment("production").shared_filesystems(media).snapshots(disk_snapshot("before", &data)).images(machine_image("base", &web)).addresses(reserved_address("edge", &web));
     tools(production.machines(web).disks(data))
 }
 

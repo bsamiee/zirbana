@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use crate::names::{VariableName, text};
-use crate::provider::{Admission, AssetOption, Attachment, BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName, ProviderScope};
+use crate::provider::{Admission, AssetOption, LaunchTerms, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Origin;
 use crate::schema::record;
@@ -26,8 +26,7 @@ pub struct Compute {
 impl Compute {
     pub(crate) fn offering(&self) -> Offering<'_> {
         let launch = self.launch.as_ref().map(|Launch { network, subnetwork, external_ip, .. }| LaunchTerms {
-            login: Login::Unprivileged,
-            attachment: subnetwork.as_deref().or(network.as_deref()).map_or(Attachment::Missing, Attachment::Network),
+            network: subnetwork.as_deref().or(network.as_deref()),
             private: Some(!external_ip),
             withheld: (!external_ip).then_some("externalIp"),
             ..
@@ -35,7 +34,6 @@ impl Compute {
         Offering {
             scope: ProviderScope { zone: Some(&self.zone), ..ProviderAccount::Google { project: &self.project }.scope(self.credential.as_ref(), None) },
             launch,
-            boot: BootDiskOption::Speed,
             options: &[AssetOption::Device, AssetOption::DiskKind, AssetOption::Interface, AssetOption::Ipv6],
             ..
         }

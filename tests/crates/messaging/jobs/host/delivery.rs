@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{CancellationReason, ErrorCode, IntoOutcome, JobStatus, JobsError, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, StepError, Steps, Worker, WorkerConfig};
+use zirbana_jobs::{CancellationReason, ErrorCode, IntoOutcome, JobStatus, JobsError, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, Steps, Worker, WorkerConfig};
 use zirbana_jobs_tests::postgres::{Jobs, local};
 use zirbana_jobs_tests::work;
 use zirbana_postgres_tests::{unique, until};
@@ -34,10 +34,11 @@ async fn charged(worker: Worker, jobs: &Jobs, queue: &str) -> Result<(), Box<dyn
     let (mut finished, misreported) = (Ok(()), RefCell::new(Vec::new()));
     let stop = async { finished = until(jobs.pool(), format!("NOT EXISTS (SELECT FROM jobs.job WHERE queue = '{queue}' AND finished_at IS NULL)")).await };
     let run = worker.run(ONE_SLOT, stop, async |mut delivery| {
-        let reserve =
-            async |_: &mut Steps, connection: &mut PgConnection| sqlx::query_scalar::<_, i64>("INSERT INTO reserved (queue) VALUES ($1) RETURNING id").bind(queue).fetch_one(connection).await;
+        let reserve = async |_: &mut Steps, connection: &mut PgConnection| {
+            Ok::<_, JobsError>(sqlx::query_scalar::<_, i64>("INSERT INTO reserved (queue) VALUES ($1) RETURNING id").bind(queue).fetch_one(connection).await?)
+        };
         let Ok(receipt) = delivery.step_in_transaction("reserve", reserve).await else { return Outcome::Retry { delay: None, reason: None } };
-        let charge = async |connection: &mut PgConnection| sqlx::query("INSERT INTO charged VALUES ($1)").bind(receipt).execute(connection).await.map(drop);
+        let charge = async |connection: &mut PgConnection| Ok::<_, JobsError>(sqlx::query("INSERT INTO charged VALUES ($1)").bind(receipt).execute(connection).await.map(drop)?);
         let Err(failure) = delivery.complete_in_transaction(charge).await else { return Outcome::Completed };
         let is_committed = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM charged WHERE receipt = $1)").bind(receipt).fetch_one(jobs.pool()).await;
         misreported.borrow_mut().extend((!matches!(is_committed, Ok(false))).then_some(failure));
@@ -85,7 +86,7 @@ async fn a_handlers_rows_and_its_completion_commit_once_whichever_answer_is_lost
         assert_matches!(jobs.queue(&queue).status(jobs.pool(), id).await?, Some(JobStatus::Completed { .. }), "{point}");
         Ok::<_, Box<dyn Error>>(())
     });
-    Ok(swept.await.map_err(|broken| broken.to_string())?)
+    Ok(swept.await?)
 }
 
 #[tokio::test]
@@ -100,7 +101,7 @@ async fn a_commit_that_nobody_can_confirm_is_reported_as_unknown_though_it_stand
     let delivery = work(&worker).await?;
     let mut holding = jobs.pool().begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(1)").execute(&mut *holding).await?;
-    let charging = delivery.complete_in_transaction(async |connection| sqlx::query("INSERT INTO charge VALUES (1)").execute(connection).await.map(drop));
+    let charging = delivery.complete_in_transaction(async |connection| Ok::<_, JobsError>(sqlx::query("INSERT INTO charge VALUES (1)").execute(connection).await.map(drop)?));
     let losing = async {
         until(jobs.pool(), "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'advisory')").await?;
         drop(proxy);
@@ -112,7 +113,7 @@ async fn a_commit_that_nobody_can_confirm_is_reported_as_unknown_though_it_stand
     let (charged, lost) = tokio::join!(charging, losing);
     lost?;
     resume();
-    assert_matches!(charged, Err(StepError::Worker(JobsError::CommitUnknown { .. })));
+    assert_matches!(charged, Err(JobsError::CommitUnknown { .. }));
     Ok(())
 }
 
@@ -125,7 +126,7 @@ async fn a_completion_dropped_halfway_rolls_back_and_frees_the_only_connection_f
         let is_first = delivery.envelope().lease.attempt.get() == 1;
         let charge = delivery.complete_in_transaction(async |connection| {
             sqlx::query("INSERT INTO charge SELECT attempt FROM jobs.job").execute(&mut *connection).await?;
-            sqlx::query("SELECT pg_sleep(60) WHERE $1").bind(is_first).execute(connection).await.map(drop)
+            Ok::<_, JobsError>(sqlx::query("SELECT pg_sleep(60) WHERE $1").bind(is_first).execute(connection).await.map(drop)?)
         });
         let sleeping = until(jobs.pool(), "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep')");
         tokio::select! {
@@ -152,7 +153,8 @@ async fn a_handler_whose_job_was_taken_over_commits_none_of_its_rows() -> Result
         jobs.execute("UPDATE jobs.job SET visible_at = jobs.now()").await?;
         Ok(work(&latter).await?.complete(Outcome::Completed).await?)
     });
-    assert_matches!(refused.await, Err(StepError::Worker(lost)) if lost.code() == Some(ErrorCode::LeaseExpired), "for a job another worker finished");
+    let refusal = refused.await.err().and_then(|error| error.downcast_ref::<JobsError>().and_then(JobsError::code));
+    assert_eq!(refusal, Some(ErrorCode::LeaseExpired), "for a job another worker finished");
     assert_eq!(jobs.value::<i64>("SELECT count(*) FROM charge").await?, 0, "charges of the former holder");
     Ok(())
 }
@@ -271,7 +273,7 @@ async fn a_listening_worker_wakes_for_each_send_and_each_due_time_without_pollin
     let config = WorkerConfig { poll_interval: seconds(3_600), ..WorkerConfig::default() };
     let worker = jobs.postgres.clone().with_notifications(jobs.login()).queue(ORDERS.to_owned(), config);
     for (number, delay) in [None, None, PositiveDuration::new(Duration::from_millis(100)), None].into_iter().enumerate() {
-        let job = delay.into_iter().fold(NewJob::new(&number)?, NewJob::with_delay);
+        let job = NewJob::new(&number)?.with_delay(delay);
         let (handed, sent) = tokio::join!(work(&worker), jobs.queue(ORDERS).typed().send(jobs.pool(), &job));
         let handed = handed?;
         assert_eq!(handed.envelope().lease.id, sent?, "the job handed over for send {number}");

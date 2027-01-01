@@ -1,5 +1,7 @@
-use core::{fmt, time::Duration};
+use core::fmt::{self, Display};
+use core::time::Duration;
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 
 use futures::future::join;
 use jiff::{SignedDuration, Timestamp};
@@ -41,42 +43,14 @@ pub enum Next {
 pub enum Stop {
     #[error("its machine ID changed during maintenance")]
     Replaced,
-    #[error("its updates failed: {0}. The output is in journalctl -u {unit}", unit = UNIT)]
-    Failed(Failure),
+    #[error("its updates failed: {}. The output is in journalctl -u {unit}", failure(command.as_ref(), result), unit = UNIT)]
+    Failed { command: Option<ExecutedCommand>, result: UnitResult },
     #[error("the updates it began at {since} were interrupted, by a restart of the host or by somebody who took their unit away")]
     Interrupted { since: Timestamp },
     #[error("it did not act on the restart requested at {requested}")]
     Ignored { requested: Timestamp },
     #[error("it booted kernel {booted} where its boot loader selects {selected}")]
     Kernel { booted: String, selected: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Failure {
-    Command { command: Vec<String>, exit: ExitStatus },
-    Timeout { command: Vec<String> },
-    Unit(UnitResult),
-}
-
-impl From<Execution> for Failure {
-    fn from(Execution { commands, result, .. }: Execution) -> Self {
-        let failed = commands.into_iter().find_map(|ExecutedCommand { command, exit }| Some((command, exit.filter(|exit| *exit != ExitStatus::Exited(0))?)));
-        match (failed, result) {
-            (Some((command, _)), UnitResult::Timeout) => Self::Timeout { command },
-            (Some((command, exit)), _) => Self::Command { command, exit },
-            (None, result) => Self::Unit(result),
-        }
-    }
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Command { command, exit } => write!(out, "`{}` {exit}", line(command)),
-            Self::Timeout { command } => write!(out, "`{}` took too long, and systemd ended it", line(command)),
-            Self::Unit(result) => write!(out, "systemd reports {result}"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +83,7 @@ impl Maintenance {
         };
         match performing.await {
             Err(_) if self.work == Work::Restart && self.since.is_some() => Ok(Answer::Unreachable),
-            Err(failure) if machine.is_disconnected() || matches!(&failure, ServiceError::Machine(failure) if failure.is_connection_lost()) => Ok(Answer::Unreachable),
+            Err(failure) if machine.is_disconnected() || failure.kind() == ErrorKind::ConnectionAborted => Ok(Answer::Unreachable),
             answer => answer,
         }
     }
@@ -130,7 +104,8 @@ impl Maintenance {
             (Work::Restart, _) => Next::Stopped(Stop::Ignored { requested: since }),
 
             (Work::Updates, None) => Next::Stopped(Stop::Interrupted { since }),
-            (Work::Updates, Some(execution)) if execution.result != UnitResult::Success => Next::Stopped(Stop::Failed(execution.into())),
+            (Work::Updates, Some(Execution { commands, result, .. })) if result != UnitResult::Success =>
+                Next::Stopped(Stop::Failed { command: commands.into_iter().find(|command| command.exit.is_some_and(|exit| exit != ExitStatus::Exited(0))), result }),
             (Work::Updates, Some(_)) => {
                 let retried = system.missed_kernel.iter().filter(|_| self.updates.retries_kernel).map(|version| format!("vmlinuz-{version}"));
                 match system.pending.iter().cloned().chain(retried).collect::<BTreeSet<_>>() {
@@ -151,4 +126,12 @@ impl System {
             None => Next::Complete { restarted },
         }
     }
+}
+
+fn failure(command: Option<&ExecutedCommand>, result: &UnitResult) -> impl Display {
+    fmt::from_fn(move |out| match (command, result) {
+        (Some(ExecutedCommand { command, .. }), UnitResult::Timeout) => write!(out, "`{}` took too long, and systemd ended it", line(command)),
+        (Some(ExecutedCommand { command, exit: Some(exit) }), _) => write!(out, "`{}` {exit}", line(command)),
+        (Some(ExecutedCommand { exit: None, .. }) | None, _) => write!(out, "systemd reports {result}"),
+    })
 }

@@ -3,11 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Report;
 
 use jiff::Timestamp;
-use opentelemetry::propagation::Extractor;
 use opentelemetry::{Context, global::get_text_map_propagator, trace::TraceContextExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, Value, to_raw_value};
-use serde_with::{As, DeserializeFromStr, SerializeDisplay};
+use serde_with::{As, DeserializeFromStr, SerializeDisplay, skip_serializing_none};
 use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use uuid::Uuid;
@@ -57,16 +56,13 @@ impl<M, Kind> NewJob<M, Kind> {
         self
     }
 
-    pub fn untyped(self) -> NewJob<Value, Kind> {
-        let Self { payload, key, delay, deadline, headers, message: _ } = self;
-        NewJob { payload, key, delay, deadline, headers, .. }
-    }
+    pub fn untyped(self) -> NewJob<Value, Kind> { NewJob { message: PhantomData, ..self } }
 }
 
 impl<M> NewJob<M> {
-    pub fn with_retained_key(self, name: String, retention: PositiveDuration) -> Self { Self { key: Some(JobKey { name, retention: Some(retention) }), ..self } }
-    pub fn with_delay(self, delay: PositiveDuration) -> Self { Self { delay: Some(delay), ..self } }
-    pub fn with_deadline(self, deadline: PositiveDuration) -> Self { Self { deadline: Some(deadline), ..self } }
+    pub fn with_retained_key(self, name: String, retention: impl Into<Option<PositiveDuration>>) -> Self { Self { key: Some(JobKey { name, retention: retention.into() }), ..self } }
+    pub fn with_delay(self, delay: impl Into<Option<PositiveDuration>>) -> Self { Self { delay: delay.into(), ..self } }
+    pub fn with_deadline(self, deadline: impl Into<Option<PositiveDuration>>) -> Self { Self { deadline: deadline.into(), ..self } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -83,23 +79,22 @@ pub trait IntoOutcome {
     fn into_outcome(self) -> Outcome;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Lease {
     pub id: Uuid,
     pub delivery: Uuid,
     pub attempt: NonZero<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Envelope {
     #[serde(flatten)]
     pub lease: Lease,
     #[schemars(with = "String")]
     pub enqueued: Timestamp,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub deadline: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
@@ -109,14 +104,10 @@ impl Envelope {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
     pub(crate) fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
-        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), self));
+        let headers = self.headers.iter().map(|(name, value)| (name.to_lowercase(), value.clone())).collect::<HashMap<_, _>>();
+        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &headers));
         sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
     }
-}
-
-impl Extractor for Envelope {
-    fn get(&self, key: &str) -> Option<&str> { self.headers.iter().rev().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| value.as_str()) }
-    fn keys(&self) -> Vec<&str> { self.headers.keys().map(String::as_str).collect() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -179,25 +170,22 @@ pub enum JobStatus {
     },
 }
 
+#[skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeadLetter {
     pub id: Uuid,
     pub attempt: u32,
     pub cause: DeadLetterCause,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     #[schemars(with = "String")]
     pub enqueued: Timestamp,
     #[schemars(with = "String")]
     pub finished: Timestamp,
     #[schemars(with = "Option<String>")]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub released_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamOrigin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_effects: Vec<PendingEffect>,
@@ -279,11 +267,10 @@ pub enum Replay {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum InitialPosition {
     #[default]
-    #[display("start")]
     Start,
-    #[display("end")]
     End,
     At(u64),
 }

@@ -3,19 +3,17 @@ use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
 use core::{iter, slice};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::uri::{Authority, Scheme, Uri};
 use ipnet::IpNet;
-use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strum::VariantArray;
-use zirbana_firewall::{Forwarding, IngressRule, Ports, Protocol};
 use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::units::{UnitName, UnitType};
@@ -27,7 +25,7 @@ pub(crate) const FOLDER: &str = "/etc/rancher/k3s";
 pub(crate) const REVISION: &str = "/etc/rancher/k3s/revision";
 pub(crate) const TOKEN: &str = "/etc/rancher/k3s/config.yaml.d/3-token.yaml";
 
-const PORT: u16 = 6443;
+pub(crate) const PORT: u16 = 6443;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -159,25 +157,13 @@ impl Traffic {
         }
     }
 
-    const fn port(self, address: IpAddr) -> u16 {
+    pub(crate) const fn port(self, address: IpAddr) -> u16 {
         match (self, address) {
             (Self::WireGuard, IpAddr::V4(_)) => 51_820,
             (Self::WireGuard, IpAddr::V6(_)) => 51_821,
             (Self::Vxlan, _) => 8472,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct Registry {
-    pub login: Option<Login> = None,
-    pub mirrors: Vec<String> = Vec::new(),
-}
-
-#[derive(Debug, Clone)]
-pub struct Login {
-    pub user: String,
-    pub password: SecretString,
 }
 
 #[derive(Debug, Clone)]
@@ -214,11 +200,10 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    fn options(self) -> [(String, Value); 3] {
+    fn options(self) -> [(&'static str, Value); 3] {
         let every = self.every.as_secs().max(1);
-        let kept = self.keep.as_secs().max(1).div_ceil(every);
-        [("etcd-snapshot-schedule-cron", json!(format!("@every {every}s"))), ("etcd-snapshot-retention", json!(kept)), ("etcd-s3-retention", json!(kept))]
-            .map(|(option, value)| (option.to_owned(), value))
+        let kept = json!(self.keep.as_secs().max(1).div_ceil(every));
+        [("etcd-snapshot-schedule-cron", json!(format!("@every {every}s"))), ("etcd-snapshot-retention", kept.clone()), ("etcd-s3-retention", kept)]
     }
 }
 
@@ -227,7 +212,7 @@ pub struct Cluster {
     pub pods: NEVec<IpNet>,
     pub services: NEVec<IpNet>,
     pub traffic: Traffic = Traffic::WireGuard,
-    pub registries: BTreeMap<String, Registry> = BTreeMap::new(),
+    pub registries: Option<SecretString> = None,
     pub snapshots: Option<ObjectStorage> = None,
     pub schedule: Option<Schedule> = None,
     pub settings: BTreeMap<String, Value> = BTreeMap::new(),
@@ -235,7 +220,7 @@ pub struct Cluster {
 }
 
 impl Cluster {
-    pub(crate) fn configuration(&self, node: &Node) -> Result<Configuration, ReservedOption> {
+    pub(crate) fn member(&self, role: Role, node: Node) -> Result<Member, ReservedOption> {
         const FIXED: [&str; 11] =
             ["cluster-init", "data-dir", "etcd-snapshot-dir", "flannel-iface", "https-listen-port", "selinux", "server", "system-reserved", "token", "token-file", "write-kubeconfig"];
         let options = [
@@ -252,41 +237,13 @@ impl Cluster {
         let arguments = arguments.filter_map(|argument| argument.as_str()?.split('=').next());
         let is_reserved = |option: &&str| [*option, option.trim_end_matches('+')].iter().any(|name| options.contains_key(name) || FIXED.contains(name));
         stated.map(|(option, _)| option.as_str()).chain(arguments).find(is_reserved).map_or(Ok(()), |option| Err(ReservedOption(option.to_owned())))?;
-        let options = options.into_iter().chain(node.reserved.option()).collect::<BTreeMap<_, _>>();
-        let components = ("disable".to_owned(), json!(["servicelb", "traefik"]));
-        let usual = iter::once(components).chain(self.schedule.into_iter().flat_map(Schedule::options));
-        let settings = [usual.chain(self.settings.clone()).collect::<BTreeMap<_, _>>(), node.settings.clone()];
-        let registries = self.registries();
-        let revision = hex::encode(Sha256::digest(json!([settings, options, registries]).to_string()));
-        Ok(Configuration { traffic: self.traffic, revision, settings, options, registries })
-    }
-
-    pub(crate) fn admissions<'node>(&self, role: Role, members: impl IntoIterator<Item = (Role, &'node Node)>) -> BTreeSet<IngressRule> {
-        const KUBELET: u16 = 10_250;
-        const ETCD: Ports = Ports::new(2379, 2380).unwrap();
-        let members = members.into_iter().flat_map(|(other, node)| node.addresses.iter().map(move |&address| (other, address))).collect::<Vec<_>>();
-        let reached = [Some(KUBELET), (role == Role::Server).then_some(PORT)];
-        let sources = members.iter().map(|&(_, address)| address.into()).chain(self.pods.iter().copied());
-        let reached = sources.cartesian_product(reached.into_iter().flatten()).map(|(source, port)| IngressRule { protocol: Protocol::Tcp(port.into()), source });
-        let between = members.iter().flat_map(|&(other, address)| {
-            let etcd = (role == Role::Server && other == Role::Server).then_some(Protocol::Tcp(ETCD));
-            etcd.into_iter().chain([Protocol::Udp(self.traffic.port(address).into())]).map(move |protocol| IngressRule { protocol, source: address.into() })
-        });
-        reached.chain(between).collect()
-    }
-
-    pub(crate) fn forwarded(&self) -> BTreeSet<Forwarding> {
-        let pairs = self.pods.iter().cartesian_product(&self.services).filter(|(pods, services)| pods.addr().is_ipv4() == services.addr().is_ipv4());
-        pairs.map(|(&source, &destination)| Forwarding { source, destination }).collect()
-    }
-
-    fn registries(&self) -> Value {
-        let mirrors = self.registries.iter().map(|(host, registry)| (host, json!({ "endpoint": registry.mirrors })));
-        let logins = self.registries.iter().filter_map(|(host, registry)| {
-            let Login { user, password } = registry.login.as_ref()?;
-            Some((host, json!({ "auth": { "username": user, "password": password.expose_secret() } })))
-        });
-        json!({ "mirrors": mirrors.collect::<BTreeMap<_, _>>(), "configs": logins.collect::<BTreeMap<_, _>>() })
+        let named = |(option, value): (&str, Value)| (option.to_owned(), value);
+        let usual = iter::once(("disable", json!(["servicelb", "traefik"]))).chain(self.schedule.into_iter().flat_map(Schedule::options));
+        let options = options.into_iter().chain(node.reserved.option()).map(named).collect();
+        let settings = [usual.map(named).chain(self.settings.clone()).collect::<BTreeMap<_, _>>(), node.settings.clone(), options];
+        let registries = self.registries.clone();
+        let revision = hex::encode(Sha256::digest(json!([settings, registries.as_ref().map(ExposeSecret::expose_secret)]).to_string()));
+        Ok(Member { role, node, traffic: self.traffic, revision, settings, registries })
     }
 }
 
@@ -302,10 +259,13 @@ pub struct Join {
     pub authority: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Phase {
+    #[display(", as the first server of a new cluster")]
     Founding,
+    #[display(", joined through {}", _0.server)]
     Joining(Join),
+    #[display("")]
     Voting,
 }
 
@@ -330,26 +290,26 @@ impl Phase {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Configuration {
+#[derive(derive_more::Debug, Clone)]
+pub(crate) struct Member {
+    pub(crate) role: Role,
+    pub(crate) node: Node,
     pub(crate) traffic: Traffic,
     pub(crate) revision: String,
-    settings: [BTreeMap<String, Value>; 2],
-    options: BTreeMap<&'static str, Value>,
-    registries: Value,
+    #[debug(skip)]
+    settings: [BTreeMap<String, Value>; 3],
+    registries: Option<SecretString>,
 }
 
-impl Configuration {
+impl Member {
     pub(crate) fn files(&self, is_known: impl Fn(&str) -> bool) -> [(&'static str, Content); 5] {
-        let is_known = |option: &str| is_known(option.trim_end_matches('+'));
-        let [cluster, node] = &self.settings;
-        let cluster = cluster.iter().filter(|(option, _)| is_known(option)).collect::<BTreeMap<_, _>>();
-        let options = self.options.iter().filter(|(option, _)| is_known(option)).collect::<BTreeMap<_, _>>();
+        let [cluster, node, options] = &self.settings;
+        let known = |settings: &BTreeMap<String, Value>| private(&json!(settings.iter().filter(|(option, _)| is_known(option.trim_end_matches('+'))).collect::<BTreeMap<_, _>>()));
         [
-            ("/etc/rancher/k3s/config.yaml", private(&json!(cluster))),
+            ("/etc/rancher/k3s/config.yaml", known(cluster)),
             ("/etc/rancher/k3s/config.yaml.d/1-node.yaml", private(&json!(node))),
-            ("/etc/rancher/k3s/config.yaml.d/2-cluster.yaml", private(&json!(options))),
-            ("/etc/rancher/k3s/registries.yaml", private(&self.registries)),
+            ("/etc/rancher/k3s/config.yaml.d/2-cluster.yaml", known(options)),
+            ("/etc/rancher/k3s/registries.yaml", self.registries.as_ref().map_or(Content::Absent, |document| Content::file(document.expose_secret().to_owned(), 0o600))),
             (REVISION, Content::file(self.revision.clone(), 0o600)),
         ]
     }

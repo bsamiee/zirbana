@@ -4,7 +4,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cargo_metadata::MetadataCommand;
-use fs_err::DirEntry;
 use itertools::Itertools;
 use zirbana::project::{Document, Version};
 use zirbana_bindings::operations::{Operations, Protocol, ResultParameter, Sources};
@@ -28,7 +27,9 @@ impl Changes {
         let root = MetadataCommand::new().no_deps().exec()?.workspace_root.into_std_path_buf();
         let sources = sources()?.into_iter().map(|(path, source)| (root.join(path), source)).collect::<BTreeMap<_, _>>();
         let entries = sources.keys().filter_map(|path| path.parent()).unique().map(fs_err::read_dir).flatten_ok().map(Result::flatten);
-        let present = entries.filter_map(|entry| generated(entry).transpose()).collect::<io::Result<BTreeMap<_, _>>>()?;
+        let is_generated = |text: &String| text.lines().take(2).any(|line| line.contains("`cargo xtask generate`"));
+        let present = entries.map_ok(|entry| entry.path()).filter_map_ok(|path| fs_err::read_to_string(&path).ok().filter(is_generated).map(|text| (path, text)));
+        let present = present.collect::<io::Result<BTreeMap<_, _>>>()?;
         let removed = present.keys().filter(|path| !sources.contains_key(*path)).cloned().collect();
         Ok(Self { written: sources.into_iter().filter(|(path, source)| present.get(path) != Some(source)).collect(), removed })
     }
@@ -49,7 +50,8 @@ impl Visitor for Contracts {
 
 fn sources() -> Result<Vec<(PathBuf, String)>, Box<dyn Error>> {
     let builders = Builders::compile(&Document::schema()).map_err(|errors| errors.iter().join("\n"))?;
-    let definition = |language, package| builders.render(language, package, Version::VERSION).into_iter().collect_vec();
+    let header = "Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition.";
+    let definition = |language, package| builders.render(language, header, package, Version::VERSION).into_iter().collect_vec();
     let library = |language: zirbana_configuration::Language| named(language.library());
     let (operations, protocol) = (operations()?, protocol()?);
     let packages = [
@@ -76,7 +78,7 @@ fn operations() -> Result<Sources, Box<dyn Error>> {
     contracts.0.template::<DatabaseReport<ResultParameter>>();
     contracts.0.template::<QueueReport<ResultParameter>>();
     each(&mut contracts);
-    Ok(contracts.0.render()?)
+    Ok(contracts.0.render("Inputs, results and progress of engine operations, written by `cargo xtask generate` from their Rust types.")?)
 }
 
 fn protocol() -> Result<Sources, Box<dyn Error>> {
@@ -86,12 +88,4 @@ fn protocol() -> Result<Sources, Box<dyn Error>> {
     messages.response::<bindings::Response<'static>>();
     let header = "Messages between this package and the engine's worker, written by `cargo xtask generate` from `crates/messaging/jobs/bindings.rs`.";
     Ok(messages.render(header, &bindings::protocol())?)
-}
-
-fn generated(entry: io::Result<DirEntry>) -> io::Result<Option<(PathBuf, String)>> {
-    let entry = entry?;
-    let path = entry.path();
-    let content = if entry.file_type()?.is_file() { fs_err::read(&path)? } else { Vec::new() };
-    let is_generated = |text: &String| text.lines().take(2).any(|line| line.contains("`cargo xtask generate`"));
-    Ok(String::from_utf8(content).ok().filter(is_generated).map(|text| (path, text)))
 }

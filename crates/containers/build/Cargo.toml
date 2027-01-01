@@ -59,7 +59,7 @@ shlex.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 toml = { workspace = true, features = ["display"] }
 tonic = { workspace = true, features = ["channel", "router", "tls-aws-lc", "tls-native-roots"] }
@@ -70,7 +70,7 @@ url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
-zirbana-registry = { workspace = true, features = ["layout"] }
+zirbana-registry.workspace = true
 zirbana-terminal.workspace = true
 
 [dev-dependencies]

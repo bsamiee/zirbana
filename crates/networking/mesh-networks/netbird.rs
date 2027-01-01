@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Scope, Status, http};
 
 use self::routes::Routing;
-use crate::peers::{Change, Peer};
+use crate::peers::{Change, Peer, prefixes};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -151,7 +151,7 @@ impl Kind<Client> for Peer {
                 let settings = client.api.get::<Map<String, Value>>(path, &[]).await?.into_iter().filter(|(field, _)| RETAINED.contains(&field.as_str()));
                 client.api.submit(Method::PUT, path, Some(&settings.chain([("approval_required".to_owned(), (!approved).into())]).collect::<Map<_, _>>())).await
             }
-            Change::Routes(edits) => client.change_routes(peer, edits).await,
+            Change::Routes(ranges) => client.change_routes(peer, &prefixes(ranges)).await,
         }
     }
 

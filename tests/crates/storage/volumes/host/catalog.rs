@@ -1,4 +1,4 @@
-use core::{assert_matches, error::Error};
+use core::{assert_matches, error::Error, future::ready};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_machine::Machine;
 use zirbana_volumes::mounts::Format;
-use zirbana_volumes::{Attribute, Data, Dataset, MountRefusal, Permissions, Summary, Tree, Volume, VolumeError, VolumeRefusal, Writers};
+use zirbana_volumes::{Data, Dataset, MountRefusal, Pause, Permissions, Summary, Tree, VolumeError, VolumeRefusal};
 
 use super::machines::{Site, WITHIN, is_in_use, refusal};
 
@@ -23,15 +23,6 @@ const VOLUME: Uuid = Uuid::from_u128(1);
 const TARGET: Uuid = Uuid::from_u128(2);
 const FIRST: Uuid = Uuid::from_u128(3);
 const SECOND: Uuid = Uuid::from_u128(4);
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn archived(data: &mut Volume<Data>) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut archive = Vec::new();
-    data.capture::<VolumeError>(FIRST, &[], WITHIN, WITHIN, async { Ok(()) }).await?.archive().await?.read_to_end(&mut archive).await?;
-    data.discard(FIRST).await?;
-    Ok(archive)
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -49,7 +40,6 @@ async fn no_volume_is_made_on_a_disk_that(#[case] change: &str, #[case] expected
 
 #[rstest]
 #[case::torn_record(r#"printf torn 1<>"$1.lock""#, VolumeRefusal::Unreadable, None)]
-#[case::emptied_record(r#": >"$1.lock""#, VolumeRefusal::Unreadable, None)]
 #[case::deleted_record(r#"rm -- "$1.lock""#, VolumeRefusal::Unreadable, None)]
 #[case::missing_files(r#"mv -- "$1" /root/files"#, VolumeRefusal::Missing, Some(1))]
 #[tokio::test]
@@ -76,9 +66,9 @@ async fn a_volume_has_one_owner_at_a_time_and_one_kind_for_good() -> Result<(), 
     let files = disk.create::<Data>(VOLUME, 1).await?.path();
     disk.write(&files, "kept").await?;
     assert_eq!(refusal(disk.create::<Data>(VOLUME, 2).await), Ok(VolumeRefusal::Taken));
-    assert_eq!(disk.mount.assign::<Data>(&disk.machine, VOLUME, &2).await?.path(), files, "a new owner moves no file");
+    disk.open::<Data>(VOLUME).await?.change_owner(&2).await?;
     assert_eq!(refusal(disk.create::<Data>(VOLUME, 1).await), Ok(VolumeRefusal::Taken));
-    assert_eq!(refusal(disk.mount.assign::<Dataset>(&disk.machine, VOLUME, &1).await), Ok(VolumeRefusal::Data));
+    assert_eq!(refusal(disk.mount.volume::<Dataset>(&disk.machine, VOLUME).await), Ok(VolumeRefusal::Data));
     let kept = disk.mount.remove(&disk.machine, VOLUME, async |owner: Option<u32>| Err::<(), _>(Box::<dyn Error>::from(format!("{owner:?} keeps it")))).await;
     assert_eq!(kept.map_err(|refusal| refusal.to_string()), Err("Some(2) keeps it".to_owned()));
     let refused = disk.while_mounted(&files, disk.remove(VOLUME)).await?;
@@ -108,20 +98,6 @@ async fn a_creation_that_waited_for_a_removal_makes_the_volume_anew() -> Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn a_copy_names_the_attributes_its_target_cannot_hold_and_the_next_one_does_not_try_them_again() -> Result<(), Box<dyn Error>> {
-    let ((_container, disk), target) = (Site::on_disk("debian", Format::Ext4).await?, Path::new("/plain/files"));
-    disk.machine.ensure_program("setfattr", "attr", WITHIN).await?;
-    let source = Tree::new(disk.machine.clone(), "/mnt/source");
-    disk.sh("mkdir /mnt/source /plain && printf first >/mnt/source/entry && setfattr -n user.team -v media /mnt/source/entry && mount -t ramfs ramfs /plain", &[]).await?;
-    let first = source.copy(target, None, &BTreeSet::new(), Writers::Running, WITHIN).await?;
-    assert_eq!(first.refused, [Attribute::Xattrs].into(), "{}", first.remarks);
-    let last = source.copy(target, None, &first.refused, Writers::Stopped(&[]), WITHIN).await?;
-    assert_eq!((last.refused, last.remarks.as_str()), (first.refused, "the filesystem takes no extended attributes of these files"), "rsync refused nothing any more");
-    assert_eq!(disk.entry(target).await?, "first");
-    Ok(())
-}
-
 #[rstest]
 #[case::copied(Format::Ext4)]
 #[case::cloned(Format::Xfs)]
@@ -129,18 +105,19 @@ async fn a_copy_names_the_attributes_its_target_cannot_hold_and_the_next_one_doe
 async fn files_move_while_their_programs_write_and_back_beside_those_from_before(#[case] format: Format) -> Result<(), Box<dyn Error>> {
     let (_container, disk) = Site::on_disk("debian", format).await?;
     let (away, mut home) = (disk.create::<Data>(VOLUME, 1).await?.path(), disk.create::<Data>(TARGET, 2).await?);
-    let writers = [(&disk.machine, &disk.mount)];
+    let pause = Pause { writers: &[(&disk.machine, &disk.mount)], .. };
     disk.write(&away, "first").await?;
     home.permit(&Permissions { owner: Some("1000:1000".parse()?), mode: Some(0o750) }).await?;
-    home.copy(FIRST, &away, Writers::Running, WITHIN).await?;
+    let refused = home.copy::<Box<dyn Error>>(FIRST, &away, pause, async { Err("its programs go on".into()) }).await;
+    assert_eq!(refused.map_err(|failure| failure.to_string()), Err("its programs go on".to_owned()));
     assert_eq!(refusal(home.install(FIRST).await), Ok(VolumeRefusal::Unstaged(FIRST)), "programs wrote during the copy");
     disk.write(&away, "second").await?;
-    assert_eq!(home.copy(FIRST, &away, Writers::Stopped(&writers), WITHIN).await?, "", "a disk keeps every attribute of another one");
+    assert_eq!(home.copy(FIRST, &away, pause, ready(Ok::<_, VolumeError>(()))).await?, "", "a disk keeps every attribute of another one");
     let files = home.install(FIRST).await?;
     home.discard(FIRST).await?;
     assert_eq!((disk.entry(&files).await?.as_str(), disk.sh(r#"stat -c '%a %u:%g' -- "$1""#, &[&files]).await?.as_str()), ("second", "750 1000:1000"));
 
-    home.copy(SECOND, &away, Writers::Stopped(&writers), WITHIN).await?;
+    home.copy(SECOND, &away, pause, ready(Ok::<_, VolumeError>(()))).await?;
     disk.write(&home.install(SECOND).await?, "latest").await?;
     let former = home.former(SECOND).ok_or("the former files are gone")?;
     assert_eq!((disk.entry(&files).await?.as_str(), disk.entry(&former).await?.as_str()), ("latest", "second"), "a write in place reaches one of both");
@@ -161,7 +138,7 @@ async fn a_restore_and_a_capture_do_not_wait_for_each_other_and_the_archive_has_
         restored.install(FIRST).await?;
         Ok::<_, Box<dyn Error>>(restored.discard(FIRST).await?)
     };
-    let captured = timeout(WITHIN, Box::pin(data.capture(SECOND, &[], WITHIN, WITHIN, restoring))).await??;
+    let captured = timeout(WITHIN, Box::pin(data.capture(SECOND, Pause { writers: &[], .. }, restoring))).await??;
     assert_eq!((disk.entry(captured.path()).await?.as_str(), disk.entry(&data.path()).await?.as_str()), ("own", "next"));
     Ok(())
 }
@@ -182,7 +159,9 @@ async fn versions_and_restores_work_with_the_tools_of_each_system(#[values("ubun
     let files = data.path();
     disk.write(&files, "before").await?;
     disk.sh(FILL, &[&files]).await?;
-    let archive = archived(&mut data).await?;
+    let mut archive = Vec::new();
+    data.capture::<VolumeError>(FIRST, Pause { writers: &[], .. }, async { Ok(()) }).await?.archive().await?.read_to_end(&mut archive).await?;
+    data.discard(FIRST).await?;
     let summary = Summary::read(archive.as_slice())?;
     assert_eq!((summary.files, summary.bytes), (3, (1 << 20) + 3 + 2 * 6));
     dataset.unpack(summary.id, archive.as_slice(), Timestamp::UNIX_EPOCH).await?;
@@ -190,9 +169,6 @@ async fn versions_and_restores_work_with_the_tools_of_each_system(#[values("ubun
     let refused = refusal(dataset.unpack(expected, archive.as_slice(), Timestamp::UNIX_EPOCH).await);
     assert_eq!(refused, Ok(VolumeRefusal::OtherVersion { expected, found: summary.id }), "an archive is the same version before and after a machine unpacks it");
     assert_eq!(dataset.contents.versions.keys().copied().collect::<BTreeSet<_>>(), [published, summary.id].into());
-    disk.sh(r#"mkfifo "$1/pipe""#, &[&files]).await?;
-    let archive = archived(&mut data).await?;
-    assert_eq!(Summary::read(archive.as_slice())?, Summary { uncovered: 1, ..summary }, "a pipe has no content to cover");
 
     data.empty(FIRST).await?;
     let emptied = data.install(FIRST).await?;

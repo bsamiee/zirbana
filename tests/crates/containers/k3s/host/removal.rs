@@ -27,7 +27,7 @@ async fn containers_outlive_k3s_until_their_host_is_halted_and_docker_stays_when
     hosts.sh("a", &format!("docker run --quiet --detach --publish 8090:80 {}", image("static_web_server")?))?;
     converge(members).await?;
     let snapshot = members.take_snapshot("kept").await?;
-    let namespace = members.connect().await?.namespace("beat", project("shop")?);
+    let namespace = members.connect().await?.namespace("beat", project("shop"));
     namespace.create(deadline()).await?;
     let version = namespace.version("beat", "r1");
     let beating = program(&hosts.busybox("a")?, "beat=0; while :; do beat=$((beat + 1)); echo $beat >/host/beat; sleep 0.1; done");

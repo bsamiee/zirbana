@@ -4,7 +4,7 @@ use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Backend, HostIdentity, Machine, MachineConnection};
 use zirbana_declarations::{backend, environment, machine, ssh};
-use zirbana_deployment::FailureClass;
+use zirbana_deployment::accounts::MissingCredential;
 use zirbana_deployment::rotation::{Course, Requested};
 use zirbana_deployment::state::Snapshot;
 use zirbana_project_tests::document;
@@ -28,7 +28,7 @@ impl Checkout {
         let machine = machine.parse::<Address>()?;
         match rotate(self, Requested { course: Course::Renew([machine.clone()].into()), ..Requested::default() }).await {
             Ok((receipt, _)) => Ok(receipt.unsupported.into_keys().eq([machine])),
-            Err(failure) if failure.class() == FailureClass::Refused => Ok(false),
+            Err(failure) if failure.find::<MissingCredential>().is_some() => Ok(false),
             Err(failure) => Err(failure.into()),
         }
     }

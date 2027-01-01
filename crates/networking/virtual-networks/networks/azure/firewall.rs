@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::azure::{PROVIDER, Reference, ResourceIndex, ResourceType, Subscription};
 use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, ProviderError, Refusal, azure};
@@ -20,14 +20,10 @@ const GROUPS: ResourceType = ResourceType { name: "networkSecurityGroups", ..NET
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SecurityGroup {
-    #[serde(default)]
     security_rules: Vec<azure::Resource<SecurityRule>>,
-    #[serde(default)]
     subnets: Vec<Reference>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -66,8 +62,6 @@ struct SecurityRule {
     destination_port_range: Option<String>,
     #[serde(default)]
     destination_port_ranges: Vec<String>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 impl SecurityRule {
@@ -140,7 +134,7 @@ impl Kind<Subscription> for Firewall {
         };
         owned(&native, owner)?;
         let group = native.properties;
-        if permitted(inbound(Some(owner), &wanted.ingress, &group.security_rules).0, wanted)?.matches(wanted) {
+        if inbound(Some(owner), &wanted.ingress, &group.security_rules).0.matches(wanted) {
             let is_attached = |subnet: &&str| group.subnets.iter().filter_map(|link| link.id.as_deref()).any(|id| id.eq_ignore_ascii_case(subnet));
             return match wanted.subnets.values().copied().find(|subnet| !is_attached(subnet)) {
                 Some(subnet) => attach(account, |held| &mut held.network_security_group, subnet, &id, true, attempt).await,
@@ -172,7 +166,7 @@ impl Kind<Subscription> for Firewall {
 
 fn guarded_network(group: azure::Resource<SecurityGroup>) -> azure::Resource<VirtualNetwork> {
     let guarded = NativeSubnet { network_security_group: group.id.as_deref().map(reference), ..NativeSubnet::default() };
-    let subnet = azure::Resource { provisioning: group.provisioning.clone(), properties: guarded, ..azure::Resource::<NativeSubnet>::default() };
+    let subnet = azure::Resource { received: group.received.clone(), properties: guarded, ..azure::Resource::<NativeSubnet>::default() };
     azure::Resource { properties: VirtualNetwork { subnets: vec![subnet], ..VirtualNetwork::default() }, ..group }
 }
 
@@ -195,7 +189,7 @@ fn firewall(native: azure::Resource<VirtualNetwork>, groups: &ResourceIndex<Secu
     let firewall = Firewall { subnets: Some(covered.iter().flat_map(|(_, prefixes, _)| prefixes).copied().collect()), guards, ..open };
     let is_changing = covered.iter().any(|(.., condition)| matches!(condition, Condition::Pending | Condition::Leaving));
     let condition = if is_changing { Condition::Pending } else { group.map_or(Condition::Ready, azure::Resource::condition) };
-    Ok(Observation { owner, condition, ..observed(native, network.resource_guid, firewall)? })
+    Ok(Observation { owner, condition, ..observed(native, firewall)? })
 }
 
 // --- [RULES]
@@ -216,13 +210,10 @@ fn inbound(owner: Option<Uuid>, wanted: &BTreeSet<IngressRule>, natives: &[azure
     (observed, priorities)
 }
 
-fn permitted(observed: Firewall, wanted: &FirewallRequest<'_>) -> Result<Firewall, ProviderError> {
-    observed.obstacle(wanted).map_or(Ok(observed), |reason| Err(PROVIDER.refuse(reason, Refusal::State("another owner closes what it opens"))))
-}
-
 fn security_rules(wanted: &FirewallRequest<'_>, owner: Uuid, held: Vec<azure::Resource<SecurityRule>>) -> Result<Vec<azure::Resource<SecurityRule>>, ProviderError> {
     let (observed, priorities) = inbound(Some(owner), &wanted.ingress, &held);
-    let managed = permitted(observed, wanted)?.managed(wanted);
+    observed.obstacle(wanted).map_or(Ok(()), |reason| Err(PROVIDER.refuse(reason, Refusal::State("another owner closes what it opens"))))?;
+    let managed = observed.managed(wanted);
     let stated = wanted.ingress.intersection(&managed).map(|rule| (part_name(owner, rule), rule)).collect::<BTreeMap<_, _>>();
     let is_stated = |native: &azure::Resource<SecurityRule>| native.name.as_ref().is_some_and(|name| stated.contains_key(&name.to_ascii_lowercase()));
     let is_ours = |native: &azure::Resource<SecurityRule>| native.properties.mark() == Some(owner);

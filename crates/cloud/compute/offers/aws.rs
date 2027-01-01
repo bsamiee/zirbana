@@ -19,7 +19,7 @@ use zirbana_accounts::aws::ec2::{Native, filter, is_named};
 use zirbana_accounts::aws::{Account, PROVIDER, items, read_error};
 use zirbana_accounts::quotas::{Quota, Reservation, ServiceLimits};
 use zirbana_accounts::{Location, ProviderError, Refusal, Scope};
-use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
+use zirbana_costs::prices::{Meters, Price, PriceList, Product, Quantity, Query};
 use zirbana_costs::{Gap, Partial, quotes::Quote};
 
 use super::{Availability, Catalog, DiskOrder, Offer, Order, Place, Storage, boot_disk};
@@ -51,7 +51,8 @@ impl Catalog for Account {
             let operation = image.as_ref().and_then(Image::usage_operation).unwrap_or("RunInstances");
             let terms = [("marketoption", "OnDemand"), ("tenancy", "Shared"), ("capacitystatus", "Used"), ("operation", operation)];
             let terms = terms.into_iter().chain(size.map(|size| ("instanceType", size))).collect::<Vec<_>>();
-            Ok::<_, ProviderError>((products(self, "AmazonEC2", &terms, at).await?, software))
+            let instances = products(self, "AmazonEC2", &terms, at).await?;
+            Ok::<_, ProviderError>((Meters::by(instances, |product| product.attribute("instanceType"), str::to_ascii_lowercase), software))
         };
         let (types, offerings, zones, listed) = join4(types, items(offerings).try_collect::<Vec<_>>(), self.zones(), listed).await;
         let (types, gaps) = (types?, [offerings.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(Gap::from).collect_vec());
@@ -66,18 +67,15 @@ impl Catalog for Account {
         let offers = types.iter().filter_map(|spec| {
             let kind = spec.instance_type()?;
             let is_sold = sells_on_demand(spec);
-            let locations = places.iter().map(|place| {
-                let availability = match &sales {
-                    None if is_sold => place.availability.max(Availability::Unknown),
-                    Some(sales) if is_sold && place.location.zone.as_deref().is_none_or(|zone| sales.contains(&(kind, zone))) => place.availability,
-                    _ => Availability::Unavailable,
-                };
-                Place { availability, ..place.clone() }
-            });
-            let local = spec.instance_storage_info().and_then(InstanceStorageInfo::total_size_in_gb).and_then(|gb| u64::try_from(gb).ok()?.checked_mul(GB));
-            let estimate = |(products, software): &(Arc<[Product]>, Option<String>)| {
-                Partial::of(kind.as_str(), products.iter().filter(|product| product.has("instanceType", kind.as_str())), Quantity::ONE).omit(software.clone())
+            let sale = |zone: Option<&str>| match &sales {
+                _ if !is_sold => Availability::Unavailable,
+                None => Availability::Unknown,
+                Some(sales) if zone.is_none_or(|zone| sales.contains(&(kind, zone))) => Availability::Offered,
+                Some(_) => Availability::Unavailable,
             };
+            let locations = places.iter().map(|place| Place { availability: place.availability.max(sale(place.location.zone.as_deref())), ..place.clone() });
+            let local = spec.instance_storage_info().and_then(InstanceStorageInfo::total_size_in_gb).and_then(|gb| u64::try_from(gb).ok()?.checked_mul(GB));
+            let estimate = listed.as_ref().map(|(sizes, software)| sizes.estimate(kind.as_str(), Quantity::ONE).omit(software.clone()));
             Some(Offer {
                 provider: PROVIDER,
                 name: kind.as_str().to_owned(),
@@ -85,7 +83,7 @@ impl Catalog for Account {
                 free_tier_eligible: spec.free_tier_eligible(),
                 storage: local.or_else(|| (spec.instance_storage_supported() == Some(false)).then_some(0)).map(Storage::Local),
                 locations: locations.collect(),
-                estimate: listed.as_ref().map(estimate).into(),
+                estimate: estimate.into(),
                 gaps: gaps.clone(),
                 ..
             })
@@ -152,19 +150,19 @@ async fn volume(account: &Account, disk: &DiskOrder<'_>, at: Timestamp) -> Resul
     const TIERS: [(&str, u64); 3] = [("EBS IOPS", 0), ("EBS IOPS Tier 2", 32_000), ("EBS IOPS Tier 3", 64_000)];
     let ((kind, ..), [iops, throughput]) = (performance(disk.kind.as_ref()), disk.rates());
     let products = products(account, "AmazonEC2", &[("volumeApiName", kind.as_str()), ("ebsAzConfiguration", "single-az")], at).await?;
-    let price = |group: &str, quantity| Partial::of(&format!("{group} of {kind}"), products.iter().filter(|product| product.has("group", group)), quantity);
-    if products.iter().any(|product| product.attribute("usagetype").is_some_and(|usage| usage.contains("VolumeConsumedUsage"))) {
-        return Ok(price("EBS Storage", Quantity::Metered).omit([format!("{kind} is billed for the data it stores and for all its IOPS and throughput, so its size gives no total")]));
+    let consumed = products.iter().any(|product| product.attribute("usagetype").is_some_and(|usage| usage.contains("VolumeConsumedUsage")));
+    let groups = Meters::by(products, |product| product.attribute("group"), str::to_ascii_lowercase);
+    if consumed {
+        return Ok(groups.estimate("EBS Storage", Quantity::Metered).omit([format!("{kind} is billed for the data it stores and for all its IOPS and throughput, so its size gives no total")]));
     }
     let unstated = (iops.is_none() && matches!(kind, VolumeType::Io1 | VolumeType::Io2)).then(|| format!("{kind} is billed for its IOPS too, and the order states none"));
     let [free_iops, free_throughput] = if kind == VolumeType::Gp3 { [3_000, 125] } else { [0, 0] };
     let (iops, mebibytes) = (iops.unwrap_or(0).saturating_sub(free_iops), throughput.unwrap_or(0).saturating_sub(free_throughput));
-    let is_sold = |group: &str| products.iter().any(|product| product.has("group", group));
-    let tiers = TIERS.into_iter().filter(|&(group, start)| start < iops && (start == 0 || is_sold(group))).collect_vec();
-    let ends = tiers.iter().skip(1).map(|&(_, start)| start).chain([iops]);
-    let operations = iter::zip(&tiers, ends).map(|(&(group, start), end)| price(group, Quantity::Pieces((end - start).into())));
-    let transfer = (mebibytes > 0).then(|| price("EBS Throughput", Quantity::Pieces(Decimal::from(mebibytes) / Decimal::from(1_024))));
-    Ok(iter::once(price("EBS Storage", Quantity::capacity(disk.bytes)).omit(unstated)).chain(operations).chain(transfer).collect())
+    let tiers = TIERS.into_iter().filter(|&(group, start)| start < iops && (start == 0 || groups.contains(group)));
+    let ends = tiers.clone().skip(1).map(|(_, start)| start).chain([iops]);
+    let operations = tiers.zip(ends).map(|((group, start), end)| groups.estimate(group, Quantity::Pieces((end - start).into())));
+    let transfer = (mebibytes > 0).then(|| groups.estimate("EBS Throughput", Quantity::Pieces(Decimal::from(mebibytes) / Decimal::from(1_024))));
+    Ok(iter::once(groups.estimate("EBS Storage", Quantity::capacity(disk.bytes)).omit(unstated)).chain(operations).chain(transfer).collect())
 }
 
 async fn products(account: &Account, service: &str, terms: &[(&str, &str)], at: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
@@ -234,9 +232,11 @@ async fn running_vcpus(account: &Account, is_counted: impl Fn(&str) -> bool + Se
         matches!(row.state(), Some(Active | Assessing | Delayed | Pending | Scheduled))
     });
     let counted = counted.filter_map(|row| Some((row.instance_type()?, row.total_instance_count().and_then(|count| u64::try_from(count).ok()))));
-    let running = unreserved.filter_map(|instance| Some((instance.instance_type()?.as_str(), Some(1)))).chain(counted).filter(|(kind, _)| is_counted(kind)).collect_vec();
-    let specs = instance_types(&client, running.iter().map(|&(kind, _)| kind).unique().map(InstanceType::from).collect()).await?;
-    Ok(running.iter().map(|&(kind, count)| count?.checked_mul(hardware(specs.get(kind)?).vcpus?.into())).sum())
+    let running = unreserved.filter_map(|instance| Some((instance.instance_type()?.as_str(), Some(1_u64)))).chain(counted);
+    let groups = running.sorted_by_key(|(kind, _)| *kind).chunk_by(|(kind, _)| *kind);
+    let by_size = groups.into_iter().filter(|(kind, _)| is_counted(kind)).map(|(kind, rows)| (kind, rows.map(|(_, count)| count).sum::<Option<u64>>())).collect_vec();
+    let specs = instance_types(&client, by_size.iter().map(|&(kind, _)| InstanceType::from(kind)).collect()).await?;
+    Ok(by_size.into_iter().map(|(kind, count)| count?.checked_mul(hardware(specs.get(kind)?).vcpus?.into())).sum())
 }
 
 async fn capacity_reservations(client: &Client, filters: Option<Vec<Filter>>) -> Result<Vec<CapacityReservation>, ProviderError> {

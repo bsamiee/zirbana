@@ -35,7 +35,6 @@ itertools.workspace = true
 jiff.workspace = true
 rlimit.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
-serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 sysexits.workspace = true
@@ -72,6 +71,7 @@ rmcp = { workspace = true, features = ["client"] }
 rstest.workspace = true
 russh.workspace = true
 secrecy.workspace = true
+serde.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
 strum.workspace = true

@@ -18,7 +18,7 @@ use crate::client::{Docker, ProjectClient, filters, warn};
 use crate::containers::comparison::{Difference, differing, object, record};
 use crate::containers::{Container, specification::ContainerSpec};
 use crate::errors::{DockerError, allow_missing, decode, reject_conflicts};
-use crate::ownership::{Conflict, ConflictReason, Label, Namespace, Owner, Project, Resource, SharedNetwork};
+use crate::ownership::{Conflict, ConflictReason, Label, Namespace, Owner, Project, Resource};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -95,19 +95,12 @@ pub(crate) fn conflict(namespace: &Namespace, request: &NetworkCreateRequest, he
     Ok(namespace.conflict(request.labels.as_ref(), recorded, held.id.as_deref()).or_else(differing))
 }
 
-pub(crate) fn members<'held>(listed: &'held [ContainerSummary], id: &'held str, name: &'held str) -> impl Iterator<Item = (&'held str, &'held ContainerSummary)> {
+pub(crate) fn members<'held>(listed: &'held [ContainerSummary], id: &'held str, name: &'held str) -> impl Iterator<Item = &'held str> {
     let joins = move |held: &&ContainerSummary| {
         let mut joined = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten());
         joined.any(|(stated, endpoint)| [id, name].contains(&endpoint.network_id.as_deref().filter(|known| !known.is_empty()).unwrap_or(stated)))
     };
-    listed.iter().filter(joins).filter_map(|held| Some((held.id.as_deref()?, held)))
-}
-
-impl SharedNetwork {
-    pub(crate) fn is_joined_by(project: &Project, held: &Network) -> bool {
-        let owner = project.namespace.value(held.labels.as_ref(), Label::Project);
-        owner.is_some_and(|owner| held.name == Some(Self { owner: owner.to_owned(), peer: project.name.clone() }.name(&project.namespace)))
-    }
+    listed.iter().filter(joins).filter_map(|held| held.id.as_deref())
 }
 
 // --- [LIFECYCLE]
@@ -117,9 +110,13 @@ impl Docker {
 
     pub async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {
         let listed = self.containers(filters("network", [name, id].map(str::to_owned).into())).await?;
-        let attached = members(&listed, id, name).map(|(member, _)| Conflict { resource: Resource::Network(name.to_owned()), reason: ConflictReason::User(member.to_owned()) });
+        let attached = members(&listed, id, name).map(|member| Conflict { resource: Resource::Network(name.to_owned()), reason: ConflictReason::User(member.to_owned()) });
         reject_conflicts(attached.collect())?;
         allow_missing(self.api().remove_network(id).await).map(drop)
+    }
+
+    pub(crate) async fn networks(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Network>, DockerError> {
+        Ok(self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters) })).await?)
     }
 }
 
@@ -147,8 +144,7 @@ impl ProjectClient {
 
     async fn standing_network(&self, request: &NetworkCreateRequest) -> Result<Option<String>, DockerError> {
         let name = &request.name;
-        let named = self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters("name", vec![name.clone()])) })).await?;
-        let Some(held) = named.into_iter().find(|held| held.name.as_ref() == Some(name)) else { return Ok(None) };
+        let Some(held) = self.networks(filters("name", vec![name.clone()])).await?.into_iter().find(|held| held.name.as_ref() == Some(name)) else { return Ok(None) };
         Conflict::over(Resource::Network(name.clone()), conflict(&self.project.namespace, request, &held)?)?;
         held.id.map(Some).ok_or_else(|| DockerError::missing(name))
     }
@@ -186,8 +182,9 @@ impl ProjectClient {
         let current = endpoints(container).collect::<BTreeMap<_, _>>();
         for (network, stated) in networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| !is_joined_as(stated, joined))) {
             let in_use = current.get(network).filter(|_| container.is_running()).and_then(|joined| {
-                let keeps_address = container.removes_itself() || aliases(stated).is_empty();
-                if keeps_address { Some(assigned(joined)) } else { joined.ipam_config.clone() }
+                let (reserved, keeps_address) = (joined.ipam_config.clone(), container.removes_itself() || aliases(stated).is_empty());
+                let assigned = || EndpointIpamConfig { ipv4_address: joined.ip_address.clone(), ipv6_address: joined.global_ipv6_address.clone(), ..reserved.clone().unwrap_or_default() };
+                if keeps_address { Some(assigned()) } else { reserved }
             });
             let target = stated.network_id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| network.clone());
             let endpoint = EndpointSettings { ipam_config: reserved(stated).cloned().or(in_use), ..stated.clone() };
@@ -239,11 +236,6 @@ fn is_joined_as(stated: &EndpointSettings, current: &EndpointSettings) -> bool {
         && settings(current) == settings(stated)
         && reserved(stated).is_none_or(|addresses| current.ipam_config.as_ref() == Some(addresses))
         && mac_address(stated).zip(mac_address(current)).is_none_or(|(stated, current)| stated == current)
-}
-
-fn assigned(endpoint: &EndpointSettings) -> EndpointIpamConfig {
-    let (ipv4_address, ipv6_address) = (endpoint.ip_address.clone(), endpoint.global_ipv6_address.clone());
-    EndpointIpamConfig { ipv4_address, ipv6_address, ..endpoint.ipam_config.clone().unwrap_or_default() }
 }
 
 // --- [CHANGES]

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{PROVIDER, Resource, ResourceIndex, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::{Condition, Kind, Observation, Operation, ProviderError, Refusal, Submission, gone};
+use zirbana_accounts::{Condition, Kind, Observation, Operation, Owner, ProviderError, Refusal, Submission, gone};
 
 use super::{Change, Disk, Image, ImageRequest, Snapshot, bytes};
 use crate::attachments::Change::{Attach, Detach};
@@ -86,10 +86,10 @@ impl Kind<Subscription> for Disk {
         native.observe(managed.unique_id, Self { bytes: bytes(managed.gibibytes), kind, attached, .. })
     }
 
-    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn order(subscription: &Subscription, request: &Self::Request<'_>, _: Uuid) -> Result<Option<Value>, ProviderError> {
         let kind = request.kind;
         let is_zonal = kind.and_then(|kind| kind.name.rsplit_once('_')).is_none_or(|(_, redundancy)| !redundancy.eq_ignore_ascii_case("ZRS"));
-        let body = json!({
+        Ok(Some(json!({
             "zones": subscription.zones().filter(|_| is_zonal),
             "sku": { "name": kind.map_or(STANDARD_DISK, |kind| kind.name.as_str()) },
             "properties": {
@@ -99,8 +99,7 @@ impl Kind<Subscription> for Disk {
                 "diskIOPSReadWrite": kind.and_then(|kind| kind.iops),
                 "diskMBpsReadWrite": kind.and_then(|kind| kind.throughput),
             }
-        });
-        subscription.put::<Self>(&request, owner, body).await
+        })))
     }
 
     async fn apply(subscription: &Subscription, disk: &Observation<Self>, change: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
@@ -112,11 +111,11 @@ impl Kind<Subscription> for Disk {
                 let caching = disk.observed.bytes.is_some_and(|bytes| bytes >= 4 * TIB).then_some("None");
                 Machine::current(subscription, to.machine).await?;
                 let body = json!({ "dataDisksToAttach": [{ "diskId": id, "deleteOption": "Detach", "lun": unit, "caching": caching }] });
-                subscription.act::<Machine>(&to.machine.identity.id, "attachDetachDataDisks", &[], request, Some(&body)).await
+                subscription.act(VIRTUAL_MACHINES, &to.machine.identity.id, "attachDetachDataDisks", &[], request, Some(&body)).await
             }
             Change::Attachment(Detach { from, halted }) => {
                 let body = json!({ "dataDisksToDetach": [{ "diskId": id, "detachOption": halted.map(|_| "ForceDetach") }] });
-                gone(subscription.act::<Machine>(&from.machine, "attachDetachDataDisks", &[], request, Some(&body)).await)
+                gone(subscription.act(VIRTUAL_MACHINES, &from.machine, "attachDetachDataDisks", &[], request, Some(&body)).await)
             }
         }
     }
@@ -146,8 +145,8 @@ impl Kind<Subscription> for Snapshot {
         Ok(Observation { condition, ..observation })
     }
 
-    async fn create(subscription: &Subscription, disk: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let body = json!({
+    fn order(_: &Subscription, disk: &Self::Request<'_>, _: Uuid) -> Result<Option<Value>, ProviderError> {
+        Ok(Some(json!({
             "location": disk.location.region,
             "properties": {
                 "creationData": { "createOption": "Copy", "sourceResourceId": disk.identity.id },
@@ -155,8 +154,7 @@ impl Kind<Subscription> for Snapshot {
                 "networkAccessPolicy": "DenyAll",
                 "publicNetworkAccess": "Disabled",
             }
-        });
-        subscription.put::<Self>(&disk, owner, body).await
+        })))
     }
 }
 
@@ -174,7 +172,8 @@ impl Kind<Subscription> for Image {
         native.observe(id, observed)
     }
 
-    fn check(_: &Subscription, ImageRequest { machine, .. }: &ImageRequest<'_>) -> Result<(), ProviderError> {
+    fn check(subscription: &Subscription, request @ ImageRequest { machine, .. }: &ImageRequest<'_>) -> Result<(), ProviderError> {
+        Self::id(subscription, request, Owner::NOBODY)?;
         let is_arm = machine.observed.hardware.architectures.contains(&Arch::ARM64);
         (!is_arm).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("a managed image holds no Arm machine. Capture it in an Azure Compute Gallery")))
     }

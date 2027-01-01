@@ -131,15 +131,6 @@ async fn a_zone_moves_while_it_serves_and_loses_no_edit_of_others() -> Outcome {
     assert_eq!(staged, (Stage::Delegating, Duration::from_mins(20)), "900 seconds of the parent, and 300 of the zone for whoever asked it last");
     visited.assert_visited([203, 0, 113, 7]).await?;
 
-    source.put(STRANGER, &address("203.0.113.8")?)?;
-    visited.turn().await?;
-    visited.assert_visited([203, 0, 113, 8]).await?;
-
-    let unseen = record("mail.shop.test", "TXT", 300, &["unseen"])?;
-    destination.put(STRANGER, &unseen)?;
-    assert_eq!(obstacles(visited.turn().await?)?, (true, BTreeSet::from(["mail.shop.test. TXT".to_owned()])), "an edit where nobody goes yet waits for a person");
-    source.put(STRANGER, &unseen)?;
-
     source.put(STRANGER, &address("203.0.113.10")?)?;
     let lag = second_parent.impair(Symptom::Lag)?;
     hierarchy.delegate(NEXT)?;

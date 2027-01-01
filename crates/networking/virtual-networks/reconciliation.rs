@@ -14,14 +14,6 @@ use crate::parts::{Declaration, traverse};
 use crate::resources::{Occupant, Resource};
 use crate::topology::{Declared, Goal, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec, Topology};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Target {
-    goal: Goal,
-    key: ResourceKey,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Topology {
@@ -45,6 +37,7 @@ impl Topology {
     }
 
     async fn reconcile_before(&self, previous: Option<&Self>, deadline: Deadline) -> Result<Observed, ProviderError> {
+        self.require(Goal::Declared, self.networks.keys())?;
         let nothing = Self::default();
         let earlier = previous.unwrap_or(&nothing);
         let declared = self.succeeding(earlier);
@@ -53,10 +46,11 @@ impl Topology {
         if pending.is_empty() && obsolete.is_empty() {
             return Ok(observed);
         }
+        join_all(declared.networks.keys().map(|network| declared.check_gateways(network, &observed))).await.into_iter().collect::<Result<(), _>>()?;
         let (obstructed, obstacles) = obstructions(&pending, &observed, &obsolete);
         earlier.require_empty(&obsolete, &obstacles).await?;
         let unobstructed = pending.iter().filter(|key| !declared.follows(key, &obstructed)).cloned().collect::<BTreeSet<_>>();
-        let at = |goal: Goal| move |key: &ResourceKey| Target { goal, key: key.clone() };
+        let at = |goal: Goal| move |key: &ResourceKey| (goal, key.clone());
         let ordered = pending.iter().map(|key| {
             let needed = &declared.dependencies(key) & &pending;
             let leaving = obstacles.iter().copied().filter(|_| obstructed.contains(key));
@@ -68,22 +62,18 @@ impl Topology {
             (at(Goal::Absent)(key), users.map(at(Goal::Absent)).chain(earlier_changes.iter().map(at(Goal::Declared))).collect())
         });
         let targets = ordered.chain(withdrawn).collect::<BTreeMap<_, BTreeSet<_>>>();
-        let of = |goal: Goal| if goal == Goal::Declared { &declared } else { earlier };
-        let settle = async |Target { goal, key }: Target, known: Observed| {
-            let topology = of(goal);
-            let observed = if goal == Goal::Declared { known } else { topology.observe([key.clone()]).await? };
+        let settle = async |(goal, key): (Goal, ResourceKey), known: Observed| {
+            let (topology, observed) = if goal == Goal::Declared { (&declared, known) } else { (earlier, earlier.observe([key.clone()]).await?) };
             let settled = topology.reconcile_part(&key, goal, &observed, deadline.left()).await?;
             Ok::<_, ProviderError>(settled.map(|found| (key, found)))
         };
-        let (_, waiting) = traverse(targets, observed, NonZero::<usize>::MAX, settle).await?;
-        let stuck = waiting.and_then(|Target { goal, key }| Some(of(goal).supplier(&key.network)?.provider().refuse(key, Refusal::State("its change waits for itself"))));
-        stuck.map_or(Ok(()), Err)?;
+        traverse(targets, observed, NonZero::<usize>::MAX, settle).await?;
         declared.observe(declared.keys()).await
     }
 
     fn claim(&self, key: &ResourceKey) -> Option<(usize, &Origin, Uuid)> {
         let Declaration { origin, owner, .. } = self.declaration(key, Observed::NOTHING)?;
-        Some((Arc::as_ptr(&self.networks.get(&key.network)?.account).addr(), origin, owner))
+        Some((Arc::as_ptr(self.networks.get(&key.network)?.account.as_ref()?).addr(), origin, owner))
     }
 
     fn succeeding(&self, earlier: &Self) -> Self {
@@ -96,7 +86,7 @@ impl Topology {
                 (*prefix, SubnetSpec { routes: removals.chain(subnet.routes.clone()).collect(), ..subnet.clone() })
             });
             let spec = NetworkSpec { subnets: subnets.collect(), ..network.spec.clone() };
-            (name.clone(), Declared { account: Arc::clone(&network.account), capabilities: network.capabilities, spec, closes: former.spec.ingress.is_some(), .. })
+            (name.clone(), Declared { account: network.account.clone(), capabilities: network.capabilities, spec, closes: former.spec.ingress.is_some(), .. })
         });
         Self::resolved(networks, self.machines.clone())
     }

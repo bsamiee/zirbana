@@ -1,5 +1,5 @@
 use core::fmt::{Debug, Display};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -84,8 +84,6 @@ impl<A: Address, V: Value> Snapshot<A, V> {
     pub fn is_empty(&self) -> bool { self.values.is_empty() }
     pub const fn version(&self) -> u64 { self.version }
 
-    pub fn basis(&self) -> Result<BTreeMap<A, Fingerprint>, serde_json::Error> { self.iter().map(|(address, value)| Ok((address.clone(), Fingerprint::of(value)?))).collect() }
-
     pub fn within(&self, scope: &Scope) -> Self {
         let mut within = self.clone();
         within.retain(|address, _| scope.covers(address));
@@ -117,7 +115,10 @@ impl<A: Address, V: Value> Snapshot<A, V> {
         }
     }
 
-    pub(crate) fn following(self, former: &Self) -> Self { Self { version: former.version + 1, ..self } }
+    pub(crate) fn replace(&mut self, current: &Self, is_replaced: impl Fn(&A) -> bool) {
+        self.retain(|address, _| !is_replaced(address));
+        current.values.iter().filter(|(address, _)| is_replaced(address)).for_each(|(address, value)| self.apply(Change(address.clone(), Some(Arc::clone(value)))));
+    }
 
     pub(crate) fn changes_since(&self, former: &Self) -> Result<Vec<Change<A, V>>, serde_json::Error> {
         let is_equal = |(current, next): (&Arc<V>, &Arc<V>)| Ok::<_, serde_json::Error>(Arc::ptr_eq(current, next) || Fingerprint::of(current)? == Fingerprint::of(next)?);

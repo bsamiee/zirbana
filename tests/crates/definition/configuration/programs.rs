@@ -5,13 +5,19 @@ use std::process::{Command, ExitStatus};
 use tempfile::TempDir;
 use zirbana::Document;
 use zirbana_configuration::queries::Query;
-use zirbana_configuration::{Inputs, Language, Library, ProjectError, Reader, RenderError, SourceTree, WriteError};
+use zirbana_configuration::{Inputs, Language, Library, ProjectError, Reader, RenderErrors, SourceTree, WriteError};
 use zirbana_declarations::{App, Backend, app, dotnet, node, python, rust};
 use zirbana_project_tests::document;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+
+macro_rules! manifest {
+    ($($dependencies:tt)+) => {
+        concat!("[workspace]\n\n[package]\nname = \"shop\"\nedition = \"2024\"\n\n[[bin]]\nname = \"shop\"\npath = \"main.rs\"\n\n[dependencies]\n", $($dependencies)+)
+    };
+}
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,8 +33,8 @@ pub(crate) enum Failure {
     Unwritten(#[from] WriteError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("{_0:?}")]
-    Refused(Vec<RenderError>),
+    #[error(transparent)]
+    Refused(#[from] RenderErrors),
     #[error("`{}` takes no app file", project.display())]
     Unplaced { project: PathBuf },
 }
@@ -55,19 +61,8 @@ impl Project {
         ("shop/Cargo.lock", include_str!("../../../../Cargo.lock")),
         (
             "shop/Cargo.toml",
-            concat!(
-                r#"[workspace]
-
-[package]
-name = "shop"
-edition = "2024"
-
-[[bin]]
-name = "shop"
-path = "main.rs"
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }
+            manifest!(
+                r#"serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zirbana-resources.path = ""#,
                 env!("CARGO_MANIFEST_DIR"),
@@ -101,16 +96,13 @@ zirbana-resources.path = ""#,
     }
 
     pub(crate) fn path(&self, inside: &str) -> PathBuf { self.checkout.path().join(inside) }
-    pub(crate) fn tree(&self) -> SourceTree<'_> { SourceTree { root: self.checkout.path(), .. } }
+    pub(crate) fn tree<'tree>(&'tree self, document: &'tree Document) -> SourceTree<'tree> { SourceTree { root: self.checkout.path(), document, .. } }
     pub(crate) fn write(&self, files: impl IntoIterator<Item = (impl AsRef<Path>, impl AsRef<[u8]>)>) -> io::Result<()> { write(self.checkout.path(), files) }
 
     pub(crate) async fn generate(&self, reader: &Reader, backend: &Backend, queries: &[Query<'_>]) -> Result<(), Failure> {
-        let (document, tree) = (document(backend)?, self.tree());
-        let shop = consumer(&document)?;
-        let interfaces = tree.interfaces(&document.apps).await.into_iter().map(|(process, interface)| Ok((process, interface?))).collect::<Result<Vec<_>, Failure>>()?;
-        let stubs = tree.stubs(&[(shop, reader)], &interfaces, |_, _| None).await.into_iter().map(|(_, process, files)| Ok((process, files?))).collect::<Result<Vec<_>, Failure>>()?;
-        let files = reader.render(&document, shop, Inputs { queries, interfaces: &interfaces, stubs: &stubs }).map_err(|refusals| Failure::Refused(refusals.into()))?;
-        Ok(self.write(files)?)
+        let document = document(backend)?;
+        let files = self.tree(&document).render([(consumer(&document)?, Ok(reader.clone()))], Inputs { queries, .. }).await?;
+        Ok(self.write(files.into_iter().flat_map(|(_, files)| files))?)
     }
 
     pub(crate) fn build(&self) -> Result<Command, Failure> {
@@ -183,11 +175,15 @@ pub(crate) fn consumer(document: &Document) -> Result<&zirbana::App, Failure> {
     document.apps.iter().find(|app| app.id.name().as_ref() == "shop").ok_or_else(|| Failure::Unplaced { project: "shop".into() })
 }
 
-pub(crate) fn shop(language: Language) -> App {
+pub(crate) fn application(name: &str, language: Language) -> App {
     match language {
-        Language::TypeScript | Language::JavaScript => app("shop", node("shop")),
-        Language::Python => app("shop", python("shop")),
-        Language::Rust => app("shop", rust("shop")),
-        Language::CSharp => app("shop", dotnet("shop/Shop.csproj")),
+        Language::TypeScript | Language::JavaScript => app(name, node(name)),
+        Language::Python => app(name, python(name)),
+        Language::Rust => app(name, rust(name)),
+        Language::CSharp => app(name, dotnet(format!("{name}/Shop.csproj"))),
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use manifest;

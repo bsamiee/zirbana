@@ -30,208 +30,198 @@ pub mod wireguard;
 declaration::types! {
     /// An IPv4 range, or `runner` for the public address of the computer that applies.
     Admission from &str, String;
-    /// Transport used to send alert notifications.
-    AlertTransport from AlertWebhook, AlertSlack, AlertPagerDuty, AlertMail;
-    /// Description of what a process answers.
-    Api from Openapi, Grpc;
-    AppResourcesValue from Request, Postgres, Bucket, Cache, Kv, Stream, Queue<Named>, Queue<Unnamed>, Receive, Identity, App as ProcessHandle => "process", ProcessHandle<Named> => "process", ProcessHandle<Unnamed> => "process";
-    ArchiveDeletion from serde_json::Value;
+    ArchiveDeletion;
     /// Maximum start attempts. Accepts a positive count or `unlimited`.
     Attempts from i32, i64, u16, u32;
     /// How controllers recover a lost machine.
-    AutomaticRecovery: Default from serde_json::Value;
+    AutomaticRecovery: Default;
     /// An explicit schedule and retention policy for recovery copies in the selected bucket.
-    BackupSchedule from serde_json::Value;
+    BackupSchedule;
     /// How long each step is watched, and what it is judged by.
-    Bake from serde_json::Value;
-    /// Source project built with its language toolchain and package manager.
-    Base from Node, Python, Dotnet, Rust;
+    Bake;
     /// How often whole PostgreSQL servers are copied. Most copies hold only what changed since the one before.
-    BaseBackups: Default from serde_json::Value;
-    /// Source of the daemon executable.
-    Binary from BinaryFile;
+    BaseBackups: Default;
     /// Object that satisfies a request: `existing` or `adopt` names one on the server that serves the app, `granted` one another environment grants, `endpoint` one elsewhere.
-    Binding;
+    Binding from Bucket<Granted> => "granted", Cache<Granted> => "granted", Postgres<Granted> => "granted", Kv<Granted> => "granted";
     /// Capacity and optional provider disk type for the boot disk of a new machine.
-    BootDisk from serde_json::Value;
+    BootDisk;
     /// Input of a Dockerfile beside its context.
     BuildContext;
-    BuildImages from serde_json::Value;
+    BuildImages;
     /// Builder of container images, chosen independently of the machines that run them.
     Builder;
     /// Address and TLS settings of a BuildKit server.
-    Buildkit from serde_json::Value;
+    Buildkit;
     /// Certificates of a connection to a BuildKit server.
-    BuildkitTls: Default from serde_json::Value;
+    BuildkitTls: Default;
     /// Where images are built and which finished steps builders share. An environment takes what it leaves out from the backend.
-    Builds: Default from serde_json::Value;
-    BurnRate from serde_json::Value;
-    /// Server at a provider, or an existing machine reached over SSH.
-    Capacity from Ssh, digitalocean::Droplet, aws::Ec2, azure::VirtualMachine, google::Compute, hostinger::Vps, incus::Machine;
+    Builds: Default;
+    BurnRate;
     /// Certificate authority that issues over ACME, in place of Let's Encrypt.
-    CertificateAuthority from serde_json::Value;
+    CertificateAuthority;
     /// Proof that a hostname is yours, as a certificate authority asks for it.
     Challenge from Zone, cloudflare::Zone, digitalocean::Zone, aws::Route53, google::Dns, azure::Dns, ExternalZone;
-    /// Cluster your team runs, or K3s that the engine installs.
-    ClusterDistribution from Kubernetes, K3s;
     /// Base backups of whole PostgreSQL servers with the write-ahead log (WAL) of every change since, both written by pgBackRest. `lock` does not cover them, but a default retention of the bucket does. The alert `recovery-point-late` fires while changes older than `recoveryPointObjective` are in no archive.
-    ContinuousArchiving from serde_json::Value;
+    ContinuousArchiving;
     /// What a sanitized copy of an environment's data, from which a checkout or preview starts, leaves out.
-    Copies: Default from serde_json::Value;
-    /// Azure resource group or Incus storage pool that holds the disk.
-    DiskPlacement;
-    /// Position at which the provider attaches the disk.
-    DiskSlot;
+    Copies: Default;
+    /// Position at which the provider attaches the disk: a LUN at Azure, such as `1`, and elsewhere a device name, such as `/dev/sdf`.
+    DiskSlot from i32, i64, u16, u32, &str, String;
     /// Configuration for Docker on the development computer.
-    Docker: Default from serde_json::Value;
+    Docker: Default;
     /// Dockerfile stage for development and the source `up` copies into its containers.
-    DockerfileDevelopment from serde_json::Value;
+    DockerfileDevelopment;
+    /// Who a route answers, and how.
+    Exposure from cloudflare::Tunnel;
     /// An extension name from the server catalog, optionally pinned to one of its versions.
     Extension from &str, String;
     /// Account at the authority to which it binds the ACME account (external account binding).
-    ExternalAccount from serde_json::Value;
+    ExternalAccount;
     /// Endpoint of a database, cache, key-value store, bucket or program that runs elsewhere.
-    ExternalEndpoint from serde_json::Value;
+    ExternalEndpoint;
     /// Fields of the connection by name. A `url` also supplies the host, port, login, database and TLS it states, and stands in for `poolUrl` and `readUrl`. State `authority` as one or more certificates in PEM. Each program that connects gets them in a file.
-    ExternalEndpointFields: Default from serde_json::Value;
+    ExternalEndpointFields: Default;
     /// How a standby takes the place of a lost writer. None does before the former writer is certain to write no more.
     Failover;
     /// Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change.
     FileContent from ProgramFile;
-    /// Where a shared filesystem keeps its files.
-    FilesystemSource from Nfs, NfsExport, aws::Efs, azure::Files, google::Filestore;
     /// Database, cache, key-value store or bucket of an app, a shared bucket, or a process, container or machine.
-    GrantFrom from Postgres, Bucket, Cache, Kv, Stream, Queue<Named>, Queue<Unnamed>, Receive, Identity, App as ProcessHandle, ProcessHandle<Named>, ProcessHandle<Unnamed>, Container, Machine;
-    Heartbeat from serde_json::Value;
+    GrantFrom from Postgres, Bucket, Cache, Kv, Stream, Queue, Queue<Unnamed>, Receive, Identity, App as ProcessHandle, ProcessHandle, Container, Machine;
+    Heartbeat;
     /// Contents and mode of a host file. Keep secrets in secret sources.
-    HostFile from serde_json::Value;
+    HostFile;
     /// OpenSSH host verification by pinned key or certificate authority.
     HostIdentity;
-    /// Hosted service for a resource category. Regional offerings specify their own provider and region.
-    HostedService from aws::Rds, azure::FlexibleServer, google::CloudSql, digitalocean::Postgres, neon::Postgres, aws::ObjectStorage, digitalocean::Spaces, cloudflare::ObjectStorage;
-    /// Answers that an objective counts.
-    Indicator from Probe, Requests;
-    IndicatorRequestsFieldsTo from App as ProcessHandle, ProcessHandle<Named>, ProcessHandle<Unnamed>, Container;
+    IndicatorRequestsFieldsTo from App as ProcessHandle, ProcessHandle, Container;
     IngressEntrancesItem from Machine, Entrance, Gateway;
-    InstanceServesItem from App, Queue<Named>, Queue<Unnamed>;
-    /// Readiness, liveness and shutdown settings for an application process or container.
-    Lifecycle: Default from serde_json::Value;
-    /// When the engine removes a container.
-    Lifetime from Expiring;
+    InstanceServesItem from App, Queue, Queue<Unnamed>;
+    /// Readiness, liveness and shutdown settings for a process, container or daemon.
+    Lifecycle: Default;
+    /// How long a temporary container exists.
+    Lifetime;
     /// Resource limits for a native service.
-    Limits: Default from serde_json::Value;
-    /// The workload is restarted once the probe has failed this many times in a row.
+    Limits: Default;
+    /// The program is restarted once the probe has failed this many times in a row.
     Live;
-    Liveness from Live;
     /// Log file limits for a Docker container or a launchd job.
-    Logs: Default from serde_json::Value;
+    Logs: Default;
     /// SSH authentication, host verification, and connection settings.
-    MachineConnection: Default from serde_json::Value;
+    MachineConnection: Default;
     /// Machine or machine pool, such as `machine:web` or `machine-pool:burst`.
     MachineReference from Machine, MachinePool;
     /// Repeating window in which one enrolled machine at a time receives security updates, Docker updates and any reboot they require.
-    Maintenance from serde_json::Value;
-    /// Encrypted network that connects the machines of an environment across suppliers.
-    Mesh from tailscale::Tailnet, netbird::Network, wireguard::Network;
-    /// Cloud provider, account, and location of the private network.
-    NetworkProvider from aws::Vpc, azure::VirtualNetwork, digitalocean::Vpc, google::Vpc;
-    OverrideResourcesValue from Binding, Bucket<Granted> => "granted", Cache<Granted> => "granted", Postgres<Granted> => "granted", Kv<Granted> => "granted";
+    Maintenance;
     Partitioning from PartitioningTime, PartitioningCount;
     PartitioningTime;
     PartitioningCount;
     PlaceOnItem from MachineReference, Machine, MachinePool, Cluster;
     /// App, process, container, daemon, volume, named instance, or resource category to place. The `on` of an app holds for each of its processes, tasks included, whose own rule states none. Its other fields count and size its only process. A volume without a rule goes where the rules of the programs that mount it agree.
-    PlaceWorkload from ResourceKind, App, ProcessHandle<Named>, ProcessHandle<Unnamed>, Container, Daemon, Instance, Volume;
+    PlaceWorkload from ResourceKind, App, ProcessHandle, Container, Daemon, Instance, Volume;
     /// What a sanitized copy of a database, from which a checkout or preview starts, leaves out and changes.
-    PostgresCopies: Default from serde_json::Value;
+    PostgresCopies: Default;
     /// Limits for the connections and the disk space of one PostgreSQL database.
-    PostgresLimits: Default from serde_json::Value;
+    PostgresLimits: Default;
     /// Desired schema, specified by a SQL folder path or a schema configuration with renames, allowed changes and partitions.
     PostgresStructure from Structure, &str, String;
     /// Application process or one-time task. Continuous processes restart after exit.
-    Process: Default from serde_json::Value;
-    /// Address of an app's process, such as `app:shop/process:web`.
-    ProcessReference from App as ProcessHandle, ProcessHandle<Named>, ProcessHandle<Unnamed>;
+    Process: Default;
     /// Run continuously, once per release, as a seed for a new database, on a schedule, or on request.
     ProcessRun;
     /// File a program reads, with its owner, its mode and what the program needs when it changes.
-    ProgramFile from serde_json::Value;
+    ProgramFile;
     /// Address of a process, container or daemon, such as `app:shop/process:web`. An app stands for its only process.
-    ProgramReference from App as ProcessHandle, ProcessHandle<Named>, ProcessHandle<Unnamed>, Container, Daemon;
+    ProgramReference from App as ProcessHandle, ProcessHandle, Container, Daemon;
     /// What something costs over time.
-    Rate from serde_json::Value;
-    Readiness from Ready;
-    /// The workload is ready once the probe answers.
+    Rate;
+    /// The program is ready once the probe passes.
     Ready;
     /// What controllers do when a machine is lost. By default they recover it as far as its supplier, its data and its price allow.
     Recovery from AutomaticRecovery;
     /// How the engine, its builders and the Docker of each machine connect to an image registry.
     RegistryConnection;
-    Rehearsals from serde_json::Value;
+    Rehearsals;
     /// How much worse than its predecessor a release may run.
-    ReleaseLimits: Default from serde_json::Value;
+    ReleaseLimits: Default;
     /// How a program takes up a changed file while it runs.
     Reload;
     Renamed from &str, String;
     /// Number of copies, `each` for one on every eligible machine, or a range that follows the use of the process.
     Replicas from Autoscale, i32, i64, u16, u32;
     /// Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.
-    Request from Postgres, Bucket, Cache, Kv, Stream, Queue<Named>, Queue<Unnamed>, Receive, Identity;
+    Request from Postgres, Bucket, Cache, Kv, Stream, Queue, Queue<Unnamed>, Receive, Identity, App as ProcessHandle => "process", ProcessHandle => "process";
     /// How a new version takes over from the one that runs.
-    Rollout: Default from serde_json::Value;
+    Rollout: Default;
     /// Process, container, or identity endpoint that receives matching requests.
-    RouteTarget from App as ProcessHandle, ProcessHandle<Named>, ProcessHandle<Unnamed>, Container;
+    RouteTarget from App as ProcessHandle, ProcessHandle, Container;
     /// Use of the copies of a program, and the value to keep it at.
     ScalingTarget;
     /// A calendar command, with rules for runs missed during downtime and runs due while another is still active.
-    Schedule from serde_json::Value;
+    Schedule;
     /// Location of the age post-quantum identity that opens the sealed file.
     SealedFileIdentity from &str, String;
-    /// Existing source of named secret values. The definition holds locations and credential variable names.
-    SecretSource from EnvironmentSecrets, SealedFile, doppler::Project, aws::SecretsManager, google::SecretManager, azure::KeyVault, OpenBao;
     /// Independent sources for application values and for the credentials of suppliers, state and exchange. Omitted environment fields inherit the backend's choice.
-    SecretSources: Default from serde_json::Value;
-    /// How a daemon takes up a changed file while it runs.
-    ServiceReload from Reload;
+    SecretSources: Default;
     /// Text, a whole number or a boolean.
     SettingValue from &str, String, i32, i64, u16, u32, bool;
-    SignalLimit: Default from serde_json::Value;
-    SignalRetention: Default from serde_json::Value;
+    SignalLimit: Default;
+    SignalRetention: Default;
     /// Disk to capture. For a snapshot that already exists, a machine in its account and location also locates it.
     SnapshotSource from Disk, Machine;
     /// Application source to build, static files to serve, or an existing container image.
     Source from Files, Dockerfile, Image, Base, Node, Python, Dotnet, Rust;
     /// SSH algorithm preferences by category. Empty lists use the engine defaults.
-    SshAlgorithms: Default from serde_json::Value;
-    /// Alternative SSH credentials for signing in to the machine.
-    SshIdentity from SshAgent, SshCertificate;
+    SshAlgorithms: Default;
     /// PostgreSQL servers that repeat every change of the writer, the one server that apps write to. Each holds all of its data, on a machine of its own.
-    Standbys from serde_json::Value;
+    Standbys;
     /// Shutdown signal and time before forced termination.
-    Stop: Default from serde_json::Value;
-    /// Existing store for remote state or backups.
-    Store from aws::S3, cloudflare::R2, backblaze::B2, google::Storage, azure::Blob, S3Compatible, PostgresStore;
+    Stop: Default;
     /// SQL schema directory and reconciliation options.
-    Structure from serde_json::Value;
+    Structure;
     /// Changes that lose data or show rows to more readers, by kind and with the objects as a plan names them. Others are refused.
-    StructureAllow: Default from serde_json::Value;
-    /// Startup, restart, readiness, liveness and shutdown settings for a daemon.
-    Supervision: Default from serde_json::Value;
-    SystemPackages: Default from serde_json::Value;
+    StructureAllow: Default;
+    SystemPackages: Default;
     /// Packages, files, kernel settings and inbound traffic the engine maintains on this Linux host.
-    Upkeep: Default from serde_json::Value;
+    Upkeep: Default;
     /// Machines that can mount a volume at one time.
     VolumeAccess;
     /// Disk or shared filesystem that holds a volume.
     VolumeStorage from Disk, SharedFilesystem;
     /// Published versions of a volume. Programs read them, and none writes to them.
-    VolumeVersions from serde_json::Value;
+    VolumeVersions;
+    /// Transport used to send alert notifications.
+    AlertTransport from AlertWebhook, AlertSlack, AlertPagerDuty, AlertMail;
+    /// Description of what a process answers.
+    Api from Openapi, Grpc;
+    /// Source project built with its language toolchain and package manager.
+    Base from Node, Python, Dotnet, Rust;
+    /// Server at a provider, or an existing machine reached over SSH.
+    Capacity from Ssh, digitalocean::Droplet, aws::Ec2, azure::VirtualMachine, google::Compute, hostinger::Vps, incus::Machine;
+    /// Cluster your team runs, or K3s that the engine installs.
+    ClusterDistribution from Kubernetes, K3s;
+    /// How a code host promotes revisions and manages previews of a backend.
+    Delivery from github::Delivery;
+    /// Where a shared filesystem keeps its files.
+    FilesystemSource from Nfs, NfsExport, aws::Efs, azure::Files, google::Filestore;
+    /// Hosted service for a resource category. Regional offerings specify their own provider and region.
+    HostedService from aws::Rds, azure::FlexibleServer, google::CloudSql, digitalocean::Postgres, neon::Postgres, aws::ObjectStorage, digitalocean::Spaces, cloudflare::ObjectStorage;
+    /// Answers that an objective counts.
+    Indicator from Probe, Requests;
+    /// Encrypted network that connects the machines of an environment across suppliers.
+    Mesh from tailscale::Tailnet, netbird::Network, wireguard::Network;
+    /// Cloud provider, account, and location of the private network.
+    NetworkProvider from aws::Vpc, azure::VirtualNetwork, digitalocean::Vpc, google::Vpc;
+    /// Existing source of named secret values. The definition holds locations and credential variable names.
+    SecretSource from EnvironmentSecrets, SealedFile, doppler::Project, aws::SecretsManager, google::SecretManager, azure::KeyVault, OpenBao;
+    /// Alternative SSH credentials for signing in to the machine.
+    SshIdentity from SshAgent, SshCertificate;
+    /// Existing store for remote state or backups.
+    Store from aws::S3, cloudflare::R2, backblaze::B2, google::Storage, azure::Blob, S3Compatible, PostgresStore;
     /// DNS zone at its provider. Without `existing` or `adopt`, the engine reads the one public zone the account holds for this domain.
     Zone from cloudflare::Zone, digitalocean::Zone, aws::Route53, google::Dns, azure::Dns, ExternalZone;
     /// A request of the same app, by its handle or by the key the app gives it, for `postgres`.
     PostgresKey from &str, String, Postgres;
     /// One of the processes of `app()`, for builders that take one.
-    ProcessHandle<Name = Unnamed> from ProcessHandle<Named>;
+    ProcessHandle at fixed;
     Acme by acme;
     Alert by alert;
     AlertReceiver by alert_receiver;
@@ -241,26 +231,25 @@ declaration::types! {
     AlertMail by alert_mail;
     Openapi by openapi;
     Grpc by grpc;
-    App by app;
+    App by app at fixed;
     Backend by backend;
     Backups by backups;
     Node by node;
     Python by python;
     Dotnet by dotnet;
     Rust by rust;
-    BinaryFile by binary;
     Ssh by ssh;
-    Cluster by cluster;
+    Cluster by cluster at fixed;
     Kubernetes by kubernetes;
     K3s by k3s;
     Collection by collection;
-    Container by container;
-    Daemon by daemon;
-    Disk by disk;
+    Container by container at fixed;
+    Daemon by daemon at fixed;
+    Disk by disk at fixed;
     DiskKind by disk_kind;
-    DiskSnapshot by disk_snapshot;
+    DiskSnapshot by disk_snapshot at fixed;
     Entrance by entrance;
-    Environment by environment;
+    Environment by environment at fixed;
     Nfs by nfs;
     NfsExport by nfs_export;
     Gateway by gateway;
@@ -268,12 +257,11 @@ declaration::types! {
     Probe by probe;
     Requests by requests;
     Ingress by ingress;
-    Instance by instance;
-    Expiring by expiring;
+    Instance by instance at fixed;
     Local by local;
-    Machine<Origin = ()> by machine;
-    MachineImage by machine_image;
-    MachinePool by machine_pool;
+    Machine<Origin = ()> by machine at fixed;
+    MachineImage by machine_image at fixed;
+    MachinePool by machine_pool at fixed;
     Monitoring by monitoring;
     Nat by nat;
     Objective by objective;
@@ -282,22 +270,22 @@ declaration::types! {
     Override by override_;
     Place by place;
     Autoscale by autoscale;
-    Postgres<Origin = ()> by postgres;
-    Bucket<Origin = ()> by bucket;
-    Cache<Origin = ()> by cache;
-    Kv<Origin = ()> by kv;
-    Stream by stream;
-    Queue<Name = Named> by queue;
-    Receive by receive;
-    Identity by identity;
-    ReservedAddress by reserved_address;
+    Postgres<Origin = ()> by postgres at requested;
+    Bucket<Origin = ()> by bucket at requested;
+    Cache<Origin = ()> by cache at requested;
+    Kv<Origin = ()> by kv at requested;
+    Stream by stream at requested;
+    Queue<Name = ()> by queue at requested;
+    Receive by receive at requested;
+    Identity by identity at requested;
+    ReservedAddress by reserved_address at fixed;
     RetireMachine by retire_machine;
     Route by route;
     Scrape by scrape;
     EnvironmentSecrets by environment_secrets;
     SealedFile by sealed_file;
     OpenBao by open_bao;
-    SharedFilesystem by shared_filesystem;
+    SharedFilesystem by shared_filesystem at fixed;
     Files by files;
     Dockerfile by dockerfile;
     Image by image;
@@ -308,9 +296,9 @@ declaration::types! {
     PostgresStore by postgres_store;
     Subnet by subnet;
     Telemetry by telemetry;
-    Volume by volume;
-    Vpc by vpc;
-    ExternalZone by external_zone;
+    Volume by volume at fixed;
+    Vpc by vpc at fixed;
+    ExternalZone by external_zone at fixed;
 }
 
 declaration::words! {
@@ -366,6 +354,13 @@ declaration::words! {
         Newest = "newest",
         All = "all",
         Skip = "skip",
+    }
+    /// Which messages of a daemon systemd waits for.
+    Notify {
+        /// `READY=1` once the daemon has started.
+        Ready = "ready",
+        /// `READY=1` once it has started, and again after each reload, which systemd asks for with a signal.
+        Reload = "reload",
     }
     /// What a program needs when this file alone changes.
     OnChange {
@@ -500,10 +495,6 @@ declaration::words! {
         Retain = "retain",
         Delete = "delete",
     }
-    Visibility {
-        Public = "public",
-        Private = "private",
-    }
 }
 
 impl Admission {
@@ -553,18 +544,11 @@ impl BaseBackups {
     pub fn full(self, full: impl Into<String>) -> Self { Self(self.0.with("full", full)) }
 }
 
-impl Binary {
-    /// Use an executable already installed on the host.
-    pub fn present() -> Self { Self(Body::of("present")) }
-}
-
 impl Binding {
     /// Database or bucket on that server to use. The engine gives the app a login and never changes or removes the object.
     pub fn existing(existing: impl Into<String>) -> Self { Self(Body::default().with("existing", existing)) }
     /// Database or bucket on that server to take over. The engine then manages it as one it created.
     pub fn adopt(adopt: impl Into<String>) -> Self { Self(Body::default().with("adopt", adopt)) }
-    /// Object another environment grants to this one, at the revision you reviewed: `<backend>/<environment>/<address>@<revision>`.
-    pub fn granted(granted: impl Into<String>) -> Self { Self(Body::default().with("granted", granted)) }
     /// Endpoint of an object nobody manages here.
     pub fn endpoint(endpoint: impl Into<ExternalEndpoint>) -> Self { Self(Body::default().with("endpoint", endpoint)) }
 }
@@ -652,16 +636,6 @@ impl Copies {
     pub fn omit<Form>(self, omit: impl Elements<String, Form>) -> Self { Self(self.0.with_items("omit", omit)) }
 }
 
-impl DiskPlacement {
-    pub fn resource_group(resource_group: impl Into<String>) -> Self { Self(Body::default().with("resourceGroup", resource_group)) }
-    pub fn storage_pool(storage_pool: impl Into<String>) -> Self { Self(Body::default().with("storagePool", storage_pool)) }
-}
-
-impl DiskSlot {
-    pub fn device(device: impl Into<String>) -> Self { Self(Body::default().with("device", device)) }
-    pub fn lun(lun: impl Into<i64>) -> Self { Self(Body::default().with("lun", lun)) }
-}
-
 impl Docker {
     /// Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default.
     pub fn cpus(self, cpus: impl Into<i64>) -> Self { Self(self.0.with("cpus", cpus)) }
@@ -676,6 +650,11 @@ impl DockerfileDevelopment {
     pub fn new(sync: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>) -> Self { Self(Body::default().with_rows("sync", sync, Body::with_row)) }
     /// Stage with the dependencies and tools of development. Defaults to `target` of the Dockerfile.
     pub fn target(self, target: impl Into<String>) -> Self { Self(self.0.with("target", target)) }
+}
+
+impl Exposure {
+    pub fn public() -> Self { Self(Body::of("public")) }
+    pub fn private() -> Self { Self(Body::of("private")) }
 }
 
 impl Extension {
@@ -767,19 +746,23 @@ impl HostIdentity {
 impl Lifecycle {
     /// Time that open connections, such as WebSockets, may go on after a copy gets no new requests and before it is told to stop. It ends early once none is left. Defaults to the grace period of `stop`.
     pub fn drain(self, drain: impl Into<String>) -> Self { Self(self.0.with("drain", drain)) }
-    /// Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the copies when the database is down, and belongs in `ready`. Local runs do not probe.
+    /// Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the program when the database is down, and belongs in `ready`. Local runs do not probe.
     pub fn live(self, live: impl Into<Live>) -> Self { Self(self.0.with("live", live)) }
-    /// Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs.
+    /// Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, and for a daemon, it is ready once it runs.
     pub fn ready(self, ready: impl Into<Ready>) -> Self { Self(self.0.with("ready", ready)) }
     /// How the program takes up a file whose `change` is `reload`. By default it gets the signal `HUP`.
     pub fn reload(self, reload: impl Into<Reload>) -> Self { Self(self.0.with("reload", reload)) }
+    /// Time to become ready after a start. Defaults to `1m`.
+    pub fn start_timeout(self, start_timeout: impl Into<String>) -> Self { Self(self.0.with("startTimeout", start_timeout)) }
     /// Shutdown signal and grace period.
     pub fn stop(self, stop: impl Into<Stop>) -> Self { Self(self.0.with("stop", stop)) }
 }
 
 impl Lifetime {
-    /// Keep until explicitly removed.
-    pub fn stable() -> Self { Self(Body::of("stable")) }
+    /// - `time`: Time from the start of the container to its removal.
+    pub fn new(time: impl Into<String>) -> Self { Self(Body::default().with("time", time)) }
+    /// Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.
+    pub fn renew(self, renew: impl Into<bool>) -> Self { Self(self.0.with("renew", renew)) }
 }
 
 impl Limits {
@@ -806,11 +789,6 @@ impl Live {
     pub fn failures(self, failures: impl Into<i64>) -> Self { Self(self.0.with("failures", failures)) }
     /// Time one probe has to pass. Defaults to `2s`.
     pub fn within(self, within: impl Into<String>) -> Self { Self(self.0.with("within", within)) }
-}
-
-impl Liveness {
-    /// Longest time between two `WATCHDOG=1` messages of the daemon to systemd, which restarts it after a longer silence.
-    pub fn notify(notify: impl Into<String>) -> Self { Self(Body::default().with("notify", notify)) }
 }
 
 impl Logs {
@@ -950,11 +928,6 @@ impl Rate {
     pub fn new(amount: impl Into<f64>, currency: impl Into<String>, per: impl Into<RatePeriod>) -> Self { Self(Body::default().with("amount", amount).with("currency", currency).with("per", per)) }
 }
 
-impl Readiness {
-    /// The daemon notifies systemd when it is ready.
-    pub fn notify() -> Self { Self(Body::of("notify")) }
-}
-
 impl Ready {
     /// Passes once an HTTP request answers.
     pub fn http(http: impl Into<String>) -> Self { Self(Body::default().with("http", http)) }
@@ -964,8 +937,6 @@ impl Ready {
     pub fn tcp(tcp: impl Into<i64>) -> Self { Self(Body::default().with("tcp", tcp)) }
     /// Passes once a command exits with success.
     pub fn exec<ExecForm>(exec: impl Elements<String, ExecForm>) -> Self { Self(Body::default().with_items("exec", exec)) }
-    /// Time to become ready after a start. Defaults to `1m`.
-    pub fn within(self, within: impl Into<String>) -> Self { Self(self.0.with("within", within)) }
 }
 
 impl Recovery {
@@ -1018,11 +989,6 @@ impl Replicas {
     pub fn each() -> Self { Self(Body::of("each")) }
 }
 
-impl Request {
-    /// Another app's process, reached through its address.
-    pub fn process(process: impl Into<ProcessReference>) -> Self { Self(Body::default().with("process", process)) }
-}
-
 impl Rollout {
     /// Watch every step, the last one included, before the release goes on.
     pub fn bake(self, bake: impl Into<Bake>) -> Self { Self(self.0.with("bake", bake)) }
@@ -1070,11 +1036,6 @@ impl SecretSources {
     pub fn state(self, state: impl Into<SecretSource>) -> Self { Self(self.0.with("state", state)) }
     /// Machine keys, cloud and registry logins, archive and deletion credentials.
     pub fn suppliers(self, suppliers: impl Into<SecretSource>) -> Self { Self(self.0.with("suppliers", suppliers)) }
-}
-
-impl ServiceReload {
-    /// Reload protocol of systemd 253 or later: `HUP`, answered by `RELOADING=1` and `READY=1`.
-    pub fn notify() -> Self { Self(Body::of("notify")) }
 }
 
 impl SignalLimit {
@@ -1140,23 +1101,6 @@ impl StructureAllow {
     pub fn restart_sequence<Form>(self, restart_sequence: impl Elements<String, Form>) -> Self { Self(self.0.with_items("restart-sequence", restart_sequence)) }
 }
 
-impl Supervision {
-    /// Maximum number of start attempts. Unlimited by default.
-    pub fn attempts(self, attempts: impl Into<Attempts>) -> Self { Self(self.0.with("attempts", attempts)) }
-    /// How its machine tells that the daemon hangs, and restarts it: a probe that has passed before, or the time after which systemd misses its notification. Ask the program alone, as a probe that asks a database restarts the daemon when the database is down. Local runs do not probe.
-    pub fn live(self, live: impl Into<Liveness>) -> Self { Self(self.0.with("live", live)) }
-    /// Readiness probe. A daemon is ready at startup by default.
-    pub fn ready(self, ready: impl Into<Readiness>) -> Self { Self(self.0.with("ready", ready)) }
-    /// How the daemon takes up a file whose `change` is `reload`. By default it gets the signal `HUP`. `notify` needs `ready` to be `notify` as well.
-    pub fn reload(self, reload: impl Into<ServiceReload>) -> Self { Self(self.0.with("reload", reload)) }
-    /// Restart policy after exit. Daemons restart after failure by default.
-    pub fn restart(self, restart: impl Into<Restart>) -> Self { Self(self.0.with("restart", restart)) }
-    /// When it starts. Defaults to `automatic`, which is at login for user daemons and at boot for system daemons.
-    pub fn start(self, start: impl Into<Start>) -> Self { Self(self.0.with("start", start)) }
-    /// Shutdown signal and grace period.
-    pub fn stop(self, stop: impl Into<Stop>) -> Self { Self(self.0.with("stop", stop)) }
-}
-
 impl SystemPackages {
     pub fn builder<Form>(self, builder: impl Elements<String, Form>) -> Self { Self(self.0.with_items("builder", builder)) }
     pub fn runtime<Form>(self, runtime: impl Elements<String, Form>) -> Self { Self(self.0.with_items("runtime", runtime)) }
@@ -1188,41 +1132,14 @@ impl VolumeVersions {
 }
 
 impl ProcessHandle {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
-}
-
-impl ProcessHandle<Named> {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
-}
-
-impl<Name> ProcessHandle<Name> {
     pub fn host(&self) -> Expression<Public> { self.0.output("host") }
     pub fn port(&self) -> Expression<Public> { self.0.output("port") }
     pub fn public_url(&self) -> Expression<Public> { self.0.output("publicUrl") }
     pub fn url(&self) -> Expression<Public> { self.0.output("url") }
+    pub(crate) fn sole(owner: &App) -> Self { Self(owner.0.only_child("processes", "process", "web")) }
 }
 
-impl From<&App> for ProcessHandle {
-    fn from(owner: &App) -> Self { Self(owner.0.only_child("processes", "process", "web")) }
-}
-
-impl From<App> for ProcessHandle {
-    fn from(owner: App) -> Self { (&owner).into() }
-}
-
-impl Selection<App> for str {
-    type Selected = ProcessHandle<Named>;
-
-    fn select(&self, owner: &App) -> ProcessHandle<Named> { ProcessHandle(owner.0.child("process", self)) }
-}
-
-impl Selection<App> for String {
-    type Selected = ProcessHandle<Named>;
-
-    fn select(&self, owner: &App) -> ProcessHandle<Named> { ProcessHandle(owner.0.child("process", self)) }
-}
+declaration::parts! { App: ProcessHandle by "process" in str, String }
 
 impl Acme {
     /// Certificate authority to order from. Defaults to Let's Encrypt.
@@ -1265,8 +1182,6 @@ impl Openapi {
 }
 
 impl App {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::resource_options! {}
     /// Environment variables for every process of this app.
     pub fn env(self, name: impl Into<String>, value: impl Into<Input>) -> Self { Self(self.0.with_row("env", name, value)) }
@@ -1275,20 +1190,20 @@ impl App {
     /// Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.
     pub fn processes(self, name: impl Into<String>, value: impl Into<Process>) -> Self { Self(self.0.with_row("processes", name, value)) }
     /// Resource and process requests keyed by the names the app uses to access them.
-    pub fn resources(self, name: impl Into<String>, value: impl Into<AppResourcesValue>) -> Self { Self(self.0.with_row("resources", name, value).declaring("resources")) }
+    pub fn resources(self, name: impl Into<String>, value: impl Into<Request>) -> Self { Self(self.0.with_row("resources", name, value).declaring("resources")) }
     /// Values the app reads by key, each with the type of its value. An environment can override them.
     pub fn settings(self, name: impl Into<String>, value: impl Into<Input<Unnamed>>) -> Self { Self(self.0.with_row("settings", name, value).declaring("settings")) }
     /// Take a part of it for another place: a request or a setting by its handle, or a process by its name.
     pub fn select<Part: Selection<Self> + ?Sized>(&self, part: &Part) -> Part::Selected { part.select(self) }
 }
 
-declaration::parts! { App: Postgres, Bucket, Cache, Kv, Stream, Queue<Named>, Queue<Unnamed>, Receive, Identity, Setting<Private>, Setting<Public> }
+declaration::parts! { App: Postgres, Bucket, Cache, Kv, Stream, Queue, Queue<Unnamed>, Receive, Identity, Setting<Private>, Setting<Public> }
 
 impl Backend {
     /// Builders of images and the steps they share. An environment can state its own. By default, images are built on the machines that run them.
     pub fn builds(self, builds: impl Into<Builds>) -> Self { Self(self.0.with("builds", builds)) }
     /// How a code host promotes revisions and manages previews for this backend.
-    pub fn delivery(self, delivery: impl Into<github::Delivery>) -> Self { Self(self.0.with("delivery", delivery)) }
+    pub fn delivery(self, delivery: impl Into<Delivery>) -> Self { Self(self.0.with("delivery", delivery)) }
     /// Store through which environments of other backends read what this one grants. Defaults to `state`. State the same one in each backend that grants or uses.
     pub fn exchange(self, exchange: impl Into<Store>) -> Self { Self(self.0.with("exchange", exchange)) }
     /// Default hosted services by resource category. Named environments can override individual categories.
@@ -1324,6 +1239,8 @@ impl Backups {
     pub fn deletion(self, deletion: impl Into<ArchiveDeletion>) -> Self { Self(self.0.with("deletion", deletion)) }
     /// Duration of the object lock placed on every completed archive, starting at upload. It leaves out the files of `continuous`, as pgBackRest locks none. A default retention of the bucket locks those too.
     pub fn lock(self, lock: impl Into<String>) -> Self { Self(self.0.with("lock", lock)) }
+    /// Restore scheduled copies into disposable instances, and with `continuous` replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.
+    pub fn rehearsals(self, rehearsals: impl Into<Rehearsals>) -> Self { Self(self.0.with("rehearsals", rehearsals)) }
     /// Sanitized archives to make while the engine keeps running, from which checkouts and previews start. They hold the resources that state `copies`. Machines make those of their own data, and a controller those of PostgreSQL at a supplier, on a temporary copy of the server there. Omit to make them on request.
     pub fn sanitized(self, sanitized: impl Into<BackupSchedule>) -> Self { Self(self.0.with("sanitized", sanitized)) }
     /// Copies to take while the engine keeps running, one of each database, key-value store, bucket and volume. Omit to take copies on request.
@@ -1358,8 +1275,6 @@ impl Ssh {
 }
 
 impl Cluster {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::resource_options! {}
     /// Existing namespace for the objects of this environment. Omit to create one named after the backend and the environment.
     pub fn namespace(self, namespace: impl Into<String>) -> Self { Self(self.0.with("namespace", namespace)) }
@@ -1393,8 +1308,6 @@ impl Collection {
 }
 
 impl Container {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     pub fn host(&self) -> Expression<Public> { self.0.output("host") }
     pub fn port_output(&self) -> Expression<Public> { self.0.output("port") }
     pub fn public_url(&self) -> Expression<Public> { self.0.output("publicUrl") }
@@ -1415,7 +1328,7 @@ impl Container {
     pub fn keep(self, keep: impl Into<Lifecycle>) -> Self { Self(self.0.with("keep", keep)) }
     /// Refuse a routed replacement that would have to stop the running container before its successor is ready.
     pub fn keep_running(self, keep_running: impl Into<bool>) -> Self { Self(self.0.with("keepRunning", keep_running)) }
-    /// Container removal policy. Defaults to `stable`.
+    /// Time after which the engine removes the container. Omit to keep it until it leaves the definition.
     pub fn lifetime(self, lifetime: impl Into<Lifetime>) -> Self { Self(self.0.with("lifetime", lifetime)) }
     /// Rotation policy for Docker's `json-file` logging driver.
     pub fn logs(self, logs: impl Into<Logs>) -> Self { Self(self.0.with("logs", logs)) }
@@ -1432,39 +1345,45 @@ impl Container {
 }
 
 impl Daemon {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and `apply` waits for the rest.
     pub fn after<Form>(self, after: impl Elements<ProgramReference, Form>) -> Self { Self(self.0.with_items("after", after)) }
-    /// Executable source. Defaults to a program already installed on the host.
-    pub fn binary(self, binary: impl Into<Binary>) -> Self { Self(self.0.with("binary", binary)) }
+    /// Maximum number of start attempts. Unlimited by default.
+    pub fn attempts(self, attempts: impl Into<Attempts>) -> Self { Self(self.0.with("attempts", attempts)) }
+    /// Executable to upload, by its path relative to the project. It gets the name the command starts with. Omit for a program already installed on the host.
+    pub fn binary(self, binary: impl Into<String>) -> Self { Self(self.0.with("binary", binary)) }
     /// Working directory. Defaults to the engine directory for the service's scope.
     pub fn cwd(self, cwd: impl Into<String>) -> Self { Self(self.0.with("cwd", cwd)) }
     /// Process environment. The default `PATH` is used unless overridden here.
     pub fn env(self, name: impl Into<String>, value: impl Into<Input>) -> Self { Self(self.0.with_row("env", name, value)) }
     /// Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change.
     pub fn files(self, name: impl Into<String>, value: impl Into<FileContent>) -> Self { Self(self.0.with_row("files", name, value)) }
-    /// Startup, restart, readiness, liveness and shutdown settings.
-    pub fn keep(self, keep: impl Into<Supervision>) -> Self { Self(self.0.with("keep", keep)) }
+    /// Readiness, liveness and shutdown settings.
+    pub fn keep(self, keep: impl Into<Lifecycle>) -> Self { Self(self.0.with("keep", keep)) }
     /// Resource limits for the daemon.
     pub fn limits(self, limits: impl Into<Limits>) -> Self { Self(self.0.with("limits", limits)) }
     /// File limits for launchd on macOS. Omit on Linux, where the journal controls retention.
     pub fn logs(self, logs: impl Into<Logs>) -> Self { Self(self.0.with("logs", logs)) }
+    /// What the daemon tells systemd with `sd_notify`, in place of a probe in `keep.ready`.
+    pub fn notify(self, notify: impl Into<Notify>) -> Self { Self(self.0.with("notify", notify)) }
+    /// Restart policy after exit. Daemons restart after failure by default.
+    pub fn restart(self, restart: impl Into<Restart>) -> Self { Self(self.0.with("restart", restart)) }
     /// Run the command to completion on a calendar instead of running as a continuous service.
     pub fn schedule(self, schedule: impl Into<Schedule>) -> Self { Self(self.0.with("schedule", schedule)) }
     /// Service manager scope. Defaults to the user scope locally and system scope in named environments.
     pub fn scope(self, scope: impl Into<Scope>) -> Self { Self(self.0.with("scope", scope)) }
+    /// When it starts. Defaults to `automatic`, which is at login for user daemons and at boot for system daemons.
+    pub fn start(self, start: impl Into<Start>) -> Self { Self(self.0.with("start", start)) }
     /// Time a scheduled command may run before it is stopped.
     pub fn timeout(self, timeout: impl Into<String>) -> Self { Self(self.0.with("timeout", timeout)) }
     /// Username for a system service. Defaults to `root`.
     pub fn user(self, user: impl Into<String>) -> Self { Self(self.0.with("user", user)) }
+    /// Longest time between two `WATCHDOG=1` messages of the daemon to systemd, which restarts it after a longer silence.
+    pub fn watchdog(self, watchdog: impl Into<String>) -> Self { Self(self.0.with("watchdog", watchdog)) }
 }
 
 impl Disk {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.
@@ -1473,7 +1392,8 @@ impl Disk {
     pub fn detached(self, detached: impl Into<bool>) -> Self { Self(self.0.with("detached", detached)) }
     /// Filesystem to mount at boot and grow on the attached Linux machine. A blank new disk gets this filesystem. An existing filesystem keeps its data and must have this type.
     pub fn filesystem(self, filesystem: impl Into<DiskFilesystem>) -> Self { Self(self.0.with("filesystem", filesystem)) }
-    pub fn placement(self, placement: impl Into<DiskPlacement>) -> Self { Self(self.0.with("placement", placement)) }
+    /// Azure resource group or Incus storage pool that holds the disk. Omit to use the one of the machine.
+    pub fn placement(self, placement: impl Into<String>) -> Self { Self(self.0.with("placement", placement)) }
     /// Capacity. Required for a new disk. A larger size grows the disk.
     pub fn size(self, size: impl Into<String>) -> Self { Self(self.0.with("size", size)) }
     pub fn slot(self, slot: impl Into<DiskSlot>) -> Self { Self(self.0.with("slot", slot)) }
@@ -1491,8 +1411,6 @@ impl DiskKind {
 }
 
 impl DiskSnapshot {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk.
@@ -1500,8 +1418,6 @@ impl DiskSnapshot {
 }
 
 impl Environment {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     /// Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.
     pub fn apps<Form>(self, apps: impl Elements<App, Form>) -> Self { Self(self.0.with_items("apps", apps)) }
     /// BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there.
@@ -1620,8 +1536,6 @@ impl Ingress {
 }
 
 impl Instance {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// CPUs requested and limited for the self-hosted server. Omit for no limit.
@@ -1640,11 +1554,6 @@ impl Instance {
     pub fn standbys(self, standbys: impl Into<Standbys>) -> Self { Self(self.0.with("standbys", standbys)) }
     /// Named volume for the self-hosted server's data directory.
     pub fn volume(self, volume: impl Into<Volume>) -> Self { Self(self.0.with("volume", volume)) }
-}
-
-impl Expiring {
-    /// Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.
-    pub fn renew(self, renew: impl Into<bool>) -> Self { Self(self.0.with("renew", renew)) }
 }
 
 impl Local {
@@ -1681,21 +1590,15 @@ impl Machine {
 }
 
 impl<Origin> Machine<Origin> {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     pub fn host(&self) -> Expression<Public> { self.0.output("host") }
 }
 
 impl MachineImage {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
 }
 
 impl MachinePool {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::resource_options! {}
     /// Boot disk of each member at AWS, Azure, Google Cloud or Incus.
     pub fn boot(self, boot: impl Into<BootDisk>) -> Self { Self(self.0.with("boot", boot)) }
@@ -1721,8 +1624,6 @@ impl Monitoring {
     pub fn keep(self, keep: impl Into<String>) -> Self { Self(self.0.with("keep", keep)) }
     /// Machine that probes routes and objectives from outside their entrances. Omit to use the first shared store that is no entrance and answers, or the first other machine in name order.
     pub fn probe_from(self, probe_from: impl Into<Machine>) -> Self { Self(self.0.with("probeFrom", probe_from)) }
-    /// Restore scheduled copies into disposable instances, and with `continuous` replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.
-    pub fn rehearsals(self, rehearsals: impl Into<Rehearsals>) -> Self { Self(self.0.with("rehearsals", rehearsals)) }
 }
 
 impl Nat {
@@ -1747,7 +1648,7 @@ impl Otlp {
 
 impl Override {
     /// Objects this backend does not create, by the app's resource key: one on the server that serves the app, one another environment grants, or an endpoint elsewhere.
-    pub fn resources(self, name: impl Into<String>, value: impl Into<OverrideResourcesValue>) -> Self { Self(self.0.with_row("resources", name, value)) }
+    pub fn resources(self, name: impl Into<String>, value: impl Into<Binding>) -> Self { Self(self.0.with_row("resources", name, value)) }
     /// How a new release takes over from the one that runs. By default all its copies start, get every visitor once they are ready, and the former ones stop.
     pub fn rollout(self, rollout: impl Into<Rollout>) -> Self { Self(self.0.with("rollout", rollout)) }
     /// Values that replace those of the app's settings under the same keys, each of the same type.
@@ -1793,8 +1694,6 @@ impl Postgres {
 }
 
 impl<Origin> Postgres<Origin> {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn authority(&self) -> Expression<Public> { self.0.output("authority") }
     pub fn database(&self) -> Expression<Public> { self.0.output("database") }
     pub fn host(&self) -> Expression<Public> { self.0.output("host") }
@@ -1822,8 +1721,6 @@ impl Bucket {
 }
 
 impl<Origin> Bucket<Origin> {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn access_key_id(&self) -> Expression<Public> { self.0.output("accessKeyId") }
     pub fn authority(&self) -> Expression<Public> { self.0.output("authority") }
     pub fn bucket(&self) -> Expression<Public> { self.0.output("bucket") }
@@ -1840,8 +1737,6 @@ impl Cache {
 }
 
 impl<Origin> Cache<Origin> {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn authority(&self) -> Expression<Public> { self.0.output("authority") }
     pub fn host(&self) -> Expression<Public> { self.0.output("host") }
     pub fn password(&self) -> Expression<Private> { self.0.output("password") }
@@ -1859,8 +1754,6 @@ impl Kv {
 }
 
 impl<Origin> Kv<Origin> {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn authority(&self) -> Expression<Public> { self.0.output("authority") }
     pub fn host(&self) -> Expression<Public> { self.0.output("host") }
     pub fn password(&self) -> Expression<Private> { self.0.output("password") }
@@ -1872,8 +1765,6 @@ impl<Origin> Kv<Origin> {
 }
 
 impl Stream {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn app(&self) -> Expression<Public> { self.0.output("app") }
     pub fn name(&self) -> Expression<Public> { self.0.output("name") }
     pub fn pool_url(&self) -> Expression<Private> { self.0.output("poolUrl") }
@@ -1894,8 +1785,6 @@ impl Stream {
 }
 
 impl<Name> Queue<Name> {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn name(&self) -> Expression<Public> { self.0.output("name") }
     pub fn pool_url(&self) -> Expression<Private> { self.0.output("poolUrl") }
     pub fn store(&self) -> Expression<Public> { self.0.output("store") }
@@ -1911,8 +1800,6 @@ impl<Name> Queue<Name> {
 }
 
 impl Receive {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn name(&self) -> Expression<Public> { self.0.output("name") }
     pub fn pool_url(&self) -> Expression<Private> { self.0.output("poolUrl") }
     pub fn store(&self) -> Expression<Public> { self.0.output("store") }
@@ -1923,8 +1810,6 @@ impl Receive {
 }
 
 impl Identity {
-    /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-    pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }
     pub fn audience(&self) -> Expression<Public> { self.0.output("audience") }
     pub fn callback_output(&self) -> Expression<Public> { self.0.output("callback") }
     pub fn client_id(&self) -> Expression<Public> { self.0.output("clientId") }
@@ -1939,8 +1824,6 @@ impl Identity {
 }
 
 impl ReservedAddress {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does.
@@ -1962,16 +1845,14 @@ impl RetireMachine {
 
 impl Route {
     crate::resource_options! {}
-    /// Edge network that publishes the route without opening a port of an entrance. Every public route of one hostname states the same edge.
-    pub fn edge(self, edge: impl Into<cloudflare::Tunnel>) -> Self { Self(self.0.with("edge", edge)) }
+    /// Who the route answers, and how. `public` publishes its hostname in the DNS zone. `private` answers over HTTPS at port 8443 of the addresses the entrances have in the environment's networks, and a DNS zone at its provider leads the hostname there. A `cloudflare.tunnel` publishes it without opening a port of an entrance. Every public route of one hostname states the same.
+    pub fn exposure(self, exposure: impl Into<Exposure>) -> Self { Self(self.0.with("exposure", exposure)) }
     /// URL path prefix that matches the path and its descendants. Defaults to `/`.
     pub fn path(self, path: impl Into<String>) -> Self { Self(self.0.with("path", path)) }
     /// Subdomain within the DNS zone. `*` answers for every name one level below the zone that no other route names, and `*.eu` for those below `eu`. Defaults to the zone apex for workloads and `auth` for identity.
     pub fn subdomain(self, subdomain: impl Into<String>) -> Self { Self(self.0.with("subdomain", subdomain)) }
     /// Time the reverse proxy waits for an upstream response. Omit for no limit.
     pub fn timeout(self, timeout: impl Into<String>) -> Self { Self(self.0.with("timeout", timeout)) }
-    /// Who the route answers. `public` publishes its hostname in the DNS zone. `private` answers over HTTPS at port 8443 of the addresses the entrances have in the environment's networks, and a DNS zone at its provider leads the hostname there.
-    pub fn visibility(self, visibility: impl Into<Visibility>) -> Self { Self(self.0.with("visibility", visibility)) }
     /// DNS zone override for this route. Defaults to the environment's zone.
     pub fn zone(self, zone: impl Into<Zone>) -> Self { Self(self.0.with("zone", zone)) }
 }
@@ -1995,8 +1876,6 @@ impl OpenBao {
 }
 
 impl SharedFilesystem {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::resource_options! {}
 }
 
@@ -2069,8 +1948,6 @@ impl Telemetry {
 }
 
 impl Volume {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::resource_options! {}
     /// Machines that can mount the volume at one time. Defaults to `single-machine`. On machines, the other choices need a shared filesystem as `storage`.
     pub fn access(self, access: impl Into<VolumeAccess>) -> Self { Self(self.0.with("access", access)) }
@@ -2085,8 +1962,6 @@ impl Volume {
 }
 
 impl Vpc {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     /// Have AWS or Google Cloud pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`.
@@ -2098,11 +1973,6 @@ impl Vpc {
     /// Provider, account and location of the network. Omit it for a private network that already connects the machines.
     pub fn provider(self, provider: impl Into<NetworkProvider>) -> Self { Self(self.0.with("provider", provider)) }
     pub fn subnets<Form>(self, subnets: impl Elements<Subnet, Form>) -> Self { Self(self.0.with_items("subnets", subnets).declaring("subnets")) }
-}
-
-impl ExternalZone {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
 }
 
 macro_rules! origin {
@@ -2255,10 +2125,6 @@ pub fn dotnet(path: impl Into<String>) -> Dotnet { Dotnet(Body::declared("dotnet
 /// - `path`: Path of the project relative to the repository root.
 #[track_caller]
 pub fn rust(path: impl Into<String>) -> Rust { Rust(Body::declared("rust", Some("rust"), None).with("path", path)) }
-
-/// Upload an executable from a path relative to the project. It gets the name the daemon's command starts with.
-#[track_caller]
-pub fn binary(file: impl Into<String>) -> BinaryFile { BinaryFile(Body::declared("binary", None, None).with("file", file)) }
 
 /// Existing machine reached over SSH.
 ///
@@ -2434,12 +2300,6 @@ pub fn ingress<EntrancesForm>(entrances: impl Elements<IngressEntrancesItem, Ent
 #[track_caller]
 pub fn instance(service: impl Into<ResourceKind>, name: impl Into<String>) -> Instance { Instance(Body::declared("instance", None, None).with("service", service).with_address("instance", name)) }
 
-/// Remove once the time has passed.
-///
-/// - `time`: Lifetime before automatic removal.
-#[track_caller]
-pub fn expiring(time: impl Into<String>) -> Expiring { Expiring(Body::declared("expiring", Some("expiring"), None).with("time", time)) }
-
 /// Development configuration for the computer running the engine.
 #[track_caller]
 pub fn local() -> Local { Local(Body::declared("local", None, None)) }
@@ -2570,10 +2430,11 @@ pub fn reserved_address(name: impl Into<String>, on: impl Into<Machine>) -> Rese
 
 /// Server to remove from its provider account, declared where its machine was.
 ///
-/// - `capacity`: Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.
-/// - `provider_id`: Provider-assigned ID of the server to retire. The environment must already manage it.
+/// The environment has to manage it.
+///
+/// - `machine`: Address of the former machine, such as `machine:web`. At Hostinger, the renewal of its server ends, and it runs until its paid term is over.
 #[track_caller]
-pub fn retire_machine(machine: impl Into<Machine>, capacity: impl Into<Capacity>, provider_id: impl Into<String>) -> RetireMachine { RetireMachine(Body::declared("retire_machine", None, None).with("machine", machine).with("capacity", capacity).with("providerId", provider_id)) }
+pub fn retire_machine(machine: impl Into<String>) -> RetireMachine { RetireMachine(Body::declared("retire_machine", None, None).with("machine", machine)) }
 
 /// Map a hostname and path to an app process, container, or identity endpoint.
 ///
@@ -2654,7 +2515,11 @@ pub fn static_route(to: impl Into<String>, via: impl Into<Machine>) -> StaticRou
 #[track_caller]
 pub fn s3_compatible(bucket: impl Into<String>, endpoint: impl Into<String>, region: impl Into<String>) -> S3Compatible { S3Compatible(Body::declared("s3_compatible", Some("s3Compatible"), None).with("bucket", bucket).with("endpoint", endpoint).with("region", region)) }
 
-/// Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.
+/// Existing PostgreSQL database for remote state.
+///
+/// The engine keeps it in the table `state_records`.
+///
+/// - `url`: PostgreSQL connection URI without a password, such as `postgresql://zirbana@state.internal/deployments?sslmode=verify-full`.
 #[track_caller]
 pub fn postgres_store(url: impl Into<String>) -> PostgresStore { PostgresStore(Body::declared("postgres_store", Some("postgresStore"), None).with("url", url)) }
 
@@ -2693,5 +2558,5 @@ pub fn external_zone(domain: impl Into<String>) -> ExternalZone { ExternalZone(B
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use declaration::{Admitted, Elements, Expression, Granted, Input, Named, Naming, Operand, Private, Public, Secrecy, Selection, Setting, Tree, Unnamed, setting};
+pub use declaration::{Admitted, Elements, Expression, Granted, Input, Naming, Operand, Private, Public, Secrecy, Selection, Setting, Tree, Unnamed, setting};
 pub use serde_json::{self, json};

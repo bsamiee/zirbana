@@ -44,7 +44,7 @@ async fn order(counter: &Machine, number: u32, ending: &str) -> Outcome {
 #[tokio::test]
 async fn every_order_taken_while_mail_stood_apart_for_an_hour_reaches_it_once_over_a_way_that_leaves_with_the_queue_but_not_before_its_last_message() -> Outcome {
     const MAIL: &str = "mail_db";
-    const DELIVERED: &str = "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)";
+    const DELIVERED: &str = "NOT EXISTS (SELECT FROM jobs.outbox WHERE settled_at IS NULL)";
     const RELAYING: &str = "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1
         AND (classid::bigint << 32) | objid::bigint IN (SELECT jobs.lock_id('relay', destination) FROM jobs.queue)";
     const DUE: &str = "SELECT message #>> '{}' FROM jobs.job WHERE visible_at <= jobs.now() ORDER BY (message #>> '{}')::int";
@@ -81,7 +81,7 @@ async fn every_order_taken_while_mail_stood_apart_for_an_hour_reaches_it_once_ov
     }
     order(counter, 10, "ROLLBACK").await?;
     counter.until(SHOP, &format!("NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = {session})")).await?;
-    counter.holds(SHOP, "count(*) = 9 FROM jobs.outbox WHERE acknowledged_at IS NULL").await?;
+    counter.holds(SHOP, "count(*) = 9 FROM jobs.outbox WHERE settled_at IS NULL").await?;
     office.holds(MAIL, "count(*) = 1 FROM jobs.job").await?;
     apart.end().await?;
     counter.until(SHOP, DELIVERED).await.map_err(|error| format!("{error}\n{}", backend.journals("")))?;

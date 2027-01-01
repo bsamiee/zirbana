@@ -3,11 +3,14 @@ use nonempty_collections::NEBTreeSet;
 use zirbana::names::Email;
 use zirbana::provider::{DnsZone, ProviderName};
 use zirbana::route::{Acme, Authority, ExternalAccount};
-use zirbana_certificates::acme::{LetsEncrypt, Order};
+use zirbana_certificates::acme::{LetsEncrypt, Order, Renewal};
 use zirbana_certificates::{Certificate, PrivateKey, SubjectName};
 use zirbana_dns::{Publication, Stage};
+use zirbana_provisioning::procedure::{self, Cause, Undo};
+use zirbana_provisioning::record::Request;
 
 use super::{Infrastructure, stored};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,13 +40,6 @@ pub struct IssuedCertificate {
     pub names: NEBTreeSet<SubjectName>,
     pub fingerprint: String,
     pub expires: Timestamp,
-}
-
-#[stored]
-pub struct RenewalSchedule {
-    pub fingerprint: String,
-    pub at: Timestamp,
-    pub ask_again: Timestamp,
 }
 
 #[stored(strum::EnumTryAs)]
@@ -89,37 +85,52 @@ pub enum OrderOutcome {
     Refused(String),
 }
 
-#[stored(Default)]
+#[stored]
+pub enum OrderStage {
+    Ordering(Order),
+    Ending(OrderOutcome),
+}
+
+#[stored]
 pub struct OrderProgress {
-    pub order: Option<Order> = None,
+    pub stage: OrderStage,
     pub proofs: Vec<Proof> = Vec::new(),
-    pub outcome: Option<OrderOutcome> = None,
     pub not_before: Option<Timestamp> = None,
 }
 
 impl OrderProgress {
     pub(crate) fn is_published(&self) -> bool {
-        let mut stages = self.proofs.iter().map(|proof| &proof.publication.stage);
-        stages.all(|stage| *stage == Stage::Served || self.outcome.is_some() && matches!(stage, Stage::Accepted { .. }))
+        self.proofs.iter().all(|proof| matches!((&self.stage, &proof.publication.stage), (_, Stage::Served) | (OrderStage::Ending(_), Stage::Accepted { .. })))
     }
 
     pub(crate) fn ended(self, outcome: OrderOutcome) -> Self {
         let proofs = self.proofs.into_iter().map(|proof| Proof { publication: proof.publication.revised([]), ..proof });
-        Self { proofs: proofs.collect(), outcome: Some(outcome), .. }
+        Self { stage: OrderStage::Ending(outcome), proofs: proofs.collect(), .. }
     }
 
     pub(super) fn stage(&self) -> &'static str {
-        match &self.outcome {
-            Some(_) => "taking the proofs back",
-            None if !self.is_published() => "publishing the proofs",
-            None if self.proofs.is_empty() => "ordering",
-            None => "waiting for the authority",
+        match &self.stage {
+            OrderStage::Ending(_) => "taking the proofs back",
+            OrderStage::Ordering(_) if !self.is_published() => "publishing the proofs",
+            OrderStage::Ordering(_) if self.proofs.is_empty() => "ordering",
+            OrderStage::Ordering(_) => "waiting for the authority",
+        }
+    }
+}
+
+impl procedure::Stage<Infrastructure> for OrderProgress {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+        match cause {
+            Cause::Failed(error) if !matches!(error.class(), FailureClass::Refused | FailureClass::Defect) => Undo::Irreversible,
+            _ if matches!(self.stage, OrderStage::Ending(_)) => Undo::Stage(self),
+            _ if self.proofs.is_empty() => Undo::Nothing,
+            _ => Undo::Stage(self.ended(OrderOutcome::Refused(cause.to_string()))),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-zirbana::Rewrite! { Infrastructure: Certificate, NEBTreeSet<SubjectName>, Order, PrivateKey, Publication }
+zirbana::Rewrite! { Infrastructure: Certificate, NEBTreeSet<SubjectName>, Order, PrivateKey, Publication, Renewal }
 
-fn directory(authority: Option<&Authority>) -> String { authority.map_or_else(|| LetsEncrypt::Production.url().to_owned(), |authority| authority.directory.as_ref().to_string()) }
+pub(crate) fn directory(authority: Option<&Authority>) -> String { authority.map_or_else(|| LetsEncrypt::Production.url().to_owned(), |authority| authority.directory.as_ref().to_string()) }

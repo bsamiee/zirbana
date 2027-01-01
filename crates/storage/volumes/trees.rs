@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use futures::future::{join, join_all};
 use hex::FromHex;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::task::spawn_blocking;
+use tokio::time::{Instant, timeout};
 use walkdir::WalkDir;
 use zirbana_machine::commands::shell;
 use zirbana_machine::files::Owner;
@@ -27,31 +27,27 @@ use crate::mounts::Mount;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub enum Writers<'mounts> {
-    Running,
-    Stopped(&'mounts [(&'mounts Machine, &'mounts Mount)]),
+pub struct Pause<'mounts> {
+    pub writers: &'mounts [(&'mounts Machine, &'mounts Mount)],
+    pub limit: Duration = Duration::from_mins(1),
+    pub within: Duration = Duration::from_mins(5),
 }
 
-impl Writers<'_> {
+impl Pause<'_> {
     pub(crate) async fn flush(self) -> Result<(), VolumeError> {
-        let mounts: &[(&Machine, &Mount)] = match self {
-            Self::Running => &[],
-            Self::Stopped(mounts) => mounts,
-        };
-        let flushing = mounts.iter().map(async |(machine, mount)| machine.root().exec([Path::new("sync"), Path::new("--file-system"), Path::new("--"), &mount.path]).await);
-        Ok(join_all(flushing).await.into_iter().collect::<Result<Vec<_>, _>>().map(drop)?)
+        let flushing = self.writers.iter().map(async |(machine, mount)| Tree::new(machine.root(), &mount.path).flush().await);
+        join_all(flushing).await.into_iter().collect()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Basis {
+pub(crate) enum Basis {
     Linked(PathBuf),
     Copied(PathBuf),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::VariantArray)]
-#[serde(rename_all = "camelCase")]
-pub enum Attribute {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::Display, strum::VariantArray)]
+enum Attribute {
     #[strum(to_string = "access control lists")]
     Acls,
     #[strum(to_string = "extended attributes")]
@@ -74,11 +70,11 @@ impl Attribute {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Copied {
-    pub files: u64,
-    pub refused: BTreeSet<Attribute>,
-    pub remarks: String,
+#[derive(Debug)]
+struct Copied {
+    refused: BTreeSet<Attribute>,
+    remarks: String,
+    has_vanished: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -90,14 +86,6 @@ pub struct Tree {
 }
 
 impl Tree {
-    const CLONES: &str = r#"
-    clones() (
-        probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 3<>"$probe" && rm -- "$probe" || exit 2
-        probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 4<>"$probe" && rm -- "$probe" || exit 2
-        printf x >&3
-        cp --reflink=always -- /dev/fd/3 /dev/fd/4 2>/dev/null || exit 1
-    )"#;
-
     pub fn new(machine: Machine, path: impl Into<PathBuf>) -> Self { Self { machine, path: path.into(), .. } }
     pub fn path(&self) -> &Path { &self.path }
 
@@ -114,19 +102,26 @@ impl Tree {
         self.machine.with_shell(&shell(OPEN).args([&self.path]), reading).await.map_err(VolumeError::from)?
     }
 
+    pub(crate) async fn flush(&self) -> Result<(), VolumeError> { Ok(self.machine.exec([Path::new("sync"), Path::new("--file-system"), Path::new("--"), self.path()]).await.map(drop)?) }
+
     pub(crate) async fn clones(&self) -> Result<bool, VolumeError> {
-        const PROBE: &str = r#"clones "$1"; case $? in 0) printf cloned;; 1) ;; *) exit 1;; esac"#;
-        Ok(!self.machine.exec(shell(&[Self::CLONES, PROBE].join("\n")).args([&self.path])).await?.is_empty())
+        const PROBE: &str = r#"
+            probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 3<>"$probe" && rm -- "$probe" || exit
+            probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 4<>"$probe" && rm -- "$probe" || exit
+            printf x >&3
+            cp --reflink=always -- /dev/fd/3 /dev/fd/4 2>/dev/null && printf cloned || :"#;
+        Ok(!self.machine.exec(shell(PROBE).args([&self.path])).await?.is_empty())
+    }
+
+    pub(crate) async fn reflink(&self, stage: &Self, options: &[&str]) -> Result<(), VolumeError> {
+        let words = ["cp", "-a", "--reflink=always", "-T"].into_iter().chain(options.iter().copied()).chain(["--"]).map(Path::new);
+        Ok(stage.machine.exec(words.chain([self.files(), stage.path()])).await.map(drop)?)
     }
 
     pub(crate) async fn dress(&self, Permissions { owner, mode }: &Permissions, depth: Depth) -> Result<(), VolumeError> {
         const DRESS: &str = r#"
-            set -e
-            case $2 in
-                '') ;;
-                *:*) chown "$4" -- "$2" "$1";;
-                *) chown "$4" -- "$2:$(id -g -- "$2" 2>/dev/null || echo 0)" "$1";;
-            esac
+            user=${2%%:*} group=${2#"${2%%:*}"}
+            test -z "$2" || chown "$4" -- "$user${group:-:$(id -g -- "$user" 2>/dev/null || echo 0)}" "$1" || exit
             test -z "$3" || chmod -- "$3" "$1""#;
         let (owner, mode) = (owner.as_ref().map_or_default(Owner::to_string), mode.map_or_default(|mode| format!("{mode:o}")));
         let command = shell(DRESS).args([&self.path]).args([owner.as_str(), &mode, depth.into()]);
@@ -191,38 +186,54 @@ impl Tree {
 
     // --- [TRANSFERS]
 
-    pub async fn copy(&self, target: &Path, basis: Option<Basis>, refused: &BTreeSet<Attribute>, writers: Writers<'_>, within: Duration) -> Result<Copied, VolumeError> {
+    pub(crate) async fn copy_at_standstill<E: From<VolumeError>>(
+        &self,
+        stage: &Self,
+        basis: Option<Basis>,
+        keeping: impl Future<Output = Result<(), VolumeError>>,
+        pause @ Pause { limit, within, .. }: Pause<'_>,
+        pausing: impl Future<Output = Result<(), E>>,
+    ) -> Result<String, E> {
+        let looking = async |basis: Option<Basis>, refused: &BTreeSet<Attribute>| {
+            let started = Instant::now();
+            let copied = self.copy(stage, basis, refused).await?;
+            Ok::<_, VolumeError>((started.elapsed(), copied))
+        };
+        self.machine.ensure_program("rsync", "rsync", within).await.map_err(VolumeError::from)?;
+        let (first, Copied { refused, remarks, .. }) = looking(basis, &BTreeSet::new()).await?;
+        let look = if first > limit { looking(None, &refused).await?.0 } else { first };
+        let slow = || self.refused(VolumeRefusal::Slow { limit, look: Some(look) });
+        keeping.await?;
+        (look <= limit).ok_or_else(slow)?;
+        pausing.await?;
+        let last = async {
+            pause.flush().await?;
+            self.copy(stage, None, &refused).await
+        };
+        let Copied { has_vanished, .. } = timeout(limit, last).await.map_err(|_| slow())??;
+        (!has_vanished).ok_or_else(|| self.refused(VolumeRefusal::Changed))?;
+        Ok(remarks)
+    }
+
+    async fn copy(&self, stage: &Self, basis: Option<Basis>, refused: &BTreeSet<Attribute>) -> Result<Copied, VolumeError> {
         const COPY: &str = r#"
-            look() {
-                case $(stat -f -c %T -- "$1") in nfs*)
-                    find "$1" -type f -print0 | xargs -0r -n 256 -P 8 sh -c 'for file do true <"$file" || :; done' sh;;
+            source=$1 target=$2 basis=$3
+            shift 3
+            for folder in "$source" ${basis:+"$basis"}; do
+                case $(stat -f -c %T -- "$folder") in nfs*)
+                    find "$folder" -type f -print0 | xargs -0r -n 256 -P 8 sh -c 'for file do true <"$file" || :; done' sh;;
                 esac
-            }
-            source=$1 target=$2 kind=$3 basis=$4
-            shift 4
-            case $kind in
-                linked) set -- "--link-dest=$basis" "$@";;
-                copied)
-                    if test -z "$(ls -A -- "$target")" && clones "$target"; then
-                        cp -a --no-preserve=links --reflink=always -T -- "$basis" "$target" || exit
-                    else
-                        look "$basis"
-                        set -- "--copy-dest=$basis" "$@"
-                    fi;;
-            esac
-            look "$source"
-            rsync --archive --hard-links --sparse --numeric-ids --modify-window=-1 --delete --stats --no-human-readable "$@" -- "$source/" "$target/"
+            done
+            rsync --archive --hard-links --sparse --numeric-ids --modify-window=-1 --delete "$@" -- "$source/" "$target/"
             status=$?
             case $status in 0|24) sync --file-system -- "$target" || exit;; esac
             exit "$status""#;
-        self.machine.ensure_program("rsync", "rsync", within).await?;
-        writers.flush().await?;
-        let (kind, basis) = match basis {
-            None => ("", PathBuf::new()),
-            Some(Basis::Linked(basis)) => ("linked", basis),
-            Some(Basis::Copied(basis)) => ("copied", basis),
+        let (read, compared) = match &basis {
+            None => (Path::new(""), None),
+            Some(Basis::Linked(folder)) => (Path::new(""), Some([Path::new("--link-dest"), folder])),
+            Some(Basis::Copied(folder)) => (folder.as_path(), Some([Path::new("--copy-dest"), folder])),
         };
-        let script = shell(&[Self::CLONES, COPY].join("\n")).args([self.files(), target, Path::new(kind), &basis]);
+        let script = shell(COPY).args([self.files(), stage.path(), read]).args(compared.into_iter().flatten());
         let copying = async |refused: &BTreeSet<Attribute>| {
             let options = Attribute::VARIANTS.iter().filter(|attribute| !refused.contains(attribute)).flat_map(|attribute| attribute.options());
             self.machine.run(script.clone().args(options)).await
@@ -231,15 +242,13 @@ impl Tree {
         let complaints = String::from_utf8_lossy(first.stderr.trim_ascii_end()).into_owned();
         let found = Attribute::VARIANTS.iter().filter(|attribute| refused.contains(attribute) || complaints.contains(attribute.complaint())).copied().collect::<BTreeSet<_>>();
         let output = if found == *refused { first } else { copying(&found).await? };
-        let stats = match (output.status, writers) {
-            (ExitStatus::Exited(24), Writers::Running) => output.stdout,
-            (ExitStatus::Exited(24), Writers::Stopped(_)) => return Err(self.refused(VolumeRefusal::Changed)),
-            _ => self.machine.require_success(output, "rsync")?,
+        let has_vanished = match output.status {
+            ExitStatus::Exited(24) => true,
+            ExitStatus::Exited(23) if has_only_lost_files(&output.stderr) => true,
+            _ => self.machine.require_success(output, "rsync").map(|_| false)?,
         };
-        let regular = |line: &str| line.strip_prefix("Number of files: ")?.split_once("reg: ")?.1.split([',', ')']).next()?.parse().ok();
-        let files = String::from_utf8_lossy(&stats).lines().find_map(regular).unwrap_or(0);
         let lost = (!found.is_empty()).then(|| format!("the filesystem takes no {} of these files\n{complaints}", found.iter().format(" and ")).trim_end().to_owned());
-        Ok(Copied { files, refused: found, remarks: lost.unwrap_or_default() })
+        Ok(Copied { refused: found, remarks: lost.unwrap_or_default(), has_vanished })
     }
 
     pub(crate) async fn link(&self, shared: &Manifest, stage: &Self) -> Result<(), VolumeError> {
@@ -334,3 +343,9 @@ fn walk(root: &Path, known: &Manifest) -> io::Result<Manifest> {
 }
 
 fn names(files: impl IntoIterator<Item: AsRef<OsStr>>) -> Vec<u8> { files.into_iter().flat_map(|file| [b"./", file.as_ref().as_bytes(), b"\0"].concat()).collect() }
+
+fn has_only_lost_files(stderr: &[u8]) -> bool {
+    let complaints = String::from_utf8_lossy(stderr);
+    let mut complaints = complaints.lines().filter(|line| line.starts_with("rsync: ")).peekable();
+    complaints.peek().is_some() && complaints.all(|line| line.ends_with("No such file or directory (2)"))
+}

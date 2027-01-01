@@ -1,23 +1,18 @@
-#![feature(default_field_values)]
+#![cfg_attr(target_os = "linux", feature(default_field_values))]
+#![cfg(target_os = "linux")]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod accounts;
+mod azure;
+mod fencing;
+mod google;
+mod health;
 mod host;
+mod hostinger;
+mod incus;
+mod logins;
 mod machines;
-
-cfg_select! {
-    target_os = "linux" => {
-        mod accounts;
-        mod azure;
-        mod fencing;
-        mod google;
-        mod health;
-        mod hostinger;
-        mod incus;
-        mod inventory;
-        mod logins;
-        mod offers;
-        mod suppliers;
-    }
-    _ => {}
-}
+mod offers;
+mod suppliers;
+mod survey;

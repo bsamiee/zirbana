@@ -5,17 +5,18 @@ use bollard::models::{ContainerCreateBody, HostConfig};
 use futures::future::{OptionFuture, join_all};
 use itertools::{Itertools, chain};
 use sha2::{Digest, Sha256};
+use zirbana_docker::DockerError;
 use zirbana_docker::containers::files::{Upload, UploadChange};
-use zirbana_docker::{DockerError, ProjectClient};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use super::{LIMITS, Origin, ReplicatedServer, SETTINGS};
 use crate::configuration;
+use crate::docker::Container;
 use crate::docker::archiving::Program;
 use crate::docker::containers::{CONFIG, upload};
 use crate::docker::programs::{ISOLATION, Postmaster, Session, with_container};
 use crate::errors::PostgresError;
-use crate::pgbackrest::{Archive, Archiving, Recovery, Stanza, Target, Writer};
+use crate::pgbackrest::{Archiving, Recovery, Stanza, Target, Writer};
 use crate::replication::{AUTHORITY, DataDirectory, Lsn, Member, MemberName, Membership, Mode, Position, control_file, recorded_position};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -41,7 +42,7 @@ impl Files {
 
 #[derive(Clone, Copy)]
 pub(super) struct Directory<'run> {
-    server: &'run ReplicatedServer,
+    server: &'run ReplicatedServer<'run>,
     session: Session<'run>,
 }
 
@@ -65,11 +66,8 @@ sync "$(dirname "$PGDATA")"
 rm --recursive --force "$PGDATA.former"
 "#;
 
-    // --- [CONTENTS]
-
     pub(super) async fn read(self) -> Result<Option<DataDirectory>, PostgresError> {
         const UNFINISHED: &str = r#"[ -s "$PGDATA/PG_VERSION" ] || [ ! -e "$PGDATA.staged" ] || echo unfinished"#;
-        const HISTORY: &str = r#"[ ! -e "$PGDATA/pg_wal/$1.history" ] || cat "$PGDATA/pg_wal/$1.history""#;
         const END: &str = r#"pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --stats 2>/dev/null | head --lines=1"#;
         const CONTROL: &str = r#"
 [ -s "$PGDATA/PG_VERSION" ] || exit 0
@@ -78,10 +76,10 @@ cd "$PGDATA"
 [ ! -e standby.signal ] || [ ! -e timelines.passed ] || xargs --no-run-if-empty rm --force <timelines.passed
 rm --force timelines.passed
 pg_controldata --pgdata="$PGDATA"
-[ ! -e "$PGDATA/standby.signal" ] || echo "Signal: $(cat "$PGDATA/standby.signal")"
 "#;
+        let (server, container) = (self.server, self.session.commands.container);
         if !self.run(UNFINISHED, &[]).await?.is_empty() {
-            self.replace(&self.server.source(self.session.commands.client).await?).await?;
+            self.replace(&server.source().await?).await?;
         }
         let printed = self.run(CONTROL, &[]).await?;
         let facts = control_file(&printed);
@@ -92,17 +90,17 @@ pg_controldata --pgdata="$PGDATA"
         let points = points.map(|(timeline, lsn)| recorded_position(&facts, timeline, lsn).ok());
         let latest = points.into_iter().flatten().max_by_key(|point| (point.timeline, point.lsn));
         let start = latest.ok_or_else(|| PostgresError::refused("data directory", "has an unreadable control file"))?;
-        let mode = Mode::of_signal(facts.get("Signal").copied());
+        let mode = Mode::of_signal(server.read_data(container, "standby.signal").await?.as_deref());
 
-        let history = self.run(HISTORY, &[&format!("{:08X}", start.timeline)]).await?;
-        let ancestors = history.lines().filter_map(|line| {
+        let history = server.read_data(container, &format!("pg_wal/{:08X}.history", start.timeline)).await?;
+        let ancestors = history.iter().flat_map(|history| history.lines()).filter_map(|line| {
             let (timeline, lsn) = line.split_whitespace().next_tuple()?;
             Some((timeline.parse::<u32>().ok()?, lsn.parse::<Lsn>().ok()?))
         });
         let ancestors = ancestors.collect();
         let written = OptionFuture::from((mode != Mode::Following).then(async || self.run(END, &[&start.timeline.to_string(), &start.lsn.to_string()]).await)).await.transpose()?;
         let end = written.and_then(|printed| printed.trim().trim_end_matches(':').rsplit_once(' ')?.1.parse::<Lsn>().ok());
-        Ok(Some(DataDirectory { position: Position { lsn: end.unwrap_or(start.lsn), ..start }, ancestors, mode, is_running: false }))
+        Ok(Some(DataDirectory { position: Position { lsn: end.unwrap_or(start.lsn), ..start }, ancestors, mode }))
     }
 
     pub(super) async fn mark(self, mode: Mode) -> Result<(), PostgresError> {
@@ -135,25 +133,21 @@ done
         let floor = match mode {
             Mode::Writing => String::new(),
             Mode::Waiting | Mode::Following | Mode::Diverged => {
-                let configuration = server.container(docker).read_configuration().await?;
+                let configuration = server.container.read_configuration().await?;
                 docker.upload(session.commands.container, &[upload(CONFIG, configuration)]).await?;
                 let recorded = session.recorded_limits().await?;
                 self.run(FLOOR, &chain!([CONFIG], recorded.iter().map(String::as_str)).collect_vec()).await?
             }
         };
-        let Files { uploads, .. } = Files::new(&server.membership, mode, []);
+        let Files { uploads, .. } = Files::new(server.membership, mode, []);
         Ok(docker.upload(container, &chain!(uploads, [upload(LIMITS, floor)]).collect_vec()).await?)
     }
 
     pub(super) async fn with_isolated<T>(self, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         self.configure(self.session.commands.container, Mode::Diverged).await?;
         let options = chain!([("config_file", CONFIG)], ISOLATION).flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")]);
-        let mut postmaster = Postmaster::start(self.session, &chain!(["postgres".to_owned()], options).collect_vec(), Duration::MAX).await?;
-        let outcome = postmaster.during(run).await;
-        PostgresError::cleaned(outcome, postmaster.stop().await)
+        Postmaster::start(self.session, &chain!(["postgres".to_owned()], options).collect_vec(), Duration::MAX).await?.finish(run).await
     }
-
-    // --- [COPIES]
 
     pub(super) async fn replace(self, source: &(MemberName, Member)) -> Result<Origin, PostgresError> {
         const CROWDED: &str = r#"
@@ -187,15 +181,14 @@ mv --no-target-directory "$PGDATA" "$PGDATA.staged"
         if own.timeline == source.position.timeline {
             return Ok(Err(PostgresError::refused("data directory", format_args!("was written on timeline {} beside `{name}`, and `pg_rewind` takes both for one", own.timeline))));
         }
-        let membership = &self.server.membership;
+        let ReplicatedServer { membership, container: Container { data_directory: directory, .. }, .. } = *self.server;
         self.prepare(name).await?;
         let (origin, configuration) = (format!("--source-server={}", membership.conninfo_of(name)?), format!("--config-file={SETTINGS}"));
         let archive = membership.stanza.iter().flat_map(|_| [configuration.as_str(), "--restore-target-wal"]);
         let options = chain!([origin.as_str()], archive).collect_vec();
-        let directory = self.server.data_directory.as_str();
         let attempt = async || self.run(REWIND, &chain!([directory, "--dry-run"], options.iter().copied()).collect_vec()).await;
         if attempt().await.is_err() {
-            membership.reserve_wal(&self.session.commands.client.host().machine, name).await?;
+            self.server.reserve_wal(name).await?;
             if let Err(reason) = attempt().await {
                 return Ok(Err(reason));
             }
@@ -232,41 +225,36 @@ gosu postgres pgbackrest --stanza="$stanza" --pg1-path="$PGDATA.staged" "$@" res
     async fn leading_backup(self, stanza: &Stanza, source: &Member) -> Option<Recovery> {
         let Position { system, timeline, .. } = source.position;
         let writer = Writer { system, timeline, archived: None, archived_through: Some(source.time) };
-        let read = Program { commands: self.session.commands, stanza }.reader(NonZero::<usize>::MIN).archive(&Archive::default(), Some(writer)).await;
+        let read = Program { commands: self.session.commands, stanza }.reader(NonZero::<usize>::MIN).archive(None, Some(writer)).await;
         let archive = read.inspect_err(|failure| tracing::warn!(error = %Report::new(failure), %stanza, "copies a member from another one, as its archive cannot be read")).ok()?;
         Target::Newest.resolve(&archive).ok().filter(|recovery| (recovery.backup().position.system, recovery.timeline()) == (system, timeline))
     }
 
     async fn prepare(self, source: &MemberName) -> Result<(), PostgresError> {
-        let Self { server: server @ ReplicatedServer { membership, .. }, session } = self;
+        let Self { server: server @ ReplicatedServer { membership, container, .. }, session } = self;
         let docker = session.commands.client;
-        membership.reserve_wal(&docker.host().machine, source).await?;
+        server.reserve_wal(source).await?;
         let Files { uploads, .. } = Files::new(membership, Mode::Following, []);
-        let (primary, paths) = (server.container(docker).primary_name(), membership.stanza.iter().flat_map(|_| Archiving::FILES));
+        let (primary, paths) = (container.primary_name(), membership.stanza.iter().flat_map(|_| Archiving::FILES));
         let reading = paths.map(async |path| Ok::<_, DockerError>(docker.read_file(&primary, path).await?.map(|contents| upload(path, contents))));
         let archive = join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(docker.upload(session.commands.container, &chain!(uploads, archive.into_iter().flatten()).collect_vec()).await?)
     }
 
-    // --- [PROGRAMS]
-
     pub(super) async fn control_data(self) -> Result<String, PostgresError> { self.run(r#"pg_controldata --pgdata="$PGDATA""#, &[]).await }
 
     pub(super) async fn stop(self) -> Result<(), PostgresError> {
-        let docker = self.session.commands.client;
-        Ok(docker.stop(&self.server.container(docker).primary_name()).await?)
+        let Container { docker, .. } = self.server.container;
+        Ok(docker.stop(&self.server.container.primary_name()).await?)
     }
 
-    async fn run(self, script: &str, arguments: &[&str]) -> Result<String, PostgresError> {
-        let session = Session { settings: &[], ..self.session };
-        Ok(String::from_utf8_lossy_owned(session.run("sh", &[&["-ec", script, "sh"], arguments].concat(), None).await?))
-    }
+    async fn run(self, script: &str, arguments: &[&str]) -> Result<String, PostgresError> { Session { settings: &[], ..self.session }.script(script, arguments).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ReplicatedServer {
-    pub(super) async fn exclusively<T>(&self, docker: &ProjectClient, patience: Duration, run: impl AsyncFnOnce(Directory<'_>) -> Result<T, PostgresError>) -> Result<Option<T>, PostgresError> {
+impl ReplicatedServer<'_> {
+    pub(super) async fn exclusively<T>(&self, patience: Duration, run: impl AsyncFnOnce(Directory<'_>) -> Result<T, PostgresError>) -> Result<Option<T>, PostgresError> {
         const BUSY: u32 = 75;
         const LOCK: &str = r#"
 mkdir --parents "$(dirname "$PGDATA")"
@@ -274,8 +262,8 @@ exec 9>"$PGDATA.lock"
 flock --timeout "$1" --conflict-exit-code "$2" 9
 sleep infinity </dev/null >/dev/null 2>&1 &
 "#;
-        let name = self.container(docker).primary_name();
-        let environment = [format!("PGDATA={}", self.data_directory), "LC_ALL=C".to_owned(), "TZ=UTC".to_owned()];
+        let (Container { docker, data_directory, .. }, name) = (self.container, self.container.primary_name());
+        let environment = [format!("PGDATA={data_directory}"), "LC_ALL=C".to_owned(), "TZ=UTC".to_owned()];
         let host = HostConfig { volumes_from: Some(vec![name.clone()]), network_mode: Some(docker.project.network().name), ..HostConfig::default() };
         let body = ContainerCreateBody { image: Some(docker.image_of(&name).await?.id.to_string()), env: Some(environment.into()), host_config: Some(host), ..ContainerCreateBody::default() };
         let locked = async |session: Session<'_>| match session.commands().exec(["sh", "-ec", LOCK, "sh", &patience.as_secs().to_string(), &BUSY.to_string()]).await {
@@ -285,6 +273,6 @@ sleep infinity </dev/null >/dev/null 2>&1 &
                 run(Directory { server: self, session }).await.map(Some)
             }
         };
-        with_container(docker, body, None, locked).await
+        with_container(docker, body, locked).await
     }
 }

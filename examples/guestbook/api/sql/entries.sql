@@ -1,8 +1,8 @@
 -- --- [TYPES] ---------------------------------------------------------------------------
 
-CREATE TABLE public.entries (
-    id uuid PRIMARY KEY DEFAULT uuidv7(),
-    message text NOT NULL
+create table public.entries (
+    id uuid primary key default uuidv7(),
+    message text not null
 );
 
-CREATE INDEX entries_message ON public.entries USING gin (message gin_trgm_ops);
+create index entries_message on public.entries using gin (message gin_trgm_ops);

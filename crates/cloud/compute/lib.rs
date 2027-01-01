@@ -10,7 +10,6 @@ pub mod disks;
 pub mod fencing;
 pub mod hardware;
 pub mod health;
-pub mod inventory;
 mod logins;
 pub mod machines;
 pub mod offers;

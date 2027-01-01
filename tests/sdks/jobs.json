@@ -2,7 +2,7 @@
   "opening": {
     "source": { "url": "postgres://media@db/media", "pool_url": "postgres://media@pool/media", "name": "uploads" },
     "slots": 2,
-    "worker": { "message": { "type": "array", "items": { "type": "array" } }, "grace_period": "8000000us", "timeout": "90000000us", "retry": { "attempts": 3, "initial": "1000us", "cap": "2000us", "jitter": false }, "version": "v2", "origin": { "process": "app:media/process:uploads", "release": "r-41" }, "replica": "2" }
+    "worker": { "message": { "type": "array", "items": { "type": "array" } }, "grace_period": "8000000us", "timeout": "90000000us", "retry": { "attempts": 3, "initial": "1000us", "cap": "2000us", "jitter": false }, "version": "v2" }
   },
   "failure": "no such upload",
   "reasons": ["988ab592-4610-3f43-9ab2-06ae42292ad4", "delivery a1", "no such upload"],
@@ -114,7 +114,7 @@
     },
     {
       "name": "a reader of a stream begins where it asks, under the name of its app, and learns the place of each record",
-      "group": { "name": "media/thumbnails", "from": { "at": 12 } },
+      "group": { "name": "media/thumbnails", "from": "12" },
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01.123456Z", "headers": { "tenant": "acme" }, "position": 12, "payload": [["describe"]] } }],
@@ -156,13 +156,6 @@
         { "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"]] } }], "worker": [] }
       ],
       "reasons": ["lost"],
-      "fails": true
-    },
-    {
-      "name": "an acknowledgement cut short is none",
-      "turns": [
-        { "engine": [], "raw": "\"shutdown\"", "worker": [] }
-      ],
       "fails": true
     },
     {
@@ -632,7 +625,7 @@
       "results": [{ "reserved": 3 }]
     },
     {
-      "name": "a commit that PostgreSQL refused fails at once, and one that a stopping server broke off is looked up before",
+      "name": "a commit that fails is looked up before its failure reaches the handler",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "try": [{ "commit": "completion", "fails": "23505" }] }]] } }],
@@ -640,24 +633,16 @@
         },
         {
           "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "5d1c8f0a-6a0e-5b1f-9d5e-0c1f7a3b9e42", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": "read" } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "5d1c8f0a-6a0e-5b1f-9d5e-0c1f7a3b9e42", "unknown": false } } } }],
           "worker": [{ "end": { "delivery": "a1", "request": 1, "failure": { "reason": "no such upload", "code": "23505" } } }, { "complete": { "delivery": "a1", "outcome": "completed" } }]
-        },
-        {
-          "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[{ "try": [{ "commit": "completion", "fails": "57P01" }] }]] } }],
-          "worker": [{ "call": { "delivery": "b1", "request": 1, "action": { "open": { "operation": "completion" } } } }]
-        },
-        {
-          "engine": [{ "answer": { "delivery": "b1", "request": 1, "value": { "opened": { "key": "5d1c8f0a-6a0e-5b1f-9d5e-0c1f7a3b9e42", "unknown": false } } } }],
-          "worker": [{ "call": { "delivery": "b1", "request": 1, "action": "read" } }]
-        },
-        {
-          "engine": [{ "answer": { "delivery": "b1", "request": 1, "value": { "opened": { "key": "5d1c8f0a-6a0e-5b1f-9d5e-0c1f7a3b9e42", "unknown": false } } } }],
-          "worker": [{ "end": { "delivery": "b1", "request": 1, "failure": { "reason": "no such upload", "code": "57P01" } } }, { "complete": { "delivery": "b1", "outcome": "completed" } }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
-      "effects": ["completion", "completion"],
-      "caught": [{ "state": "23505" }, { "state": "57P01" }]
+      "effects": ["completion"],
+      "caught": [{ "state": "23505" }]
     },
     {
       "name": "a commit that nobody can confirm is told to its handler by job and delivery",

@@ -23,4 +23,5 @@ pub use leases::Terms;
 pub use rehearsal::{Download, Proof, Rehearsal};
 pub use repository::Repository;
 pub use retention::{Policy, Pruned, RetainedArchive};
-pub use stores::{Hold, Store, Versions};
+pub use stores::{Backend, Hold, Object, ObjectVersion, Store, Upload, Versions};
+pub use zirbana_object_storage::transfers::Uploaded;

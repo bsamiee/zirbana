@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use zirbana_provisioning::execution::{Ledger, Run};
 use zirbana_provisioning::graph::{Action, Change, Reason};
-use zirbana_provisioning::outputs::{self, Secret};
+use zirbana_provisioning::outputs::Secret;
 use zirbana_provisioning::resources::{Recordable, Resources};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -29,17 +29,12 @@ mod site;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TestResources<Address, Work, Receipt = (), Outputs = ()>(PhantomData<(Address, Work, Receipt, Outputs)>);
+struct TestResources<Address, Work>(PhantomData<(Address, Work)>);
 
-impl<Address: Display + Ord + Recordable, Work: Recordable, Receipt: Recordable, Outputs: Default + Recordable> Resources for TestResources<Address, Work, Receipt, Outputs> {
+impl<Address: Display + Ord + Recordable, Work: Recordable> Resources for TestResources<Address, Work> {
     type Address = Address;
     type Work = Work;
-    type Receipt = Receipt;
-    type Outputs = Outputs;
     type Secrets = Option<Secret>;
-    type Supplied = Outputs;
-
-    fn supplied(outputs: &outputs::Outputs<Self>) -> Option<Outputs> { Some(outputs.values.clone()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -48,7 +43,6 @@ enum Object {
     Cache,
     Database,
     Disk,
-    Image,
     Network,
     Server,
     Volume,
@@ -58,15 +52,15 @@ enum Object {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Work {
-    seconds: u64 = 1,
-    is_failing: bool = false,
-    is_idle: bool = false,
+    seconds: u64,
+    is_failing: bool,
+    is_idle: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn change<R: Resources>(address: R::Address, action: Action, work: R::Work) -> Change<R> { Change { address, action, reason: Reason::Requested, work, .. } }
-fn run<R: Resources, E>(records: Option<&dyn Ledger<R>>) -> Run<'_, R, E> { Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records, .. } }
+fn run<R: Resources>(records: Option<&dyn Ledger<R>>) -> Run<'_, R> { Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records, .. } }
 const fn account(address: usize) -> usize { address % 2 }
 
 fn changes() -> impl Strategy<Value = Vec<Change<TestResources<usize, Work>>>> {

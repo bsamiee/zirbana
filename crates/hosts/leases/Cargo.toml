@@ -33,7 +33,7 @@ tokio = { workspace = true, features = ["macros", "net", "process", "sync", "tim
 tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
-zirbana-filesystem = { workspace = true, features = ["tokio"] }
+zirbana-filesystem.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

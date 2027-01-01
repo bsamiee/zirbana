@@ -12,8 +12,8 @@ use proptest::{collection::vec, strategy::Strategy};
 use proptest::{prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_service_manager::supervision::{Period, Scope, Stop};
-use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError, Timing, Trigger};
+use zirbana_service_manager::supervision::{Field, Manager, Period, Scope, Stop};
+use zirbana_service_manager::{Service, ServiceError, Timing, Trigger};
 
 use super::fixtures::{home, property_list, service, services};
 
@@ -68,9 +68,7 @@ fn compared(patterns: &[String], from: DateTime) -> Result<[Vec<DateTime>; 2], B
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn export(timing: Timing) -> Service {
-    Service { trigger: Trigger::Schedule { schedule: Schedule { timing, within: Duration::from_mins(5) }, .. }, ..service("export", Scope::User, &["/opt/bin/export"]) }
-}
+fn export(timing: Timing) -> Service { Service { trigger: Trigger::Schedule { timing, within: Duration::from_mins(5), .. }, ..service("export", Scope::User, &["/opt/bin/export"]) } }
 
 fn calendar(pattern: &str, zone: Option<TimeZone>) -> Result<Timing, Box<dyn Error>> { Ok(Timing::Calendar { patterns: nev![pattern.parse()?], zone }) }
 

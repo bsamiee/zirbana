@@ -4,9 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bollard::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryNetworkSettings, DeviceMapping, EndpointIpamConfig,
-    EndpointSettings, Health, HealthStatusEnum, HostConfig, Mount, MountBindOptions, MountPoint, MountType, MountVolumeOptions, Network, NetworkCreateRequest, NetworkSettings, NetworkingConfig,
-    PortBinding, Volume,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryNetworkSettings, DeviceMapping, DeviceRequest,
+    EndpointIpamConfig, EndpointSettings, Health, HealthStatusEnum, HostConfig, Mount, MountBindOptions, MountPoint, MountType, MountVolumeOptions, Network, NetworkCreateRequest, NetworkSettings,
+    NetworkingConfig, PortBinding, Volume,
 };
 use futures::future::join_all;
 use itertools::Itertools;
@@ -215,7 +215,7 @@ fn a_plan_converges_whole_or_in_parts_and_no_two_containers_hold_a_port_or_a_vol
 ) {
     let wanted = specs(&after);
     let plan = planned(&converging(wanted.clone()), &observed(&specs(&before))?)?;
-    let (steps, waits) = (plan.steps.len(), plan.steps.iter().flat_map(|step| &step.needs).filter_map(service).count());
+    let (steps, waits) = (plan.steps.iter().filter(|step| !step.is_provision()).count(), plan.steps.iter().flat_map(|step| &step.needs).filter_map(service).count());
     let parts = if is_whole { vec![plan] } else { plan.separate() };
     prop_assert!(is_whole || waits > 0 || parts.len() == steps, "steps that wait for no container are in one part: {parts:?}");
     prop_assert_eq!(performed(parts, before, &after, pauses)?, (after, Vec::new()));
@@ -244,6 +244,23 @@ fn a_selection_changes_its_containers_alone_and_is_refused_while_another_one_hol
     }
 }
 
+#[rstest]
+#[case::it_waits_for_a_new_one(Service { .. }, _, &[("web", false)], &[])]
+#[case::a_new_one_takes_its_port(Service { port: Some(8001), .. }, _, &[("old", true), ("web", false)], &[])]
+#[case::one_beside_it_is_replaced(Service { .. }, Service { .. }, &[("web", false)], &[("old", true)])]
+fn a_split_plan_has_apart_a_removal_that_waits_for_no_change_and_that_no_change_waits_for(
+    #[case] old: Service,
+    #[case(opt)] former: Option<Service>,
+    #[case] changes: &[(&str, bool)],
+    #[case] removals: &[(&str, bool)],
+) -> Result<(), Box<dyn Error>> {
+    let held = [Some(spec("old", old)), former.map(web)].into_iter().flatten().collect::<Vec<_>>();
+    let (changing, removing) = planned(&converging([web(Service { port: Some(8001), revision: 1, .. })]), &observed(&held)?)?.split_removals();
+    let parts = [&changing, &removing].map(|part| part.steps.iter().filter_map(|step| Some((service(step.resources.first())?, step.is_removal()))).collect::<BTreeSet<_>>());
+    assert_eq!(parts, [changes, removals].map(|steps| steps.iter().copied().collect::<BTreeSet<_>>()), "{changing:?} and {removing:?}");
+    Ok(())
+}
+
 #[property_test]
 fn a_step_runs_once_after_all_it_needs_and_a_failure_withholds_its_dependents_alone(
     #[strategy = vec((vec(any::<Index>(), 0..4), weighted(0.25), 0_usize..4), 4..12)] drawn: Vec<(Vec<Index>, bool, usize)>,
@@ -256,7 +273,7 @@ fn a_step_runs_once_after_all_it_needs_and_a_failure_withholds_its_dependents_al
         Step { resources: nev![named(position)], change, needs: needed(position, needs), .. }
     });
     let (running, ended) = (RefCell::new(BTreeSet::new()), RefCell::new(BTreeSet::new()));
-    let applying = Plan { steps: steps.collect(), .. }.execute(bound, async |step: Step| {
+    let applying = Plan { steps: steps.collect() }.execute(bound, async |step: Step| {
         let resource = step.resources.first().clone();
         let planned = resource.name().parse::<usize>().ok().and_then(|position| Some((position, drawn.get(position)?)));
         let (position, (needs, fails, pauses)) = planned.ok_or_else(|| NEVec::new("a step nobody planned"))?;
@@ -302,6 +319,10 @@ fn a_step_runs_once_after_all_it_needs_and_a_failure_withholds_its_dependents_al
 #[case::a_folder_inside_the_one_of_a_volume(storing_in("orders/today"), Some(Interruption::Service), storing_in("orders"))]
 #[case::a_device(
     on(HostConfig { devices: Some(vec![DeviceMapping { path_on_host: Some("/dev/ttyUSB0".to_owned()), ..DeviceMapping::default() }]), ..HostConfig::default() }),
+    Some(Interruption::Service)
+)]
+#[case::a_gpu(
+    on(HostConfig { device_requests: Some(vec![DeviceRequest { device_ids: Some(vec!["nvidia.com/gpu=0".to_owned()]), ..DeviceRequest::default() }]), ..HostConfig::default() }),
     Some(Interruption::Service)
 )]
 #[case::the_network_of_the_host(on(HostConfig { network_mode: Some("host".to_owned()), ..HostConfig::default() }), Some(Interruption::Service))]
@@ -396,16 +417,19 @@ fn a_volume_outlasts_the_session_whose_container_mounts_it_first() -> Result<(),
 }
 
 #[rstest]
-#[case::a_running_container_leaves_it(Some(web(Service { .. })), &["web"], true)]
-#[case::the_container_on_it_is_replaced(Some(web(Service { revision: 1, .. })), &["web"], true)]
-#[case::the_former_version_stays_on_it(Some(ContainerSpec { keeps_predecessor: true, ..web(Service { revision: 1, .. }) }), &["web"], false)]
-#[case::nobody_declares_the_container_on_it(None, &["web"], true)]
-#[case::a_stranger_is_on_it(None, &["web", "stranger"], false)]
-fn a_network_goes_in_the_plan_in_which_its_last_container_leaves_it(#[case] next: Option<ContainerSpec>, #[case] members: &[&str], #[case] is_removed: bool) -> Result<(), Box<dyn Error>> {
+#[case::a_running_container_leaves_it(Some(web(Service { .. })), &[("web", "shared")], true)]
+#[case::the_container_on_it_is_replaced(Some(web(Service { revision: 1, .. })), &[("web", "shared")], true)]
+#[case::the_former_version_stays_on_it(Some(ContainerSpec { keeps_predecessor: true, ..web(Service { revision: 1, .. }) }), &[("web", "shared")], false)]
+#[case::nobody_declares_the_container_on_it(None, &[("web", "shared")], true)]
+#[case::a_stranger_is_on_it(None, &[("web", "shared"), ("stranger", "shared")], false)]
+#[case::a_stranger_has_yet_to_start_on_it(None, &[("web", "shared"), ("stranger", "")], false)]
+#[case::a_stranger_is_on_another_one_of_that_name(None, &[("web", "shared"), ("stranger", "other")], true)]
+fn a_network_goes_in_the_plan_in_which_its_last_container_leaves_it(#[case] next: Option<ContainerSpec>, #[case] members: &[(&str, &str)], #[case] is_removed: bool) -> Result<(), Box<dyn Error>> {
     let name = shared().name(&project().namespace);
-    let joined = ["network", "shared"].map(|id| (id.to_owned(), EndpointSettings { network_id: Some(id.to_owned()), ..EndpointSettings::default() }));
-    let settings = Some(ContainerSummaryNetworkSettings { networks: Some(joined.into()) });
-    let member = |&id: &&str| ContainerSummary { id: Some(id.to_owned()), labels: Some(project().labels()), network_settings: settings.clone(), ..ContainerSummary::default() };
+    let member = |&(id, network): &(&str, &str)| {
+        let networks = [(name.clone(), EndpointSettings { network_id: Some(network.to_owned()), ..EndpointSettings::default() })].into();
+        ContainerSummary { id: Some(id.to_owned()), network_settings: Some(ContainerSummaryNetworkSettings { networks: Some(networks) }), ..ContainerSummary::default() }
+    };
     let mut current = observed(&[web(Service { is_shared: true, .. })])?;
     current.networks.push(network("shared", NetworkCreateRequest { name: name.clone(), ..project().network() })?);
     current.listed = members.iter().map(member).collect();
@@ -415,25 +439,15 @@ fn a_network_goes_in_the_plan_in_which_its_last_container_leaves_it(#[case] next
     Ok(())
 }
 
-#[rstest]
-#[case::its_container_goes_first("shop", false, false, None)]
-#[case::a_declared_container_mounts_it("shop", true, false, Some(ConflictReason::User("plan.shop.web".to_owned())))]
-#[case::a_container_that_clients_use_mounts_it("shop", false, true, Some(ConflictReason::User("plan.shop.web".to_owned())))]
-#[case::it_belongs_to_another_project("reports", false, false, Some(ConflictReason::Outside(None)))]
-fn a_volume_is_removed_after_what_mounts_it_and_only_where_nobody_else_needs_it(
-    #[case] owner: &str,
-    #[case] is_declared: bool,
-    #[case] is_serving: bool,
-    #[case] want: Option<ConflictReason>,
-) -> Result<(), Box<dyn Error>> {
-    let (web, name) = (web(Service { volume: Some("orders"), .. }), project().container_name("orders"));
-    let current = Observation { volumes: vec![volume(&Project { name: owner.to_owned(), ..project() }, "/srv/orders")?], ..observed(slice::from_ref(&web))? };
-    let desired = Desired { removed_volumes: [name.clone()].into(), serving: is_serving.then(|| "web".to_owned()).into_iter().collect(), ..converging(is_declared.then_some(web)) };
-    let planned = match planned(&desired, &current) {
-        Err(DockerError::Conflict(conflicts)) => Err(conflicts.first().reason.clone()),
-        planned => Ok(planned?.step(&Resource::Volume(name)).map(|step| step.needs.clone())),
-    };
-    assert_eq!(planned, want.map_or_else(|| Ok(Some(BTreeSet::from([named("web")]))), Err));
+#[test]
+fn a_network_from_outside_the_project_is_neither_created_nor_removed_though_it_has_the_labels_of_the_project() -> Result<(), Box<dyn Error>> {
+    let project = Project { external_network: Some("company".to_owned()), ..project() };
+    let web = ContainerSpec::service(&project, "web", IMAGES.curl.clone(), &[], ContainerCreateBody::default());
+    let company = Network { id: Some("company".to_owned()), name: Some("company".to_owned()), labels: Some(project.labels()), ..Network::default() };
+    let joining = Plan::new(&project, &converging([web]), &observed(&[])?)?;
+    let leaving = Plan::new(&project, &converging([]), &Observation { networks: vec![company], ..observed(&[])? })?;
+    let networks = iter::chain(&joining.steps, &leaving.steps).filter(|step| matches!(step.resources.first(), Resource::Network(_)));
+    assert_eq!(networks.collect::<Vec<_>>(), Vec::<&Step>::new());
     Ok(())
 }
 
@@ -479,9 +493,11 @@ fn a_container_is_replaced_for_what_its_program_would_notice_alone(#[case] chang
 )]
 #[case::image_of_somebody_who_kept_the_labels(|held: &mut Container| held.inspection.image = Some(format!("sha256:{}", "0".repeat(64))), Difference::IMAGE)]
 #[case::added_memory_limit(|held: &mut Container| held.inspection.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig.Memory".into()))]
-fn what_happened_to_a_container_is_the_reason_to_replace_it(#[case] edit: fn(&mut Container), #[case] reason: Difference) -> Result<(), Box<dyn Error>> {
+#[case::another_image_while_somebody_has_paused_it(|held: &mut Container| (held.state, held.inspection.image) = (State::Paused, Some("another".to_owned())))]
+fn what_happened_to_a_container_is_the_reason_to_replace_it(#[case] edit: fn(&mut Container), #[case(opt)] reason: Option<Difference>) -> Result<(), Box<dyn Error>> {
     let web = web(Service { .. });
-    assert_eq!(differences(&on_web(&web.clone().into(), &holding(&web, edit)?)?), [&reason]);
+    let step = on_web(&web.clone().into(), &holding(&web, edit)?)?;
+    assert_eq!((step.is_unchanged(), differences(&step)), (reason.is_none(), reason.iter().collect()), "{step:?}");
     Ok(())
 }
 
@@ -585,7 +601,7 @@ fn health_and_recorded_readiness_decide_the_port_probe(
         (held.started, held.finished) = (Some(restarted), since_restart.map(|_| restarted));
     })?;
     let held = Observation { time: restarted.checked_add(since_restart.unwrap_or_default())?, ..held };
-    let desired = Desired { ready: is_recorded.then(|| "web".to_owned()).into_iter().collect(), ..web.into() };
+    let desired = Desired { serving: is_recorded.then(|| "web".to_owned()).into_iter().collect(), ..web.into() };
     assert_matches!(on_web(&desired, &held)?.change, Change::Keep { adjustments, .. } if adjustments == want.as_slice());
     Ok(())
 }

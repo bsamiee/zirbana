@@ -1,13 +1,14 @@
-SELECT format('REFRESH MATERIALIZED VIEW %I.%I', n.nspname, c.relname)
-FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind = 'm' AND c.relispopulated
-ORDER BY c.oid
+with recursive dependents(oid, depth) as (
+    select oid, 0 from pg_class where relkind = 'm'
+    union select ev_class, depth + 1 from dependents d join pg_depend on refclassid = 'pg_class'::regclass and refobjid = d.oid and classid = 'pg_rewrite'::regclass
+    join pg_rewrite r on r.oid = objid and rulename = '_RETURN' and ev_class <> refobjid
+)
+select format('REFRESH MATERIALIZED VIEW %s', oid::regclass) from dependents join pg_class using (oid) where relkind = 'm' and relispopulated group by oid order by max(depth), oid
 \gexec
-CREATE TEMPORARY VIEW maintained AS
-SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND (has_table_privilege(c.oid, 'MAINTAIN') OR NOT EXISTS (SELECT FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = c.oid AND deptype = 'e'));
-SELECT pg_clear_attribute_stats(schemaname, tablename, attname, inherited) FROM pg_stats JOIN pg_temp.maintained ON (nspname, relname) = (schemaname, tablename);
-SELECT pg_clear_extended_stats(schemaname, tablename, statistics_schemaname, statistics_name, inherited) FROM pg_stats_ext JOIN pg_temp.maintained ON (nspname, relname) = (schemaname, tablename);
-DROP VIEW pg_temp.maintained;
-ANALYZE;
+select pg_clear_attribute_stats(schemaname, tablename, attname, inherited) from pg_stats cross join to_regclass(format('%I.%I', schemaname, tablename)) relation
+where schemaname not in ('pg_catalog', 'information_schema')
+    and (has_table_privilege(relation, 'MAINTAIN') or not exists (select from pg_depend where classid = 'pg_class'::regclass and objid = relation and deptype = 'e'));
+select format('SELECT pg_clear_extended_stats(%L, %L, %L, %L, %L)', schemaname, tablename, statistics_schemaname, statistics_name, inherited) from pg_stats_ext
+where current_setting('server_version_num')::int >= 190000
+\gexec
+analyze;

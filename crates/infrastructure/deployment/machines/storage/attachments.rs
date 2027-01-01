@@ -2,37 +2,31 @@ use core::fmt::Display;
 use core::iter;
 use core::time::Duration;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use itertools::Itertools;
-use jiff::Timestamp;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_accounts::{ObjectReference, Observation, PollingBackoff};
-use zirbana_compute::addresses;
+use zirbana_compute::Compute;
 use zirbana_compute::attachments::{self, Change, Placement, Position};
-use zirbana_compute::disks::{self, Disk};
+use zirbana_compute::disks;
 use zirbana_compute::fencing::Halted;
 use zirbana_compute::machines::{self, Power};
 use zirbana_provisioning::desired::Desired;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::procedure::{Next, Undo, Until};
-use zirbana_volumes::mounts;
+use zirbana_provisioning::procedure::{Next, Until};
 
 use super::{AssetWork, Observed};
 use crate::DeploymentError;
 use crate::accounts::AssetDetails;
-use crate::accounts::providers::Account;
-use crate::changes::comparison::Field;
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, ResourceObservation};
 use crate::errors::refused;
 use crate::host::boxed;
-use crate::machines::aliases::Aliases;
-use crate::machines::filesystems::exports;
-use crate::operator::Operator;
 use crate::state::availability::Availability;
 use crate::state::work::Infrastructure;
 use crate::state::work::storage::{AttachedServer, Attachment, Detachment, DetachmentStage};
@@ -82,7 +76,7 @@ impl<'definition> Place<'definition> {
 
 struct Source<'known> {
     machine: &'known Machine,
-    account: Account,
+    account: Arc<dyn Compute>,
     server: Option<Observation<machines::Machine>>,
     halted: Option<Halted>,
 }
@@ -208,9 +202,7 @@ impl AssetWork<'_> {
             (Availability::Lost { since, .. }, _) =>
                 format!("stays with {id}, lost since {since}, until its supplier shows the server off. `zirbana machine fence {environment} {id}` switches it off"),
             (_, None) => format!("stop {id} before detaching its disk"),
-            (_, Some(_)) if source.server.as_ref().is_some_and(|server| server.observed.lifecycle.loses_data_when_stopped()) =>
-                format!("stopping {id} can discard its local storage. Stop it after preserving that data"),
-            (_, Some(_)) => return Aliases::read(&self.operator, state).await?.exclusive(id.name(), &source.machine.capacity, &detachment.attachment.object),
+            (_, Some(_)) => return self.operator.require_stoppable(source.machine, source.server.as_ref(), &detachment.attachment.object, state).await,
         };
         Err(self.refuse_attachment(reason))
     }
@@ -238,7 +230,7 @@ impl Observed<'_> {
 // --- [STEPS]
 
 impl AssetWork<'_> {
-    pub(crate) async fn attach(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn attach(&self, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (object, server) = (self.object()?, self.server()?);
         let attached = match object.owner {
             None => {
@@ -259,7 +251,7 @@ impl AssetWork<'_> {
         Ok(Outputs::of::<Attachment>(AttachedServer { machine: self.site.id.clone(), object: server.clone(), interface }))
     }
 
-    pub(crate) async fn detach(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn detach(&self, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let object = self.object.as_ref().filter(|object| object.owner.is_some() && matches!(self.place.asset, Asset::Address(_)));
         let Some((object, former)) = object.zip(self.place.recorded.as_ref()) else { return Ok(Outputs::default()) };
         if self.recorded(object).await?.is_some() {
@@ -268,34 +260,21 @@ impl AssetWork<'_> {
         Ok(Outputs::default())
     }
 
-    pub(crate) async fn leave(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn leave(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let detachment = step.work::<Detachment>()?;
-        let leaving = step.proceed(
-            DetachmentStage::Stopping,
-            async |step, stage| boxed(|| self.advance(state, detachment, step, stage)).await,
-            |stage, _| match stage {
-                DetachmentStage::Stopping => Undo::Nothing,
-                DetachmentStage::Detaching => Undo::Irreversible,
-            },
-        );
+        let leaving = step.proceed(DetachmentStage::Stopping, async |step, stage| boxed(|| self.advance(state, detachment, step, stage)).await);
         leaving.await.map(|()| Outputs::default())
     }
 
-    async fn change_attachment(&self, object: &ObjectReference, change: Change<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<AssetDetails, DeploymentError> {
+    async fn change_attachment(&self, object: &ObjectReference, change: Change<'_>, step: &mut Step<'_, Infrastructure>) -> Result<AssetDetails, DeploymentError> {
         Ok(match self.place.asset {
-            Asset::Disk(_) => step.change(self.account.storage::<Disk>()?, object, disks::Change::Attachment(change), None).await?.observed.into(),
-            Asset::Address(_) | Asset::Snapshot(_) | Asset::Image(_) => step.change(self.account.storage::<addresses::Address>()?, object, change, None).await?.observed.into(),
+            Asset::Disk(_) => step.change(self.supplier(|account| account.disks)?, object, disks::Change::Attachment(change), None).await?.observed.into(),
+            Asset::Address(_) | Asset::Snapshot(_) | Asset::Image(_) => step.change(self.supplier(|account| account.addresses)?, object, change, None).await?.observed.into(),
         })
     }
 
-    async fn advance(
-        &self,
-        state: &Snapshot,
-        detachment: &Detachment,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
-        stage: DetachmentStage,
-    ) -> Result<Next<DetachmentStage, ()>, DeploymentError> {
-        let (disks, Detachment { attachment, .. }) = (self.account.storage::<Disk>()?, detachment);
+    async fn advance(&self, state: &Snapshot, detachment: &Detachment, step: &mut Step<'_, Infrastructure>, stage: DetachmentStage) -> Result<Next<DetachmentStage, ()>, DeploymentError> {
+        let (disks, Detachment { attachment, .. }) = (self.supplier(|account| account.disks)?, detachment);
         let from = attachments::Attachment::from(&attachment.object);
         let target = self.target().map(|target| attachments::Attachment { interface: None, ..target });
         let disk = step.bounded(disks.require(self.object()?)).await??;
@@ -310,9 +289,8 @@ impl AssetWork<'_> {
             (None, DetachmentStage::Detaching) => Ok(Next::Stage(DetachmentStage::Stopping)),
             (None, DetachmentStage::Stopping) => {
                 step.bounded(boxed(|| self.require_stoppable(&source, detachment, state))).await??;
-                let read_at = Timestamp::now();
                 let stopped = step.change(source.account.machines(), &attachment.object, machines::Change::Power(Power::Off), None).await?;
-                Ok(match (Halted::of(&stopped, read_at), &stopped.observed.recovery) {
+                Ok(match (Halted::of(&stopped), &stopped.observed.recovery) {
                     (Some(_), _) => Next::Stage(DetachmentStage::Detaching),
                     (None, Some(recovery)) => Next::Wait { stage, until: Until::Action, reason: format!("nothing proves that server `{}`, {recovery}, stays off", attachment.object.identity.id) },
                     (None, None) => {
@@ -327,20 +305,5 @@ impl AssetWork<'_> {
                 Ok(Next::Complete(()))
             }
         }
-    }
-}
-
-// --- [HOSTS]
-
-impl Operator<'_> {
-    pub(crate) async fn release_departed(&self, state: &Snapshot, host: &Id<{ Kind::Machine }>, connection: &zirbana_machine::Machine, within: Duration) -> Result<(), DeploymentError> {
-        exports::withdraw(connection, state.exports().filter(|export| export.work.on != *host), within).await?;
-        let server = state.object(&host.into());
-        let departed = self.environment.disks.iter().filter(|disk| Asset::Disk(disk).attachment() != Some(host)).filter_map(|disk| {
-            let release = Address::from(&disk.id).child(Segment::Attachment).child(Segment::Release);
-            let Detachment { attachment, mount } = state.work_of::<Detachment>(&release)?;
-            mount.as_ref().filter(|_| Some(&attachment.object) == server)
-        });
-        Ok(mounts::release(connection, departed.collect_vec(), within).await?)
     }
 }

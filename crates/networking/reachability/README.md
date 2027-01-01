@@ -23,11 +23,12 @@ fn database_paths(topology: &Topology<String>, web: String, project: String, dat
 
 Every way there is in the answer. Encrypted ones come first, then follows this order: the same machine, a mesh, a private network, a peering, another machine that passes the traffic on, the internet. Among meshes, the one that stands first in `Host::interfaces` of the caller wins, once the server has an address there. `Path::endpoints` has the socket of each port by its name, and `Display` writes one line for an operator, such as `postgres at 10.20.1.4:5432 in main, without encryption`.
 
-- `Admission::Open` marks ways the server lets the caller use now. Let `select` try them, as a firewall in between can be unknown to the caller
+- `Path::is_admitted` marks ways the server lets the caller use now. Let `select` try them, as a firewall in between can be unknown to the caller
+- On the other ways, `Route::from` holds the addresses the server has yet to admit
+- It is empty for a host that cannot call the internet, and `None` when nobody knows the addresses
+- Over the bridge, the server has yet to admit the project of the container
 - `select` chooses among the ways to a set of servers. You dial the sockets it hands you, and it takes the first way of each server that answered
 - `Path::can_replace` says whether another way may stand in for the first one when that does not answer. One that gives up its encryption never does
-- `Admission::Project` stands for a container of a project the server does not let in, and `Admission::Ranges` holds the addresses it has yet to admit
-- `Admission::Private` stands for a host without a public address, and `Admission::Unreported` for one whose address nobody knows
 - `Unreachable` names the callers and the server with their networks when nothing connects them
 - `common_paths` answers for the nodes of a cluster at once, with one path for each node per listener
 - Listeners that every node reaches over an encrypted way come first there
@@ -48,25 +49,27 @@ Every way there is in the answer. Encrypted ones come first, then follows this o
 
 - `Interface::visitors` lists the same for a port and everybody in its network, the peers of that network or its mesh
 - `admits` holds the ranges a firewall or an allowlist lets in now. `None` stands for a server without either
-- `Listener::ports` names each port, and the endpoints of a path keep the names
-- `Port::number` is `None` before somebody assigned it. Paths then say how the server will be reached
-- `Port::hostname` is the name containers dial
+- `Listener::new` takes the ports of a server by name, each with its `transport`, `port` and the `host` containers dial
+- It puts the address of the binding in place of that host
+- Clients that dial an address verify the certificate against the former host, which `Endpoint::server_name` holds
+- `Endpoint::port` is `None` before somebody assigned it. Paths then say how the server will be reached
 - `Server::listening` gives every binding the same ports
 - `Binding::from(&interface)` binds a listener to the address of an interface
-- Clients that dial an address verify the certificate against that name, which `Endpoint::server_name` holds
 - `Trust` says how a client verifies the server: by public authorities, by one that signs many servers, by one of this server alone, or by none
+- `Login` is the user and password a client signs in with. The packages for PostgreSQL and Valkey take it, `Transport` and `Trust` from here
+- `unbracketed` writes a host as a socket or a certificate names it. `ip_address` and `ip_host` convert between a host and an IP address
 - Servers without a `host` are public. One that a supplier runs inside a network, such as a mount target, is a host with one interface
 - Record the `Path` a caller got, so that its openings stay until the caller has moved
 
 ## [03]-[HOSTS_AND_NETWORKS]
 
-- `Host::addresses` holds every address of the machine, so that no path leads to an address the caller has itself
+- `Host::addresses` holds what the machine has beside the addresses of its interfaces, so that no path leads to an address the caller has itself
+- `Host::public` holds the addresses at which the internet reaches it
 - `Host::egress` holds the addresses the internet sees it call from, or the ranges they come from
 - Behind a NAT gateway, `Host::egress` holds those of the gateway
 - `None` there says that nobody knows the addresses, and an empty set that the host cannot call the internet
 - `Interface::attachment` states the subnet, and the address once the machine reported it
 - Without that address, a path is provisional and names the range
-- `Interface::masquerade` is the address the host puts in place of these sources, as most clusters do for their pods
 - `Interface::routes` holds static routes of that subnet. As in the network itself, the longest prefix wins
 - `Interface::forwards` says whether the kernel passes on what arrives there. A route whose next hop does not forward leads nowhere
 - `Network::prefixes` are the ranges the network routes without a static route
@@ -80,6 +83,8 @@ Every way there is in the answer. Encrypted ones come first, then follows this o
 |  [03]   | Each side     | Unknown on one side | Ranges that contain the address of the other end |
 
 `Topology::between` lists the ways from one machine to another, and `Topology::joined` holds every pair with a way between them, for a scheduler that asks often. A way counts when both directions are open.
+
+`Topology::underlay` is the way on which one machine dials another outside every mesh, at an address of a network both have or at a public one. WireGuard meshes connect their members over it, and `Host::underlay` leaves the meshes out of a host. `Topology::underlay_sources` lists the addresses from which all others arrive at one of them, for its firewall.
 
 ## [04]-[RULES]
 

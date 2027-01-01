@@ -9,9 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{PROVIDER, Team};
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier, SyncStatus, present,
-};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Supplier, present};
 
 use super::next_hop_from_urn;
 use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteChange, RouteTable, RouteTableRequest, Subnet};
@@ -43,13 +41,7 @@ impl Supplier<RouteTable> for Team {
     }
 
     async fn find_order(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
-        let found = table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?;
-        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, ()).status() == SyncStatus::Synced))
-    }
-
-    async fn create(&self, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let found = table(self, wanted.network, wanted.subnet, Some((owner, &wanted))).await?;
-        Supplier::<RouteTable>::apply(self, &found, &wanted, owner).await.map(|operation| Submission::new(wanted.subnet, operation))
+        table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await.map(Some)
     }
 
     async fn apply(&self, found: &Observation<RouteTable>, request: &RouteTableRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {

@@ -11,15 +11,14 @@ use std::process::ExitStatus;
 use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Child;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::{sleep, timeout_at};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::diagnostics::SourceMap;
@@ -27,11 +26,11 @@ use zirbana::project::Document;
 use zirbana::quantities;
 use zirbana::reference::Address;
 use zirbana_placement::selection::Selection;
-use zirbana_state::{Blob, Claim, Partition, Scope, StateFailure};
+use zirbana_state::{Blob, Claim, Partition, Scope, StateFailure, unless_held};
 
-use self::source::Source;
 use super::reviews::{ApplyReport, Payload, Rendered};
 use crate::definition::target::{Apps, Target};
+use crate::errors::failure::report;
 use crate::host::progress::{Phase, Progress, RunEvent};
 use crate::host::{Attempt, Run};
 use crate::operator::{Context, Operator};
@@ -45,8 +44,8 @@ pub(crate) mod source;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[report(Clone, derive_more::Display)]
+#[serde(tag = "state")]
 pub enum RunState {
     #[display("queued")]
     Queued,
@@ -64,10 +63,10 @@ pub enum RunState {
         #[schemars(with = "Failure<ApplyReport>")]
         failure: Failure<Value>,
     },
-    #[display("cancelled{}", failure.as_ref().map_or_default(|cause| format!(": {}", cause.message)))]
+    #[display("cancelled: {}", failure.message)]
     Cancelled {
-        #[schemars(with = "Option<Failure<ApplyReport>>")]
-        failure: Option<Failure<Value>>,
+        #[schemars(with = "Failure<ApplyReport>")]
+        failure: Failure<Value>,
     },
 }
 
@@ -79,7 +78,7 @@ impl RunState {
             (Err(error), Some(Stop::Lost(lost))) => Err(error.cleanup(lost)),
             (Err(error), Some(Stop::Worker(Cancel::Signal(_) | Cancel::Requested))) => Err(error),
             (Err(error), Some(Stop::Requested | Stop::Worker(Cancel::Timeout(_))) | None) if error.needs_group() => Err(error),
-            (Err(error), Some(Stop::Requested)) => Ok(Self::Cancelled { failure: Some(Failure { cancelled: true, ..failed(&error, result) }) }),
+            (Err(error), Some(Stop::Requested)) => Ok(Self::Cancelled { failure: Failure { cancelled: true, ..failed(&error, result) } }),
             (Err(error), Some(Stop::Worker(Cancel::Timeout(_))) | None) => Ok(Self::Failed { failure: failed(&error, result) }),
         }
     }
@@ -89,14 +88,13 @@ impl RunState {
     fn in_directory(self, directory: Option<&Path>) -> Self {
         match self {
             Self::Failed { failure } => Self::Failed { failure: failure.in_directory(directory) },
-            Self::Cancelled { failure } => Self::Cancelled { failure: failure.map(|failure| failure.in_directory(directory)) },
+            Self::Cancelled { failure } => Self::Cancelled { failure: failure.in_directory(directory) },
             Self::Queued | Self::Running { .. } | Self::Cancelling | Self::Succeeded { .. } => self,
         }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct RunReport {
     #[serde(flatten)]
     pub run: RunHandle,
@@ -113,12 +111,10 @@ impl fmt::Display for RunReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "run {} in {} {}", self.run.id, self.run.environment, self.status)?;
         self.supersedes.iter().try_for_each(|release| writeln!(out, "The retained definition can replace newer release {release}"))?;
-        let failure = match &self.status {
-            RunState::Failed { failure } => Some(failure),
-            RunState::Cancelled { failure } => failure.as_ref(),
-            RunState::Queued | RunState::Running { .. } | RunState::Cancelling | RunState::Succeeded { .. } => None,
-        };
-        failure.and_then(|failure| failure.next.as_ref()).iter().try_for_each(|call| writeln!(out, "Run `zirbana {call}` next"))
+        match &self.status {
+            RunState::Failed { failure } | RunState::Cancelled { failure } => failure.next.iter().try_for_each(|call| writeln!(out, "Run `zirbana {call}` next")),
+            RunState::Queued | RunState::Running { .. } | RunState::Cancelling | RunState::Succeeded { .. } => Ok(()),
+        }
     }
 }
 
@@ -130,8 +126,7 @@ pub enum Action {
     Cancel,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Submission {
     #[default]
     Follow,
@@ -159,7 +154,7 @@ struct Record {
     rendered: Option<String>,
     release: Option<Uuid>,
     handoff: bool,
-    source: Source,
+    archive: Option<Blob>,
     request: Blob,
 }
 
@@ -213,6 +208,7 @@ impl<'run> Journal<'run> {
 
     fn receipt(&self) -> Result<Rendered<ApplyReport>, DeploymentError> { Rendered::new(&ApplyReport::Receipt(self.handle.clone())) }
     fn failed(&self, failure: Failure<Value>) -> DeploymentError { Failure { run: Some(self.handle.clone()), ..failure }.into() }
+
     fn missing(&self) -> DeploymentError { DeploymentError::refused(self.handle.id, format!("{} has no run with this identity", self.handle.environment)) }
 
     fn unattended(&self, state: &RunState, worker: Option<ExitStatus>) -> DeploymentError {
@@ -225,11 +221,10 @@ impl<'run> Journal<'run> {
         let shown = |output| Rendered::recorded(output, rendered.unwrap_or_default());
         match state {
             RunState::Succeeded { result } => Ok((shown(result), None)),
-            RunState::Failed { mut failure } | RunState::Cancelled { failure: Some(mut failure) } => {
+            RunState::Failed { mut failure } | RunState::Cancelled { mut failure } => {
                 let result = failure.partial.take().map_or_else(|| self.receipt(), |partial| Ok(shown(partial)))?;
                 Ok((result, Some(self.failed(failure))))
             }
-            RunState::Cancelled { failure: None } => Err(self.context.run.ended(Cancel::Requested)),
             RunState::Queued | RunState::Running { .. } | RunState::Cancelling => Err(DeploymentError::reported(FailureClass::Retry, format!("run {} {state}", self.handle.id))),
         }
     }
@@ -237,11 +232,8 @@ impl<'run> Journal<'run> {
     // --- [RECORDS]
 
     async fn claim(&self) -> Result<Option<Claim<Uuid, Record>>, StateFailure> {
-        let holder = self.context.host.claimant(format_args!("run {}", self.handle.id));
-        match self.runs.claim(Scope::write([self.handle.id]), &holder).await {
-            Err(StateFailure::Held { .. }) => Ok(None),
-            claimed => claimed.map(Some),
-        }
+        let holder = self.context.run.claimant(format_args!("run {}", self.handle.id));
+        unless_held(self.runs.claim(Scope::write([self.handle.id]), &holder).await)
     }
 
     async fn observed(&self, record: &Record) -> Result<Record, StateFailure> {
@@ -261,27 +253,25 @@ impl<'run> Journal<'run> {
         let (run, document, submitted) = (self.context.run, self.context.document, Timestamp::now());
         let deploys = if let Payload::Deploy(request) = &payload { Some(request.apps.clone()) } else { None };
         let saving = run.bounded(async || {
-            let source = Source::capture(self.context, claim, self.handle.id).await?;
+            let archive = self.context.capture(claim, self.handle.id).await?;
             let request = Request { document: document.clone(), positions: self.context.positions.cloned(), payload, parallel, timeout: run.timeout };
             let request = claim.attach(&self.handle.id, serde_json::to_vec(&request)?).await?;
             let at = Timestamp::now();
-            Ok::<_, DeploymentError>(Record { state: RunState::Queued, attempt: 0, at, submitted, deploys, supersedes: None, rendered: None, release: None, handoff, source, request })
+            Ok::<_, DeploymentError>(Record { state: RunState::Queued, attempt: 0, at, submitted, deploys, supersedes: None, rendered: None, release: None, handoff, archive, request })
         });
         saving.await
     }
 
-    async fn cancel(&self) -> Result<(), DeploymentError> {
-        let Some(claim) = self.claim().await? else { return Ok(self.cancellation().write(&Timestamp::now()).await?) };
-        let cancelling = claim.during(async |claim| {
-            let Some(record) = claim.found().get(&self.handle.id).filter(|record| !record.state.is_terminal()) else { return Ok(()) };
-            let cancelled = Record { rendered: None, ..record.clone().entering(RunState::Cancelled { failure: None }) };
-            Ok(claim.set(self.handle.id, Some(cancelled)).await?)
-        });
-        cancelling.await
+    async fn cancel(&self) -> Result<Record, DeploymentError> {
+        if !self.read().await?.state.is_terminal() {
+            self.cancellation().write(&Timestamp::now()).await?;
+            self.drive(|record| matches!(record.state, RunState::Cancelling)).await?;
+        }
+        self.read().await
     }
 
-    async fn resume(&self) -> Result<(), DeploymentError> {
-        let Some(claim) = self.claim().await? else { return Ok(()) };
+    async fn resume(&self) -> Result<Record, DeploymentError> {
+        let Some(claim) = self.claim().await? else { return self.read().await };
         let resuming = claim.during(async |claim| {
             let pending = claim.found().get(&self.handle.id);
             let record = pending.cloned().or(self.report().read().await?).ok_or_else(|| self.missing())?;
@@ -296,8 +286,10 @@ impl<'run> Journal<'run> {
             claim.set(self.handle.id, Some(Record { supersedes, rendered: None, handoff, ..record.entering(RunState::Queued) })).await?;
             Ok::<_, DeploymentError>(!handoff)
         });
-        let is_local = resuming.await?;
-        is_local.then(|| self.start()).transpose().map(drop)
+        if resuming.await? {
+            self.start()?;
+        }
+        self.read().await
     }
 
     async fn newer(&self, record: &Record) -> Result<BTreeMap<Address, (Timestamp, Uuid)>, DeploymentError> {
@@ -309,10 +301,10 @@ impl<'run> Journal<'run> {
 
     // --- [EVENTS]
 
-    async fn append(&self, claim: &Claim<Uuid, Record>, attempt: u64, page: &mut u64, mut events: Vec<RunEvent>) -> Result<(), DeploymentError> {
+    async fn append(&self, claim: &Claim<Uuid, Record>, attempt: u64, mut page: u64, mut events: Vec<RunEvent>) -> Result<u64, DeploymentError> {
         claim.require_current().await?;
-        while !events.is_empty() {
-            let (document, start) = (self.page(*page), *page * u64::from(Self::EVENT_PAGE));
+        loop {
+            let (document, start) = (self.page(page), page * u64::from(Self::EVENT_PAGE));
             let appending = document.try_revise(|held| {
                 let (held, mut added) = (held.unwrap_or_default(), events.iter().cloned());
                 let is_newest = held.last().is_none_or(|last| last.attempt <= attempt);
@@ -323,53 +315,54 @@ impl<'run> Journal<'run> {
                 Ok::<_, StateFailure>((next, added.collect::<Vec<_>>()))
             });
             events = appending.await?;
-            *page += u64::from(!events.is_empty());
-        }
-        Ok(())
-    }
-
-    async fn events(&self, record: &Record, after: u64) -> Result<Vec<RunEvent>, DeploymentError> {
-        let (mut events, mut page) = (Vec::new(), after / u64::from(Self::EVENT_PAGE));
-        loop {
-            let recorded = self.page(page).read().await?.unwrap_or_default();
-            let is_full = recorded.last().is_some_and(|event| event.sequence.is_multiple_of(Self::EVENT_PAGE.into()));
-            events.extend(recorded.into_iter().filter(|event| event.sequence > after && event.attempt <= record.attempt).map(|event| event.in_directory(self.context.run.directory.as_deref())));
-            if !is_full {
-                break Ok(events);
+            if events.is_empty() {
+                break Ok(page);
             }
             page += 1;
         }
     }
 
-    async fn replay(&self, record: &Record, after: u64) -> Result<Vec<RunEvent>, DeploymentError> {
-        let events = self.events(record, after).await?;
+    async fn events(&self, record: &Record, after: u64) -> Result<Vec<RunEvent>, DeploymentError> {
+        let mut events = Vec::new();
+        for page in after / u64::from(Self::EVENT_PAGE).. {
+            let recorded = self.page(page).read().await?.unwrap_or_default();
+            let is_last = recorded.last().is_none_or(|event| !event.sequence.is_multiple_of(Self::EVENT_PAGE.into()));
+            events.extend(recorded.into_iter().filter(|event| event.sequence > after && event.attempt <= record.attempt).map(|event| event.in_directory(self.context.run.directory.as_deref())));
+            if is_last {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
+    fn replay(&self, events: &[RunEvent]) {
         let RunHandle { environment, id } = &self.handle;
         events.iter().for_each(|event| self.context.run.progressed(Progress::RunEvent { environment: environment.clone(), id: *id, event: event.clone() }));
-        Ok(events)
     }
 
     // --- [CLIENTS]
 
     fn start(&self) -> Result<Child, DeploymentError> {
         let Context { host, .. } = self.context;
-        let mut document = Vec::new();
-        self.context.document.write_json(&mut document)?;
+        let document = serde_json::to_vec(self.context.document)?;
         let mut command = host.engine.detached(&document)?;
         command.arg("--directory").arg(&host.root).arg("--home").arg(&host.home);
         command.args(["--definition", "-", "internal", "run", self.handle.environment.as_ref(), &self.handle.id.to_string()]);
         command.spawn().map_err(during(format_args!("start the worker of run {}", self.handle.id)))
     }
 
-    async fn follow(&self, after: u64, mut worker: Option<Child>) -> Result<(Record, Vec<RunEvent>), DeploymentError> {
-        let (mut events, mut exit) = (Vec::<RunEvent>::new(), None::<ExitStatus>);
+    async fn follow(&self, mut after: u64, mut worker: Option<Child>) -> Result<Record, DeploymentError> {
+        let mut exit = None::<ExitStatus>;
         let mut leaving = pin!(self.left());
         loop {
             let record = self.read().await?;
-            events.extend(self.replay(&record, events.last().map_or(after, |event| event.sequence)).await?);
+            let events = self.events(&record, after).await?;
+            after = events.last().map_or(after, |event| event.sequence);
+            self.replay(&events);
             match exit {
                 _ if record.state.is_terminal() => {
                     OptionFuture::from(worker.as_mut().map(Child::wait)).await.transpose()?;
-                    break Ok((record, events));
+                    break Ok(record);
                 }
                 Some(status) if !status.success() || matches!(record.state, RunState::Queued) => break Err(self.unattended(&record.state, Some(status))),
                 _ => tokio::select! {
@@ -415,7 +408,10 @@ impl<'run> Journal<'run> {
             }
             let ended = match record.state {
                 RunState::Queued | RunState::Running { .. } => Box::pin(self.perform(claim, record)).await?,
-                RunState::Cancelling => record.entering(RunState::Cancelled { failure: None }),
+                RunState::Cancelling => {
+                    let error = DeploymentError::reported(FailureClass::Retry, "it was cancelled while no worker held it");
+                    record.entering(RunState::ended(&self.handle, Err(error), Some(Stop::Requested), None)?)
+                }
                 RunState::Succeeded { .. } | RunState::Failed { .. } | RunState::Cancelled { .. } => return Ok(false),
             };
             claim.set(self.handle.id, Some(ended)).await?;
@@ -432,7 +428,7 @@ impl<'run> Journal<'run> {
         let (newer, readable) = self.newer(&record).await.map_or_else(|unread| (BTreeMap::new(), Err(unread)), |newer| (newer, Ok(())));
         let attempt = record.attempt + 1;
         let lost = matches!(record.state, RunState::Running { .. }).then_some(1..attempt).unwrap_or_default();
-        let running = RunState::Running { worker: self.context.host.claimant("apply").host, attempt };
+        let running = RunState::Running { worker: self.context.run.claimant("apply").host, attempt };
         let supersedes = newest(&newer, |address| record.replaces(address));
         let record = Record { attempt, supersedes, rendered: None, ..record.entering(running) };
         claim.set(self.handle.id, Some(record.clone())).await?;
@@ -466,11 +462,8 @@ impl<'run> Journal<'run> {
         };
         let writing = async {
             let batches = stream::poll_fn(|context| recorded.poll_recv(context)).take_while(|event| ready(event.is_some())).filter_map(ready).ready_chunks(Self::EVENT_PAGE.into());
-            let (mut batches, mut page) = (pin!(batches), 0);
-            while let Some(events) = batches.next().await {
-                self.append(claim, attempt, &mut page, events).await.inspect_err(|_| stop.cancel())?;
-            }
-            Ok(())
+            let appending = batches.map(Ok).try_fold(0, async |page, events| self.append(claim, attempt, page, events).await);
+            appending.await.map(drop).inspect_err(|_| stop.cancel())
         };
         let stopping = async {
             tokio::select! {
@@ -502,7 +495,7 @@ impl<'run> Journal<'run> {
         };
         let attempt = made(record.attempt).map(|release| Attempt { release, lost: lost.filter_map(made).unique().collect() });
         let run = run.within(timeout).within(document.timeout).with_parallel(parallel).with_attempt(attempt);
-        let (host, _folder) = run.bounded(async || record.source.open(&self.runs, self.context.host).await).await?;
+        let (host, _folder) = run.bounded(async || self.context.host.unpacked(&self.runs, record.archive.as_ref()).await).await?;
         let performing = run.connected(async |run| {
             let context = Context::new(run, &host, &document).with_positions(positions.as_ref()).at(&target)?;
             let applying = async {
@@ -537,30 +530,27 @@ fn newest(newer: &BTreeMap<Address, (Timestamp, Uuid)>, replaces: impl Fn(&Addre
 
 impl Context<'_> {
     pub async fn control_run(&self, id: Uuid, action: Action, after: Option<u64>) -> Result<RunReport, DeploymentError> {
-        let journal = self.journal(id).await?;
-        let start = after.unwrap_or_default();
+        let (journal, run, start) = (self.journal(id).await?, self.run, after.unwrap_or_default());
         let controlling = async {
-            match action {
+            let (record, after) = match action {
                 Action::Follow => {
-                    self.run.progressed(Progress::Run { id, environment: self.name().clone() });
-                    return self.run.bounded(async || journal.follow(start, None).await).await;
+                    run.progressed(Progress::Run { id, environment: self.name().clone() });
+                    (run.bounded(async || journal.follow(start, None).await).await?, Some(start))
                 }
-                Action::Resume => journal.resume().await?,
-                Action::Cancel => journal.cancel().await?,
+                Action::Resume => (journal.resume().await?, after),
+                Action::Cancel => (journal.cancel().await?, after),
+            };
+            let log = journal.events(&record, 0).await?;
+            let end = record.state.is_terminal().then(|| log.last().map_or(0, |event| event.sequence));
+            let events = log.into_iter().filter(|event| after.is_some_and(|after| event.sequence > after)).collect::<Vec<_>>();
+            if action != Action::Follow {
+                journal.replay(&events);
             }
-            let record = journal.read().await?;
-            let events = OptionFuture::from(after.map(|after| journal.replay(&record, after))).await.transpose()?.unwrap_or_default();
-            Ok((record, events))
+            Ok::<_, DeploymentError>((record, events, end))
         };
-        let reading = async {
-            let (record, events) = controlling.await?;
-            let last = events.last().map(|event| event.sequence);
-            let later = OptionFuture::from(record.state.is_terminal().then(|| journal.events(&record, last.unwrap_or_default()))).await.transpose()?;
-            let end = later.map(|later| later.last().map(|event| event.sequence).or(last).unwrap_or_default());
-            Ok::<_, DeploymentError>((record, events, last.unwrap_or(start).min(end.unwrap_or(u64::MAX)), end))
-        };
-        let (Record { state, at, supersedes, .. }, events, cursor, end) = reading.await.map_err(|error| journal.failed(Failure::new(&error, None)))?;
-        Ok(RunReport { run: journal.handle, status: state.in_directory(self.run.directory.as_deref()), updated_at: at, supersedes, cursor, end, events })
+        let (Record { state, at, supersedes, .. }, events, end) = controlling.await.map_err(|error| journal.failed(Failure::new(&error, None)))?;
+        let cursor = events.last().map_or(start, |event| event.sequence).min(end.unwrap_or(u64::MAX));
+        Ok(RunReport { run: journal.handle, status: state.in_directory(run.directory.as_deref()), updated_at: at, supersedes, cursor, end, events })
     }
 
     pub async fn work(&self, id: Uuid) -> Result<(), DeploymentError> { Box::pin(self.journal(id).await?.drive(|_| true)).await.map(drop) }
@@ -568,15 +558,15 @@ impl Context<'_> {
     pub(crate) async fn submit(&self, payload: Payload, parallel: Option<NonZero<usize>>, submission: Submission) -> Result<(Rendered<ApplyReport>, Option<DeploymentError>), DeploymentError> {
         const LAST_WORD: Duration = Duration::from_secs(5);
         let (run, handoff) = (self.run, matches!(submission, Submission::Handoff));
-        (!handoff || !self.environment.is_local() && self.document.state.is_some()).ok_or_else(|| DeploymentError::refused("handoff", "a controller needs a named environment with shared state"))?;
         if let Payload::Saved(saved) = &payload {
             saved.bucket_restores().for_each(|(address, conditions)| run.progressed(Progress::BucketRestore { address: address.clone(), conditions: conditions.clone() }));
         }
         let journal = self.journal(Uuid::now_v7()).await?;
         let Journal { main, handle, .. } = &journal;
-        (!handoff || installed(main).await?).ok_or_else(|| DeploymentError::refused(&handle.environment, "install a controller before handing a run over"))?;
+        (!handoff || self.document.state.is_some() && installed(main).await?)
+            .ok_or_else(|| DeploymentError::refused(&handle.environment, "handing a run over needs shared state and an installed controller"))?;
         if main.location().await?.is_none() {
-            main.claim::<Address, Snapshot>(Scope::default(), &self.host.claimant("retain operation")).await?.release().await?;
+            main.claim::<Address, Snapshot>(Scope::default(), &self.run.claimant("retain operation")).await?.release().await?;
         }
         let claim = journal.claim().await?.ok_or_else(|| StateFailure::conflict(&handle.id, "is taken by another run"))?;
         let record = match journal.save(&claim, payload, parallel, handoff).await {
@@ -586,21 +576,11 @@ impl Context<'_> {
         run.progressed(Progress::Run { environment: handle.environment.clone(), id: handle.id });
         let answering = async {
             claim.during(async |claim| Ok::<_, DeploymentError>(claim.set(handle.id, Some(record)).await?)).await?;
-            let worker = match submission {
-                Submission::Handoff => return Ok((journal.receipt()?, None)),
-                Submission::Detach => return journal.start().and_then(|_| Ok((journal.receipt()?, None))),
-                Submission::Follow => journal.start()?,
-            };
-            let following = async || {
-                let following = journal.follow(0, Some(worker));
-                match run.deadline().zip(run.timeout) {
-                    Some((end, limit)) => timeout_at(end + LAST_WORD, following).await.unwrap_or_else(|_| Err(run.ended(Cancel::Timeout(limit)))),
-                    None => following.await,
-                }
-            };
-            match run.unlimited().bounded(following).await {
-                Ok((record, _)) => journal.answer(record),
-                Err(error) if matches!(error.cancel(), Some(Cancel::Requested)) => DeploymentError::cleaned(Err(error), journal.cancel().await),
+            let worker = (!handoff).then(|| journal.start()).transpose()?;
+            let Some(worker) = worker.filter(|_| submission == Submission::Follow) else { return Ok((journal.receipt()?, None)) };
+            match run.extended(LAST_WORD).bounded(async || journal.follow(0, Some(worker)).await).await {
+                Ok(record) => journal.answer(record),
+                Err(error) if matches!(error.cancel(), Some(Cancel::Requested)) => DeploymentError::cleaned(Err(error), journal.cancel().await.map(drop)),
                 Err(error) => Err(error),
             }
         };

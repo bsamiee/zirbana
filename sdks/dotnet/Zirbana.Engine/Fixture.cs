@@ -1,9 +1,5 @@
-using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.IO.Pipelines;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Threading.Channels;
 
 namespace Zirbana;
 
@@ -11,74 +7,22 @@ namespace Zirbana;
 
 // --- [REQUESTS]
 
-internal sealed record FixtureRequest(int Id, FixtureParameters Params)
+internal sealed record FixtureRequest<TParameters>(string Method, TParameters Params)
 {
     public string Jsonrpc => "2.0";
 
-    public string Method => Params switch
-    {
-        AppAcquisition or ResourceAcquisition => "acquire",
-        FixtureOperation => "perform",
-        FixtureRelease => "release",
-        null => throw new UnreachableException(),
-    };
+    public int Id => 1;
 }
 
-[JsonUnion(TypeClassifier = typeof(FixtureParametersClassifier))]
-internal union FixtureParameters(AppAcquisition, ResourceAcquisition, FixtureOperation, FixtureRelease);
-
-internal sealed class FixtureParametersClassifier : Operations.AlternativeClassifier<FixtureParameters>
-{
-    protected override Type? Select(JsonElement value) => value switch
-    {
-        _ when value.TryGetProperty("app"u8, out _) => typeof(AppAcquisition),
-        _ when value.TryGetProperty("resources"u8, out _) => typeof(ResourceAcquisition),
-        _ when value.TryGetProperty("action"u8, out _) => typeof(FixtureOperation),
-        _ when value.TryGetProperty("handle"u8, out _) => typeof(FixtureRelease),
-        _ => null,
-    };
-}
-
-internal sealed record AppAcquisition(string App, FixtureIsolation Instance);
-
-internal sealed record ResourceAcquisition(IReadOnlyList<RequestedResource> Resources, FixtureIsolation Instance);
+internal sealed record FixtureAcquisition(string? App, IReadOnlyList<RequestedResource>? Resources, string Instance);
 
 internal sealed record RequestedResource(string Key, JsonElement Request, JsonElement? Local = null);
 
-[JsonConverter(typeof(JsonStringEnumConverter<FixtureIsolation>))]
-internal enum FixtureIsolation
-{
-    [JsonStringEnumMemberName("shared")]
-    Shared,
-    [JsonStringEnumMemberName("own")]
-    Own,
-}
-
-internal sealed record FixtureOperation(long Handle, FixtureAction Action);
-
-[JsonUnion(TypeClassifier = typeof(JsonUnionTypeStructuralClassifier))]
-internal union FixtureAction(ProcessAction, ResourceAction);
-
-internal sealed record ProcessAction(string Process, FixtureVerb Operation);
-
-internal sealed record ResourceAction(string Resource, FixtureVerb Operation);
-
-[JsonConverter(typeof(JsonStringEnumConverter<FixtureVerb>))]
-internal enum FixtureVerb
-{
-    [JsonStringEnumMemberName("stop")]
-    Stop,
-    [JsonStringEnumMemberName("crash")]
-    Crash,
-    [JsonStringEnumMemberName("start")]
-    Start,
-}
-
-internal sealed record FixtureRelease(long Handle);
+internal sealed record LeaseCommand(long Handle, IReadOnlyDictionary<string, string>? Action = null);
 
 // --- [REPLIES]
 
-internal sealed record FixtureReply(int? Id, JsonElement Result = default, FixtureRefusal? Error = null);
+internal sealed record FixtureReply(JsonElement Result = default, FixtureRefusal? Error = null);
 
 internal sealed record FixtureRefusal(int Code, string Message, RefusalData Data = default);
 
@@ -90,39 +34,75 @@ internal sealed record Lease(long Handle, LeasedValues Values);
 
 internal sealed record LeasedValues(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Resources,
-    IReadOnlyDictionary<string, string> Variables,
-    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? Processes = null);
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Processes,
+    IReadOnlyDictionary<string, string> Variables);
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
-[JsonSerializable(typeof(FixtureRequest))]
+[JsonSerializable(typeof(FixtureRequest<FixtureAcquisition>))]
+[JsonSerializable(typeof(FixtureRequest<LeaseCommand>))]
 [JsonSerializable(typeof(FixtureReply))]
 [JsonSerializable(typeof(Lease))]
 internal sealed partial class FixtureJson : JsonSerializerContext;
 
-// --- [SUBJECTS]
+// --- [LEASES]
 
-internal closed record FixtureSubject
+internal sealed class FixtureLease(Exchange engine, Lease lease, string? app, IReadOnlyList<Resource> resources)
 {
-    internal sealed record App(string Name) : FixtureSubject;
+    private readonly SemaphoreSlim _turn = new(1);
 
-    internal sealed record Resources(IReadOnlyList<Resource> Stated) : FixtureSubject;
+    private Task? _release;
 
-    internal FixtureParameters Acquire(FixtureIsolation instance) => this switch
+    internal IReadOnlyDictionary<string, string> Variables => lease.Values.Variables;
+
+    internal static async Task<JsonElement> AskAsync<TParameters>(Exchange engine, string method, TParameters parameters)
     {
-        App(var name) => new AppAcquisition(name, instance),
-        Resources(var stated) => new ResourceAcquisition([.. stated.Select(Request)], instance),
-    };
+        await engine.WriteAsync(JsonSerializer.Serialize(new FixtureRequest<TParameters>(method, parameters), FixtureJson.Default.Options.GetTypeInfo<FixtureRequest<TParameters>>())).ConfigureAwait(false);
+        string answer = await engine.ReadAsync().ConfigureAwait(false) ?? throw new EngineException("The engine of this fixture", await engine.WaitAsync().ConfigureAwait(false));
+        FixtureReply reply = engine.Decode(answer, FixtureJson.Default.FixtureReply);
+        return reply.Error is { } refusal ? throw new FixtureException(refusal) : reply.Result;
+    }
 
-    internal bool Holds(Resource resource) => this switch
+    internal IReadOnlyDictionary<string, string> Find(Resource resource)
     {
-        App(var name) => resource.App == name,
-        Resources(var stated) => stated.Any(leased => (leased.App, leased.Key) == (resource.App, resource.Key)),
-    };
+        bool isHeld = resource.App == app || resources.Any(held => (held.App, held.Key) == (resource.App, resource.Key));
+        return (isHeld ? (resource is IProcess ? lease.Values.Processes : lease.Values.Resources).GetValueOrDefault(resource.Key) : null)
+            ?? throw new KeyNotFoundException($"This fixture has no `{resource.Key}` of `{resource.App}`");
+    }
 
-    private static RequestedResource Request(Resource resource) => new(
-        resource.Key,
-        JsonElement.Parse(resource.Request ?? throw new ArgumentException($"{resource.Variable} has no server that a fixture could start. Lease `Resources.App` to run a process", nameof(resource))),
-        resource.Local is { } local ? JsonElement.Parse(local) : null);
+    internal Task PerformAsync(string operation, Resource? resource, CancellationToken cancellationToken)
+    {
+        Resource target = resource ?? (resources is [var only] ? only : throw new ArgumentNullException(nameof(resource), "Name the resource to act on, as this fixture has more than one"));
+        Find(target);
+        Dictionary<string, string> action = new() { [target is IProcess ? "process" : "resource"] = target.Key, ["operation"] = operation };
+        return CommandAsync("perform", action).WaitAsync(cancellationToken);
+    }
+
+    internal Task ReleaseAsync() => _release ??= GiveBackAsync();
+
+    private async Task GiveBackAsync()
+    {
+        try
+        {
+            await CommandAsync("release").ConfigureAwait(false);
+        }
+        finally
+        {
+            await engine.EndAsync(Task.CompletedTask).ConfigureAwait(false);
+        }
+    }
+
+    private async Task CommandAsync(string method, IReadOnlyDictionary<string, string>? action = null)
+    {
+        await _turn.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await AskAsync(engine, method, new LeaseCommand(lease.Handle, action)).ConfigureAwait(false);
+        }
+        finally
+        {
+            _turn.Release();
+        }
+    }
 }
 
 // --- [FIXTURES]
@@ -141,30 +121,19 @@ public sealed class FixtureException : EngineException
 
 public class Fixture : IAsyncDisposable
 {
-    private readonly Engine.FixtureSession _session;
+    internal Fixture(FixtureLease lease) => Lease = lease;
 
-    private readonly Lease _lease;
+    private protected FixtureLease Lease { get; }
 
-    private readonly FixtureSubject _subject;
+    public IReadOnlyDictionary<string, string> Variables => Lease.Variables;
 
-    private Task? _release;
+    public Task StopAsync<T>(Process<T> process, CancellationToken cancellationToken = default) => Lease.PerformAsync("stop", process, cancellationToken);
 
-    internal Fixture(Engine.FixtureSession session, Lease lease, FixtureSubject subject)
-    {
-        (_session, _lease, _subject) = (session, lease, subject);
-        if (subject is FixtureSubject.Resources(var stated))
-            foreach (Resource resource in stated) Find(resource);
-    }
+    public Task CrashAsync<T>(Process<T> process, CancellationToken cancellationToken = default) => Lease.PerformAsync("crash", process, cancellationToken);
 
-    public IReadOnlyDictionary<string, string> Variables => _lease.Values.Variables;
+    public Task StartAsync<T>(Process<T> process, CancellationToken cancellationToken = default) => Lease.PerformAsync("start", process, cancellationToken);
 
-    public Task StopAsync<T>(Process<T> process, CancellationToken cancellationToken = default) => OperateAsync(FixtureVerb.Stop, process, cancellationToken);
-
-    public Task CrashAsync<T>(Process<T> process, CancellationToken cancellationToken = default) => OperateAsync(FixtureVerb.Crash, process, cancellationToken);
-
-    public Task StartAsync<T>(Process<T> process, CancellationToken cancellationToken = default) => OperateAsync(FixtureVerb.Start, process, cancellationToken);
-
-    public Task ReleaseAsync() => _release ??= _session.AskAsync(new FixtureRelease(_lease.Handle));
+    public Task ReleaseAsync() => Lease.ReleaseAsync();
 
     public async ValueTask DisposeAsync()
     {
@@ -180,36 +149,22 @@ public class Fixture : IAsyncDisposable
 
     internal T Read<T>(Resource<T> resource)
     {
-        IReadOnlyDictionary<string, string> values = Find(resource);
+        IReadOnlyDictionary<string, string> values = Lease.Find(resource);
         return resource.Read(name => values.GetValueOrDefault(name[(resource.Variable.Length + 1)..]));
-    }
-
-    private protected Task OperateAsync(FixtureVerb verb, Resource? resource, CancellationToken cancellationToken)
-    {
-        Resource target = resource ?? (_subject is FixtureSubject.Resources([var only]) ? only : throw new ArgumentNullException(nameof(resource), "Name the resource to act on, as this fixture has more than one"));
-        Find(target);
-        FixtureAction action = target is IProcess ? new ProcessAction(target.Key, verb) : new ResourceAction(target.Key, verb);
-        return _session.AskAsync(new FixtureOperation(_lease.Handle, action)).WaitAsync(cancellationToken);
-    }
-
-    private IReadOnlyDictionary<string, string> Find(Resource resource)
-    {
-        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? leased = resource is IProcess ? _lease.Values.Processes : _lease.Values.Resources;
-        return (_subject.Holds(resource) ? leased?.GetValueOrDefault(resource.Key) : null) ?? throw new KeyNotFoundException($"This fixture has no `{resource.Key}` of `{resource.App}`");
     }
 }
 
 public sealed class OwnFixture : Fixture
 {
-    internal OwnFixture(Engine.FixtureSession session, Lease lease, FixtureSubject subject) : base(session, lease, subject)
+    internal OwnFixture(FixtureLease lease) : base(lease)
     {
     }
 
-    public Task StopAsync(Resource? resource = null, CancellationToken cancellationToken = default) => OperateAsync(FixtureVerb.Stop, resource, cancellationToken);
+    public Task StopAsync(Resource? resource = null, CancellationToken cancellationToken = default) => Lease.PerformAsync("stop", resource, cancellationToken);
 
-    public Task CrashAsync(Resource? resource = null, CancellationToken cancellationToken = default) => OperateAsync(FixtureVerb.Crash, resource, cancellationToken);
+    public Task CrashAsync(Resource? resource = null, CancellationToken cancellationToken = default) => Lease.PerformAsync("crash", resource, cancellationToken);
 
-    public Task StartAsync(Resource? resource = null, CancellationToken cancellationToken = default) => OperateAsync(FixtureVerb.Start, resource, cancellationToken);
+    public Task StartAsync(Resource? resource = null, CancellationToken cancellationToken = default) => Lease.PerformAsync("start", resource, cancellationToken);
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -254,136 +209,37 @@ public static class LeasedQueues
 
 public sealed partial class Engine
 {
-    private static readonly Dictionary<(string Executable, string Directory, string Environment), FixtureSession> Sessions = [];
+    public async Task<Fixture> FixtureAsync(IReadOnlyList<Resource> resources, CancellationToken cancellationToken = default) =>
+        new(await LeaseAsync(null, resources, "shared", cancellationToken).ConfigureAwait(false));
 
-    public Task<Fixture> FixtureAsync(IReadOnlyList<Resource> resources, CancellationToken cancellationToken = default) => LeaseAsync(new FixtureSubject.Resources(resources), cancellationToken);
+    public async Task<Fixture> FixtureAsync(BackendApp app, CancellationToken cancellationToken = default) => new(await LeaseAsync(app.Name, [], "shared", cancellationToken).ConfigureAwait(false));
 
-    public Task<Fixture> FixtureAsync(BackendApp app, CancellationToken cancellationToken = default) => LeaseAsync(new FixtureSubject.App(app.Name), cancellationToken);
+    public async Task<OwnFixture> OwnFixtureAsync(IReadOnlyList<Resource> resources, CancellationToken cancellationToken = default) =>
+        new(await LeaseAsync(null, resources, "own", cancellationToken).ConfigureAwait(false));
 
-    public Task<OwnFixture> OwnFixtureAsync(IReadOnlyList<Resource> resources, CancellationToken cancellationToken = default) => LeaseOwnAsync(new FixtureSubject.Resources(resources), cancellationToken);
+    public async Task<OwnFixture> OwnFixtureAsync(BackendApp app, CancellationToken cancellationToken = default) => new(await LeaseAsync(app.Name, [], "own", cancellationToken).ConfigureAwait(false));
 
-    public Task<OwnFixture> OwnFixtureAsync(BackendApp app, CancellationToken cancellationToken = default) => LeaseOwnAsync(new FixtureSubject.App(app.Name), cancellationToken);
-
-    private Task<Fixture> LeaseAsync(FixtureSubject subject, CancellationToken cancellationToken) =>
-        AcquireAsync(subject.Acquire(FixtureIsolation.Shared), (session, lease) => new Fixture(session, lease, subject), cancellationToken);
-
-    private Task<OwnFixture> LeaseOwnAsync(FixtureSubject subject, CancellationToken cancellationToken) =>
-        AcquireAsync(subject.Acquire(FixtureIsolation.Own), (session, lease) => new OwnFixture(session, lease, subject), cancellationToken);
-
-    private async Task<TFixture> AcquireAsync<TFixture>(FixtureParameters request, Func<FixtureSession, Lease, TFixture> create, CancellationToken cancellationToken)
-        where TFixture : Fixture
+    private async Task<FixtureLease> LeaseAsync(string? app, IReadOnlyList<Resource> resources, string instance, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        FixtureSession session = Connect();
-        Task<Lease> acquiring = ReadLeaseAsync();
+        FixtureAcquisition request = new(app, app is null ? [.. resources.Select(Request)] : null, instance);
+        Exchange engine = Attach("hold");
+        Task<JsonElement> acquiring = FixtureLease.AskAsync(engine, "acquire", request);
         try
         {
-            return create(session, await acquiring.WaitAsync(cancellationToken).ConfigureAwait(false));
+            JsonElement leased = await acquiring.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return new(engine, leased.Deserialize(FixtureJson.Default.Lease)!, app, resources);
         }
         catch
         {
-            _ = ReleaseAsync();
+            engine.Close();
+            _ = engine.EndAsync(acquiring);
             throw;
         }
 
-        async Task<Lease> ReadLeaseAsync() => (await session.AskAsync(request).ConfigureAwait(false)).Deserialize(FixtureJson.Default.Lease)!;
-
-        async Task ReleaseAsync()
-        {
-            await ((Task)acquiring).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (acquiring.IsCompletedSuccessfully) await ((Task)session.AskAsync(new FixtureRelease(acquiring.Result.Handle))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        }
-    }
-
-    private FixtureSession Connect()
-    {
-        string variables = string.Join('\n', Environment.OrderBy(static variable => variable.Key, StringComparer.Ordinal));
-        string directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Directory, System.Environment.CurrentDirectory));
-        (string, string, string) key = (Executable, directory, variables);
-        lock (Sessions)
-        {
-            return Sessions.TryGetValue(key, out FixtureSession? session) && session.IsOpen ? session : (Sessions[key] = new(Attach("hold")));
-        }
-    }
-
-    internal sealed class FixtureSession
-    {
-        private readonly Channel<FixtureRequest> _requests = Channel.CreateUnbounded<FixtureRequest>();
-
-        private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _replies = [];
-
-        private readonly Task<EngineException> _ended;
-
-        private int _last;
-
-        internal FixtureSession(System.Diagnostics.Process engine) => _ended = ServeAsync(engine);
-
-        internal bool IsOpen { get; private set; } = true;
-
-        internal async Task<JsonElement> AskAsync(FixtureParameters parameters)
-        {
-            int id = Interlocked.Increment(ref _last);
-            TaskCompletionSource<JsonElement> reply = _replies[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!_requests.Writer.TryWrite(new(id, parameters))) throw await _ended.ConfigureAwait(false);
-            return await reply.Task.ConfigureAwait(false);
-        }
-
-        private async Task<EngineException> ServeAsync(System.Diagnostics.Process engine)
-        {
-            Exception? fault;
-            try
-            {
-                PipeReader output = PipeReader.Create(engine.StandardOutput.BaseStream, new(leaveOpen: true));
-                Task sending = SendAsync(engine.StandardInput.BaseStream, default, _requests.Reader, FixtureJson.Default.FixtureRequest);
-                fault = await AnswerAsync(output).ConfigureAwait(false);
-                Close();
-                await sending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                await output.CompleteAsync().ConfigureAwait(false);
-                fault ??= sending.Exception?.InnerException;
-            }
-            catch (Exception unexpected)
-            {
-                fault = unexpected;
-            }
-
-            Close();
-            ProcessExitStatus status = await EndAsync(engine).ConfigureAwait(false);
-            EngineException cause = fault switch
-            {
-                null => new($"The engine ended with {status} before it answered. It wrote the cause to standard error"),
-                EngineException known => known,
-                _ => new($"The exchange with the engine failed: {fault.Message}", fault),
-            };
-            foreach (TaskCompletionSource<JsonElement> reply in _replies.Values) reply.TrySetException(cause);
-            return cause;
-        }
-
-        private void Close()
-        {
-            IsOpen = false;
-            _requests.Writer.TryComplete();
-        }
-
-        private async Task<EngineException?> AnswerAsync(PipeReader output)
-        {
-            string line = "";
-            try
-            {
-                await foreach (string read in LinesAsync(output).ConfigureAwait(false))
-                {
-                    line = read;
-                    FixtureReply? reply = JsonSerializer.Deserialize(line, FixtureJson.Default.FixtureReply);
-                    if (reply is not { Id: { } id } || !_replies.TryRemove(id, out TaskCompletionSource<JsonElement>? asked)) return new($"The engine refused a request it could not read: {line}");
-                    if (reply.Error is { } refusal) asked.TrySetException(new FixtureException(refusal));
-                    else asked.TrySetResult(reply.Result);
-                }
-
-                return null;
-            }
-            catch (JsonException source)
-            {
-                return new($"The engine wrote a line this package cannot read: {line}", source);
-            }
-        }
+        static RequestedResource Request(Resource resource) => new(
+            resource.Key,
+            JsonElement.Parse(resource.Request ?? throw new ArgumentException($"{resource.Variable} has no server that a fixture could start. Lease `Resources.App` to run a process", nameof(resources))),
+            resource.Local is { } local ? JsonElement.Parse(local) : null);
     }
 }

@@ -1,17 +1,18 @@
-use core::fmt::{self, Display};
+use core::fmt;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use jiff::Timestamp;
-use serde::Serialize;
 use tracing_subscriber::filter::EnvFilter;
 use zirbana::reference::Address;
 use zirbana_deployment::host::Run;
-use zirbana_deployment::host::progress::{Activity, Progress, Session};
-use zirbana_deployment::requests::{Kind, Surface};
+use zirbana_deployment::host::progress::{Progress, Session};
+use zirbana_deployment::requests::{Kind, Operation, Reply};
 use zirbana_deployment::{DeploymentError, during};
+use zirbana_docker::progress::Activity;
+use zirbana_terminal::console::OutputStream;
 use zirbana_terminal::process::ignore_closed;
 use zirbana_terminal::program::log;
 use zirbana_terminal::status_lines::{LineWriter, Status, StatusLines};
@@ -28,16 +29,10 @@ struct State {
     writers: BTreeMap<Option<Address>, LineWriter>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Channel {
-    Results,
-    Notices,
-}
-
 #[derive(Debug)]
 struct ProgressDisplay {
     lines: StatusLines,
-    channel: Channel,
+    stream: OutputStream,
     state: Mutex<State>,
 }
 
@@ -55,9 +50,9 @@ impl ProgressDisplay {
             Entry::Occupied(writer) => writer.into_mut(),
             Entry::Vacant(vacant) => {
                 let prefix = program.map_or_default(|address| format!("{address} | "));
-                vacant.insert(match self.channel {
-                    Channel::Results => self.lines.writer(io::stdout().as_fd(), prefix)?,
-                    Channel::Notices => self.lines.writer(io::stderr().as_fd(), prefix)?,
+                vacant.insert(match self.stream {
+                    OutputStream::Stdout => self.lines.writer(io::stdout().as_fd(), prefix)?,
+                    OutputStream::Stderr => self.lines.writer(io::stderr().as_fd(), prefix)?,
                 })
             }
         };
@@ -80,8 +75,8 @@ impl Printer {
                 let lines = StatusLines::open(io::stderr().as_fd())?;
                 let writer = lines.writer(io::stderr().as_fd(), "").map_err(during("write standard error"))?;
                 log(filter, move || writer.clone());
-                let channel = if matches!(kind, Kind::Watch { .. }) && !is_json { Channel::Results } else { Channel::Notices };
-                let display = Arc::new(ProgressDisplay { lines, channel, state: Mutex::default() });
+                let stream = if matches!(kind, Kind::Watch { .. }) && !is_json { OutputStream::Stdout } else { OutputStream::Stderr };
+                let display = Arc::new(ProgressDisplay { lines, stream, state: Mutex::default() });
                 let (shown, paused) = (Arc::clone(&display), Arc::clone(&display));
                 let run = run.with_progress(move |event| drop(shown.show(&event))).with_terminal(move || paused.lines.pause());
                 return Ok((run, Self { display: Some(display), is_json }));
@@ -100,11 +95,11 @@ impl Printer {
     }
 }
 
-impl Surface for Printer {
-    fn report(&mut self, report: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
+impl<O: Operation> Reply<O> for Printer {
+    fn send(&mut self, report: &O::Report<'_>) -> Result<(), DeploymentError> {
         let _paused = match self.display.as_deref() {
-            Some(ProgressDisplay { channel: Channel::Results, .. }) => return Ok(()),
-            Some(ProgressDisplay { channel: Channel::Notices, lines, .. }) => Some(lines.pause()?),
+            Some(ProgressDisplay { stream: OutputStream::Stdout, .. }) => return Ok(()),
+            Some(ProgressDisplay { stream: OutputStream::Stderr, lines, .. }) => Some(lines.pause()?),
             None => None,
         };
         if self.is_json { print_result(format_args!("{}\n", serde_json::to_string(report)?)) } else { print_result(format_args!("{report}")) }

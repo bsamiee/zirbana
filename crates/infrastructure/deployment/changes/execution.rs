@@ -47,17 +47,13 @@ pub(crate) struct Executor<'run> {
 }
 
 impl Executor<'_> {
-    pub(crate) async fn execute(
-        self,
-        graph: Graph<Infrastructure>,
-        perform: impl AsyncFn(&mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError>,
-    ) -> Executed {
+    pub(crate) async fn execute(self, graph: Graph<Infrastructure>, perform: impl AsyncFn(&mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError>) -> Executed {
         let Self { claimed, machines, admitted, limits, settles, patience, reports, drain, lost, engines } = self;
         let (run, claim) = (claimed.run, claimed.claim);
         let machines = Machines { declared: machines, admitted, claim, state: watch::Sender::new(claim.state()) };
         let (superseded, stop) = (drain.unwrap_or_default(), CancellationToken::new());
         let drain = superseded.child_token();
-        let events = |address: &Address, event: Event<'_, Address, DeploymentError>| {
+        let events = |address: &Address, event: Event<'_, Infrastructure>| {
             matches!(event, Event::Ended(Err(Unfinished::Failed(failure))) if failure.causes().any(|cause| matches!(cause.find(), Some(StateFailure::Ended { .. })))).then(|| stop.cancel());
             let nothing = Unfinished::Withheld(BTreeMap::new());
             let event = match event {
@@ -135,7 +131,7 @@ impl Executor<'_> {
     pub(crate) async fn perform(
         self,
         change: Change<Infrastructure>,
-        command: impl AsyncFn(&mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError>,
+        command: impl AsyncFn(&mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError>,
     ) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (address, state) = (change.address.clone(), self.claimed.state());
         let graph = Graph::new([change], state.record(&address).map(|record| (&address, record)))?;
@@ -145,12 +141,12 @@ impl Executor<'_> {
 }
 
 pub(crate) struct Executed {
-    pub execution: Execution<Infrastructure, DeploymentError>,
+    pub execution: Execution<Infrastructure>,
     pub ended: Option<DeploymentError>,
 }
 
 impl Executed {
-    pub(crate) fn uninterrupted(self) -> Result<Execution<Infrastructure, DeploymentError>, DeploymentError> { self.ended.map_or(Ok(self.execution), Err) }
+    pub(crate) fn uninterrupted(self) -> Result<Execution<Infrastructure>, DeploymentError> { self.ended.map_or(Ok(self.execution), Err) }
 
     pub(crate) fn completed(self) -> Result<BTreeMap<Address, Outputs<Infrastructure>>, DeploymentError> {
         let Execution { completed, unfinished } = self.uninterrupted()?;
@@ -218,7 +214,7 @@ impl<'run> Machines<'run> {
 fn awaiting(change: &Change<Infrastructure>, reason: String) -> DeploymentError { change.refused(None, Fault::Unfinished(Pending::Awaiting(reason))).into() }
 
 impl Phase {
-    fn of(run: &Run, address: &Address, event: Event<'_, Address, DeploymentError>) -> Self {
+    fn of(run: &Run, address: &Address, event: Event<'_, Infrastructure>) -> Self {
         match event {
             Event::Started { request, resumed } => Self::Started { request, resumed },
             Event::Waiting { needs, reason, retry_in } =>

@@ -25,9 +25,7 @@ use crate::{systemd, units::Units};
 pub struct Observation {
     pub files: BTreeMap<PathBuf, Content>,
     pub program_files: BTreeMap<PathBuf, Node<[u8; 32]>>,
-    pub records: BTreeMap<PathBuf, Content>,
     pub services: BTreeMap<ServiceId, ServiceStatus>,
-    pub programs: BTreeMap<PathBuf, [u8; 32]>,
     pub sources: BTreeMap<PathBuf, [u8; 32]>,
     pub open_file_limit: Option<u64>,
     pub release: Option<u32>,
@@ -52,17 +50,15 @@ pub struct InstalledService {
 impl ServiceManager {
     pub async fn control(&self, id: &ServiceId, action: Control) -> Result<(), ServiceError> { self.control_with(id, action, async || Ok(())).await }
 
-    pub async fn control_with<E: From<ServiceError>>(&self, ServiceId { name, scope }: &ServiceId, action: Control, before: impl AsyncFnOnce() -> Result<(), E>) -> Result<(), E> {
-        let supervisor = self.supervisor(*scope, (*scope).into()).await?;
+    pub async fn control_with<E: From<ServiceError>>(&self, id: &ServiceId, action: Control, before: impl AsyncFnOnce() -> Result<(), E>) -> Result<(), E> {
+        let supervisor = self.supervisor(id.scope, id.scope.into()).await?;
+        if action == Control::Restart {
+            let status = supervisor.observe(&id.name).await?;
+            self.overrides(id, Some(&status), &BTreeMap::new()).map_or(Ok(()), |paths| Err(ServiceError::Overridden { service: id.clone(), paths }))?;
+            (!status.needs_reload).ok_or_else(|| ServiceError::Outdated { service: id.clone() })?;
+        }
         before().await?;
-        Ok(supervisor.control(name, action).await?)
-    }
-
-    pub async fn restart<E: From<ServiceError>>(&self, id: &ServiceId, before: impl AsyncFnOnce() -> Result<(), E>) -> Result<(), E> {
-        let status = self.status(id).await?.unwrap_or_default();
-        self.overrides(id, Some(&status), &BTreeMap::new()).map_or(Ok(()), |paths| Err(ServiceError::Overridden { service: id.clone(), paths }))?;
-        (!status.needs_reload).ok_or_else(|| ServiceError::Outdated { service: id.clone() })?;
-        self.control_with(id, Control::Restart, before).await
+        Ok(supervisor.control(&id.name, action).await?)
     }
 
     pub async fn stop(&self, ServiceId { name, scope }: &ServiceId) -> Result<ServiceStatus, ServiceError> { self.supervisor(*scope, (*scope).into()).await?.end(name, Ending::Stop).await }
@@ -73,7 +69,7 @@ impl ServiceManager {
         OptionFuture::from(self.connect(*scope, Privilege::User, None).await?.as_deref().map(|supervisor| supervisor.observe(name))).await.transpose()
     }
 
-    pub async fn statuses(&self, scope: Scope, prefix: &str, login: Option<&str>) -> Result<Option<BTreeMap<String, ServiceStatus>>, ServiceError> {
+    pub async fn statuses(&self, scope: Scope, prefix: &str, login: Option<&str>) -> Result<Option<BTreeMap<ServiceId, ServiceStatus>>, ServiceError> {
         let login = login.filter(|_| scope == Scope::User);
         login.filter(|_| self.manager == Manager::Launchd).map_or(Ok(()), |login| Err(self.unsupported(prefix, Field::User, login.to_owned())))?;
         let privilege = login.map_or(Privilege::User, |_| Privilege::Root);
@@ -82,11 +78,8 @@ impl ServiceManager {
     }
 
     pub async fn services(&self, prefix: &str) -> Result<BTreeMap<ServiceId, ServiceStatus>, ServiceError> {
-        let reading = Scope::ALL.map(async |scope| {
-            let read = self.statuses(scope, prefix, None).await?.unwrap_or_default();
-            Ok::<_, ServiceError>(read.into_iter().map(move |(name, status)| (ServiceId::new(name, scope), status)))
-        });
-        join_all(reading).await.into_iter().flatten_ok().collect()
+        let read = join_all(Scope::ALL.map(|scope| self.statuses(scope, prefix, None))).await;
+        read.into_iter().map_ok(Option::unwrap_or_default).flatten_ok().collect()
     }
 
     pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege, login: Option<&str>) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
@@ -104,7 +97,7 @@ impl ServiceManager {
 // --- [HOST]
 
 impl ServiceManager {
-    pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<InstalledService>, NEVec<ServiceError>> {
+    pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<InstalledService>, ServiceError> {
         let read = self.read_units(scope, prefix).await?.into_iter().filter_map(|(path, content)| {
             let (service, kind) = self.identify(&path).filter(|(id, _)| id.scope == scope)?;
             let command = match kind {
@@ -119,27 +112,19 @@ impl ServiceManager {
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
         let observing = async |scope: Scope| {
-            let uploads = services.iter().filter(|service| service.id.scope == scope).filter_map(|service| self.upload_paths(service));
-            let (programs, sources) = uploads.map(|(program, source)| (program, source.clone())).unzip();
-            let digested = async |machine: Machine, files: BTreeSet<PathBuf>| machine.contents::<[u8; 32]>(files.iter()).await;
-            let (files, supervisor, programs, sources) = tokio::join!(
-                self.read_units(scope, prefix),
-                self.connect(scope, Privilege::User, None),
-                digested(self.machine.with_privilege(scope.into()), programs),
-                digested(Machine::LOCAL, sources),
-            );
-            let read = Observation { files: files?, programs: programs?, sources: sources?, ..Observation::default() };
+            let (files, supervisor) = tokio::join!(self.read_units(scope, prefix), self.connect(scope, Privilege::User, None));
+            let read = Observation { files: files?, ..Observation::default() };
             let Some(supervisor) = supervisor? else { return Ok(Observation { offline: BTreeSet::from([scope]), ..read }) };
-            let (services, limit, release) = tokio::join!(supervisor.services(prefix), supervisor.open_file_limit(), supervisor.release());
-            let services = services?.into_iter().map(|(name, status)| (ServiceId::new(name, scope), status)).collect();
-            Ok::<_, ServiceError>(Observation { services, open_file_limit: limit?, release: release?, ..read })
+            let (services, capabilities) = tokio::join!(supervisor.services(prefix), supervisor.capabilities());
+            let (services, (open_file_limit, release)) = (services?, capabilities?);
+            Ok::<_, ServiceError>(Observation { services, open_file_limit, release, ..read })
         };
-        let (in_user, in_system) = tokio::join!(Box::pin(observing(Scope::User)), Box::pin(observing(Scope::System)));
+        let uploads = services.iter().filter_map(|service| Some((service.id.scope, self.upload_paths(service)?)));
+        let digested = async { Machine::LOCAL.contents::<[u8; 32]>(uploads.clone().map(|(_, (_, source))| source)).await };
+        let (in_user, in_system, sources) = tokio::join!(Box::pin(observing(Scope::User)), Box::pin(observing(Scope::System)), digested);
         let both = |user: Observation, system: Observation| Observation {
             files: iter::chain(user.files, system.files).collect(),
             services: iter::chain(user.services, system.services).collect(),
-            programs: iter::chain(user.programs, system.programs).collect(),
-            sources: iter::chain(user.sources, system.sources).collect(),
             open_file_limit: user.open_file_limit,
             release: system.release.or(user.release),
             offline: iter::chain(user.offline, system.offline).collect(),
@@ -148,10 +133,10 @@ impl ServiceManager {
         let observation = Validated::from(in_user).map2(Validated::from(in_system), both).ok()?;
         let claims = self.claims(&observation.files, &observation.program_files);
         let declared = services.iter().map(|service| self.program_files(service).map(|files| files.into_keys().map(|path| (claims.keeper(&service.id), path)).collect::<Vec<_>>()));
-        let declared = declared.flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
+        let declared = declared.chain([Ok(uploads.map(|(scope, (copy, _))| (scope, copy)).collect())]).flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
         let paths = declared.iter().map(|(scope, path)| (*scope, path)).chain(claims.paths());
         let paths = grouped::<_, _, BTreeSet<_>>(paths.map(|(scope, path)| (scope, [path.as_path()])));
         let (records, program_files) = self.read_claims(paths).await?;
-        Ok(Observation { program_files, records, ..observation })
+        Ok(Observation { files: iter::chain(observation.files, records).collect(), program_files, sources: sources.map_err(ServiceError::from)?, ..observation })
     }
 }

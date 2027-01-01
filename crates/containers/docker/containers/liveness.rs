@@ -10,11 +10,11 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ExecInspectResponse, RestartPolicyNameEnum};
 use futures::future::LocalBoxFuture;
 use futures::{FutureExt, Stream, StreamExt};
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use rustix::io::Errno;
 use rustix::process::{self, Pid, kill_process, kill_process_group};
 use serde::Deserialize;
-use serde::de::{IntoDeserializer, value};
+use serde::de::value::{self, StrDeserializer};
 use tokio::io::{AsyncWriteExt, copy, sink};
 use tokio::time::{sleep, timeout};
 use zirbana_service_manager::supervision::Stop;
@@ -23,28 +23,25 @@ use zirbana_terminal::capture::Capture;
 use super::events::{Action, Followed};
 use super::{Container, Signal, StartFailure, State, health};
 use crate::client::{Docker, ProjectClient};
-use crate::errors::{DockerError, decode};
+use crate::errors::DockerError;
 use crate::ownership::{Label, Namespace, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(derive_more::Debug)]
 pub struct Containers<Hold> {
-    projects: NEVec<ProjectClient>,
+    docker: ProjectClient,
+    projects: NEVec<Project>,
     #[debug(skip)]
     hold: Hold,
 }
 
 impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result<bool, Box<dyn Error + Send + Sync>>> Containers<Hold> {
-    pub fn new(docker: &Docker, projects: NEVec<Project>, hold: Hold) -> Self {
-        Self { projects: projects.into_nonempty_iter().map(|project| docker.project(&project, NonZero::<usize>::MIN)).collect(), hold }
-    }
-
-    fn docker(&self) -> &ProjectClient { self.projects.first() }
+    pub fn new(docker: &Docker, projects: NEVec<Project>, hold: Hold) -> Self { Self { docker: docker.project(projects.first(), NonZero::<usize>::MIN), projects, hold } }
 
     async fn current(&self, id: &str) -> Result<Option<Container>, DockerError> {
-        Ok(self.docker().container(id).await?.filter(|container| {
-            let is_ours = self.projects.iter().any(|client| client.project.is_current(container.labels(), &container.name));
+        Ok(self.docker.container(id).await?.filter(|container| {
+            let is_ours = self.projects.iter().any(|project| project.is_current(container.labels(), &container.name));
             is_ours && matches!(container.restart_policy(), Some(RestartPolicyNameEnum::ALWAYS | RestartPolicyNameEnum::UNLESS_STOPPED))
         }))
     }
@@ -56,8 +53,8 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
     type Error = DockerError;
 
     fn changes(&self) -> impl Stream<Item = Change> {
-        let projects = self.projects.iter().map(|client| client.project.clone()).collect();
-        self.docker().follow(projects, Watchdog::PAUSE).filter_map(async |followed| match followed {
+        let projects = self.projects.iter().cloned().collect();
+        self.docker.follow(projects, Watchdog::PAUSE).filter_map(async |followed| match followed {
             Ok(Followed::Listed(listed)) => Some(Change::Listed(listed.into_iter().filter_map(|summary| summary.id).collect())),
             Ok(Followed::Changed(event)) => match event.action {
                 Action::Started | Action::Updated | Action::Exited { .. } => Some(Change::Started(event.id)),
@@ -75,11 +72,11 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
     async fn probes(&self, id: &str) -> Result<Option<Probes>, DockerError> {
         let mut pauses = ExponentialBuilder::default().with_min_delay(Duration::from_secs(1)).with_max_delay(Duration::from_secs(32)).without_max_times().build();
         let launch = async |failure: StartFailure| {
-            let starting = self.docker().launch(id).map(|started| started.map(drop)).boxed_local();
+            let starting = self.docker.launch(id).map(|started| started.map(drop)).boxed_local();
             let StartFailure::Volume { device } = failure else { return Ok(starting.await.map(|()| true)?) };
             let started = (self.hold)(&device, starting).await;
             if started.is_err()
-                && let Err(error) = self.docker().stop(id).await
+                && let Err(error) = self.docker.stop(id).await
             {
                 tracing::warn!(container = id, error = %Report::new(error), "could not end a container whose volume may belong to another machine");
             }
@@ -97,20 +94,20 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
             }
             sleep(pauses.next().unwrap_or_default()).await;
         };
-        settled.filter(Container::is_active).map_or(Ok(None), |container| container.probes(&self.projects.first().project.namespace))
+        settled.filter(Container::is_active).map_or(Ok(None), |container| container.probes(&self.docker.project.namespace))
     }
 
     async fn observe(&self, id: &str) -> Result<Option<Process>, DockerError> {
         Ok(self.current(id).await?.filter(Container::is_running).and_then(|container| {
-            let address = self.projects.iter().flat_map(|client| container.addresses(&client.project.network().name)).next();
+            let address = self.projects.iter().flat_map(|project| container.addresses(&project.network().name)).next();
             let labels = container.labels().cloned().unwrap_or_default();
             Some(Process { start: Start { at: Some(container.started?), .. }, name: container.name, address, labels })
         }))
     }
 
     async fn execute(&self, id: &str, words: &NEVec<String>) -> Result<(), DockerError> {
-        let (command, mut process) = self.docker().commands(id).start(words, Capture::default()).await?;
-        let unattended = self.docker().guard(command, "a liveness probe that took too long may go on in its container", kill_command);
+        let (command, mut process) = self.docker.commands(id).start(words, Capture::default()).await?;
+        let unattended = self.docker.guard(command, "a liveness probe that took too long may go on in its container", kill_command);
         process.shutdown().await?;
         let ended = copy(&mut process, &mut sink()).await;
         drop(DropGuard::dismiss(unattended));
@@ -120,13 +117,14 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
     async fn restart(&self, id: &str) -> Result<(), DockerError> {
         let Some(container) = self.current(id).await?.filter(Container::is_running) else { return Ok(()) };
         let stop = container.inspection.config.as_ref().and_then(|config| stop_signal(config.stop_signal.as_deref()?)).unwrap_or(Signal::Term);
-        send(&container, stop)?;
-        if let Ok(replaced) = timeout(container.stop_timeout().unwrap_or(<Stop>::GRACE), self.docker().replaced(&container)).await {
-            return replaced;
+        for (signal, grace) in [(stop, container.stop_timeout().unwrap_or(<Stop>::GRACE)), (Signal::Kill, Duration::MAX)] {
+            let still = self.docker.container(id).await?.filter(|current| current.is_running() && current.started == container.started);
+            still.map_or(Ok(()), |still| send(&still, signal))?;
+            if let Ok(replaced) = timeout(grace, self.docker.replaced(&container)).await {
+                return replaced;
+            }
         }
-        let still = self.docker().container(id).await?.filter(|current| current.is_running() && current.started == container.started);
-        still.map_or(Ok(()), |still| send(&still, Signal::Kill))?;
-        self.docker().replaced(&container).await
+        Ok(())
     }
 }
 
@@ -134,10 +132,9 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
 
 impl Container {
     pub fn probes(&self, namespace: &Namespace) -> Result<Option<Probes>, DockerError> {
-        let recorded = |label| namespace.value(self.labels(), label).map(str::as_bytes);
-        let Some(liveness) = recorded(Label::Liveness) else { return Ok(None) };
-        let readiness = recorded(Label::Readiness).map(|readiness| decode::<health::Probe>("recorded probe", readiness)).transpose()?.unwrap_or_default();
-        Ok(Some(Probes { liveness: decode("recorded liveness probe", liveness)?, readiness: readiness.check, starts_within: readiness.within }))
+        let Some(liveness) = self.recorded(namespace, Label::Liveness)? else { return Ok(None) };
+        let readiness = self.recorded::<health::Probe>(namespace, Label::Readiness)?.unwrap_or_default();
+        Ok(Some(Probes { liveness, readiness: readiness.check, starts_within: readiness.within }))
     }
 }
 
@@ -151,10 +148,7 @@ impl Docker {
     }
 }
 
-fn stop_signal(name: &str) -> Option<Signal> {
-    let name: value::StrDeserializer<'_, value::Error> = name.strip_prefix("SIG").unwrap_or(name).into_deserializer();
-    Signal::deserialize(name).ok()
-}
+fn stop_signal(name: &str) -> Option<Signal> { Signal::deserialize(StrDeserializer::<value::Error>::new(name.strip_prefix("SIG").unwrap_or(name))).ok() }
 
 fn send(container: &Container, signal: Signal) -> Result<(), DockerError> {
     let process = container.inspection.state.as_ref().and_then(|state| Pid::from_raw(i32::try_from(state.pid?).ok()?));

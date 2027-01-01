@@ -1,4 +1,4 @@
-#![feature(default_field_values, mut_restriction, nonpoison_mutex, sync_nonpoison)]
+#![feature(array_try_map, default_field_values, mut_restriction, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -7,7 +7,6 @@ mod connection;
 mod content;
 pub mod credentials;
 mod errors;
-#[cfg(feature = "layout")]
 pub mod layout;
 mod manifest;
 pub mod platforms;
@@ -21,7 +20,6 @@ pub use client::{Client, ResolvedImage};
 pub use connection::Connection;
 pub use credentials::{AuthConfig, Credential, Credentials, Host};
 pub use errors::RegistryError;
-#[cfg(feature = "layout")]
 pub use layout::Layout;
 pub use manifest::{Variant, sha256};
 pub use reference::{PinnedImage, tagged};

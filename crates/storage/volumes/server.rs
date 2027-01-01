@@ -3,8 +3,8 @@ use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Host;
 use uuid::Uuid;
 use zirbana_machine::commands::shell;
-use zirbana_machine::facts::Distribution;
+use zirbana_machine::facts::{Distribution, storage::mount_table};
 use zirbana_machine::files::Content;
 use zirbana_machine::packages::PackageManager;
 use zirbana_machine::{Machine, MachineError};
@@ -23,7 +23,7 @@ use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::units::{DropIn, UnitName, UnitType, Units};
 
 use self::record::{Directory, Disk, EXPORTS, Record, SETTINGS};
-use crate::errors::ServerError;
+use crate::errors::VolumeError;
 use crate::export::{Authentication, Export, Network, Transport, Version};
 use crate::handshake::{self, Identity, Role};
 use crate::obstacles::{Obstacle, PRIVILEGES, SYSTEMD, offered, unmet};
@@ -38,7 +38,7 @@ mod table;
 
 pub const PORT: NonZero<u16> = NonZero::new(2049).unwrap();
 
-const SERVER: &str = "nfs-server";
+pub(crate) const SERVER: &str = "nfs-server";
 const TRACKER: &str = "nfsdcld";
 
 const LOCK: &str = concat!("/run/lock/", env!("CARGO_PKG_NAME"), ".lock");
@@ -102,7 +102,7 @@ impl Session {
             done
             :"#;
         let clients = root.records::<2>("clients of its NFS server", shell(READ)).await?.into_iter().map(|[folder, text]| {
-            let folder = PathBuf::from(OsStr::from_bytes(&folder));
+            let folder = PathBuf::from(OsString::from_vec(folder));
             let client = str::from_utf8(&text).ok().and_then(Self::parse);
             client.map(|(address, session)| (folder.clone(), address, session)).ok_or_else(|| root.malformed(format!("client `{}` of its NFS server", folder.display()), None))
         });
@@ -129,17 +129,17 @@ pub struct Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn service(name: &str) -> UnitName { UnitName::new(name, UnitType::Service) }
+pub(crate) fn service(name: &str) -> UnitName { UnitName::new(name, UnitType::Service) }
 
 // --- [REQUIREMENTS]
 
-pub async fn obstacles<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>) -> Result<Vec<Obstacle>, ServerError> {
+pub async fn obstacles<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>) -> Result<Vec<Obstacle>, VolumeError> {
     let (root, owners) = (machine.root(), owners.into_iter().collect());
     let record = Record::read(&root).await?;
     unsuitable(&root, record.as_ref(), &owners).await
 }
 
-async fn unsuitable(root: &Machine, record: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>) -> Result<Vec<Obstacle>, ServerError> {
+async fn unsuitable(root: &Machine, record: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>) -> Result<Vec<Obstacle>, VolumeError> {
     let is_encrypted = owners.values().flatten().any(|exports| exports.identity.is_some());
     let host = OptionFuture::from(record.is_none().then(|| unserved(root))).await.transpose()?.unwrap_or_default();
     let encryption = OptionFuture::from(is_encrypted.then(|| handshake::obstacles(root))).await.transpose()?.unwrap_or_default();
@@ -184,13 +184,9 @@ const fn package(manager: PackageManager) -> &'static str {
 }
 
 async fn foreign_exports(root: &Machine) -> Result<Option<PathBuf>, MachineError> {
-    const FIND: &str = r#"
-        for file in /etc/exports /etc/exports.d/*.exports; do
-            test "$file" != "$1" && grep -Eqsv '^[[:space:]]*(#|$)' -- "$file" && printf '%s' "$file" && break
-        done
-        :"#;
-    let file = root.exec(shell(FIND).args([EXPORTS])).await?;
-    Ok((!file.is_empty()).then(|| OsStr::from_bytes(&file).into()))
+    const FIND: &str = "grep -Elsv '^[[:space:]]*(#|$)' /etc/exports /etc/exports.d/*.exports || :";
+    let files = root.text(shell(FIND)).await?;
+    Ok(files.lines().find(|file| *file != EXPORTS).map(PathBuf::from))
 }
 
 fn release(version: &str) -> Vec<u64> {
@@ -200,14 +196,14 @@ fn release(version: &str) -> Vec<u64> {
 
 // --- [CHANGES]
 
-pub async fn reconcile<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>, within: Duration) -> Result<(), ServerError> {
+pub async fn reconcile<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>, within: Duration) -> Result<(), VolumeError> {
     let owners = owners.into_iter().map(|(owner, desired)| (owner, desired.filter(|desired| !desired.directories.is_empty()))).collect::<BTreeMap<_, _>>();
     let root = machine.root();
     let change = async { change(&root, Record::read(&root).await?.as_ref(), &owners, within).await };
     root.while_locked(LOCK, change).await?
 }
 
-async fn change(root: &Machine, former: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>, within: Duration) -> Result<(), ServerError> {
+async fn change(root: &Machine, former: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>, within: Duration) -> Result<(), VolumeError> {
     let is_own = |directory: &Directory| owners.contains_key(&directory.owner);
     let recorded = former.map_or_default(|former| former.directories.clone());
     let (leaving, staying) = recorded.into_iter().partition::<BTreeMap<_, _>, _>(|(_, directory)| is_own(directory));
@@ -216,20 +212,20 @@ async fn change(root: &Machine, former: Option<&Record>, owners: &BTreeMap<Uuid,
         return Ok(());
     }
     let obstacles = unsuitable(root, former, owners).await?;
-    obstacles.is_empty().ok_or_else(|| ServerError::Obstacles { host: root.host().into_owned(), obstacles })?;
+    obstacles.is_empty().ok_or_else(|| VolumeError::Obstacles { host: root.host().into_owned(), obstacles })?;
     let disks = locate(root, &desired.iter().map(|(path, ..)| path.as_path()).collect::<Vec<_>>()).await?;
     let is_serving = !disks.is_empty();
     let located = iter::zip(desired, disks).map(|((path, clients, authentication, owner), disk)| (path.clone(), Directory { owner, disk, authentication, clients: clients.clone() }));
     let directories = located.into_iter().try_fold(staying, |mut directories, (path, directory)| {
-        directories.try_insert(path, directory).map_err(|taken| ServerError::Owned { directory: taken.entry.key().clone(), owner: taken.entry.get().owner })?;
-        Ok::<_, ServerError>(directories)
+        directories.try_insert(path, directory).map_err(|taken| VolumeError::Owned { directory: taken.entry.key().clone(), owner: taken.entry.get().owner })?;
+        Ok::<_, VolumeError>(directories)
     })?;
 
     let (record, attached) = Record::derive(root, former, directories).await?;
     (!is_serving || attached.contains(&record.clients.disk)).ok_or_else(|| record.detached(&record.clients.disk))?;
     let clients = former.map_or(&record.clients, |former| &former.clients).clone();
     let underway = Record { clients, directories: iter::chain(leaving, record.directories.clone()).collect(), exclusions: record.exclusions.clone() };
-    root.place([underway.file(root)?]).await?;
+    root.place([underway.file()?]).await?;
     let identities = owners.iter().map(|(owner, exports)| (*owner, exports.and_then(|exports| exports.identity.as_ref())));
     let (presented, withdrawn) = identities.partition::<Vec<_>, _>(|(_, identity)| identity.is_some());
     handshake::reconcile(root, Role::Server, presented, within).await?;
@@ -238,9 +234,9 @@ async fn change(root: &Machine, former: Option<&Record>, owners: &BTreeMap<Uuid,
     } else {
         install(root, former, &record, &attached, within).await?;
     }
-    Table::refresh(root).await?.difference(&record, former, is_own).map_or(Ok(()), Err)?;
+    Table::refresh(root).await?.require(&record, former, is_own)?;
     handshake::reconcile(root, Role::Server, withdrawn, within).await?;
-    root.place([record.file(root)?]).await?;
+    root.place([record.file()?]).await?;
     Ok(())
 }
 
@@ -249,11 +245,11 @@ fn served<'desired>(owners: &'desired BTreeMap<Uuid, Option<&Exports>>) -> impl 
     desired.flat_map(|(owner, exports)| exports.directories.iter().map(move |(path, clients)| (path, clients, exports.identity.as_ref().map(|_| Authentication::Mutual), owner)))
 }
 
-async fn install(root: &Machine, former: Option<&Record>, next: &Record, attached: &BTreeSet<Disk>, within: Duration) -> Result<(), ServerError> {
+async fn install(root: &Machine, former: Option<&Record>, next: &Record, attached: &BTreeSet<Disk>, within: Duration) -> Result<(), VolumeError> {
     const MOVE: &str = r#"
         mkdir -p -m 700 -- "${1%/*}" || exit
         test "$1" != "$2" && test -d "$2" || exec mkdir -p -m 700 -- "$1"
-        rm -rf -- "$1.new" && cp -a -- "$2" "$1.new" && sync --file-system -- "$1.new" && rm -rf -- "$1" && mv -- "$1.new" "$1" && exec rm -rf -- "$2""#;
+        rm -rf -- "$1" && cp -a -- "$2" "$1" && exec sync --file-system -- "$1""#;
     const LABEL: &str = r#"test ! -d /sys/fs/selinux || exec chcon --recursive --reference=/var/lib/nfs/nfsdcld -- "$1""#;
     let (units, [server, tracker]) = (Units::connect(root, Scope::System).await?, [SERVER, TRACKER].map(service));
     let (disk, settings) = (&next.clients.disk, next.settings());
@@ -277,7 +273,7 @@ async fn install(root: &Machine, former: Option<&Record>, next: &Record, attache
     Ok(())
 }
 
-async fn uninstall(root: &Machine) -> Result<(), ServerError> {
+async fn uninstall(root: &Machine) -> Result<(), VolumeError> {
     let (units, [server, tracker]) = (Units::connect(root, Scope::System).await?, [SERVER, TRACKER].map(service));
     units.stop([&server, &tracker]).await?;
     units.install(&[server.clone(), tracker].map(|unit| DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit, .. })).await?;
@@ -289,38 +285,27 @@ async fn uninstall(root: &Machine) -> Result<(), ServerError> {
     Ok(())
 }
 
-async fn locate(root: &Machine, directories: &[&Path]) -> Result<Vec<Disk>, ServerError> {
-    #[derive(Deserialize)]
-    struct Mounts {
-        filesystems: Vec<Mounted>,
-    }
-
-    #[derive(Deserialize)]
-    struct Mounted {
-        uuid: Option<String>,
-        target: PathBuf,
-    }
-
+async fn locate(root: &Machine, directories: &[&Path]) -> Result<Vec<Disk>, VolumeError> {
     const FIND: &str = r#"
         for directory do
             stat -- "$directory" >/dev/null && target=$(readlink -f -- "$directory") || exit
-            mounts=$(findmnt --json --types noautofs --output UUID,TARGET --target "$directory") && printf '%s\0%s\0' "$target" "$mounts" || exit
+            printf '%s\0' "$target" "$(findmnt --noheadings --types noautofs --output UUID --target "$directory" | tail -n 1)"
         done"#;
-    let subject = "filesystems of its exported directories";
-    let located = root.records::<2>(subject, shell(FIND).args(directories)).await?;
-    let disks = iter::zip(directories, located).map(|(directory, [target, mounts])| {
-        let target = Path::new(OsStr::from_bytes(&target));
-        (target == *directory).ok_or_else(|| ServerError::Linked { directory: directory.to_path_buf(), target: target.to_owned() })?;
-        let Mounts { filesystems } = root.decode(subject, &mounts)?;
-        let disk = filesystems.into_iter().rev().find_map(|Mounted { uuid, target }| Some(Disk { mount: target, filesystem: uuid?.parse().ok()? }));
-        disk.ok_or_else(|| ServerError::Unidentified { directory: directory.to_path_buf() })
+    let located = root.records::<2>("filesystems of its exported directories", shell(FIND).args(directories)).await?;
+    let table = mount_table(root).await?;
+    let disks = iter::zip(directories, located).map(|(directory, [target, filesystem])| {
+        let target = PathBuf::from(OsString::from_vec(target));
+        (target == *directory).ok_or_else(|| VolumeError::Linked { directory: directory.to_path_buf(), target: target.clone() })?;
+        let mount = directory.ancestors().find(|folder| table.contains_key(*folder));
+        let disk = mount.zip(Uuid::try_parse_ascii(&filesystem).ok()).map(|(mount, filesystem)| Disk { mount: mount.to_owned(), filesystem });
+        disk.ok_or_else(|| VolumeError::Unidentified { directory: directory.to_path_buf() })
     });
     disks.collect()
 }
 
 // --- [OBSERVATION]
 
-pub async fn observe(machine: &Machine, owner: Uuid) -> Result<Option<Observation>, ServerError> {
+pub async fn observe(machine: &Machine, owner: Uuid) -> Result<Option<Observation>, VolumeError> {
     let root = machine.root();
     let observing = async {
         let Some(record) = Record::read(&root).await? else { return Ok(None) };
@@ -329,7 +314,7 @@ pub async fn observe(machine: &Machine, owner: Uuid) -> Result<Option<Observatio
         let units = Units::connect(&root, Scope::System).await?;
         let identity = OptionFuture::from(authentication.map(|_| handshake::is_current(&root, Role::Server, owner)));
         let (status, table, sessions, are_placed, identity) = tokio::join!(units.status(&server), Table::read(&root), Session::observe(&root), root.are_placed(&files), identity);
-        let is_whole = are_placed? && identity.transpose()?.unwrap_or(true) && table?.difference(&record, None, |directory| directory.owner == owner).is_none();
+        let is_whole = are_placed? && identity.transpose()?.unwrap_or(true) && table?.require(&record, None, |directory| directory.owner == owner).is_ok();
         let state = match status?.active {
             Some(ActiveState::Active) if is_whole => State::Current,
             Some(ActiveState::Active) => State::Changed,

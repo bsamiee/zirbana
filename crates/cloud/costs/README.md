@@ -9,6 +9,7 @@ Sign in with [`zirbana-accounts`](../accounts/README.md). Reads leave account re
 ```toml
 [dependencies]
 futures = "0.3"
+itertools = "0.16"
 jiff = "1"
 rust_decimal = "1"
 zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
@@ -18,9 +19,10 @@ zirbana-costs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>"
 Sum November charges by currency. The first charge that is missing ends the sum with the reason, as a total would hide it.
 
 ```rust
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use futures::TryStreamExt;
+use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::date;
 use rust_decimal::Decimal;
@@ -28,15 +30,11 @@ use zirbana_accounts::{ProviderError, digitalocean::Team};
 use zirbana_costs::charges::Billing;
 use zirbana_costs::rates::Currency;
 
-pub async fn november(token: &str) -> Result<BTreeMap<Currency, Decimal>, ProviderError> {
+pub async fn november(token: &str) -> Result<HashMap<Currency, Decimal>, ProviderError> {
     let period = date(2026, 11, 1)..date(2026, 12, 1);
     let team = Team::connect(token, None)?;
     let charges = team.charges(period, Timestamp::now()).try_collect::<Vec<_>>().await?;
-    let mut totals = BTreeMap::<Currency, Decimal>::new();
-    for charge in charges {
-        *totals.entry(charge.billing_currency).or_default() += charge.billed_cost;
-    }
-    Ok(totals)
+    Ok(charges.into_iter().map(|charge| (charge.billing_currency, charge.billed_cost)).into_grouping_map().sum())
 }
 ```
 
@@ -121,7 +119,7 @@ pub fn affordable(server: &Partial<Price>) -> Result<Option<u64>, CostError> {
 |  [02]   | `Metered` | GiB sent to another zone, snapshot of any size | `None`, as it follows from use       |
 |  [03]   | `Prepaid` | Plan at Hostinger for a month or a year        | Renewal amount, spread over its term |
 
-`PriceList::products` reads the on-demand products of one service. `Query::service` and `Query::terms` use the names of the supplier's own list, and `Query::region` leaves out what the region does not sell.
+`PriceList::price` says what a quantity of the one product costs that a query selects, and `PriceList::products` lists all it selects, on demand. `Query::service` and `Query::terms` use the names of the supplier's own list, and `Query::region` leaves out what the region does not sell.
 
 | [INDEX] | [FEATURE]      | [LIST]               | [SERVICE]                             | [RIGHTS]                  |
 | :-----: | :------------- | :------------------- | :------------------------------------ | :------------------------ |
@@ -139,10 +137,9 @@ use zirbana_costs::Partial;
 use zirbana_costs::prices::{Price, PriceList, Quantity, Query, azure::RetailPrices};
 
 pub async fn addresses(count: u32) -> Result<Partial<Price>, ProviderError> {
-    let query = Query { service: "Virtual Network", region: Some("westeurope"), terms: &[("productName", "IP Addresses")] };
-    let products = RetailPrices::connect()?.products(query, Timestamp::now()).await?;
-    let standard = products.iter().filter(|product| product.has("skuName", "Standard"));
-    Ok(Partial::of("a public address", standard, Quantity::Pieces(count.into())))
+    let standard = [("productName", "IP Addresses"), ("skuName", "Standard")];
+    let query = Query { service: "Virtual Network", region: Some("westeurope"), terms: &standard };
+    RetailPrices::connect()?.price(query, Quantity::Pieces(count.into()), Timestamp::now()).await
 }
 ```
 
@@ -155,17 +152,19 @@ pub async fn addresses(count: u32) -> Result<Partial<Price>, ProviderError> {
 `Partial` holds what could be read, and in `gaps` what is missing. It serves prices, quotas and every other list with parts that can fail:
 - `whole` returns the items, or an `Incomplete` with the gaps
 - `is_read` is `false` when something could not be read, so asking again may help
-- `omit` adds what nobody states, and `collect` joins `Partial` values with their gaps
+- `omit` adds what nobody states. `collect` and `extend` join `Partial` values with their gaps
 - Results, options and errors convert into a `Partial`. A `ProviderError` of the kind `Unsupported` is a `Gap::Omitted`, any other a `Gap::Unread`
 
 `Partial<Price>` is the estimate of an order. Collect the parts that are billed beside each other, such as a server and its disk:
-- `Partial::of` selects one product. No product that fits, or more than one, is a gap
+- `Partial::of` prices the one product among those you pass, such as a list you filtered yourself. None of them, or more than one, is a gap
 - `cost` is what all parts cost together, or a `CostError`, so a limit on cost holds
 - `CostError` says why: a part has no price or follows from use, no term was chosen, or the parts are charged in different currencies
 - `fixed` is what is due however much is used, one `Cost` for each currency
 - `Price::free` is a price of 0 for what a supplier gives away
 - Free allowances are no part of a price
-- `google::Meters` prices what Google Cloud bills in parts, such as the vCPUs and memory of a machine. `total` adds them up
+- `PriceList::meters` indexes a list by an attribute. `Meters::by` lets you filter products and choose how to compare names
+- `Meters::estimate` prices a quantity of one meter. Pass `Quantity::Metered` for future use or `None` when the order omits a required quantity
+- `Meters::google` shares a daily list across regions. `total` adds the meters of a machine or keeps each price when a total is unknown
 - `google::COMPUTE_ENGINE` is the ID of the service that lists machines and their disks
 
 Prices exclude taxes and account discounts.

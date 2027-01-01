@@ -1,5 +1,5 @@
 use core::iter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -12,14 +12,18 @@ use crate::ownership::lock_names;
 use crate::replication;
 use crate::roles::connection_limits::{Capacity, ConnectionLimits};
 use crate::roles::{self, RoleChange, privileges::Grantees, privileges::PrivilegeScope};
-use crate::schema::digest;
+use crate::schema::{digest, version};
 use crate::server::{Server, execute, execute_formatted, identifier, literal};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
     pub async fn copy(&self, spec: &ServerSpec<'_>) -> Result<(), PostgresError> {
-        let server = Server { poolers: &[], ..*self };
+        let server = Server {
+            #[cfg(feature = "docker")]
+            poolers: &[],
+            ..*self
+        };
         let copying = stream::iter(&spec.databases).map(async |database| {
             let DatabaseSpec { name, roles, acquisition, temp_files, .. } = *database;
             let Acquisition::Create(contents) = acquisition else {
@@ -47,7 +51,7 @@ impl Server<'_> {
                                    THEN 'SELECT pg_catalog.set_config(%1$L, %2$L, true); ALTER %3$sDATABASE %4$I SET %1$I FROM CURRENT' ELSE 'ALTER %3$sDATABASE %4$I SET %1$I TO %2$L' END,
                               option_name, option_value, 'ROLE ' || quote_ident(role) || ' IN ', $2)
                     FROM pg_catalog.pg_db_role_setting JOIN pg_catalog.pg_database source ON source.oid = setdatabase AND datname = $1 CROSS JOIN pg_catalog.pg_options_to_table(setconfig)
-                    LEFT JOIN pg_catalog.pg_settings ON name = option_name
+                    LEFT JOIN pg_catalog.pg_settings ON lower(name) = lower(option_name)
                     LEFT JOIN unnest($3, $4) successors(former, role) ON former = pg_get_userbyid(setrole)::text WHERE setrole = 0 OR role IS NOT NULL
             ) properties(statement)";
         const TAKEOVER: &str = "
@@ -61,7 +65,7 @@ impl Server<'_> {
         let taking = self.with_cluster(database, async |session| {
             roles::assume(&mut *session, &predecessors.iter().copied().chain([owner]).collect::<Vec<_>>()).await?;
             execute_formatted(&mut *session, sqlx::query_scalar(TAKEOVER).bind(&predecessors).bind(owner)).await?;
-            self.grant_privileges(session, database, &Grantees { roles, groups: Vec::new(), scope: PrivilegeScope::Managed }).await
+            self.grant_privileges(session, database, &Grantees { roles, groups: Vec::new(), scope: PrivilegeScope::Managed }, const { &BTreeSet::new() }).await
         });
         taking.await
     }
@@ -69,7 +73,7 @@ impl Server<'_> {
     async fn template(&self, contents: Contents<'_>, temp_files: Option<Fraction>) -> Result<String, PostgresError> {
         const PUBLISHED: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $1 AND datistemplate)";
         let Contents { extensions, settings, schema, .. } = contents;
-        let schema = schema.and_then(|desired| Some(desired.declaration()?.digest()));
+        let schema = schema.and_then(|desired| Some(version(desired.declaration()?.files)));
         let content = serde_json::json!([self.owner, extensions, settings, schema, temp_files, self.reserved_schemas, replication::SCHEMA.declaration]);
         let name = format!("template_{:.32}", digest([content.to_string()]));
         let publishing = self.with_cluster(self.administrator.database, async |connection| {

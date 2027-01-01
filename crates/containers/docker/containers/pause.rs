@@ -9,7 +9,7 @@ use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 
-use super::{Container, State, attachment::Attached, supervision::Outcome, temporary::reached};
+use super::{Container, State, commands::Attached, supervision::Outcome, temporary::reached};
 use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET, within};
 use crate::errors::DockerError;
 use crate::ownership::Project;
@@ -21,37 +21,36 @@ use crate::ownership::Project;
 pub struct Paused {
     docker: Docker,
     halt: DropGuard<Halt, Box<dyn FnOnce(Halt) + Send + Sync>>,
-    missed: BTreeSet<String>,
 }
 
 impl Paused {
-    pub const fn missed(&self) -> &BTreeSet<String> { &self.missed }
+    pub fn missed(&self) -> &BTreeSet<String> { &self.halt.missed }
 
     pub async fn resume(self) -> Result<BTreeSet<String>, DockerError> {
-        let Self { docker, halt, missed } = self;
-        let ran = halt.end(&docker).await?;
-        drop(DropGuard::dismiss(halt));
-        Ok(&ran | &missed)
+        let ran = self.halt.end(&self.docker).await?;
+        drop(DropGuard::dismiss(self.halt));
+        Ok(ran)
     }
 }
 
 #[derive(Debug)]
 struct Halt {
     containers: BTreeMap<String, Option<Timestamp>>,
+    missed: BTreeSet<String>,
     waker: Option<String>,
 }
 
 impl Halt {
     async fn end(&self, docker: &Docker) -> Result<BTreeSet<String>, DockerError> {
         let limit = OptionFuture::from(self.waker.as_ref().map(|waker| docker.end_waker(waker))).await.unwrap_or(Ok(Limit::Ahead));
-        let (is_woken, has_passed) = (matches!(limit, Ok(Limit::Kept)), matches!(limit, Ok(Limit::Kept | Limit::Broken)));
-        let resuming = self.containers.iter().filter(|_| !is_woken).map(async |(id, started)| match docker.container(id).await? {
-            Some(current) if is_paused(&current) && current.started == *started => docker.wake(id).await.map(|was_paused| (!was_paused).then(|| id.clone())),
-            Some(_) | None => Ok(Some(id.clone())),
+        let has_passed = matches!(limit, Ok(Limit::Kept | Limit::Broken));
+        let resuming = self.containers.iter().filter(|_| !matches!(limit, Ok(Limit::Kept))).map(async |(id, started)| match docker.container(id).await? {
+            Some(current) if is_paused(&current) && current.started == *started => docker.wake(id).await.map(|was_paused| (!was_paused).then_some(id)),
+            Some(_) | None => Ok(Some(id)),
         });
         let (ran, failures): (Vec<_>, Vec<_>) = join_all(resuming).await.into_iter().partition_result();
         DockerError::all(limit.err().into_iter().chain(failures))?;
-        Ok(if has_passed { self.containers.keys().cloned().collect() } else { ran.into_iter().flatten().collect() })
+        Ok(self.containers.keys().filter(|id| has_passed || ran.contains(&Some(*id))).chain(&self.missed).cloned().collect())
     }
 }
 
@@ -82,8 +81,8 @@ impl ProjectClient {
             let (found, refused): (Vec<_>, Vec<_>) = join_all(pausing).await.into_iter().filter_map(Result::transpose).partition_result();
             let (containers, missed) = found.into_iter().partition_map(identity);
             let left = "containers can stay paused until `docker unpause` wakes them";
-            let halt = docker.guard(Halt { containers, waker }, left, async move |docker: Docker, halt: Halt| halt.end(&docker).await.map(drop));
-            let paused = Paused { docker: docker.docker.unfenced(), halt, missed };
+            let halt = docker.guard(Halt { containers, missed, waker }, left, async move |docker: Docker, halt: Halt| halt.end(&docker).await.map(drop));
+            let paused = Paused { docker: docker.docker.unfenced(), halt };
             match DockerError::all(refused) {
                 Ok(()) => Ok(paused),
                 Err(refused) => Err(refused.beside(paused.resume().await.err())),

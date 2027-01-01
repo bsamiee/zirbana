@@ -12,8 +12,7 @@ use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::connection::Property;
-use zirbana::values::View;
-use zirbana::{Document, literal};
+use zirbana::{Document, View, literal};
 use zirbana_declarations::{Backend, Binding, ExternalEndpoint, ExternalEndpointFields, Process, Unnamed};
 use zirbana_declarations::{app, backend, bucket, cache, local, node, override_, postgres, queue, receive, secret, stream};
 use zirbana_placement::connection::{self, Bindings, Credential, DatabaseEndpoint, Endpoint, Servers, Serving};
@@ -21,9 +20,9 @@ use zirbana_placement::placement::Intent;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement, Share};
 use zirbana_placement::{IssuedValue, PlanError};
 use zirbana_placement_tests::backends;
-use zirbana_postgres::connection::{NamedPool, Pool, Tls};
+use zirbana_postgres::connection::{NamedPool, Pool};
 use zirbana_project_tests::document;
-use zirbana_reachability::paths::{self, Socket, Transport, Trust};
+use zirbana_reachability::paths::{self, Login, Transport, Trust};
 use zirbana_service_manager::supervision::Manager;
 
 use crate::{Failure, Fleet, program, web};
@@ -41,7 +40,7 @@ impl Records {
     fn servers<P>(&self, instances: &[Instance<P>], endpoint: impl Fn(&Instance<P>) -> Option<Endpoint>) -> Servers<'_> {
         let services = instances.iter().filter_map(|instance| {
             let is_bucket = instance.category == ServiceKind::Resource(ResourceKind::Bucket);
-            let credential = |user, secret| if is_bucket { Credential::Key { id: secret, secret } } else { Credential::Login { user, password: secret } };
+            let credential = |user, secret| if is_bucket { Credential::Key { id: secret, secret } } else { Credential::Login(Login { user, password: secret }) };
             let credentials = self.0.get(&instance.name)?.iter().map(|(login, secret)| (login.as_str(), credential(login.as_str(), secret))).collect();
             Some((instance.name.clone(), Serving { endpoint: endpoint(instance), credentials }))
         });
@@ -62,16 +61,16 @@ fn read<P: ServicePlacement>(view: &View<'_>, app: &App, instances: &[Instance<P
 fn port(number: u16) -> NonZero<u16> { NonZero::new(number).unwrap_or(NonZero::<u16>::MIN) }
 fn named(host: &str) -> Host<String> { Host::Domain(host.to_owned()) }
 fn password(server: &Name, login: &str) -> String { format!("{server}.{login}.") }
-fn reached(transport: Transport, host: &str, port: NonZero<u16>) -> paths::Endpoint { paths::Endpoint { transport, server_name: None, socket: Some(Socket { host: named(host), port }) } }
+fn reached(transport: Transport, host: &str, port: NonZero<u16>) -> paths::Endpoint { paths::Endpoint { transport, host: Some(named(host)), port: Some(port), .. } }
 
 fn on_loopback<P: ServicePlacement>(instance: &Instance<P>) -> Option<Endpoint> {
     let ports = BTreeMap::from([(5_432, 40_001), (6_432, 40_002), (6_379, 40_003), (8_333, 40_004)].map(|(inside, published)| (port(inside), port(published))));
     let hosted = || Endpoint::Bucket(zirbana_object_storage::Endpoint::new("https://objects.example", zirbana_object_storage::Endpoint::AUTOMATIC_REGION));
-    let listener = instance.listener(paths::Binding::<Name>::Loopback, None, &ports, str::to_owned);
-    listener.map_or_else(|| Some(hosted()), |listener| Endpoint::new(instance.category, &listener.endpoints()))
+    let listener = instance.listener(paths::Binding::<Name>::Loopback, None, &ports, None, str::to_owned);
+    listener.map_or_else(|| Some(hosted()), |listener| Endpoint::new(instance.category, &listener.endpoints))
 }
 
-fn database(host: &str) -> DatabaseEndpoint { DatabaseEndpoint { host: named(host), port: port(5_432), tls: Tls::Disabled, pool: None } }
+fn database(host: &str) -> DatabaseEndpoint { DatabaseEndpoint { host: named(host), port: port(5_432), tls: Transport::Plain, pool: None } }
 
 fn supplied() -> Pool {
     let pool = NamedPool { host: named("pool.example"), port: port(25_061), database: "shop-pool".to_owned() };
@@ -134,7 +133,7 @@ fn an_app_receives_no_login_but_those_of_its_requests(#[strategy = backends()] b
     let logins = instances.iter().flat_map(|instance| instance.shares.iter().flat_map(move |share| share.logins().map(move |(owner, login)| (password(&instance.name, &login), owner)))).collect_vec();
     for app in &fleet.document.apps {
         let values = read(&fleet.view(), app, &instances, &servers)?;
-        let is_own = |owner: &Address| Address::from(&app.id).contains(owner) || app.resources.iter().any(|(key, request)| request.address(&app.id, key) == *owner);
+        let is_own = |owner: &Address| Address::from(&app.id).contains(owner) || app.connections().any(|connection| connection.address() == *owner);
         let holds = |secret: &str| values.values().any(|value| value.contains(secret));
         let foreign = logins.iter().filter(|(secret, owner)| holds(secret) && !is_own(owner)).collect_vec();
         prop_assert_eq!(foreign, Vec::<&(String, &Address)>::new(), "in the variables of {}", app.id);
@@ -150,8 +149,8 @@ fn a_request_that_an_endpoint_satisfies_starts_no_server_and_gets_no_variables()
     let variables = read(view, shop, &instances, &records.servers(&instances, on_loopback))?;
     assert_eq!(instances.iter().map(|instance| instance.category).collect_vec(), [ServiceKind::Resource(ResourceKind::Cache)]);
     assert_eq!(variables.keys().filter(|variable| !variable.starts_with("ZIRBANA_SESSIONS_")).collect_vec(), Vec::<&String>::new());
-    let bound = Bindings::new(&instances).get(view, shop, &literal!(Key, "db"))?;
-    assert_matches!(bound, Some(connection::Binding::Endpoint(endpoint)) if endpoint.owner.to_string() == "studio/staging");
+    let bound = Bindings::new(&instances).get(view, shop.connection(&literal!(Key, "db")).ok_or(Failure::Missing("resource"))?)?;
+    assert_matches!(bound, connection::Binding::Endpoint(endpoint) if endpoint.owner.to_string() == "studio/staging");
     Ok(())
 }
 
@@ -160,7 +159,7 @@ fn a_database_that_was_deployed_without_an_outbox_supplies_no_sender() -> Result
     let (_, earlier) = here(&backend("studio").apps(app("shop", node("shop")).resources("db", postgres())))?;
     let (document, _) = trading()?;
     let shop = document.apps.first().ok_or(Failure::Missing("app"))?;
-    let bound = Bindings::new(&earlier).get(&View::local(&document), shop, &literal!(Key, "mail"));
+    let bound = Bindings::new(&earlier).get(&View::local(&document), shop.connection(&literal!(Key, "mail")).ok_or(Failure::Missing("resource"))?);
     assert_matches!(bound, Err(PlanError::Unbound { owner }) if owner.to_string() == "queue:mail");
     Ok(())
 }
@@ -181,7 +180,7 @@ fn a_database_that_was_deployed_without_an_outbox_supplies_no_sender() -> Result
 #[case::under_the_login_that_a_rotation_made(database("main.example"), "successor", ["main.example:5432/shop_db"; 3])]
 fn a_program_gets_the_urls(#[case] endpoint: DatabaseEndpoint, #[case] user: &str, #[case] want: [&str; 3]) -> Result<(), Failure> {
     let hush = SecretString::from("hush");
-    let credentials = BTreeMap::from([("shop_db", Credential::Login { user, password: &hush }), ("shop_db_read", Credential::Login { user: "shop_db_read", password: &hush })]);
+    let credentials = BTreeMap::from([("shop_db", Credential::Login(Login { user, password: &hush })), ("shop_db_read", Credential::Login(Login { user: "shop_db_read", password: &hush }))]);
     let serving = Serving { endpoint: Some(Endpoint::Database(endpoint)), credentials };
     let values = serving.values(&literal!(Name, "main"), ("shop_db", "shop_db"), "", [Property::Url, Property::PoolUrl, Property::ReadUrl])?;
     let want = iter::zip([(Property::Url, user), (Property::PoolUrl, user), (Property::ReadUrl, "shop_db_read")], want);
@@ -197,7 +196,7 @@ fn a_program_gets_the_urls(#[case] endpoint: DatabaseEndpoint, #[case] user: &st
 #[case::the_pool_of_the_login(Some(DatabaseEndpoint { pool: Some(Pool::Named(BTreeMap::new())), ..database("main.example") }), &["shop_db"], Property::PoolUrl, &[IssuedValue::Endpoint])]
 fn a_connection_waits_until_its_server_has_issued(#[case] endpoint: Option<DatabaseEndpoint>, #[case] logins: &[&str], #[case] property: Property, #[case] want: &[IssuedValue]) {
     let hush = SecretString::from("hush");
-    let credentials = logins.iter().map(|&user| (user, Credential::Login { user, password: &hush })).collect();
+    let credentials = logins.iter().map(|&user| (user, Credential::Login(Login { user, password: &hush }))).collect();
     let serving = Serving { endpoint: endpoint.map(Endpoint::Database), credentials };
     let answer = serving.values(&literal!(Name, "main"), ("shop_db", "shop_db"), "/authorities/", [property]);
     assert_matches!(answer, Err(PlanError::Unissued { producer, values }) if producer == Address::from(Segment::Instance(literal!(Name, "main"))) && values.iter().eq(want));
@@ -230,8 +229,8 @@ fn a_program_gets_one_file_for_the_certificates_that_its_environment_shares() ->
 #[case::one_outside_the_mesh(&[&[("one.mesh", false), ("one.mesh", true)][..], &[("two.plain", true)]], Some(&[("one.mesh", true), ("two.plain", true)][..]))]
 #[case::one_without_a_certificate(&[&[("one.mesh", false)][..], &[("two.plain", true)]], None)]
 fn servers_are_dialed_alike_with_tls_to_all_or_to_none(#[case] offered: &[&[(&str, bool)]], #[case] want: Option<&[(&str, bool)]>) {
-    let endpoint = |&(host, is_encrypted): &(&str, bool)| DatabaseEndpoint { tls: if is_encrypted { Tls::Authority("ours".to_owned()) } else { Tls::Disabled }, ..database(host) };
+    let endpoint = |&(host, is_encrypted): &(&str, bool)| DatabaseEndpoint { tls: if is_encrypted { Transport::Tls(Trust::Authority("ours".to_owned())) } else { Transport::Plain }, ..database(host) };
     let alike = DatabaseEndpoint::alike(offered.iter().map(|server| server.iter().map(endpoint).collect()).collect());
-    let dialed = alike.map(|servers| servers.into_iter().map(|DatabaseEndpoint { host, tls, .. }| (host.to_string(), tls != Tls::Disabled)).collect_vec());
+    let dialed = alike.map(|servers| servers.into_iter().map(|DatabaseEndpoint { host, tls, .. }| (host.to_string(), tls != Transport::Plain)).collect_vec());
     assert_eq!(dialed, want.map(|want| want.iter().map(|&(host, is_encrypted)| (host.to_owned(), is_encrypted)).collect_vec()));
 }

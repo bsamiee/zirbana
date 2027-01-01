@@ -5,9 +5,8 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use strum::VariantArray;
 use zirbana_rollouts::autoscaling;
-use zirbana_rollouts::rollout::{Bake, Limits, Strategy};
+use zirbana_rollouts::rollout::{Bake, Limits};
 
-use crate::app::process::Process;
 use crate::backups::Backups;
 use crate::builds::Builds;
 use crate::cluster::Cluster;
@@ -26,10 +25,9 @@ use crate::names::{Hostname, Name};
 use crate::network::{Mesh, Subnet, Vpc};
 use crate::overrides::Override;
 use crate::provider::{DnsZone, ProviderName, ProviderScope, google};
-use crate::quantities::Duration;
-use crate::reference::{Address, Id, Kind, LOCAL, Origin, ProcessReference, Segment};
+use crate::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
 use crate::registry::ImageRepository;
-use crate::route::{Addressed, Challenge, Edge, Ingress, Issuance, Route, Target, Unprovable, Visibility};
+use crate::route::{Addressed, Challenge, Exposure, Ingress, Issuance, Route, Target, Unprovable};
 use crate::schema::{builder, record};
 use crate::secrets::Sources;
 use crate::telemetry::{Alert, AlertReceiver, Collection, Scrape, Telemetry};
@@ -149,8 +147,8 @@ impl Environment {
             })
         });
         let routes = root.rows("routes", &self.routes).flat_map(|(at, route)| {
-            let tunnel = route.edge.as_ref().zip(self.route_zone(route)).map(|(edge @ Edge::Tunnel(tunnel), zone)| {
-                let at = at.key("edge").case(edge);
+            let tunnel = route.tunnel().zip(self.route_zone(route)).map(|(tunnel, zone)| {
+                let at = at.key("exposure").case(&route.exposure);
                 Declaration::new(Address::from(zone.id()).child(Segment::Tunnel), at).managed(&tunnel.origin, &tunnel.options)
             });
             let hostname = self.hostname(route).ok().flatten();
@@ -166,15 +164,7 @@ impl Environment {
     // --- [APPS]
 
     pub fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
-    pub fn rollout(&self, app: &Id<{ Kind::App }>) -> Option<&Strategy<Duration>> { self.overrides.iter().find(|row| row.app == *app)?.rollout.as_ref() }
     pub fn rule(&self, workload: &Workload) -> Option<&Place> { self.rules(workload).next() }
-
-    pub fn sized(&self, reference: &ProcessReference, process: &Process) -> Process {
-        match self.rule(&Workload::from(reference)) {
-            Some(Place { memory, cpus, gpus, .. }) => Process { memory: memory.or(process.memory), cpus: cpus.or(process.cpus), gpus: gpus.or(process.gpus), ..process.clone() },
-            None => process.clone(),
-        }
-    }
 
     pub(crate) fn rules(&self, workload: &Workload) -> impl Iterator<Item = &Place> {
         let within = iter::successors(Some(workload.clone()), |inner| Some(inner.declared()?.parent()?.into()));
@@ -207,7 +197,7 @@ impl Environment {
         let AssetReferences { on, credential, placement, .. } = holder.references();
         let machine = self.machines.find(on?.1)?;
         let scope = machine.capacity.provider_scope()?;
-        Some(AssetSite { holder, machine, scope: ProviderScope { credential: credential.or(scope.credential), placement: placement.or(scope.placement), ..scope } })
+        Some(AssetSite { machine, scope: ProviderScope { credential: credential.or(scope.credential), placement: placement.or(scope.placement), ..scope } })
     }
 
     // --- [MACHINES]
@@ -287,11 +277,11 @@ impl Environment {
 
     pub(crate) fn issuance<'definition>(&'definition self, Addressed { hostname, zone, route }: &'definition Addressed) -> Option<Result<Issuance<'definition>, Unprovable>> {
         let Ingress { entrances, certificates, .. } = self.ingress.as_ref().filter(|ingress| !ingress.is_clustered())?;
-        let Route { target: Target::Declared(_), edge: None, visibility, .. } = route else { return None };
+        let Route { target: Target::Declared(_), exposure, .. } = route else { return None };
         let own = zone.managed().map(|_| zone);
-        Some(match (visibility, certificates) {
-            (Visibility::Public, None) => return None,
-            (Visibility::Public, Some(account)) => {
+        Some(match (exposure, certificates) {
+            (Exposure::Tunnel(_), _) | (Exposure::Public, None) => return None,
+            (Exposure::Public, Some(account)) => {
                 let over_http = match (entrances.len().get(), hostname.wildcard_domain()) {
                     (1, None) => Ok(Issuance::Http(account)),
                     (1, Some(_)) => Err(Unprovable::Wildcard),
@@ -306,7 +296,7 @@ impl Environment {
                     None | Some(Challenge::Dns | Challenge::Zone(_)) => over_dns,
                 }
             }
-            (Visibility::Private, account) => {
+            (Exposure::Private, account) => {
                 let account = account.as_ref().filter(|account| account.challenge != Some(Challenge::Http));
                 Ok(account.zip(own).map_or(Issuance::Private, |(account, zone)| Issuance::Dns(account, zone)))
             }
@@ -325,6 +315,13 @@ impl Environment {
         DefaultAlert::VARIANTS.iter().copied().filter(|default| !is_disabled(default) && !is_replaced(default)).collect()
     }
 
+    pub fn effective_collection(&self) -> &Collection {
+        const DEFAULT: &Collection = &Collection { .. };
+        self.collection.as_ref().unwrap_or(DEFAULT)
+    }
+
+    pub fn is_monitored(&self) -> bool { self.is_observed() || !self.objectives.is_empty() }
+
     pub fn is_observed(&self) -> bool {
         let is_scaled = |rule: &Place| matches!(&rule.replicas, Replicas::Autoscale(policy) if policy.targets().into_iter().any(|target| !matches!(target, autoscaling::Target::QueueAge(_))));
         let is_limited = |stated: &Override| {
@@ -332,7 +329,8 @@ impl Environment {
             limits.is_some_and(|Limits { errors, latency, restarts, .. }| errors.is_some() || latency.is_some() || restarts.is_some())
         };
         let is_counted = |objective: &Objective| matches!(objective.of, Indicator::Requests { .. });
-        let is_declared = self.collection.is_some() || self.monitoring.is_some() || !self.alerts.is_empty() || !self.receivers.is_empty();
+        let is_rehearsed = self.backup.as_ref().is_some_and(|backups| backups.rehearsals.is_some());
+        let is_declared = self.collection.is_some() || self.monitoring.is_some() || !self.alerts.is_empty() || !self.receivers.is_empty() || is_rehearsed;
         is_declared || self.place.iter().any(is_scaled) || self.overrides.iter().any(is_limited) || self.objectives.iter().any(is_counted)
     }
 }

@@ -4,14 +4,13 @@ use std::collections::BTreeSet;
 use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde_with::DeserializeFromStr;
+use zirbana::View;
 use zirbana::declaration::Declaration;
 use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin};
-use zirbana::values::View;
 use zirbana_placement::placement::Intent;
-use zirbana_placement::resources::Resources;
 use zirbana_placement::services::NativeNames;
 use zirbana_service_manager::supervision::Manager;
 
@@ -45,14 +44,12 @@ impl FromStr for Target {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
             LOCAL => Ok(Self::Local),
-            name => Name::try_new(name).map(Self::Named),
+            name => name.parse().map(Self::Named),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Result<Resources, DeploymentError> { local_intent(document, native).map(|intent| intent.resources) }
 
 pub(crate) fn local_intent(document: &Document, native: &NativeNames) -> Result<Intent<()>, DeploymentError> {
     let view = View::local(document);

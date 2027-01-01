@@ -25,12 +25,12 @@ cfg_select! {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use endpoint::{ChecksumMode, Endpoint, PORT, REGION};
+pub use endpoint::{ChecksumMode, Endpoint, Engine, PORT, REGION};
 
 cfg_select! {
     feature = "client" => {
         #[cfg(feature = "transfers")]
-        pub use archives::{BucketArchive, BucketCapture, BucketChanges, BucketError, BucketRestore, BucketSnapshot, RestoreConditions};
+        pub use archives::{BucketArchive, BucketChanges, BucketError, BucketRestore, BucketSnapshot, RestoreConditions};
         pub use capabilities::{Capabilities, Enforcement, ObjectProperty, Versioning};
         pub use objects::Object;
         pub use s3::ObjectStorage;

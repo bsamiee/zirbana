@@ -3,14 +3,15 @@
 `zirbana-lima` runs Linux virtual machines on macOS and Linux with [Lima 2](https://lima-vm.io). You describe a machine, look at the change that would bring it there, and apply it. The library uses the Lima you have, or installs a pinned release.
 
 ```rust
+#![feature(default_field_values)]
+
 use core::num::NonZero;
 use core::time::Duration;
-use std::path::Path;
 
 use zirbana_lima::{Lima, LimaError, Mount, Template};
 
 async fn run() -> Result<(), LimaError> {
-    let lima = Lima::new(Path::new("limactl"))?;
+    let lima = Lima { program: "limactl".into(), .. };
     let template = Template {
         base: vec!["template:_images/debian-13".to_owned()],
         cpus: NonZero::new(2),
@@ -26,23 +27,23 @@ async fn run() -> Result<(), LimaError> {
 }
 ```
 
-`apply` returns when Lima reports the machine as ready, which includes its boot scripts and readiness probes. Run the program again after a changed template or an interruption, and it plans what is left. The package needs nightly Rust and a Tokio runtime.
+`apply` passes on each requirement as Lima starts it and once it is `done` or has `failed`. It returns when Lima reports the machine as ready, which includes its boot scripts and readiness probes. Run the program again after a changed template or an interruption, and it plans what is left. The package needs nightly Rust and a Tokio runtime.
 
 ## [01]-[LIMA]
 
-`Lima::new` takes the path of `limactl`, or its name to find it in the search path. Without more, it works on the machines in `~/.lima`. `with_home` selects another folder and `with_search_path` another `PATH`, for a process that `launchd` or systemd starts.
+`program` is the absolute path of `limactl`, or its name to find it in the search path. Without more, `Lima` works on the machines in `~/.lima`. `home` selects another folder by its absolute path and `search_path` another `PATH`, for a process that `launchd` or systemd starts.
 
 To bring Lima along, install it into a folder of its own:
 
 ```rust
 Lima::install(&root.join("release")).await?;
-let lima = Lima::new(&root.join("release").join(Lima::PROGRAM))?.with_home(&root.join("machines"))?;
+let lima = Lima { program: root.join("release").join(Lima::PROGRAM), home: Some(root.join("machines")), .. };
 ```
 
 | [INDEX] | [PATH]                          | [CONTENT]                                                                    |
 | :-----: | :------------------------------ | :--------------------------------------------------------------------------- |
 |  [01]   | Folder given to `Lima::install` | Lima, checked by SHA-256. Another release replaces the folder with all in it |
-|  [02]   | Folder given to `with_home`     | Machines with their disks and SSH key                                        |
+|  [02]   | Folder in `home`                | Machines with their disks and SSH key                                        |
 |  [03]   | Cache folder of the user        | Downloaded images. `remove` leaves them                                      |
 
 Keep the second path short, as sockets of a machine have to fit into the limit of the system. `directory` returns the folder of a machine, also before Lima or the machine exists, and `LimaError::PathTooLong` when Lima could not create it there. `is_installed` tells whether `install` would download anything. `capabilities` returns the version of Lima, its home, its SSH key, its drivers, and the processors and memory a machine gets when you state none.

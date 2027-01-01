@@ -103,7 +103,7 @@ pub(super) struct Program<'held> {
     nodes: Vec<Node>,
     domain: Domain,
     rows: Vec<Row<'held>>,
-    alike: Vec<[Variable; 2]>,
+    pub alike: Vec<[Variable; 2]>,
 }
 
 impl<'held> Program<'held> {
@@ -145,8 +145,6 @@ impl<'held> Program<'held> {
             self.rows.push(row);
         }
     }
-
-    pub(super) fn open_in_order(&mut self, pairs: impl IntoIterator<Item = [Variable; 2]>) { self.alike.extend(pairs); }
 
     // --- [EVALUATION]
 

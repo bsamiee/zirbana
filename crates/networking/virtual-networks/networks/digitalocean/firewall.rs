@@ -97,16 +97,15 @@ impl Supplier<Firewall> for Team {
 
     fn list(&self) -> Discovery<'_, Firewall> {
         let read = async move {
-            let (networks, held) = join(Supplier::<Network>::list(self).try_collect::<Vec<_>>(), firewalls_and_droplets(self)).await;
-            let (networks, held) = (networks?.into_iter().map(|network| (network_tag(&network.identity.id), network)).collect::<BTreeMap<_, _>>(), held?);
-            let owned = || held.0.iter().filter(|firewall| firewall.owner().is_some());
-            let inside = networks.iter().map(|(tag, network)| {
-                let own = owned().find(|firewall| firewall.is_tagged(tag));
-                Observation { location: network.location.clone(), ..observe(&network.identity.id, &held, own, &BTreeSet::new()) }
+            let networks = Supplier::<Network>::list(self).map_ok(|network| (network.identity.id, network.location));
+            let (networks, held) = join(networks.try_collect::<BTreeMap<_, _>>(), firewalls_and_droplets(self)).await;
+            let (networks, held) = (networks?, held?);
+            let owned = held.0.iter().filter(|firewall| firewall.owner().is_some()).filter_map(|firewall| Some((firewall.network()?.to_owned(), firewall))).collect::<BTreeMap<_, _>>();
+            let firewalls = networks.keys().chain(owned.keys()).unique().map(|network| {
+                let location = networks.get(network).cloned().unwrap_or_default();
+                Ok(Observation { location, ..observe(network, &held, owned.get(network).copied(), &BTreeSet::new()) })
             });
-            let left = owned().filter(|firewall| !firewall.tags.iter().flatten().any(|tag| networks.contains_key(tag)));
-            let left = left.filter_map(|firewall| Some(observe(firewall.network()?, &held, Some(firewall), &BTreeSet::new())));
-            Ok::<_, ProviderError>(stream::iter(inside.chain(left).map(Ok).collect_vec()))
+            Ok::<_, ProviderError>(stream::iter(firewalls.collect_vec()))
         };
         stream::once(read).try_flatten().boxed()
     }
@@ -183,37 +182,27 @@ fn observe(network: &str, (firewalls, droplets): &(Vec<FirewallResponse>, Vec<Dr
         ..
     });
     let ours = own.map(|own| {
-        let admitted = own.rules().filter_map(FirewallRule::admitted).flatten().collect();
-        NativeRule { mark: owner, traffic: Some(combine_protocol_rules(&admitted, wanted)), text: own.name.clone(), .. }
+        let open = own.rules().filter_map(FirewallRule::admitted).flatten().collect_vec();
+        let whole = wanted.iter().copied().chain(open.iter().map(|rule| IngressRule { protocol: Protocol::Any, ..*rule }));
+        let whole = whole.filter(|rule| rule.protocol.without(open.iter().filter(|held| held.source == rule.source).map(|held| held.protocol)).is_empty()).collect_vec();
+        let others = open.iter().filter(|rule| !whole.iter().any(|whole| whole.covers(rule))).copied();
+        NativeRule { mark: owner, traffic: Some(others.chain(whole.iter().copied()).collect()), text: own.name.clone(), .. }
     });
     let is_covered = own.is_some_and(|own| own.is_tagged(&tag)) && droplets.iter().all(|droplet| droplet.tags.contains(&tag));
     let held = Firewall::read(owner, others.chain(ours), wanted, |_| Some(0));
-    let firewall = Firewall { exposes_machines: !is_covered, unmanaged: combine_protocol_rules(&held.unmanaged, &BTreeSet::new()), ..held };
+    let firewall = Firewall { exposes_machines: !is_covered, ..held };
     Observation::new(network, network, owner.map(Owner::Request), own.map_or(Condition::Ready, FirewallResponse::condition), firewall)
 }
 
 // --- [RULES]
 
-fn parts(rule: &IngressRule) -> impl Iterator<Item = IngressRule> + use<> {
-    let rule = *rule;
-    rule.protocol.parts().into_iter().map(move |protocol| IngressRule { protocol, ..rule })
-}
-
 fn rules(allowed: &BTreeSet<IngressRule>) -> Vec<Value> {
-    let grouped = allowed.iter().flat_map(parts).collect::<BTreeSet<_>>().into_iter().chunk_by(|rule| rule.protocol);
+    let parts = allowed.iter().flat_map(|rule| rule.protocol.parts().into_iter().map(move |protocol| IngressRule { protocol, ..*rule }));
+    let grouped = parts.collect::<BTreeSet<_>>().into_iter().chunk_by(|rule| rule.protocol);
     let described = grouped.into_iter().map(|(protocol, held)| {
         let (name, ports) = protocol.wire();
         let ports = ports.filter(|ports| *ports != Ports::ALL).map_or_else(|| "0".to_owned(), |ports| ports.to_string());
         json!({ "protocol": name, "ports": ports, "sources": { "addresses": held.map(|rule| rule.source).collect_vec() } })
     });
     described.collect()
-}
-
-fn combine_protocol_rules(held: &BTreeSet<IngressRule>, wanted: &BTreeSet<IngressRule>) -> BTreeSet<IngressRule> {
-    let joined = held.iter().map(|rule| IngressRule { protocol: Protocol::Any, ..*rule }).collect::<BTreeSet<_>>();
-    let (_, whole) = [wanted, &joined, held].into_iter().fold((held.iter().flat_map(parts).collect::<BTreeSet<_>>(), BTreeSet::new()), |(left, told), candidates| {
-        let whole = candidates.iter().filter(|rule| parts(rule).all(|part| left.contains(&part))).copied().collect::<BTreeSet<_>>();
-        (&left - &whole.iter().flat_map(parts).collect::<BTreeSet<_>>(), &told | &whole)
-    });
-    whole
 }

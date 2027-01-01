@@ -21,8 +21,8 @@ from psycopg import adapters, AsyncConnection, AsyncTransaction, DatabaseError
 import pytest
 from zirbana import jobs
 from zirbana.connections import QueueReceiver, QueueSender, Secret, Stream
-from zirbana.engine import Engine, OperationError
-from zirbana.jobs import CommitUnknownError, EffectApplied, EffectUnknown, EffectUnknownError, Failed, Job, PROTOCOL, Retry, send, Steps, subscribe, work, WorkerOptions
+from zirbana.engine import Engine, EngineError
+from zirbana.jobs import CommitUnknownError, EffectApplied, EffectUnknown, EffectUnknownError, Failed, Job, PROTOCOL, Retry, send, subscribe, work, WorkerOptions
 from zirbana.testing import FixtureError
 
 # --- [VALUES] ---------------------------------------------------------------------------
@@ -84,14 +84,14 @@ class Play:
                 return outcome
         return None
 
-    async def follow(self, word: Any, job: Job[Any], steps: Steps[Any] | None = None) -> Retry | Failed | None:
-        """Do what one word says, in the handler or in the effect that was given these steps."""
+    async def follow(self, word: Any, job: Job[Any]) -> Retry | Failed | None:
+        """Do what one word says, in the handler or in the effect of a step."""
         reasons, effects, results, caught = self.observed.values()
 
-        async def ask(name: str, *reserved: str | None, given: Steps[Any] | None = None) -> None:
+        async def ask(name: str, *reserved: str | None) -> None:
             effects.append(" ".join(filter(None, (name, *reserved))))
             for asked in word.get("asks", ()):
-                await self.follow(asked, job, given)
+                await self.follow(asked, job)
 
         match word:
             case "stop":
@@ -126,11 +126,11 @@ class Play:
                         caught.append({"state": error.sqlstate})
             case {"step": str(name)}:
 
-                async def run(given: Steps[Any]) -> object:
-                    await ask(name, given=given)
+                async def run() -> object:
+                    await ask(name)
                     return await self.follow("fail", job) if "fails" in word else word["returns"]
 
-                results.append(await (steps or job).step(name, run))
+                results.append(await job.step(name, run))
             case {"effect": str(name)}:
 
                 async def supply(call: str, *reserved: str | None) -> Any:
@@ -145,16 +145,16 @@ class Play:
                         case absent:
                             return absent
 
-                results.append(await (steps or job).step_external(name, partial(supply, "lookup"), partial(supply, "dispatch")))
+                results.append(await job.step_external(name, partial(supply, "lookup"), partial(supply, "dispatch")))
             case {"commit": str(name)}:
 
-                async def write(*given: object) -> object:
+                async def write(transaction: object) -> object:
                     await ask(name)
-                    assert given[-1] is connection
+                    assert transaction is connection
                     return word.get("returns")
 
-                transaction = Transaction(word)
-                connection = self.connect(AsyncConnection, transaction, transaction.answer)
+                committing = Transaction(word)
+                connection = self.connect(AsyncConnection, committing, committing.answer)
                 if name == "completion":
                     await job.complete_in_transaction(connection, write)
                 else:
@@ -277,15 +277,12 @@ def test_a_python_worker_keeps_the_contract(
     answers: Callable[[Path], list[list[Any]]],
     connection: Callable[..., Any],
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
     row: Mapping[str, Any],
     factory: Callable[..., asyncio.Task[None]] | None,
 ) -> None:
     """Handle each delivery by the words of its payload."""
     opening, play = CONTRACT["opening"], Play(connection)
     settings = opening["worker"]
-    for name, value in (settings["origin"] | {name: settings[name] for name in ("replica",) if name in settings}).items():
-        monkeypatch.setenv(f"ZIRBANA_{name.upper()}", value)
     retry = settings["retry"]
     options = WorkerOptions(
         engine=script(**row),
@@ -297,9 +294,9 @@ def test_a_python_worker_keeps_the_contract(
         version=settings["version"],
     )
     match row:
-        case {"group": {"name": str(name), "from": {"at": int(position)}}}:
+        case {"group": {"name": str(name), "from": str(position)}}:
             app, _, group = name.partition("/")
-            working = subscribe(Stream(app=app, **SOURCE), group, play.handle, from_=position, **options)
+            working = subscribe(Stream(app=app, **SOURCE), group, play.handle, from_=int(position), **options)
         case _:
             working = work(QueueReceiver(**SOURCE), play.handle, schedules=row.get("schedules", ()), **options)
     with asyncio.Runner() as runner, pytest.raises(RuntimeError) if "fails" in row else nullcontext():
@@ -434,10 +431,10 @@ def test_a_delivery_cannot_complete_without_a_commit(
 
 
 def test_a_pause_that_the_effect_of_a_step_reaches_is_refused_and_fails_the_step(tmp_path: Path, script: Callable[..., Engine], answers: Callable[[Path], list[list[Any]]]) -> None:
-    """Sleep through the job of the handler, which the steps given to an effect cannot do and a closure can."""
+    """Sleep in the effect of a step."""
 
     async def handler(job: Job) -> None:
-        await job.step("order", lambda _: job.sleep(timedelta(hours=1)))
+        await job.step("order", lambda: job.sleep(timedelta(hours=1)))
 
     refused = {"refused": {"delivery": "a1", "request": 2, "reason": CONTRACT["failure"]}}
     turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [OPENED], "worker": [None]}, {"engine": [refused], "worker": [None, None, None]}, {"engine": ["shutdown"], "worker": []}]
@@ -494,7 +491,7 @@ def test_a_charge_whose_result_json_cannot_hold_keeps_its_receipt(tmp_path: Path
     [
         CommitUnknownError("a", "a1"),
         EffectUnknownError("charge", "ch_1"),
-        OperationError("apply", os.EX_TEMPFAIL, "no reply", {"id": "0198c0de-6f1a-7c3e-9b2d-5a4f3e2d1c0b"}),
+        EngineError("Operation apply", os.EX_TEMPFAIL, "no reply", {"id": "0198c0de-6f1a-7c3e-9b2d-5a4f3e2d1c0b"}),
         FixtureError(-32603, "refused", "server"),
     ],
     ids=lambda error: type(error).__name__,

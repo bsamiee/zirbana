@@ -47,7 +47,7 @@ pub struct Machine {
     #[serde(flatten)]
     pub hardware: Hardware,
     pub disks: Vec<MachineDisk> = Vec::new(),
-    pub interfaces: Vec<NetworkInterface> = Vec::new(),
+    pub interfaces: Vec<String> = Vec::new(),
     pub public: Vec<IpAddr> = Vec::new(),
     pub private: Vec<IpAddr> = Vec::new(),
 }
@@ -68,7 +68,6 @@ impl Resource for Machine {
     type Change<'input> = Change<'input>;
 
     const KIND: &'static str = "server";
-    const MANAGED: &'static [&'static str] = &["power", "size", "disks"];
 
     fn compare(machine: &Observation<Self>, change: &Change<'_>, (): ()) -> Comparison {
         const UNKNOWN: SyncStatus = SyncStatus::Refused(Refusal::State("its power state is unknown"));
@@ -113,9 +112,9 @@ impl Resource for Machine {
 
     fn removal(machine: &Observation<Self>) -> SyncStatus {
         match (machine.observed.power, machine.observed.lifecycle) {
-            (PowerState::Deleted, _) => SyncStatus::Synced,
+            (PowerState::Deleted, _) | (_, Lifecycle::Prepaid { renews: Some(false) }) => SyncStatus::Synced,
             (PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown, _) if machine.is_pending() => SyncStatus::Progressing,
-            (PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown, _) | (_, Lifecycle::Ephemeral | Lifecycle::Prepaid) => SyncStatus::OutOfSync,
+            (PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown, _) | (_, Lifecycle::Ephemeral | Lifecycle::Prepaid { .. }) => SyncStatus::OutOfSync,
             (PowerState::Unknown, _) if machine.failure().is_some() => SyncStatus::OutOfSync,
             (_, Lifecycle::Persistent { .. }) => SyncStatus::Refused(Refusal::State("it must be stopped first")),
         }
@@ -164,7 +163,7 @@ impl From<PowerState> for Condition {
 pub enum Lifecycle {
     Persistent { local: LocalStorage },
     Ephemeral,
-    Prepaid,
+    Prepaid { renews: Option<bool> },
 }
 
 impl Lifecycle {
@@ -199,12 +198,6 @@ pub enum AddressScope {
     Private,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct NetworkInterface {
-    pub id: String,
-    pub primary: bool,
-}
-
 // --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +211,12 @@ pub struct Request<'input> {
 impl<'input> Request<'input> {
     pub fn launch<Settings: Launch>(&self, provider: Provider) -> Result<&'input Settings, ProviderError> {
         self.order.launch(provider)?.ok_or_else(|| provider.refuse(self.name, "the order does not state what it launches"))
+    }
+
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+    fn require_unprivileged(&self, provider: Provider) -> Result<(), ProviderError> {
+        let refusal = Refusal::Unsupported("a new server there takes no login as `root`. Name another user, such as `deploy`");
+        (self.login.user != "root").ok_or_else(|| provider.refuse(self.name, refusal))
     }
 }
 
@@ -263,7 +262,7 @@ impl Size {
             Self::Limits { cpus, memory_bytes } =>
                 cpus.is_none_or(|limit| machine.hardware.vcpus == Some(limit.get())) && memory_bytes.is_none_or(|limit| machine.hardware.memory_bytes == Some(limit.get())),
         };
-        let is_sold_apart = !is_met && machine.lifecycle == Lifecycle::Prepaid;
+        let is_sold_apart = !is_met && matches!(machine.lifecycle, Lifecycle::Prepaid { .. });
         (!is_sold_apart).then_some(is_met).ok_or(Refusal::Unsupported("its provider sells another size as an order of its own"))
     }
 }

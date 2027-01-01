@@ -7,7 +7,6 @@ use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use uuid::Uuid;
 use zirbana::literal;
-use zirbana::names::Name;
 use zirbana::reference::{Address, ResourceOptions};
 use zirbana::volume::{Storage, Volume};
 use zirbana_accounts::{Identity, Location, NativeScope, ObjectReference, Provider};
@@ -37,7 +36,7 @@ mod administrators;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn project(name: &str) -> Outcome<ProjectClient> {
-    let project = ownership::project(&Name::try_new(format!("{name}-{:012x}", Uuid::new_v4().as_u128() >> 80))?, &literal!(Name, "production"));
+    let project = ownership::project(&format!("{name}-{:012x}", Uuid::new_v4().as_u128() >> 80).parse()?, &literal!(Name, "production"));
     own(None, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
     Ok(Docker::connect(Host::socket(engine_socket()?))?.project(&project, NonZero::<usize>::MIN))
 }
@@ -74,14 +73,14 @@ async fn a_renamed_volume_and_its_namesake_recover_from_the_disk_alone_after_rea
         let declaration = Declaration { docker: &docker, observed: &observed, volume: declared, request: Uuid::new_v4(), on: Some(&on), machine: &machine, home: EngineHome::System };
         declaration.open(state, Some((Origin::disk(disk, mount), mount))).await
     };
-    let entry = async |volume: &StoredVolume| -> Outcome<PathBuf> {
+    let folder = async |volume: &StoredVolume| -> Outcome<PathBuf> {
         let source = volume.source();
         let held = docker.volume(&source.volume).await?.ok_or("the Docker volume is absent")?;
-        Ok(Path::new(held.options.get("device").ok_or("the Docker volume mounts no directory")?).join(source.subpath.unwrap_or_default()).join("entry"))
+        Ok(Path::new(held.options.get("device").ok_or("the Docker volume mounts no directory")?).join(source.subpath.unwrap_or_default()))
     };
     let mark = async |volume: &StoredVolume| -> Outcome<Uuid> {
         let mark = Uuid::new_v4();
-        machine.root().place([(entry(volume).await?, Content::file(mark.as_bytes(), 0o600))]).await?;
+        machine.root().place([(folder(volume).await?.join("entry"), Content::file(mark.as_bytes(), 0o600))]).await?;
         Ok(mark)
     };
 
@@ -113,7 +112,8 @@ async fn a_renamed_volume_and_its_namesake_recover_from_the_disk_alone_after_rea
     let recover = async |volume: &Volume| -> Outcome<_> {
         let recovered = open(&unknown, (&adopted, &destination), volume).await?;
         let source = recovered.source();
-        let entry = docker.read_volume_file(&source.volume, source.subpath.as_deref(), "entry").await?.ok_or("the mounted entry is absent")?;
+        let held = docker.volume(&source.volume).await?.ok_or("the volume is absent")?;
+        let entry = docker.with_volume(&held, source.subpath.as_deref(), async |mounted| mounted.read("entry").await).await?.ok_or("the mounted entry is absent")?;
         Ok((recovered, Uuid::from_slice(entry.expose_secret())?))
     };
     assert_eq!(recover(&files).await?, (second.clone(), after), "the reused name must remain outside archive coverage before the original owner recovers");
@@ -125,16 +125,14 @@ async fn a_renamed_volume_and_its_namesake_recover_from_the_disk_alone_after_rea
     assert_eq!(recover(&another).await?, expected, "the second owner must keep its directory and archive after the alias is removed");
 
     let unarchived = open(&unknown, (&adopted, &destination), &files).await?;
-    let notes = Volume { id: literal!(Id<Volume>, "notes"), ..files };
-    let mut state = Snapshot::default();
+    let (notes, mut state) = (Volume { id: literal!(Id<Volume>, "notes"), ..files }, Snapshot::default());
     state.volumes.stored.insert(notes.id.clone().into(), unarchived.clone());
     let reopened = open(&state, (&adopted, &destination), &notes).await?;
     assert_eq!(reopened, StoredVolume { archive: Some((&notes.id).into()), ..unarchived }, "a volume without archives keeps its files when its alias goes before the disk learns its new name");
 
     let owned = Volume { owner: Some("1000:1001".parse()?), mode: Some("0770".parse()?), ..notes };
     open(&state, (&adopted, &destination), &owned).await?;
-    let page = entry(&reopened).await?;
-    let permissions = machine.root().exec([Path::new("stat"), Path::new("--format=%u:%g %a"), page.parent().ok_or("the entry stands in no folder")?]).await?;
+    let permissions = machine.root().exec([Path::new("stat"), Path::new("--format=%u:%g %a"), folder(&reopened).await?.as_path()]).await?;
     assert_eq!(permissions.trim_ascii(), b"1000:1001 770", "the root of a volume on a disk");
     container.exec(&["umount", &target])?;
     release(DropGuard::dismiss(unmount).0)?;

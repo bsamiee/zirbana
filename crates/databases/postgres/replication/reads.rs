@@ -33,15 +33,6 @@ pub enum Unreached {
     Failed(#[from] sqlx::Error),
 }
 
-#[derive(Debug, strum::EnumString)]
-#[strum(serialize_all = "lowercase")]
-enum Status {
-    Success,
-    Timeout,
-    #[strum(serialize = "not in recovery")]
-    NotInRecovery,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Position {
@@ -54,10 +45,10 @@ impl Position {
         let mut transaction = connection.begin_with(isolation.begin()).await?;
         let timeout = milliseconds(within).clamp(1, i32::MAX.cast_unsigned().into());
         let waiting = AssertSqlSafe(format!("WAIT FOR LSN '{}' WITH (TIMEOUT {timeout}, NO_THROW)", self.lsn));
-        let Text(status) = sqlx::query_scalar(waiting).persistent(false).fetch_one(&mut *transaction).await?;
-        let reached = match status {
-            Status::Timeout => Err(Unreached::Timeout),
-            Status::Success | Status::NotInRecovery => {
+        let status = sqlx::query_scalar::<_, String>(waiting).persistent(false).fetch_one(&mut *transaction).await?;
+        let reached = match status.as_str() {
+            "timeout" => Err(Unreached::Timeout),
+            _ => {
                 let is_reached = sqlx::query_scalar::<_, bool>("SELECT wal_positions.is_reached($1)").bind(Text(self)).fetch_one(&mut *transaction).await?;
                 is_reached.ok_or(Unreached::History)
             }

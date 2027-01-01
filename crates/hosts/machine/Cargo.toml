@@ -21,7 +21,7 @@ required-features = ["ssh"]
 
 [features]
 default = ["ssh"]
-opentelemetry = ["dep:jiff", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+opentelemetry = ["dep:jiff", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 ssh = ["dep:zirbana-ssh"]
 
 [dependencies]
@@ -38,7 +38,6 @@ itertools.workspace = true
 jiff = { workspace = true, optional = true }
 nix.workspace = true
 oci-spec.workspace = true
-opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, optional = true }
 procfs-core = { workspace = true, features = ["serde1"] }

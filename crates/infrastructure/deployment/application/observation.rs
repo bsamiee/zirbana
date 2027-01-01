@@ -7,7 +7,7 @@ use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig,
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde_json::Value;
-use zirbana::container::{self, Lifetime};
+use zirbana::container;
 use zirbana::declaration::{Listed, Lookup};
 use zirbana::file::MountPath;
 use zirbana::names::Name;
@@ -23,9 +23,8 @@ use zirbana_provisioning::graph::{DataEffect, Interruption};
 
 use super::workloads;
 use crate::DeploymentError;
-use crate::changes::comparison::{Field, Reading};
-use crate::changes::observation::ResourceObservation;
-use crate::clusters::namespaces::Contents;
+use crate::changes::observation::{Field, Reading, ResourceObservation};
+use crate::clusters::Contents;
 use crate::containers::volumes;
 use crate::errors::refused;
 use crate::host::ownership::{Component, ServiceRole, process_name};
@@ -63,7 +62,7 @@ impl<'plan> Workloads<'plan> {
         let running = running.collect::<BTreeMap<_, _>>();
         let mut members = self.members().into_iter().map(|((owner, on, name), member)| (owner, (on, name, member))).into_group_map();
         members.extend(self.state.replicas.iter().filter(|(_, replicas)| replicas.desired.copies > 0 && replicas.serving().next().is_none()).map(|(owner, _)| (owner.clone(), Vec::new())));
-        let expires = |owner: &Address| self.intent.container(owner).is_some_and(|container| matches!(container.lifetime, Lifetime::Expiring { .. }));
+        let expires = |owner: &Address| self.intent.container(owner).is_some_and(|container| container.lifetime.is_some());
         let observations = members.into_iter().filter(|(owner, _)| !expires(owner)).map(|(owner, members)| {
             let reading = members.iter().map(|(on, name, member)| {
                 let unanswered = || format!("could not read {name} on {on}");
@@ -124,17 +123,6 @@ impl<'plan> Workloads<'plan> {
         recorded.iter().map(|(key, id)| (key.clone(), Member { id: Some(*id), declared: None })).chain(declared).chain(pooled).chain(counted).collect()
     }
 
-    fn is_unplaced(&self, owner: &Address) -> bool {
-        self.placement.map_or_else(
-            || {
-                self.intent.run(owner).is_some_and(|run| !run.trigger.is_task())
-                    || self.intent.container(owner).is_some()
-                    || self.intent.resources.instances.iter().any(|instance| instance.address().contains(owner))
-            },
-            |placement| placement.refused.keys().any(|blocked| blocked.contains(owner)),
-        )
-    }
-
     fn stops(&self, owner: &Address, running: &BTreeMap<(&Name, &str), &Container>) -> bool {
         let Some(placement) = self.placement else { return false };
         let on = |machine: &Name, name: &str| running.get(&(machine, name)).copied().filter(|former| former.is_running());
@@ -169,7 +157,14 @@ impl<'plan> Workloads<'plan> {
 
     fn compare(&self, owner: &Address, (machine, name): (&Name, &str), member: &Member<'_>, container: Option<&Container>) -> Result<Comparison, DeploymentError> {
         let Member { id, declared } = member;
-        let runs = declared.as_ref().map(|_| true).or_else(|| (!self.is_unplaced(owner)).then_some(false));
+        let is_unplaced = || match self.placement {
+            Some(placement) => placement.refused.keys().any(|blocked| blocked.contains(owner)),
+            None => {
+                let (run, container) = (self.intent.run(owner), self.intent.container(owner));
+                run.is_some_and(|run| !run.trigger.is_task()) || container.is_some() || self.intent.resources.instances.iter().any(|instance| instance.address().contains(owner))
+            }
+        };
+        let runs = declared.as_ref().map(|_| true).or_else(|| (!is_unplaced()).then_some(false));
         let identity = Field::compared("Id", [Reading::Unknown, Reading::known(*id), container.map_or(Reading::Absent, |container| Reading::known(Some(&container.id)))]);
         let activity = Field::of("State.Running", runs, id.map(|_| true), container.is_some_and(Container::is_active));
         let settings = container.map(|container| {
@@ -180,9 +175,16 @@ impl<'plan> Workloads<'plan> {
             let retained = self.state.volumes.mounted_by(owner).filter(|(point, _)| point.replica.machine() == Some(machine) && point.replica.number == number);
             let retained = retained.filter(|(point, _)| image_paths.is_some_and(|paths| paths.contains(&point.path))).map(|(point, volume)| (point.path.clone(), volume.volume.clone())).collect_vec();
             let recorded = id.and_then(|_| self.state.work(owner)).map(|work| if is_pooler { Settings::default() } else { work.into() });
-            let [declared, recorded] = [declared.as_ref(), recorded.as_ref()].map(|settings| settings.map(|settings| self.stated(owner, settings, &retained)));
             let observed = observed(owner, container).ok_or_else(|| refused(owner, format!("Docker returned incomplete details for {name} on {machine}")))?;
-            Ok::<_, DeploymentError>(differences(&[declared, recorded, Some(observed)]))
+            let stated = |Settings { memory, cpus, command, mounts }: &Settings<'_>| {
+                let limits = [memory.map(|Size(bytes)| bytes.get()), cpus.map(|cpus| u64::from(cpus.thousandths().get()) * 1_000_000)];
+                let mounted = mounts.iter().copied().flatten().map(|(path, volume)| (path.to_string(), volumes::source(&self.operator.project, &self.state.volumes, volume).to_string()));
+                readings(owner, limits, Reading::known(command.as_ref()), retained.iter().cloned().chain(mounted))
+            };
+            let sides = [declared.as_ref().map(stated), recorded.as_ref().map(stated), Some(observed)];
+            let reading = |side: &Option<BTreeMap<String, Reading>>, name: &str| side.as_ref().map_or(Reading::Unknown, |side| side.get(name).cloned().unwrap_or(Reading::Absent));
+            let names = sides.iter().flatten().flat_map(BTreeMap::keys).unique();
+            Ok::<_, DeploymentError>(names.filter_map(|name| Field::compared(name, sides.each_ref().map(|side| reading(side, name)))).collect_vec())
         });
         let differs = [("Id", container.is_none_or(|container| id.is_some_and(|id| container.id != id))), ("State.Running", container.is_some_and(|container| !container.is_running()))];
         Ok(Comparison {
@@ -190,12 +192,6 @@ impl<'plan> Workloads<'plan> {
             is_present: container.is_some(),
             differs: differs.into_iter().filter(|(_, differs)| *differs).map(|(field, _)| field.to_owned()).collect(),
         })
-    }
-
-    fn stated(&self, owner: &Address, Settings { memory, cpus, command, mounts }: &Settings<'_>, retained: &[(String, String)]) -> BTreeMap<String, Reading> {
-        let limits = [memory.map(|Size(bytes)| bytes.get()), cpus.map(|cpus| u64::from(cpus.thousandths().get()) * 1_000_000)];
-        let mounted = mounts.iter().copied().flatten().map(|(path, volume)| (path.to_string(), volumes::source(&self.operator.project, &self.state.volumes, volume).to_string()));
-        readings(owner, limits, Reading::known(command.as_ref()), retained.iter().cloned().chain(mounted))
     }
 }
 
@@ -284,10 +280,4 @@ fn observed(owner: &Address, container: &Container) -> Option<BTreeMap<String, R
     let command = if owner.kind() == Kind::Process { &configuration.entrypoint } else { &configuration.cmd };
     let limits = [host.memory, host.nano_cpus].map(|amount| u64::try_from(amount?).ok().filter(|&amount| amount > 0));
     Some(readings(owner, limits, Reading::present(command.as_ref()), temporary.chain(mounts.iter().filter_map(source))))
-}
-
-fn differences(sides: &[Option<BTreeMap<String, Reading>>; 3]) -> Vec<Field> {
-    let reading = |side: &Option<BTreeMap<String, Reading>>, name: &str| side.as_ref().map_or(Reading::Unknown, |side| side.get(name).cloned().unwrap_or(Reading::Absent));
-    let names = sides.iter().flatten().flat_map(BTreeMap::keys).unique();
-    names.filter_map(|name| Field::compared(name, sides.each_ref().map(|side| reading(side, name)))).collect()
 }

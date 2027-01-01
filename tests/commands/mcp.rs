@@ -27,7 +27,7 @@ use zirbana_deployment::requests::backups::{BackupRemove, BackupRestore, BackupT
 use zirbana_deployment::requests::environments::Rotate;
 use zirbana_deployment::requests::releases::{Apply, Destroy, FollowRun, Plan};
 use zirbana_deployment::requests::telemetry::{Dashboard, Query, Serve};
-use zirbana_deployment::requests::{CapturedStream, CapturedText, Execution, Interruption, Operation, OperationResult};
+use zirbana_deployment::requests::{CapturedText, Execution, Interruption, Operation, OperationResult, Request};
 use zirbana_deployment::{Failure, FailureClass, RunHandle};
 
 use super::{Invocation, ProcessFifo, ProcessTree, Project, Variant, WITHIN, failure, module};
@@ -106,7 +106,10 @@ fn production() -> Backend { backend("tools").environments(environment("producti
 
 #[tokio::test(flavor = "local")]
 async fn a_client_can_apply_nothing_unseen_and_misname_nothing_unnoticed() -> Outcome {
-    fn known<O: Operation>(arguments: Value) -> Result<(&'static str, Value), serde_json::Error> { O::deserialize(&arguments).map(|_| (O::ID, arguments)) }
+    fn known<O: Operation>(arguments: Value) -> Outcome<(&'static str, Value)> {
+        Request::<O>::read(arguments.as_object().cloned().unwrap_or_default())?;
+        Ok((O::ID, arguments))
+    }
 
     let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
     let client = Client::of(&project).await?;
@@ -115,7 +118,6 @@ async fn a_client_can_apply_nothing_unseen_and_misname_nothing_unnoticed() -> Ou
         (Plan::ID, json!({ "environment": "production", "directory": "site" })),
         (Plan::ID, json!({ "environment": "production", "in": { "folder": "site" } })),
         (Apply::ID, json!({ "environment": "production", "app": ["app:web"] })),
-        known::<Plan>(json!({ "environment": "production", "apps": [], "out": "backend.ts" }))?,
         known::<Plan>(json!({ "environment": LOCAL, "apps": [], "out": "new.json" }))?,
         (BackupRestore::ID, json!({ "environment": "production", "archive": Uuid::nil() })),
         (BackupRestore::ID, json!({ "environment": "production", "data": "machine:web/bucket:media" })),
@@ -246,9 +248,9 @@ async fn both_streams_and_the_status_of_a_large_command_fit_the_frame_a_client_r
     let script = format!("({}) >&2 & pid=$!; {} && wait \"$pid\"; exit {status}", emit(warning, bytes + 1, detail), emit(start, bytes, end));
     let answer = Client::of(&project).await?.call("exec", &json!({ "program": "app:web", "command": ["sh", "-c", script] })).await?;
     let Execution { exit_code, signal, interruption, stdout, stderr } = answer.into_result()?;
-    let ends = |CapturedStream { value, omitted_bytes }: CapturedStream| match value {
+    let ends = |text: CapturedText| match text {
         CapturedText::Whole(_) => None,
-        CapturedText::Ends { first, last } => {
+        CapturedText::Ends { first, last, omitted_bytes } => {
             let [begun, ended] = [first.trim_end_matches('\0'), last.trim_start_matches('\0')].map(|text| Uuid::parse_str(text).ok());
             Some((begun?, first.len() + omitted_bytes + last.len(), ended?))
         }
@@ -287,6 +289,6 @@ async fn a_cancelled_task_stops_its_work_and_keeps_what_it_printed() -> Outcome 
     processes.ended().await?;
     assert_eq!(ended.is_error, Some(true), "{ended:?}");
     let Execution { interruption, stdout, .. } = answered(ended)?.into_result()?;
-    assert_matches!((interruption, &stdout.value), (Some(Interruption::Cancelled), CapturedText::Whole(text)) if *text == input, "{stdout:?}");
+    assert_matches!((interruption, &stdout), (Some(Interruption::Requested), CapturedText::Whole(text)) if *text == input, "{stdout:?}");
     Ok(())
 }

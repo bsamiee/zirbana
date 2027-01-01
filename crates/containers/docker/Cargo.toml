@@ -21,7 +21,7 @@ required-features = ["opentelemetry", "relay"]
 
 [features]
 default = ["relay"]
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+opentelemetry = ["dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 relay = ["dep:russh", "dep:zirbana-ssh", "zirbana-machine/ssh"]
 
 [dependencies]
@@ -40,7 +40,6 @@ itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec = { workspace = true, features = ["distribution"] }
-opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, optional = true }
 petgraph.workspace = true
@@ -68,7 +67,7 @@ url.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 zirbana-filesystem = { workspace = true, features = ["downloads", "tokio"] }
 zirbana-machine.workspace = true
-zirbana-registry = { workspace = true, features = ["layout", "server"] }
+zirbana-registry = { workspace = true, features = ["server"] }
 zirbana-service-manager = { workspace = true, features = ["checks", "schema"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }

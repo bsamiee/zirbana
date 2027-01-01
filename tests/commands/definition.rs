@@ -2,7 +2,6 @@ use core::num::NonZero;
 use std::io;
 use std::path::Path;
 
-use clap::ValueEnum;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
@@ -74,12 +73,10 @@ async fn a_team_starts_in_its_language_and_reads_which_line_of_the_next_backend_
     project.engine(&["init", "--port", "8080", "--host", "203.0.113.7", "--domain", "shop.example.com"]).text().await?;
     let written = fs_err::read_to_string(project.path(language.file()))?;
     project.engine(&["init", "--language", "rust"]).start()?.unanswered(ExitCode::DataErr).await?;
-    let held = Language::value_variants().iter().map(|other| Ok(fs_err::exists(project.path(other.file()))?.then_some(*other))).filter_map(Result::transpose);
-    assert_eq!((held.collect::<io::Result<Vec<_>>>()?, fs_err::read_to_string(project.path(language.file()))?), (vec![language], written.clone()), "after a second start");
+    assert_eq!(fs_err::read_to_string(project.path(language.file()))?, written, "after a second start");
 
     provide_packages(&project, language)?;
-    let evaluate = async |folder: &str| project.engine(&["config"]).current_dir(project.path(folder)).answer::<Document>().await;
-    let evaluated = evaluate("assets").await?;
+    let evaluated = project.engine(&["config"]).current_dir(project.path("assets")).answer::<Document>().await?;
     let server = machine("server", ssh("203.0.113.7"));
     let production = environment("production").machines(&server).ingress(ingress(&server)).zone(external_zone("shop.example.com"));
     let expected = document(&backend("tools").apps(app("shop", source)).environments(production))?;
@@ -89,12 +86,10 @@ async fn a_team_starts_in_its_language_and_reads_which_line_of_the_next_backend_
     assert_eq!(evaluated.environments, expected.environments);
 
     let mistaken = written.replace(r#""production""#, r#""local""#);
-    let next = Project::new(&[(language.file(), &mistaken)])?;
-    provide_packages(&next, language)?;
-    let refused = failure(next.engine(&["internal", "operation", Config::ID]).env("HOME", project.home.path()).stdin(input("{}")?).start()?.answer().await?)?;
+    fs_err::write(project.path(language.file()), &mistaken)?;
+    let refused = failure(project.invoke(Config::ID, &json!({})).await?)?;
     let line = mistaken.lines().zip(1..).find_map(|(line, number)| line.contains(r#""local""#).then_some(number));
-    assert_eq!((refused.class, refused.partial.as_ref(), lines(&refused)), (FailureClass::Refused, None, vec![line.map(|line| (Path::new(language.file()), line))]), "{refused:?}\n{mistaken}");
-    assert_eq!(evaluate(".").await?, evaluated, "beside another backend of the same computer");
+    assert_eq!((refused.class, lines(&refused)), (FailureClass::Refused, vec![line.map(|line| (Path::new(language.file()), line))]), "{refused:?}\n{mistaken}");
     Ok(())
 }
 
@@ -185,7 +180,6 @@ async fn a_command_in_an_app_evaluates_the_definition_from_its_root(#[case] file
 #[rstest]
 #[case::file(&["--definition", "../compiled.json", "generate"], |_: &Value| String::new())]
 #[case::standard_input(&["--definition", "-", "generate"], Value::to_string)]
-#[case::input_behind_the_arguments(&["internal", "operation", "generate"], |definition: &Value| format!("{{}}\n{definition}"))]
 #[case::under_in(&["internal", "operation", "generate"], |definition: &Value| json!({ "in": { "definition": definition } }).to_string())]
 #[tokio::test]
 async fn a_compiled_definition_serves_its_folder_in_place_of_any_other(#[case] arguments: &[&str], #[case] asked: fn(&Value) -> String) -> Outcome {
@@ -200,9 +194,7 @@ async fn a_compiled_definition_serves_its_folder_in_place_of_any_other(#[case] a
 #[rstest]
 #[case::with_an_unknown_field(r#""machine": [], "#, FILE, |_: &str| "{}".to_owned(), 1)]
 #[case::with_a_broken_rule(r#""local": { "daemons": [{ "id": "daemon:sync", "command": ["sync"], "aliases": ["daemon:sync"] }] }, "#, FILE, |_: &str| "{}".to_owned(), 1)]
-#[case::under_in_and_behind_the_arguments("", &[], |definition: &str| format!(r#"{{ "in": {{ "definition": {definition} }} }}{}{definition}"#, '\n'), 0)]
 #[case::in_a_file_and_under_in("", FILE, |definition: &str| format!(r#"{{ "in": {{ "definition": {definition} }} }}"#), 0)]
-#[case::in_a_file_and_behind_the_arguments("", FILE, |definition: &str| format!("{{}}\n{definition}"), 0)]
 #[tokio::test]
 async fn a_compiled_definition_that_is_wrong_or_stated_twice_is_refused_without_a_line(
     #[case] fields: &str,

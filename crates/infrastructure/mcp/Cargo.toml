@@ -19,15 +19,12 @@ default = ["stdio"]
 stdio = ["rmcp/transport-io"]
 
 [dependencies]
-clap.workspace = true
-futures.workspace = true
-itertools.workspace = true
-jiff = { workspace = true, features = ["serde"] }
-rmcp = { workspace = true, features = ["local", "server"] }
+futures = { workspace = true, features = ["std"] }
+rmcp = { workspace = true, features = ["local", "macros", "server"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 zirbana.workspace = true

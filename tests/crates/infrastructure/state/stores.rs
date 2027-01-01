@@ -8,7 +8,6 @@ use rstest::rstest;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::time::timeout;
 use zirbana_faults::Fault;
-use zirbana_state::store::Since;
 use zirbana_state::{Files, Partition, Scope, StateFailure, Store};
 use zirbana_state_tests::{Memory, holder, over};
 
@@ -24,8 +23,8 @@ pub(crate) async fn keeps(environment: &Partition) -> Result<(), StateFailure> {
     assert_matches!((&second, store.write(&key, first.as_ref(), "three".into()).await?), (Some(_), None), "{store} replaces the current version alone");
     let found = store.read(&key).await?.map(|entry| (entry.version, entry.bytes));
     assert_eq!(found, second.clone().map(|version| (version, "two".into())), "{store} reads what it wrote last");
-    assert_matches!(store.read_since(&key, second.as_ref()).await?, Since::Unchanged, "{store} answers a known version");
-    assert_matches!(store.read_since(&key, first.as_ref()).await?, Since::Changed(Some(entry)) if entry.bytes == "two", "{store} answers a former version");
+    assert_matches!(store.read_since(&key, second.as_ref()).await, Err(object_store::Error::NotModified { .. }) | Ok(Some(_)), "{store} answers a known version");
+    assert_matches!(store.read_since(&key, first.as_ref()).await, Ok(Some(entry)) if entry.bytes == "two", "{store} answers a former version");
     store.write(&adjacent, None, "beside".into()).await?;
     assert_eq!(store.list(&folder).await?, from_ref(&key), "{store} ends a prefix at a separator");
     assert_eq!((store.folders(&root).await?, store.folders(&folder).await?), (BTreeSet::from([folder.clone(), beside]), BTreeSet::new()), "{store} names each folder once");

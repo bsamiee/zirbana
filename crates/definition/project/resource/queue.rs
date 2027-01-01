@@ -1,4 +1,3 @@
-use crate::errors::InvalidValue;
 use crate::names::{Key, Name};
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
@@ -11,7 +10,7 @@ use crate::schema::{Annotation, record};
 #[record(Default)]
 #[schemars(description = "Job queue. A name lets another app receive its jobs. A queue without a name belongs to its app.")]
 pub struct Queue {
-    #[schemars(description = "Name shared by sending and receiving apps.", transform = Annotation::Named("queue"))]
+    #[schemars(description = "Name shared by sending and receiving apps.")]
     pub name: Option<Name> = None,
     #[schemars(description = "Time to keep a job after it completes or fails. Defaults to 7 days. Dead letters also wait for alert delivery or manual release.")]
     pub keep: Duration = WEEK,
@@ -43,13 +42,4 @@ pub struct Received {
     pub message: Option<Message> = None,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
-}
-
-impl TryFrom<Queue> for Received {
-    type Error = InvalidValue;
-
-    fn try_from(Queue { name, keep, message, options, database: _ }: Queue) -> Result<Self, Self::Error> {
-        let name = name.ok_or_else(|| InvalidValue::new("a queue one app can receive from another: state its `name`", "queue()"))?;
-        Ok(Self { name, keep, message, options })
-    }
 }

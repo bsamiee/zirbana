@@ -8,8 +8,8 @@ use zirbana_costs::rates::Rate;
 use self::upkeep::Upkeep;
 use crate::declaration::Listed;
 use crate::errors::{InvalidValue, prefixed};
-use crate::names::{Host, Name, UserName, text};
-use crate::provider::{BootDiskOption, LaunchTerms, Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
+use crate::names::{Host, NAME, Name, UserName, text};
+use crate::provider::{LaunchTerms, Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
@@ -70,16 +70,6 @@ pub struct BootDisk {
     pub size: Size,
     #[schemars(description = "Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput.")]
     pub kind: Option<assets::DiskKind> = None,
-}
-
-impl BootDisk {
-    pub(crate) const fn option(&self) -> BootDiskOption {
-        match &self.kind {
-            None => BootDiskOption::Size,
-            Some(assets::DiskKind { iops: None, throughput: None, .. }) => BootDiskOption::Kind,
-            Some(_) => BootDiskOption::Speed,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +199,7 @@ text! {
 #[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
 #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
 pub enum Capacity {
-    #[schemars(description = "Existing machine reached over SSH.", transform = builder(&[]))]
+    #[schemars(description = "Existing machine reached over SSH.", transform = builder(&["host"]))]
     #[display("SSH {}{}", _0.host, prefixed(" as ", _0.user.as_ref()))]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.droplet")]
@@ -329,7 +319,7 @@ impl MachinePool {
 }
 
 #[expect(clippy::module_name_repetitions, reason = "`Machine` is the machine itself")]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, crate::Rewrite)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::From, crate::Rewrite)]
 #[schemars(untagged, description = "Machine or machine pool, such as `machine:web` or `machine-pool:burst`.")]
 pub enum MachineReference {
     Machine(Id<{ Kind::Machine }>),
@@ -355,13 +345,11 @@ crate::references! {
 // --- [RETIREMENT]
 
 #[record]
-#[schemars(rename = "RetireMachine", description = "Server to remove from its provider account, declared where its machine was.", transform = builder(&["machine", "capacity", "providerId"]))]
+#[schemars(rename = "RetireMachine", description = "Server to remove from its provider account, declared where its machine was. The environment has to manage it.", transform = builder(&["machine"]))]
 pub struct Retirement {
+    #[schemars(with = "String", extend("pattern" = format!("^{}:{NAME}$", Kind::Machine), "maxLength" = Kind::Machine.to_string().len() + 64))]
+    #[schemars(description = "Address of the former machine, such as `machine:web`. At Hostinger, the renewal of its server ends, and it runs until its paid term is over.")]
     pub machine: Id<{ Kind::Machine }>,
-    #[schemars(description = "Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.")]
-    pub capacity: Capacity,
-    #[schemars(description = "Provider-assigned ID of the server to retire. The environment must already manage it.")]
-    pub provider_id: ProviderName,
     #[schemars(description = "What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state `delete` there.")]
     pub storage: StorageDisposition = StorageDisposition::Retain,
 }

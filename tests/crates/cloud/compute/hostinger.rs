@@ -1,7 +1,6 @@
 use core::{mem::discriminant, num::NonZero};
 
 use futures::FutureExt;
-use jiff::Timestamp;
 use reqwest::{Method, StatusCode};
 use rstest::rstest;
 use rust_decimal::Decimal;
@@ -12,7 +11,7 @@ use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf, bought, cens
 use zirbana_compute::Compute;
 use zirbana_compute::fencing::Halted;
 use zirbana_compute::machines::hostinger::{Account, Launch, RestorePoint};
-use zirbana_compute::machines::{Machine, MachineOrder, PowerState};
+use zirbana_compute::machines::{Lifecycle, Machine, MachineOrder, PowerState};
 
 use crate::accounts::{OWNER, found, order, owned, request};
 use crate::machines::powered;
@@ -57,6 +56,7 @@ fn hostinger_keeps_the_contract_and_sells_no_port_that_nothing_opens() -> Outcom
     let shelf = Shelf::hostinger(|objects| {
         objects.publish("virtual-machines", &json!({ "state": "stopped" }));
         objects.stock("api/vps/v1/virtual-machines/7000", &json!({}));
+        objects.stock("api/billing/v1/subscriptions/Azz353Uhl1xC54pR0", &json!({}));
     });
     online(shelf, async |internet| {
         let (machines, order, unset): (&dyn Supplier<Machine>, _, _) = (&account()?, &vps(SCRIPT), vps(None));
@@ -75,7 +75,7 @@ fn a_paid_vps_that_only_a_person_can_bring_up_is_neither_a_new_order_nor_off(#[c
         let progress = machines.status(&operation).await?;
         assert!(matches!(progress, Progress::Awaiting(_)), "{progress:?}");
         let bought = machines.read(Lookup::Owner(OWNER)).await?.ok_or("the purchase left nothing")?;
-        assert_eq!((bought.failure().is_some(), Machine::removal(&bought), Halted::of(&bought, Timestamp::UNIX_EPOCH)), (true, SyncStatus::OutOfSync, None));
+        assert_eq!((bought.failure().is_some(), Machine::removal(&bought), Halted::of(&bought)), (true, SyncStatus::OutOfSync, None));
         Ok(())
     })
 }
@@ -86,12 +86,12 @@ fn a_vps_that_arrives_after_its_payment_belongs_to_the_order_that_sets_it_up_fir
         let (account, order) = (&account()?, vps(SCRIPT));
         let machines: &dyn Supplier<Machine> = account;
         let ordered = machines.create(request(&order), OWNER).await?;
-        assert_eq!((ordered.id, machines.recover(&request(&order), OWNER).await?), (None, None), "nothing has the mark of the order while it is paid");
+        assert_eq!((ordered.id, machines.find_order(&request(&order), OWNER).await?), (None, None), "nothing has the mark of the order while it is paid");
         let unpaid = machines.status(&ordered.operation).await?;
         assert!(matches!(unpaid, Progress::Awaiting(_)), "{unpaid:?}");
         let progress = [machines.status(&ordered.operation).await?, machines.status(&ordered.operation).await?];
         assert_eq!(progress, [Progress::Pending { after: None }, Progress::Finished]);
-        let delivered = machines.recover(&request(&order), OWNER).await?.ok_or("the VPS has no mark of its order")?;
+        let delivered = machines.find_order(&request(&order), OWNER).await?.ok_or("the VPS has no mark of its order")?;
         assert_eq!((delivered.observed.power, internet.written()), (PowerState::Running, 2), "one purchase and one setup");
 
         let late = machines.create(request(&order), Uuid::new_v4()).await?.operation;
@@ -153,20 +153,20 @@ fn a_purchase_without_an_answer_is_set_up_or_cancelled_by_the_owner_of_the_accou
     online(shelf, async |internet| {
         let (account, order) = (&account()?, vps(SCRIPT));
         let (machines, request): (&dyn Supplier<Machine>, _) = (account, request(&order));
-        assert_eq!(machines.recover(&request, OWNER).await?, None, "no VPS has the mark of the order");
+        assert_eq!(machines.find_order(&request, OWNER).await?, None, "no VPS has the mark of the order");
         let orphans = account.orphans(&request).await?;
-        let purchases = orphans.iter().map(|orphan| (orphan.subscription.as_str(), orphan.machine.as_deref())).collect::<Vec<_>>();
+        let purchases = orphans.iter().map(|orphan| (orphan.subscription.id.as_str(), orphan.machine.as_deref())).collect::<Vec<_>>();
         assert_eq!(purchases, [("lost", Some("7002")), ("undelivered", None)], "purchases of its plan that nobody set up, whatever the clocks say, the last one first");
         let [lost, undelivered] = orphans.as_array::<2>().ok_or("two purchases have no order")?;
         let setup = account.set_up(lost.machine.as_deref().ok_or("the lost purchase has a VPS")?, &request, OWNER).await?;
         assert_eq!(machines.status(&setup).await?, Progress::Finished);
-        let recovered = machines.recover(&request, OWNER).await?.ok_or("the VPS has no mark of its order")?;
+        let recovered = machines.find_order(&request, OWNER).await?.ok_or("the VPS has no mark of its order")?;
         assert_eq!((recovered.identity.id.as_str(), recovered.observed.power), ("7002", PowerState::Running));
         internet.written();
         account.set_up(&recovered.identity.id, &request, OWNER).await?;
         let refused = account.set_up(&recovered.identity.id, &request, OTHER).await.err().and_then(|error| error.refusal());
         assert_eq!((refused, internet.written()), (Some(Refusal::Foreign), 0), "a repeated setup sends nothing, and the VPS belongs to its order");
-        account.cancel(undelivered).await?;
+        account.client.set_renewal(&undelivered.subscription.id, false).await?;
         assert_eq!(account.orphans(&request).await?, Vec::new(), "one purchase has its order and the other no renewal");
         Ok(())
     })
@@ -193,15 +193,22 @@ fn an_upgrade_is_bought_once_at_the_price_that_was_told_before() -> Outcome {
 
 #[test]
 fn a_vps_is_listed_and_removed_while_the_catalog_of_its_supplier_does_not_answer() -> Outcome {
-    let shelf = Shelf::hostinger(|objects| objects.stock("api/vps/v1/virtual-machines/7000", &json!({})));
+    let shelf = Shelf::hostinger(|objects| {
+        objects.stock("api/vps/v1/virtual-machines/7000", &json!({}));
+        objects.stock("api/billing/v1/subscriptions/Azz353Uhl1xC54pR0", &json!({ "expires_at": "2126-03-27T11:54:22Z" }));
+    });
     let refused = shelf.answering(usize::MAX, |request| request.uri().path().ends_with("/catalog").then(|| reply(StatusCode::FORBIDDEN, "{}")));
     online(refused, async |_| {
         let machines: &dyn Supplier<Machine> = &account()?;
         let web = found(machines, "7000").await?;
         let listed = census(machines).await?.into_iter().map(|machine| (machine.identity, machine.observed.hardware.warning.is_some())).collect::<Vec<_>>();
         assert_eq!(listed, [(web.identity.clone(), true)], "the VPS is listed and says that its plan was not read");
-        let ending = machines.remove(&owned(&web), Uuid::new_v4()).await?;
-        assert_eq!(machines.status(&ending.operation).await?, Progress::Finished);
+        let removed = machines.remove(&owned(&web), Uuid::new_v4(), machines.limits().step).await?.map(|ending| ending.observed.lifecycle);
+        assert_eq!(
+            (web.observed.lifecycle, removed),
+            (Lifecycle::Prepaid { renews: Some(true) }, Some(Lifecycle::Prepaid { renews: Some(false) })),
+            "a VPS runs to the end of its term and is not paid again"
+        );
         Ok(())
     })
 }

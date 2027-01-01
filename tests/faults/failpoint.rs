@@ -1,5 +1,5 @@
 use core::future::{pending, ready};
-use core::pin::pin;
+use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -228,13 +228,16 @@ impl Interleaving {
 #[display("{point}: {source}")]
 pub struct SweepError<E, At = Arc<Failpoint>> {
     pub point: At,
+    #[error(not(source))]
     pub source: E,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn boxed<F: Future>(making: impl FnOnce() -> F) -> Pin<Box<F>> { Box::pin(making()) }
+
 pub async fn sweep<E>(fault: Fault, width: usize, trial: impl AsyncFn(&Arc<Failpoint>) -> Result<(), E>) -> Result<(), SweepError<E>> {
-    let run = async |point: Arc<Failpoint>| match trial(&point).await {
+    let run = async |point: Arc<Failpoint>| match boxed(|| trial(&point)).await {
         Ok(()) => Ok(point),
         Err(source) => Err(SweepError { point, source }),
     };

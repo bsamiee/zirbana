@@ -100,6 +100,12 @@ impl Objects {
         Some(held)
     }
 
+    fn replace(&mut self, place: &str, stated: &Value) -> Option<&Value> {
+        let held = self.resources.get_mut(&self.key(place))?;
+        held.as_object_mut()?.extend(stated.as_object()?.clone());
+        Some(held)
+    }
+
     pub fn remove(&mut self, place: &str) -> Option<Value> {
         let place = self.key(place);
         let held = self.resources.remove(&place)?;
@@ -124,12 +130,10 @@ impl Objects {
                 Some(json!({ (*field): id }))
             }),
         };
-        let object = merged(merged(published, &identity.unwrap_or_else(|| json!({}))), stated);
-        self.insert(place, object.clone());
-        object
+        self.insert(place, merged(merged(published, &identity.unwrap_or_else(|| json!({}))), stated)).clone()
     }
 
-    fn insert(&mut self, place: &str, object: Value) { self.resources.insert(self.key(place), object); }
+    fn insert(&mut self, place: &str, object: Value) -> &Value { self.resources.entry(self.key(place)).insert_entry(object).into_mut() }
 
     fn next_id(&mut self) -> u64 {
         self.sequence += 1;
@@ -249,4 +253,4 @@ fn found(body: &Value) -> Reply { json_reply(StatusCode::OK, body) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use aws::{AwsProtocol, Moto};
+pub use aws::Moto;

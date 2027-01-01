@@ -40,12 +40,9 @@ operations! {
         apply: bool,
     } = |operator| operator.select_version(&volume, &version, apply) => Publication, "Return the programs that read a volume to another of its versions";
 
-    volume move: Replace VolumeMove(environment) {
+    volume move: Replace VolumeMove(environment)[course = Course] {
         #[arg(help = "A volume with `versions` whose `storage` names another shared filesystem than the one it stands on, such as volume:dataset")]
         volume: Id<{ Kind::Volume }>,
-        #[command(flatten)]
-        #[serde(default)]
-        course: Course,
         #[arg(long, help = "Copy the versions and move the programs that read them. Without it, the command shows what would change")]
         apply: bool,
     } = |operator| operator.move_volume(&volume, course, apply) => Transfer,

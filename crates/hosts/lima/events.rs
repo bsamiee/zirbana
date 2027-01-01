@@ -12,43 +12,16 @@ use crate::limactl::{Lima, LimaError, decode};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REQUIREMENTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Requirement {
     pub step: u32,
     pub total: u32,
     pub description: String,
-    #[serde(flatten)]
-    pub state: RequirementState,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub failed: bool,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(from = "Outcome")]
-pub enum RequirementState {
-    Pending,
-    Done,
-    Failed,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Outcome {
-    done: bool,
-    failed: bool,
-}
-
-impl From<Outcome> for RequirementState {
-    fn from(outcome: Outcome) -> Self {
-        match outcome {
-            Outcome { failed: true, .. } => Self::Failed,
-            Outcome { done: true, .. } => Self::Done,
-            Outcome { .. } => Self::Pending,
-        }
-    }
-}
-
-// --- [STATUS]
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

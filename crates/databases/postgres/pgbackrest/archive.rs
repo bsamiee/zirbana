@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use super::Policy;
+use crate::errors::PostgresError;
 use crate::replication::{Lsn, Position};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -132,22 +133,18 @@ impl Segment {
 }
 
 impl FromStr for Segment {
-    type Err = InvalidSegment;
+    type Err = PostgresError;
 
-    fn from_str(name: &str) -> Result<Self, InvalidSegment> {
+    fn from_str(name: &str) -> Result<Self, PostgresError> {
         let is_name = name.len() == 24 && name.bytes().all(|digit| digit.is_ascii_hexdigit());
         let digits = is_name.then(|| u128::from_str_radix(name, 16).ok()).flatten().map(u128::to_be_bytes);
         let segment = digits.map(|[_, _, _, _, timeline @ .., l0, l1, l2, l3, s0, s1, s2, s3]: [u8; 16]| {
             let [log, segment] = [[l0, l1, l2, l3], [s0, s1, s2, s3]].map(u32::from_be_bytes).map(u64::from);
             Self { timeline: u32::from_be_bytes(timeline), number: log * Self::PER_DIRECTORY + segment }
         });
-        segment.ok_or_else(|| InvalidSegment(name.to_owned()))
+        segment.ok_or_else(|| PostgresError::refused(format_args!("segment `{name}`"), "is no name of WAL"))
     }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` names no segment of the WAL")]
-pub struct InvalidSegment(String);
 
 // --- [BASE_BACKUPS]
 

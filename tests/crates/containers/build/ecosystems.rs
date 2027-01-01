@@ -12,11 +12,11 @@ use oci_spec::image::{Arch, Digest, Os};
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_build::{
-    Application, BaseImages, BuildError, Candidate, Content, Dockerfile, Ecosystem, EcosystemError, Evaluation, Inputs, PackageManager, Purpose, Reaction, Recipe, Variable, VariableName, WorkingTree,
+    Application, BuildError, Candidate, Content, Dockerfile, Ecosystem, EcosystemError, Evaluation, Inputs, PackageManager, Purpose, Reaction, Recipe, Stages, Variable, VariableName, WorkingTree,
 };
 use zirbana_registry::{PinnedImage, platforms};
 
-use crate::shell;
+use crate::{shell, wrote};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,27 +40,12 @@ const V9: (&str, &str) = ("pnpm-lock.yaml", include_str!("fixtures/node/pnpm-loc
 const UV: Files<'_> = &[
     (
         "uv.lock",
-        r#"
-[[package]]
-name = "api"
-source = { virtual = "apps/api" }
-dependencies = [{ name = "client", version = "1.0", source = { path = "vendor/client.whl" } }]
-
-[[package]]
-name = "client"
-version = "1.0"
-source = { path = "vendor/client.whl" }
-
-[[package]]
-name = "tools"
-source = { virtual = "apps/tools" }
-dependencies = [{ name = "client", version = "2.0", source = { path = "../external/other.whl" } }]
-
-[[package]]
-name = "client"
-version = "2.0"
-source = { path = "../external/other.whl" }
-"#,
+        r#"package = [
+            { name = "api", source = { virtual = "apps/api" }, dependencies = [{ name = "client", version = "1.0", source = { path = "vendor/client.whl" } }] },
+            { name = "client", version = "1.0", source = { path = "vendor/client.whl" } },
+            { name = "tools", source = { virtual = "apps/tools" }, dependencies = [{ name = "client", version = "2.0", source = { path = "../external/other.whl" } }] },
+            { name = "client", version = "2.0", source = { path = "../external/other.whl" } },
+        ]"#,
     ),
     ("requirements.txt", ""),
     (".python-version", "3.14"),
@@ -78,15 +63,6 @@ fn local(recipe: &Recipe) -> Vec<&str> {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn tree(files: Files<'_>) -> BTreeMap<String, Vec<u8>> { files.iter().map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec())).collect() }
-
-async fn wrote(folder: &Path, files: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<[u8]>)>) -> io::Result<()> {
-    for (path, bytes) in files {
-        let file = folder.join(path.as_ref());
-        fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
-        fs_err::tokio::write(file, bytes).await?;
-    }
-    Ok(())
-}
 
 async fn recipe(application: &Application, purpose: Purpose, files: &BTreeMap<String, Vec<u8>>) -> Result<Recipe, Read> {
     let platform = platforms::new(Os::Linux, Arch::Amd64, None);
@@ -645,12 +621,12 @@ async fn an_app_is_built_by_the_sdk_of_its_target_framework_where_global_json_al
     let (sdk, framework, want) = row(&offered().await?);
     let graph = serde_json::json!({
         "projects": ["Api.csproj"], "imports": [], "references": [], "extensions": ["obj"], "intermediates": ["obj/Debug"], "aot": false,
-        "runtime": { "folder": "/usr/share/dotnet", "framework": framework, "supported": false },
+        "framework": framework, "installation": "/usr/share/dotnet", "runs": false,
     });
     let api = Application { project: String::new(), ecosystem: dotnet(), .. };
     let recipe = api.recipe(Purpose::Release, &selecting(&sdk), async |_: Evaluation<'_>| serde_json::to_vec(&graph).map_err(|failure| BuildError::Io(failure.into()))).await?;
     let major = |image: &PinnedImage| Version::parse(image.reference.tag()?).ok().map(|version| version.major());
-    let BaseImages { builder, runtime } = &recipe.toolchain.images;
+    let Stages { builder, runtime } = &recipe.toolchain.images;
     assert_eq!([major(builder), major(runtime)], [Some(want); 2], "{sdk}");
     Ok(())
 }

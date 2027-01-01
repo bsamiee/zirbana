@@ -1,5 +1,4 @@
 use core::future::pending;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
@@ -7,7 +6,6 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgConnectOptions;
-use url::Host;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{daemon::HostDuty, names::Name};
@@ -19,21 +17,19 @@ use zirbana_placement::connection::{DatabaseEndpoint, Endpoint};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement, Share};
 use zirbana_placement::{IssuedValue, PlanError};
-use zirbana_postgres::connection::{Connection, Tls};
+use zirbana_postgres::connection::Connection;
 use zirbana_postgres::installation::LOCK_TIMEOUT;
 use zirbana_reachability::networks::Reach;
 use zirbana_reachability::paths::{Namespace, Path};
 use zirbana_service_manager::Service;
 
-use super::exchange::MessageExchange;
-use super::failed;
+use super::{MessageExchange, failed};
 use crate::DeploymentError;
-use crate::continuity::recovery;
 use crate::host::Run;
 use crate::host::duty::{Duty, Output};
 use crate::machines::daemons::UnitName;
 use crate::network::connectivity::{Connectivity, Probe};
-use crate::plan::notes::Note;
+use crate::notes::Note;
 use crate::state::logins::PasswordLogin;
 use crate::state::record::Record;
 use crate::state::work::continuity::Database;
@@ -48,19 +44,24 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
-    pub(crate) fn new(
-        relayed: &BTreeMap<&Database, BTreeSet<&Database>>,
-        record: &Record,
-        endpoint: impl Fn(&Name) -> Result<DatabaseEndpoint, DeploymentError>,
-    ) -> Result<Option<Self>, DeploymentError> {
+    fn new(relayed: &BTreeMap<&Database, BTreeSet<&Database>>, record: &Record, endpoint: impl Fn(&Name) -> Result<DatabaseEndpoint, DeploymentError>) -> Result<Self, DeploymentError> {
         let reached = relayed.iter().flat_map(|(source, destinations)| destinations.iter().chain([source])).copied().collect::<BTreeSet<_>>();
-        let logins = DeploymentError::collected(reached.into_iter().map(|database| Access::new(database, record, endpoint(&database.instance)?)))?;
-        Ok((!relayed.is_empty()).then(|| Self { sources: relayed.keys().map(|&source| source.clone()).collect(), logins }))
+        let logins = reached.into_iter().map(|database| {
+            let (server, mover) = (&database.instance, engine_role(&database.name, EngineRole::Mover));
+            let (endpoint, login) = (endpoint(server)?, record.instances.get(server).and_then(|held| held.login(&mover)));
+            let login = login.cloned().ok_or_else(|| PlanError::unissued(record.address(server), IssuedValue::Login))?;
+            Ok::<_, DeploymentError>(Access { database: database.clone(), endpoint: DatabaseEndpoint { pool: None, ..endpoint }, login })
+        });
+        Ok(Self { sources: relayed.keys().map(|&source| source.clone()).collect(), logins: DeploymentError::collected(logins)? })
     }
 
-    pub(crate) fn service(&self, project: &Project, version: &str) -> Result<Service, DeploymentError> { UnitName::from(HostDuty::OutboxRelay).lasting(self, project, version) }
+    pub(crate) fn local(exchange: &MessageExchange, restoring: &BTreeSet<Database>, record: &Record) -> Result<Vec<OutboxRelay>, DeploymentError> {
+        Self::new(&exchange.relayed(|_| true, restoring)?, record, |server| loopback(record, server, None))?.start()
+    }
 
-    pub(crate) fn start(&self) -> Result<Vec<OutboxRelay>, DeploymentError> {
+    pub(crate) fn service(&self, project: &Project, version: &str) -> Result<Service, DeploymentError> { UnitName::from(HostDuty::OutboxRelay).continuous(self, project, version) }
+
+    fn start(&self) -> Result<Vec<OutboxRelay>, DeploymentError> {
         let reached = self.logins.iter().map(|login| Ok((&login.database, login.options()?))).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let relays = reached.iter().filter(|(source, _)| self.sources.contains(**source)).map(|(source, options)| {
             let destinations = reached.iter().filter(|(destination, _)| *destination != source);
@@ -111,15 +112,16 @@ impl<'run> RelayHost<'run> {
         DeploymentError::all(failures.into_iter().filter(|(server, _)| is_sent_to(server)).map(|(_, failure)| failure))?;
         let reached = relayed.iter().map(|(&source, destinations)| (source, destinations.iter().copied().filter(|destination| !unreached.contains(&destination.instance.0)).collect()));
         let relay = Relay::new(&reached.collect(), &state.services, |server| match selected.get(server) {
-            Some(path) => match Endpoint::new(ServiceKind::Resource(ResourceKind::Postgres), &path.endpoints) {
-                Some(Endpoint::Database(endpoint)) => Ok(endpoint),
-                Some(_) | None => Err(unissued(&state.services, server)),
-            },
-            None if self.is_hosted(server) => self.supplied(server),
-            None => loopback(&state.services, server, Some(self.machine.name())),
+            None if !self.is_hosted(server) => loopback(&state.services, server, Some(self.machine.name())),
+            path => {
+                let is_admitted = || state.admits(self.connectivity.environment, &state.services.address(server).child(Segment::Runtime), &host);
+                let supplied = || state.hosted_endpoint(server).filter(|_| is_admitted()).cloned();
+                let endpoint = path.map_or_else(supplied, |path| Endpoint::new(ServiceKind::Resource(ResourceKind::Postgres), &path.endpoints)?.try_as_database());
+                endpoint.ok_or_else(|| unissued(&state.services, server))
+            }
         })?;
         let given = selected.into_iter().filter(|(_, path)| path.route.reach() != Reach::Machine).map(|(server, path)| (state.services.address(&server), path));
-        Ok((relay, given.collect()))
+        Ok(((!relay.sources.is_empty()).then_some(relay), given.collect()))
     }
 
     pub(crate) fn undelivered(&self) -> Vec<Note> {
@@ -140,7 +142,7 @@ impl<'run> RelayHost<'run> {
             server if self.is_hosted(server) => self.passes_on(database),
             server => self.holds(server) || self.declared(server).is_some_and(|instance| self.connectivity.state.is_written_on(instance, self.machine)),
         };
-        self.exchange.relayed(is_here, &recovery::unrelayed(self.connectivity.state))
+        self.exchange.relayed(is_here, &self.connectivity.state.unrelayed())
     }
 
     fn holds(&self, server: &Name) -> bool { self.connectivity.state.writes_on(server, Some(self.machine.name())) }
@@ -174,33 +176,18 @@ impl<'run> RelayHost<'run> {
         let state = self.connectivity.state;
         state.paths.get(&self.caller())?.latest(&self.machine.into(), &state.services.address(server))
     }
-
-    fn supplied(&self, server: &Name) -> Result<DatabaseEndpoint, DeploymentError> {
-        let (state, environment) = (self.connectivity.state, self.connectivity.environment);
-        let address = state.services.address(server).child(Segment::Runtime);
-        let admitted = state.hosted_endpoint(server).filter(|_| state.admits(environment, &address, &self.machine.into()));
-        admitted.cloned().map(DatabaseEndpoint::from).ok_or_else(|| unissued(&state.services, server))
-    }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Access {
     database: Database,
-    host: Host<String>,
-    port: NonZero<u16>,
-    tls: Tls,
+    endpoint: DatabaseEndpoint,
     login: PasswordLogin,
 }
 
 impl Access {
-    fn new(database: &Database, record: &Record, DatabaseEndpoint { host, port, tls, pool: _ }: DatabaseEndpoint) -> Result<Self, DeploymentError> {
-        let mover = record.instances.get(&database.instance).and_then(|held| held.login(&engine_role(&database.name, EngineRole::Mover)));
-        let login = mover.cloned().ok_or_else(|| PlanError::unissued(Segment::Instance(database.instance.0.clone()).into(), IssuedValue::Login))?;
-        Ok(Self { database: database.clone(), host, port, tls, login })
-    }
-
     fn options(&self) -> Result<PgConnectOptions, DeploymentError> {
-        let Self { database, host, port, tls, login: PasswordLogin { user, password } } = self;
+        let Self { database, endpoint: DatabaseEndpoint { host, port, tls, .. }, login: PasswordLogin { user, password } } = self;
         let options = Connection { host, port: *port, tls, user, password, database: &database.name, .. }.maintenance_options(LOCK_TIMEOUT)?;
         Ok(options.options([("role", engine_role(&database.name, EngineRole::Mover))]))
     }
@@ -208,9 +195,7 @@ impl Access {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn loopback(record: &Record, server: &Name, machine: Option<&Name>) -> Result<DatabaseEndpoint, DeploymentError> {
-    Ok(record.member(server, machine).map_err(|_| unissued(record, server))?.loopback()?.into())
-}
+fn loopback(record: &Record, server: &Name, machine: Option<&Name>) -> Result<DatabaseEndpoint, DeploymentError> { record.member(server, machine).map_err(|_| unissued(record, server))?.loopback() }
 
 pub(crate) async fn finish<T>(relays: Vec<OutboxRelay>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let left = join_all(relays.into_iter().map(OutboxRelay::close)).await.into_iter().flatten();

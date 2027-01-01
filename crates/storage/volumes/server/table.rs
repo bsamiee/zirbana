@@ -1,14 +1,15 @@
-use core::{iter, net::IpAddr, slice};
+use core::{fmt, iter, net::IpAddr, slice};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools;
 use zirbana_machine::commands::shell;
 use zirbana_machine::{Machine, MachineError};
 
-use super::record::{Directory, Record, Row, overlap};
-use crate::errors::ServerError;
+use super::record::{Directory, Disk, Record, overlap};
+use crate::errors::VolumeError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,53 +33,62 @@ impl Table {
         Ok(Self { messages: String::from_utf8_lossy(output.stderr.trim_ascii()).into_owned(), ..Self::read(root).await? })
     }
 
-    pub(super) fn difference(&self, record: &Record, former: Option<&Record>, is_own: impl Fn(&Directory) -> bool) -> Option<ServerError> {
-        self.surplus(record, former, &is_own).or_else(|| self.missing(record, is_own))
+    pub(super) fn require(&self, record: &Record, former: Option<&Record>, is_own: impl Fn(&Directory) -> bool) -> Result<(), VolumeError> {
+        self.require_closed(record, former, &is_own).and_then(|()| self.require_admitted(record, is_own))
     }
 
-    pub(super) fn missing(&self, record: &Record, is_own: impl Fn(&Directory) -> bool) -> Option<ServerError> {
-        let missing = record.rows().filter(|row| is_own(row.directory)).find(|row| !self.entries.iter().any(|entry| entry.is(row)))?;
-        Some(ServerError::Closed { directory: missing.path.to_owned(), client: missing.client, messages: self.messages.clone() })
+    pub(super) fn require_admitted(&self, record: &Record, is_own: impl Fn(&Directory) -> bool) -> Result<(), VolumeError> {
+        let missing = record.entries().find(|(directory, entry)| is_own(directory) && !self.entries.contains(entry));
+        missing.map_or(Ok(()), |(_, Entry { directory, client, .. })| Err(VolumeError::Closed { directory, client, messages: self.messages.clone() }))
     }
 
-    pub(super) fn surplus(&self, record: &Record, former: Option<&Record>, is_own: impl Fn(&Directory) -> bool) -> Option<ServerError> {
-        let rows = record.rows().collect::<Vec<_>>();
-        let withdrawn = former.into_iter().flat_map(Record::rows).filter(|row| is_own(row.directory)).collect::<Vec<_>>();
-        self.entries.iter().filter(|entry| !rows.iter().any(|row| entry.is(row))).find_map(|entry| {
-            let reached = record.directories.iter().find(|(path, directory)| is_own(directory) && entry.reaches(path, directory)).map(|(path, _)| path.as_path());
-            let directory = reached.or_else(|| withdrawn.iter().find(|row| entry.is_for(row)).map(|row| row.path))?.to_owned();
-            let client = entry.client.as_ref().map_or_else(Clone::clone, IpAddr::to_string);
-            Some(ServerError::Open { directory, export: entry.directory.clone(), client, messages: self.messages.clone() })
-        })
+    pub(super) fn require_closed(&self, record: &Record, former: Option<&Record>, is_own: impl Fn(&Directory) -> bool) -> Result<(), VolumeError> {
+        let admitted = record.entries().map(|(_, entry)| entry).collect::<Vec<_>>();
+        let withdrawn = former.into_iter().flat_map(Record::entries).filter(|(directory, _)| is_own(directory)).map(|(_, entry)| (entry.directory, entry.client)).collect::<BTreeSet<_>>();
+        let open = self.entries.iter().filter(|entry| !admitted.contains(entry)).cloned().find_map(|Entry { directory: export, client, options }| {
+            let is_reached = |path: &Path, disk: &Disk| overlap(&export, path) && (options.contains("crossmnt") || export.starts_with(&disk.mount));
+            let reached = record.directories.iter().find(|(path, directory)| is_own(directory) && is_reached(path, &directory.disk)).map(|(path, _)| path.clone());
+            let directory = reached.or_else(|| withdrawn.contains(&(export.clone(), client.clone())).then(|| export.clone()))?;
+            Some(VolumeError::Open { directory, export, client, messages: self.messages.clone() })
+        });
+        open.map_or(Ok(()), Err)
     }
 }
 
-struct Entry {
-    directory: PathBuf,
-    client: Result<IpAddr, String>,
-    rights: BTreeSet<String>,
-    crosses_mounts: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Entry {
+    pub(super) directory: PathBuf,
+    pub(super) client: String,
+    pub(super) options: BTreeSet<String>,
 }
 
 impl Entry {
     fn parse(line: &[u8]) -> Option<Self> {
         let (path, client) = line.split_at(line.iter().position(|byte| *byte == b'\t')?);
         let (client, options) = str::from_utf8(client).ok()?.trim_ascii().strip_suffix(')')?.split_once('(')?;
-        let is_right = |option: &&str| matches!(*option, "rw" | "ro" | "root_squash" | "no_root_squash") || option.starts_with("fsid=") || option.starts_with("xprtsec=");
-        Some(Self {
-            directory: unescaped(path),
-            client: client.parse().map_err(|_| client.to_owned()),
-            rights: options.split(',').filter(is_right).map(str::to_owned).collect(),
-            crosses_mounts: options.split(',').any(|option| option == "crossmnt"),
-        })
+        let is_compared =
+            |option: &&str| matches!(option.split('=').next(), Some("rw" | "ro" | "root_squash" | "no_root_squash" | "no_subtree_check" | "crossmnt" | "fsid" | "mountpoint" | "xprtsec"));
+        let client = client.parse::<IpAddr>().map_or_else(|_| client.to_owned(), |address| address.to_string());
+        Some(Self { directory: unescaped(path), client, options: options.split(',').filter(is_compared).map(str::to_owned).collect() })
     }
+}
 
-    fn is_for(&self, row: &Row<'_>) -> bool { self.directory == row.path && self.client.as_ref() == Ok(&row.client) }
-    fn is(&self, row: &Row<'_>) -> bool { self.is_for(row) && self.rights == row.rights() }
-    fn reaches(&self, path: &Path, Directory { disk, .. }: &Directory) -> bool { overlap(&self.directory, path) && (self.crosses_mounts || self.directory.starts_with(&disk.mount)) }
+impl fmt::Display for Entry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} {}({})", escaped(self.directory.as_os_str()), self.client, self.options.iter().map(|option| escaped(OsStr::new(option))).format(","))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn escaped(text: &OsStr) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| {
+        text.as_bytes().iter().try_for_each(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'=' => write!(formatter, "{}", char::from(*byte)),
+            _ => write!(formatter, "\\{byte:03o}"),
+        })
+    })
+}
 
 fn unescaped(path: &[u8]) -> PathBuf {
     let mut parts = path.split(|byte| *byte == b'\\');

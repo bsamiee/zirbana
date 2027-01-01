@@ -18,4 +18,4 @@ mod supervision;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use errors::{Interruption, IssuedValue, Location, PlacementConflict, PlanError, UnconnectedReason, UnsuitableReason};
+pub use errors::{Interruption, IssuedValue, Location, MachineConflict, PlacementConflict, PlanError, UnconnectedReason, UnsuitableReason};

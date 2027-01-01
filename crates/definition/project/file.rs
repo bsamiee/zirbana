@@ -1,4 +1,3 @@
-use core::str::FromStr;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -8,13 +7,12 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess};
 use serde::{Deserialize, Deserializer};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantNames;
 use zirbana_service_manager::supervision::OnChange;
 
 use crate::decoding::Peeked;
-use crate::errors::{InvalidValue, Refusal};
-use crate::names::text;
+use crate::errors::Refusal;
+use crate::names::{parsed, text};
 use crate::program::{Destination, Input};
 use crate::reference::{Id, Kind};
 use crate::schema::record;
@@ -48,10 +46,9 @@ impl From<FileContent> for ProgramFile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
+#[parsed(named "a file mode in octal such as `0640`", Copy, derive_more::Display)]
 #[display("{_0:04o}")]
-#[schemars(with = "String", description = "POSIX permission bits in octal, such as `0640`.", extend("pattern" = "^0?[0-7]{3}$"))]
-#[expect(clippy::module_name_repetitions, reason = "`Mode` alone names no file permission where readers import it")]
+#[schemars(description = "POSIX permission bits in octal, such as `0640`.", extend("pattern" = "^0?[0-7]{3}$"))]
 pub struct FileMode(u16);
 
 impl FileMode {
@@ -59,15 +56,11 @@ impl FileMode {
     pub const PUBLIC: Self = Self(0o644);
 
     pub fn bits(self) -> u32 { self.0.into() }
-}
 
-impl FromStr for FileMode {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
+    fn read(text: &str) -> Option<Self> {
         let digits = text.strip_prefix('0').filter(|rest| rest.len() == 3).unwrap_or(text);
         let is_octal = digits.len() == 3 && digits.bytes().all(|digit| matches!(digit, b'0'..=b'7'));
-        u16::from_str_radix(digits, 8).ok().filter(|_| is_octal).map(Self).ok_or_else(|| InvalidValue::new("a file mode in octal such as `0640`", text))
+        u16::from_str_radix(digits, 8).ok().filter(|_| is_octal).map(Self)
     }
 }
 
@@ -75,7 +68,7 @@ text! {
     FilePath(named "an absolute file path such as `/etc/shop.toml`, without empty components, dot components or NUL", ABSOLUTE)
         where |text: &str| text.split('/').all(|part| !matches!(part, "." | ".."));
     DaemonPath(named "an absolute file path, or one below the home folder such as `~/.config/shop.toml`", &format!("~?{ABSOLUTE}"))
-        where |text: &str| FilePath::check(text.strip_prefix('~').unwrap_or(text)).is_ok();
+        where |text: &str| text.strip_prefix('~').unwrap_or(text).parse::<FilePath>().is_ok();
     FileOwner(withheld "an owner such as `mosquitto` or `mosquitto:tls`: a user and an optional group, each by name or number", r"[^\x00-\x20\x7F:/]+(?::[^\x00-\x20\x7F:/]+)?");
     MountPath(named "an absolute directory other than the container's root, such as `/data`", ABSOLUTE) where |path: &str| path.parse::<FilePath>().is_ok();
 }

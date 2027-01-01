@@ -1,6 +1,6 @@
 use core::net::{IpAddr, Ipv4Addr};
 use core::{fmt, num::NonZero};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 use bytesize::ByteSize;
 use ipnet::{IpNet, Ipv4Net};
@@ -123,13 +123,6 @@ pub enum Source {
 impl Source {
     pub const EVERYONE: Self = Self::Network(IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0)));
 
-    pub fn contains(&self, network: &IpNet) -> bool {
-        match self {
-            Self::Network(admitted) => admitted.contains(network),
-            Self::Machine(_) | Self::Tag(_) | Self::SecurityGroup(_) | Self::Other(_) => false,
-        }
-    }
-
     pub fn rules<Rule>(sources: &BTreeSet<Self>, provider: Provider, requirement: &'static str, encode: impl Fn(&Self) -> Option<Rule>) -> Result<Vec<Rule>, ProviderError> {
         sources.iter().map(|source| encode(source).ok_or_else(|| provider.refuse(source, Refusal::Unsupported(requirement)))).collect()
     }
@@ -186,32 +179,53 @@ pub struct Request<'input> {
 }
 
 impl<'input> Request<'input> {
-    pub fn change(&self) -> Change<'input> { Change { capacity: Some(self.capacity), sources: self.sources.map(SourceChange::Replace), expires_at: self.expires_at, .. } }
+    pub fn change(&self) -> Change<SourceChange<'input>> {
+        Change { expires_at: self.expires_at, sources: self.sources.map(SourceChange::Replace), capacity: Some(self.capacity.clone()), ..Change::default() }
+    }
 }
 
 // --- [CHANGES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Change<'input> {
-    pub capacity: Option<&'input Capacity> = None,
-    pub sources: Option<SourceChange<'input>> = None,
-    pub expires_at: Option<Timestamp> = None,
-    pub administrator: Option<AdministratorSource> = None,
+pub struct Change<Sources> {
+    pub expires_at: Option<Timestamp>,
+    pub sources: Option<Sources>,
+    pub capacity: Option<Capacity>,
+    pub administrator: Option<AdministratorSource>,
 }
 
-impl<'input> Change<'input> {
-    pub fn lacking(&self, server: Option<&Server>) -> Vec<Setting<'input>> {
+impl<Sources> Default for Change<Sources> {
+    fn default() -> Self { Self { expires_at: None, sources: None, capacity: None, administrator: None } }
+}
+
+impl Change<SourceChange<'_>> {
+    pub fn lacking(&self, server: Option<&Server>) -> Change<BTreeSet<Source>> {
         let (capacity, admitted) = (server.and_then(|server| server.capacity.as_ref()), server.and_then(|server| server.sources.as_ref()));
         let end = server.and_then(|server| server.expires_at).map(Timestamp::as_second);
         let holder = server.and_then(|server| server.administrator.as_ref()).map(|administrator| administrator.password);
-        let settings = [
-            self.expires_at.filter(|at| end != Some(at.as_second())).map(Setting::ExpiresAt),
-            self.sources.and_then(|change| change.outcome(admitted)).filter(|desired| Some(&**desired) != admitted).map(Setting::Sources),
-            self.capacity.and_then(|desired| desired.lacking(capacity)).map(Setting::Capacity),
-            self.administrator.filter(|desired| holder.is_some_and(|holder| holder != *desired)).map(Setting::Administrator),
-        ];
-        settings.into_iter().flatten().collect()
+        Change {
+            expires_at: self.expires_at.filter(|at| end != Some(at.as_second())),
+            sources: self.sources.and_then(|change| change.outcome(admitted)).filter(|desired| Some(desired) != admitted),
+            capacity: self.capacity.as_ref().and_then(|desired| desired.lacking(capacity)),
+            administrator: self.administrator.filter(|desired| holder.is_some_and(|holder| holder != *desired)),
+        }
+    }
+}
+
+impl Change<BTreeSet<Source>> {
+    pub(super) fn refusal(&self, capabilities: Capabilities) -> Option<Refusal> {
+        let reason = match self {
+            Self { sources: Some(sources), .. } if sources.is_empty() && capabilities.firewall != Firewall::ShutWithoutSources => "the provider has no server that admits nobody. State who connects",
+            Self { sources: Some(sources), .. } if capabilities.opens_alone && sources.len() > 1 && sources.contains(&Source::EVERYONE) =>
+                "where every address is admitted, the provider has no other rule",
+            Self { capacity: Some(Capacity { nodes, .. }), .. } if *nodes > Some(capabilities.most_nodes) => "the provider runs no server on that many nodes",
+            Self { capacity: Some(Capacity { suspend_timeout: Some(_), .. }), .. } if !capabilities.suspends => "the compute of the provider always runs",
+            Self { capacity: Some(Capacity { storage_bytes: Some(_), .. }), .. } if !capabilities.sizes_storage => "storage grows with the data",
+            Self { administrator: Some(holder), .. } if *holder != capabilities.administrator => "the password of an administrator is held elsewhere at the provider",
+            Self { .. } => return None,
+        };
+        Some(Refusal::Unsupported(reason))
     }
 }
 
@@ -222,36 +236,11 @@ pub enum SourceChange<'input> {
     Adjust { admit: &'input BTreeSet<Source>, withdraw: &'input BTreeSet<Source> },
 }
 
-impl<'input> SourceChange<'input> {
-    fn outcome(self, admitted: Option<&BTreeSet<Source>>) -> Option<Cow<'input, BTreeSet<Source>>> {
+impl SourceChange<'_> {
+    fn outcome(self, admitted: Option<&BTreeSet<Source>>) -> Option<BTreeSet<Source>> {
         match self {
-            Self::Replace(desired) => Some(Cow::Borrowed(desired)),
-            Self::Adjust { admit, withdraw } => admitted.map(|admitted| Cow::Owned(&(admitted | admit) - withdraw)),
+            Self::Replace(desired) => Some(desired.clone()),
+            Self::Adjust { admit, withdraw } => admitted.map(|admitted| &(admitted | admit) - withdraw),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
-#[serde(untagged)]
-#[strum(serialize_all = "camelCase")]
-pub enum Setting<'input> {
-    ExpiresAt(Timestamp),
-    Sources(Cow<'input, BTreeSet<Source>>),
-    Capacity(Capacity),
-    Administrator(AdministratorSource),
-}
-
-impl Setting<'_> {
-    pub(super) fn refusal(&self, capabilities: Capabilities) -> Option<Refusal> {
-        let reason = match self {
-            Self::Sources(sources) if sources.is_empty() && capabilities.firewall != Firewall::ShutWithoutSources => "the provider has no server that admits nobody. State who connects",
-            Self::Sources(sources) if capabilities.opens_alone && sources.len() > 1 && sources.contains(&Source::EVERYONE) => "where every address is admitted, the provider has no other rule",
-            Self::Capacity(Capacity { nodes, .. }) if *nodes > Some(capabilities.most_nodes) => "the provider runs no server on that many nodes",
-            Self::Capacity(Capacity { suspend_timeout: Some(_), .. }) if !capabilities.suspends => "the compute of the provider always runs",
-            Self::Capacity(Capacity { storage_bytes: Some(_), .. }) if !capabilities.sizes_storage => "storage grows with the data",
-            Self::Administrator(holder) if *holder != capabilities.administrator => "the password of an administrator is held elsewhere at the provider",
-            Self::ExpiresAt(_) | Self::Sources(_) | Self::Capacity(_) | Self::Administrator(_) => return None,
-        };
-        Some(Refusal::Unsupported(reason))
     }
 }

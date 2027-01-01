@@ -103,7 +103,7 @@ let db = shop.resource(resources::DB)?;
 shop.process(processes::WORKER)?.crash().await?;
 ```
 
-- Every process is a `Container`, as it belongs to this fixture alone. With `own_fixture`, `shop.container(resources::DB)?` is one for a resource
+- Every process is a `Container`, as it belongs to this fixture alone. With `own_fixture`, `shop.resource(resources::DB)?` is one too
 - Keep a `Container` as long as you need it. The lease ends with the fixture and the last of them, or with `release`
 - Constants of another app are refused, also when both apps have a `db`
 - `public_url` has a host name of its own for each fixture, so their cookies stay apart
@@ -124,7 +124,7 @@ async fn db() -> Fixture<RelationalDatabase> { fixture(resources::DB).await.unwr
 async fn an_order_needs_a_customer(#[future(awt)] db: Fixture<RelationalDatabase>) {}
 ```
 
-From `own_fixture`, the type is `Fixture<Container<RelationalDatabase>>`. A tuple has one type for each resource, and a running app is `Fixture<RunningApp>` or `Fixture<OwnApp>`.
+From `own_fixture`, the type is `Fixture<Container<RelationalDatabase>>`. A tuple has one type for each resource, and a running app is `Fixture<RunningApp>` or `Fixture<RunningApp<Own>>`.
 
 Fixtures in a `static` last until the test process ends, as Rust drops no statics.
 

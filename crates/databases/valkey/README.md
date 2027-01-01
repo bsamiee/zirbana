@@ -23,10 +23,10 @@ use std::time::Duration;
 use nonempty_collections::nev;
 use secrecy::SecretString;
 use url::{Host, Url};
-use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Grant, Login, PORT, Scope, Server, Tls, key_prefix};
+use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Grant, Login, PORT, Scope, Server, Transport, Trust, key_prefix};
 
 async fn add_cart(host: Host, administrator: &SecretString, password: &SecretString) -> Result<(Url, String), Box<dyn Error>> {
-    let endpoint = Endpoint { host, port: PORT, tls: Tls::Platform };
+    let endpoint = Endpoint { host, port: PORT, transport: Transport::Tls(Trust::Public) };
     let server = Server::connect(&endpoint, Login { user: ADMINISTRATOR, password: administrator }, Duration::from_secs(5)).await?;
 
     let grant = Grant { scope: Scope::Namespace { name: "cart", access: Access::Write }, passwords: nev![password] };
@@ -37,13 +37,13 @@ async fn add_cart(host: Host, administrator: &SecretString, password: &SecretStr
 
 Give both results to the app. It opens the URL with any Redis client and puts the prefix, here `cart:`, before every key and channel.
 
-- `Tls::Platform` trusts the certificate authorities of the computer, and `Tls::Authority` every PEM certificate of the bundle it holds
-- No URL names a certificate authority, so give the app that bundle beside it. `Tls::Disabled` sends everything in the clear
-- `Tls::Unverified` is for a server whose authority nobody knows. Its URL is that of an encrypted one, and `Server::connect` sends it no password
+- `Trust::Public` trusts the certificate authorities of the computer, `Trust::Authority` and `Trust::Server` those of a PEM bundle
+- No URL names a certificate authority, so give the app that bundle beside it. `Transport::Plain` sends everything in the clear
+- `Trust::Unverified` is for a server whose authority nobody knows. Its URL is that of an encrypted one, and `Server::connect` sends it no password
 - `Endpoint::loopback` names a port of this computer without TLS
 - For a client certificate or a tunnel, pass the open stream to `Server::over`, or a connection of the `redis` crate to `Server::from`
 - Each `Server` reads and changes one node, so a cluster needs one connection for each
-- `Endpoint`, `Engine`, `Login`, `PORT`, `TLS_PORT`, `Tls` and `key_prefix` work without the default feature `client`
+- `ADMINISTRATOR`, `Endpoint`, `Engine`, `Login`, `PORT`, `TLS_PORT`, `Transport`, `Trust` and `key_prefix` work without the default feature `client`
 
 ## [02]-[USERS]
 
@@ -154,7 +154,7 @@ Administrators start as `default`. `Container::issue_administrator` creates anot
 
 Servers of this package send each copy straight from memory. One with `repl-diskless-sync no` can hand out a file it already writes for another replica, which lacks the writes since that began, so `captured` is too late there.
 
-`Container::rehearse` loads a copy into a second server beside the running one, with its image and memory limit and without network. It checks the checksum and returns the number of loaded keys, the memory they take, and as `Capacity` what the server does with them. A copy the container has no memory for fails there as `ValkeyError::Memory`, before anything stops. To check a copy without a server for it, call `Dataset::rehearse` with an image, which answers with the statistics of the server that loaded it. A `Restoration` puts the copy into the container of a durable server that `ServerConfig` started, also a new one:
+`Container::rehearse` loads a copy into a second server beside the running one, with its image and memory limit and without network. It checks the checksum and returns how many keys the server has now and would have with the copy, the memory these take, and as `Capacity` what the server does with them. A copy the container has no memory for fails there as `ValkeyError::Memory`, before anything stops. To check a copy without a server for it, call `Dataset::rehearse` with an image, which answers with the statistics of the server that loaded it. A `Restoration` puts the copy into the container of a durable server that `ServerConfig` started, also a new one:
 
 ```rust
 use std::error::Error;
@@ -164,8 +164,8 @@ use tokio::fs::File;
 use zirbana_valkey::container::{Container, Dataset, Rehearsal, Restoration};
 
 async fn restore(server: Container<'_>, dataset: &Dataset, copy: &Path, restoration: &Restoration) -> Result<(), Box<dyn Error>> {
-    let Rehearsal { keys, used_memory, capacity } = server.rehearse(dataset, File::open(copy).await?).await?;
-    println!("{keys} keys in {used_memory} bytes. The server {capacity}");
+    let Rehearsal { current_keys, archived_keys, used_memory, capacity } = server.rehearse(dataset, File::open(copy).await?).await?;
+    println!("{archived_keys} keys in {used_memory} bytes in place of {current_keys}. The server {capacity}");
     restoration.stage(server, File::open(copy).await?).await?;
     restoration.install(server).await?;
     Ok(())
@@ -233,4 +233,4 @@ async fn move_carts(server: Container<'_>, dataset: &Dataset, copy: &Path, targe
 
 ## [05]-[STATISTICS]
 
-`Server::statistics` reads `INFO` into a `ServerSample`. `Container::statistics` does it without a login, as a server of `ServerConfig` holds one. `ServerSample::from_info` reads a reply you already have. `keys` counts all databases and `max_memory` is the limit in bytes with 0 for none. `info` holds every other field as a `Reading`: a count, a state such as `master_link_status` as `Health`, or text. Feature `opentelemetry` adds `ServerSample::metrics`.
+`Server::statistics` reads `INFO` into a `ServerSample`. `Container::statistics` does it without a login, as a server of `ServerConfig` holds one. `ServerSample::from_info` reads a reply you already have. `keys` counts all databases and `max_memory` is the limit in bytes with 0 for none. `info` and `databases` keep the names of the server. `info` holds each field as a `Reading`: a count, a state such as `master_link_status` as `Health`, or text. `databases` has the counts of each database, such as `keys` and `expires`. Feature `opentelemetry` adds `ServerSample::metrics`.

@@ -24,9 +24,9 @@ use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::digitalocean::Team;
 use zirbana_managed_databases::servers::{Capacity, Engine, Origin, Request, Route, Source};
-use zirbana_managed_databases::{Administrator, ServerClient};
+use zirbana_managed_databases::{Access, ServerClient};
 
-pub async fn order(token: &str, droplet: &str, owner: Uuid, earlier: Option<Duration>) -> Result<Administrator, ProviderError> {
+pub async fn order(token: &str, droplet: &str, owner: Uuid, earlier: Option<Duration>) -> Result<Access, ProviderError> {
     let team = Arc::new(Team::connect(token, Some("fra1"))?);
     let capacity = Capacity { size: "db-s-2vcpu-4gb".to_owned(), nodes: None, storage_bytes: None, suspend_timeout: None };
     let sources = BTreeSet::from([Source::Machine(droplet.to_owned())]);
@@ -39,13 +39,13 @@ pub async fn order(token: &str, droplet: &str, owner: Uuid, earlier: Option<Dura
         expires_at: None,
     };
     let server = ServerClient::order(team, &request, owner, earlier, Duration::from_mins(30)).await?;
-    server.administrator(Route::Private, None).await
+    server.administrator(Route::Private).await
 }
 ```
 
 Draw `owner` once for each order, and store it with the time before you call. After an interruption, call with the same `owner` and the time that passed as `earlier`. The server is tagged with it, so `order` [finds the server](../../cloud/accounts/README.md#04-orders) and buys no second one. Billing begins when the supplier accepts the order.
 
-`Administrator` has the endpoint, login and database to sign in to, and how to trust the server. Pass the password in place of `None` where you hold it. Create databases and roles with [`zirbana-postgres`](../postgres/README.md).
+`Access` has what a client of the server needs: endpoint, transport, login and database. Create databases and roles with [`zirbana-postgres`](../postgres/README.md).
 
 ## [02]-[SUPPLIERS]
 
@@ -78,7 +78,7 @@ Each supplier is a feature, and none is on by default.
 - In a Neon project that restricts its protected branches alone, a copy is open to every address
 - DigitalOcean clusters without sources are open to every address. State their sources, or `Source::EVERYONE` alone to leave them open
 
-`review` on a `dyn Supplier<Server>` says whether a supplier can take an order, without a call to it. Ask it for a plan. `order` asks it too, so an order it refuses for that reason was never sent. `Supplier::compare` answers the same for a change.
+`dyn DatabaseService` has every operation of `dyn Supplier<Server>`. `review` says whether a supplier can take an order, without a call to it. Ask it for a plan. `order` asks it too, so an order it refuses for that reason was never sent. `compare` answers the same for a change.
 
 What the suppliers differ in is stated once, in `Capabilities`: the engines they run, who keeps the password of the administrator, whether `sources` can name networks, nobody at all or everybody beside others, on how many nodes a server runs, whether you size the storage, and whether compute stops without use.
 
@@ -97,7 +97,7 @@ What the suppliers differ in is stated once, in `Capabilities`: the engines they
 
 ## [03]-[CHANGES]
 
-`Change` holds everything that should be true of the server. `Supplier::change` sends its next part, such as the firewall before the size at Azure, and `settle` of a `ServerClient` sends part after part until the server has all of it. Neither sends anything to a server that already has it. `Change::lacking` names what a server still lacks, as one `Setting` each with the value it will have. The [accounts package](../../cloud/accounts/README.md#03-operations) explains how to record, adopt and list servers, and what to do after a lost reply.
+`Change` holds everything that should be true of the server. `change` of a `Supplier` or a `ServerClient` sends part after part until the server has all of it, such as the firewall before the size at Azure. It sends nothing to a server that already has it. `Change::lacking` answers with the part of a change that a server still lacks, and with every source it will admit in place of a `SourceChange`. The [accounts package](../../cloud/accounts/README.md#03-operations) explains how to record, adopt and list servers, and what to do after a lost reply.
 
 - `sources` takes `SourceChange::Replace` with the whole set, or `Adjust` with the sources to admit and to withdraw
 - `Adjust` keeps the sources that others add meanwhile, also when a lost request goes out again
@@ -134,35 +134,36 @@ Restoring creates another server and leaves the source as it is. Order it with `
 
 ### [04.1]-[COPIES]
 
-`CopyOrder::prepare` states a server with the data, size, settings and access rules of another one, which stays until you remove it. `temporary` gives that copy an end, a single node and no backups, and its removal leaves none. An order never changes its source.
+`CopyOrder::prepare` states a server with the data, size, settings and access rules of another one, which stays until you remove it. A copy with an end has a single node and no backups, and its removal leaves none. An order never changes its source.
 
 ```rust
 let sources = Some([Source::Network(public_address().await?)].into());
-let present = CopyOrder::prepare(&source, Point::Latest).await?;
-let order = CopyOrder { sources, ..present.temporary(&*source.service, expires_at)? };
+let order = CopyOrder { sources, ..CopyOrder::prepare(&source, Point::Latest, Some(expires_at)).await? };
 println!("{}", order.copying);
-let (reference, _) = servers.order(&order.request("preview"), owner, None, &[], Duration::from_hours(1)).await?;
-let Some(copy) = order.open(Arc::clone(&source.service), &reference).await? else { return Ok(()) };
-let copied = order.complete(copy, None, request, Duration::from_hours(1)).await?;
+let copy = ServerClient::order(Arc::clone(&source.service), &order.request("preview"), owner, None, Duration::from_hours(1)).await?;
+let copied = order.complete(ServerClient { password: source.password.clone(), ..copy }, request, Duration::from_hours(1)).await?;
 connect(&copied.administrator).await?;
-order.discard(servers, "preview", owner, request, Duration::from_mins(30)).await?;
+order.discard(&*source.service, &copied.client.reference, request, Duration::from_mins(30)).await?;
 ```
 
-- Store the order before you send it. `complete` can be repeated after an interruption, and `discard` finds the copy by its order and owner
+- Store the order before you send it. After an interruption, order with the same `owner` to get the copy it bought
+- `complete` and `discard` can be repeated
 - `prepare` refuses a time the source has no log for, and a backup that the source does not have or that is not ready yet
-- `source` is the [`ServerClient`](#051-one_server) of the server you copy. `open` gives the one of its copy
-- `prepare` refuses a replica at Azure and Cloud SQL, and a server that names no administrator, as nobody could sign in to its copy
+- `source` is the [`ServerClient`](#051-one_server) of the server you copy
+- `prepare` refuses a replica at Azure and Cloud SQL
+- `prepare` refuses a server that names no administrator, or whose `password` only you hold and do not state. Nobody could sign in to its copy
 - `prepare` refuses a copy that has an end at RDS and Neon, which cannot copy it again
-- `temporary` refuses an end in the past or beyond the longest one of the supplier
+- `prepare` refuses an end in the past. Where a supplier keeps no copy that long, `expires_at` of the order says when it ends earlier
 - Change `capacity` and `sources` by struct update before you store the order
 - `complete` waits for the server, sets size, `sources`, parameters and expiry, and returns an administrator login of the copy alone
-- Nobody else should use the copy before `complete` returns. Pass a password for Azure and Cloud SQL, which take yours
-- `Cutoff` holds the earliest and latest time the data can be from
+- Nobody else should use the copy before `complete` returns. Azure and Cloud SQL give its administrator the `password` of the client you pass
+- `Copied::cutoff` reaches from the earliest to the latest time the data can be from
 
 `CopyOrder::copying` says before the order how the supplier copies, from `DatabaseService::copying`:
 - `method` is a branch that shares storage with its source, a clone with its own disk or a restore that writes all data again
-- `billing` counts what a copy costs. `Billing::billed` turns its creation and use into the time you pay for
+- `billing` says for how long you pay: in which steps, for how long at least and whether its creation counts
 - `lifetime` is the longest a copy with an end may live, and `recoverable` how long the supplier can bring a removed one back
+- Neon ends a branch with an end after its `lifetime` at the latest, also when its `Request` states a later one
 
 | [INDEX] | [SUPPLIER]   | [METHOD]                                                   | [BILLED]                                                   |
 | :-----: | :----------- | :--------------------------------------------------------- | :--------------------------------------------------------- |
@@ -199,7 +200,7 @@ Logins of the source other than the administrator work on the copy. Replace them
 
 `Server::endpoint` selects the public or private endpoint, or the one with a host you name. `DatabaseService::trust` says how to trust it. `Trust::Authority` signs more than one server, so check the name in the certificate too, as with `verify-full`. RDS and DigitalOcean have one, and Cloud SQL with a shared or customer-managed authority. `Trust::Server` signs this server alone, as Cloud SQL does by default, and proves by itself which server answers. Azure, Neon and DigitalOcean's Advanced Edition use public authorities.
 
-`Server::administrator` names user and database of the administrator, and who has the password. `administrator` of a `ServerClient` returns the login with all it takes to connect. Pass the password you hold, as Azure and Cloud SQL never return it. `identity_login` signs in a role of the database by the identity of your account in place of a password.
+`Server::administrator` names user and database of the administrator, and who has the password. `administrator` of a `ServerClient` returns the login with all it takes to connect. Azure and Cloud SQL never return a password, so state yours with `ServerClient { password, ..client }`. `order` takes it from the request. `identity` does the same for a role of the database and the identity of your account, without a password you hold.
 
 | [INDEX] | [SUPPLIER]   | [ADMINISTRATOR]                         | [IDENTITY]                                |
 | :-----: | :----------- | :-------------------------------------- | :---------------------------------------- |
@@ -211,7 +212,7 @@ Logins of the source other than the administrator work on the copy. Replace them
 
 Projects that this library orders at Neon keep the passwords of their roles. In one that keeps none, each administrator login resets the password, which ends every session of the server. A login to a server without a recorded owner is refused there and changes nothing.
 
-Create the role of an `identity_login` in the database and give it its rights first, as no supplier does that for you.
+Create the role of an `identity` in the database and give it its rights first, as no supplier does that for you.
 
 ### [05.1]-[ONE_SERVER]
 
@@ -221,7 +222,7 @@ Create the role of an `identity_login` in the database and give it its rights fi
 let tasks = TaskTracker::new();
 let Some(client) = ServerClient::open(Arc::new(team), &reference).await? else { return Ok(()) };
 let within = Duration::from_mins(5);
-let (worked, withdrawn) = client.administer(&tasks, Route::Public, None, within, async |administrator| migrate(administrator).await).await;
+let (worked, withdrawn) = client.administer(&tasks, Route::Public, within, async |administrator| migrate(administrator).await).await;
 tasks.close();
 tasks.wait().await;
 withdrawn?;
@@ -232,14 +233,14 @@ worked
 - `reach` does the same for an endpoint and an address of your choice, without a login
 - Work begins once the server is open to this computer and answers, both within the time you give
 - Both return when the address is out again, with the outcome of the work and that of the withdrawal, which keeps what others admitted meanwhile
-- Work never begins when the supplier does not say who reaches the server
+- Work begins at once where the supplier does not say who reaches the server, as with a private one at Azure
 - Dropping the call withdraws the address in a task of your tracker
 - Wait for the tracker before the runtime ends, and a cancelled command leaves nothing open
 - Withdrawals that fail are logged with server and address. After a crash, the address stays until the next change of `sources`
-- `firewall` names the server whose sources admit this computer. `CopyOrder::open` sets it, as copies at Neon have the addresses of their project
+- `firewall` names another server whose sources admit this computer. `CopyOrder::complete` sets it at Neon, where copies share their project's
 - RDS admits security groups alone, and a server without a recorded owner is never changed. Work then begins at once
-- `issue_administrator` gives the administrator a new login. Pass a password for Azure and Cloud SQL, which take yours
-- `pooler` leads to its [connection pools](#06-connection_pools)
+- `issue_administrator` gives the administrator a new login. Azure and Cloud SQL take the `password` of the client for it
+- `divide_pools` leads to its [connection pools](#06-connection_pools)
 
 ### [05.2]-[ENDPOINTS]
 
@@ -250,21 +251,28 @@ worked
 
 ## [06]-[CONNECTION_POOLS]
 
-`ServerClient::pooler` says how connections of a server are pooled, and its answer does the same work at every supplier:
+Divide the connections a server has for pools among the logins of all apps, then ask for the pool of each login:
 
-| [INDEX] | [POOLER]   | [MEANING]                                                           |
-| :-----: | :--------- | :------------------------------------------------------------------ |
-|  [01]   | `Absent`   | Supplier has no pooler, so the program pools its connections itself |
-|  [02]   | `Endpoint` | Server has another host that pools every login, as at Neon          |
-|  [03]   | `Logins`   | Each login gets a pool of its own, as at DigitalOcean               |
+```rust
+const SHOP: NonZero<u32> = NonZero::new(20).unwrap();
+const BLOG: NonZero<u32> = NonZero::new(10).unwrap();
+let allotments = [Allotment { user: "shop_next", others: vec!["shop"], size: SHOP }, Allotment { user: "blog", others: vec![], size: BLOG }];
+let pools = client.divide_pools(Route::Public, &allotments, &["former_app"], 30).await?;
+let Some(PooledDatabase { endpoint, database }) = pools.serve("shop_next", "orders").await? else { return Ok(()) };
+```
 
-`Pooler::serve` returns host, port and database name that pool one login. It creates, moves or resizes the pool of that login where the supplier needs one. `Server::endpoint` never leads to a pooler, and `Server::pooler` always does.
+`serve` returns host, port and database name that pool one login, and `None` where the supplier has no pooler, so the program pools its connections itself. Neon has another host that pools every login, and `divide_pools` changes nothing there. At DigitalOcean, each login gets a pool of its own, which `serve` creates or leads to another database. `Server::endpoint` never leads to a pooler, and `Server::pooler` always does.
 
-Pools of a DigitalOcean cluster share a fixed number of connections, and it refuses a pool that asks for more than the others leave. An `Allotment` says how many of them the logins of one app get together. Call `divide` before you create or enlarge any pool. It subtracts the pools of all other logins from the `total` you state, scales the allotments to what is left and shrinks the pools that hold more. It returns the sizes, or `None` if nothing is left. Then serve the logins in any order, each with its allotment.
+Pools of a DigitalOcean cluster share a fixed number of connections, which you state last, and it refuses a pool that asks for more than the others leave:
+- `Allotment::size` is what the logins of one app get together. `divide_pools` scales the sizes to what the pools of logins you do not name leave
+- It sets every pool that exists to its part and shrinks before it widens, so `serve` finds the connections for a new pool
+- While a password is replaced, the earlier and the next login work at once. Name the one you serve as `user`, and the earlier one among `others`
+- `others` share the allotment while they have a pool
+- Logins whose app is about to go stand in the third argument. Their pools give way to the others and never grow
+- `serve` refuses a login for which nothing is left
+- `close_pools` removes the pools of logins. Divide again afterwards to give their connections to the others
 
-While a password is replaced, the earlier and the next login of an app work at once. Name both as `users` of the allotment, and those with a pool share its size. When the earlier one has left, `close` its pool and `resize` the next one to its whole size. `resize` takes the allotments of all logins, leaves out a login without a pool, and shrinks pools before it widens others.
-
-`DatabaseService::pools` answers with a `Supplier<Pool>` for one cluster, which lists, creates and removes single pools. A pool is found by a name that follows from cluster and login. When somebody gave that pool to another login or mode, `serve` and `close` refuse it with `Refusal::Replaced`. Another database or size is set back.
+`DatabaseService::pools` answers with a `Supplier<Pool>` for one cluster, which lists, creates and removes single pools. A pool is found by a name that follows from cluster and login. When somebody gave that pool to another login or mode, `serve` and `close_pools` refuse it with `Refusal::Replaced`. Another database or size is set back.
 
 ## [07]-[PERMISSIONS]
 

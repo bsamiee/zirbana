@@ -1,6 +1,6 @@
 use core::{error::Error, iter, num::NonZero};
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -28,16 +28,30 @@ impl HostKeys {
     pub async fn read(files: impl IntoIterator<Item = PathBuf>, host: Arc<str>, port: NonZero<u16>) -> Result<Self, SshError> {
         let files = files.into_iter().collect::<Vec<_>>();
         let reading = spawn_blocking(move || {
-            let exact = match port.get() {
+            let address = match port.get() {
                 22 => host.to_string(),
                 port => format!("[{host}]:{port}"),
             };
-            let entries = files.iter().map(|path| read_known_hosts(path)).flatten_ok();
-            entries.filter_ok(|entry| entry.names(&exact) || entry.marker.is_some() && entry.names(&host)).collect::<Result<Vec<_>, _>>()
+            let entries = files.iter().map(|path| {
+                let content = fs_err::read(path).or_else(|error| (error.kind() == ErrorKind::NotFound).then(Vec::new).ok_or(error)).map(String::from_utf8_lossy_owned)?;
+                let entries = content.lines().zip(1_usize..).filter_map(|(text, line)| {
+                    let entry = KnownHosts::new(text).next()?;
+                    let mut fields = text.split_whitespace().peekable();
+                    let marker = fields.next_if(|field| field.starts_with('@')).map(|marker| marker.parse().unwrap_or(Marker::Revoked));
+                    let patterns = fields.next().and_then(|field| field.parse::<HostPatterns>().ok().filter(|patterns| patterns.to_string() == field));
+                    let names = |name: &str| patterns.as_ref().is_none_or(|patterns| matches_host_patterns(patterns, name));
+                    let is_relevant = names(&address) || marker.is_some() && names(&host);
+                    let key = entry.and_then(|entry| patterns.is_some().then(|| PublicKey::from(entry)).ok_or(ssh_key::Error::FormatEncoding));
+                    let key = key.map_err(|source| SshError::KnownHostsLine { path: path.clone(), line, source: Box::new(source) });
+                    is_relevant.then(|| (marker, key.inspect_err(|error| tracing::warn!(%error, "could not read a line of known hosts"))))
+                });
+                Ok::<_, SshError>(entries.collect::<Vec<_>>())
+            });
+            entries.flatten_ok().collect::<Result<Vec<_>, _>>()
         });
         let mut entries = reading.await.map_err(io::Error::from)??;
         let marked = [None, Some(Marker::CertAuthority), Some(Marker::Revoked)]
-            .map(|marker| -> (Vec<PublicKey>, Vec<SshError>) { entries.extract_if(.., |entry| entry.marker == marker).map(|entry| entry.key).partition_result() });
+            .map(|marker| -> (Vec<PublicKey>, Vec<SshError>) { entries.extract_if(.., |(entry, _)| *entry == marker).map(|(_, key)| key).partition_result() });
         let [(keys, unread_keys), (authorities, unread_authorities), (revoked, unread_revocations)] = marked;
         unread_revocations.into_iter().next().map_or(Ok(()), Err)?;
         Ok(Self { keys, authorities, revoked, unreadable: iter::chain(unread_keys, unread_authorities).next().map(Arc::new), .. })
@@ -85,31 +99,7 @@ impl From<PublicKey> for HostKeys {
     fn from(key: PublicKey) -> Self { Self { keys: vec![key], .. } }
 }
 
-struct KnownHost {
-    marker: Option<Marker>,
-    patterns: Option<HostPatterns>,
-    key: Result<PublicKey, SshError>,
-}
-
-impl KnownHost {
-    fn names(&self, name: &str) -> bool { self.patterns.as_ref().is_none_or(|patterns| matches_host_patterns(patterns, name)) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn read_known_hosts(path: &Path) -> Result<Vec<KnownHost>, SshError> {
-    let content = fs_err::read(path).or_else(|error| (error.kind() == ErrorKind::NotFound).then(Vec::new).ok_or(error)).map(String::from_utf8_lossy_owned)?;
-    let entries = content.lines().zip(1_usize..).filter_map(|(text, line)| {
-        let entry = KnownHosts::new(text).next()?;
-        let mut fields = text.split_whitespace().peekable();
-        let marker = fields.next_if(|field| field.starts_with('@')).map(|marker| marker.parse().unwrap_or(Marker::Revoked));
-        let patterns = fields.next().and_then(|field| field.parse::<HostPatterns>().ok().filter(|patterns| patterns.to_string() == field));
-        let key = entry.and_then(|entry| patterns.is_some().then(|| PublicKey::from(entry)).ok_or(ssh_key::Error::FormatEncoding));
-        let key = key.inspect_err(|error| tracing::warn!(path = %path.display(), line, %error, "could not read a line of known hosts"));
-        Some(KnownHost { marker, patterns, key: key.map_err(|source| SshError::KnownHostsLine { path: path.to_owned(), line, source: Box::new(source) }) })
-    });
-    Ok(entries.collect())
-}
 
 fn matches_host_patterns(patterns: &HostPatterns, name: &str) -> bool {
     match patterns {

@@ -10,11 +10,12 @@ use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rstest::rstest;
 use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
-use zirbana_configuration::{Language, Library, Reader, RenderError, SourceTree};
+use zirbana::reference::Address;
+use zirbana_configuration::{Inputs, Language, Library, Reader, RenderError, RenderErrors, SourceTree};
 use zirbana_declarations::{App, Backend, Process, Unnamed, app, backend, dotnet, grpc, node, openapi, secret};
 use zirbana_project_tests::document;
 
-use crate::programs::{Failure, Project, ROOT, consumer, reader, run_command, shop};
+use crate::programs::{Failure, Project, ROOT, application, consumer, manifest, reader, run_command};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -124,6 +125,17 @@ fn calling(shop: App) -> Backend {
     backend("readers").apps([api, shop])
 }
 
+async fn csharp_refusals(backend: &Backend, files: &[(&str, &str)]) -> Result<(Project, Vec<(Address, RenderError)>), Box<dyn Error>> {
+    let (project, document) = (Project::new(Language::CSharp, APIS.into_iter().chain(files.iter().copied()))?, document(backend)?);
+    let mut scripts = files.iter().filter(|(_, text)| text.starts_with("#!"));
+    scripts.try_for_each(|(path, _)| fs_err::set_permissions(project.path(path), Permissions::from_mode(0o700)))?;
+    let folder = project.path("shop");
+    let tree = SourceTree { path: Some(folder.as_os_str()), secret: Some(&|_, _| Some("amber".to_owned())), ..project.tree(&document) };
+    let rendered = tree.render([(consumer(&document)?, Ok(reader(Language::CSharp, Library::Embedded, &[])))], Inputs { .. }).await;
+    let refused = rendered.err().map_or_else(Vec::new, |RenderErrors(refusals)| refusals.into());
+    Ok((project, refused))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CALLS]
@@ -145,7 +157,7 @@ async fn a_program_calls_each_process_it_requests_with_the_types_of_each_answer(
     let package = if library == Library::Embedded { "app_resources" } else { "zirbana" };
     let files = files.iter().map(|(path, text)| (*path, text.replace("from app_resources.clients import", &format!("from {package}.clients import")))).collect_vec();
     let project = Project::new(language, APIS.into_iter().chain(files.iter().map(|(path, text)| (*path, text.as_str()))))?;
-    project.generate(&reader(language, library, features), &calling(shop(language)), &[]).await?;
+    project.generate(&reader(language, library, features), &calling(application("shop", language)), &[]).await?;
     let servers = Servers::start(&project.path("."))?;
     run_command(project.build()?.envs(servers.environment.clone()))?;
     Ok(())
@@ -156,19 +168,8 @@ async fn a_rust_program_under_the_lints_of_its_team_calls_each_process_with_its_
     const RUST: [(&str, &str); 5] = [
         (
             "shop/Cargo.toml",
-            concat!(
-                r#"[workspace]
-
-[package]
-name = "shop"
-edition = "2024"
-
-[[bin]]
-name = "shop"
-path = "main.rs"
-
-[dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+            manifest!(
+                r#"futures-util = { version = "0.3", default-features = false, features = ["std"] }
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["multipart", "rustls"] }
 serde = { version = "1", features = ["derive"] }
@@ -222,9 +223,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("shop/stock.rs", include_str!("clients/stock.rs")),
     ];
     let project = Project::new(Language::Rust, APIS.into_iter().chain(RUST))?;
-    let backend = calling(shop(Language::Rust));
+    let backend = calling(application("shop", Language::Rust));
     let document = document(&backend)?;
-    let located = project.tree().locate([consumer(&document)?], |_, _| None).await?.pop().ok_or("the app has no reader")?.1?;
+    let located = project.tree(&document).locate([consumer(&document)?]).await?.pop().ok_or("the app has no reader")?.1?;
     for reader in [&located, &Reader { path: "shop/embedded/mod.rs".into(), library: Library::Embedded, ..located.clone() }] {
         project.generate(reader, &backend, &[]).await?;
     }
@@ -235,11 +236,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 // --- [REFUSALS]
 
-#[tokio::test]
-async fn a_rust_client_names_each_crate_and_feature_the_app_lacks() -> Result<(), Box<dyn Error>> {
-    const FEATURES: [&str; 11] = ["prost", "prost/derive", "reqwest", "reqwest/json", "serde", "serde/default", "serde_json", "futures-util", "futures-util/std", "tonic", "tonic/default"];
-    let refused = Project::new(Language::Rust, APIS)?.generate(&reader(Language::Rust, Library::Embedded, &FEATURES), &calling(shop(Language::Rust)), &[]).await;
-    let missing = [
+#[rstest]
+#[case::typescript(Language::TypeScript, &["@connectrpc/connect"], &[("stock", "`@bufbuild/protobuf`"), ("stock", "`@connectrpc/connect-node`")])]
+#[case::python(Language::Python, &[], &[("frameworks", "`httpx2`"), ("orders", "`httpx2`"), ("stock", "`connectrpc`")])]
+#[case::rust(
+    Language::Rust,
+    &["prost", "prost/derive", "reqwest", "reqwest/json", "serde", "serde/default", "serde_json", "futures-util", "futures-util/std", "tonic", "tonic/default"],
+    &[
         ("frameworks", "`reqwest` 0.13 with its feature `rustls`"),
         ("frameworks", "`serde` with its feature `derive`"),
         ("orders", "`reqwest` 0.13 with its feature `rustls`"),
@@ -248,23 +251,53 @@ async fn a_rust_client_names_each_crate_and_feature_the_app_lacks() -> Result<()
         ("stock", "`tonic` 0.14 with its feature `tls-ring`"),
         ("stock", "`tonic` 0.14 with its feature `tls-native-roots`"),
         ("stock", "`tonic-prost` 0.14"),
-    ];
-    let missing = missing.map(|(process, dependency)| Ok(RenderError::MissingDependency { process: format!("app:api/process:{process}").parse()?, dependency: dependency.to_owned() }));
-    let missing = missing.into_iter().collect::<Result<Vec<_>, InvalidValue>>()?;
-    assert_matches!(refused, Err(Failure::Refused(refusals)) if refusals == missing);
+    ]
+)]
+#[tokio::test]
+async fn a_client_names_each_package_and_feature_the_app_lacks(#[case] language: Language, #[case] features: &[&str], #[case] lacking: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+    let refused = Project::new(language, APIS)?.generate(&reader(language, Library::Embedded, features), &calling(application("shop", language)), &[]).await;
+    let missing = lacking.iter().map(|(process, dependency)| {
+        Ok(("app:shop".parse::<Address>()?, RenderError::MissingDependency { process: format!("app:api/process:{process}").parse()?, dependency: (*dependency).to_owned() }))
+    });
+    let missing = missing.collect::<Result<Vec<_>, InvalidValue>>()?;
+    assert_matches!(refused, Err(Failure::Refused(RenderErrors(refusals))) if refusals.iter().eq(&missing));
+    Ok(())
+}
+
+#[rstest]
+#[case::feed_that_refuses("exit 1", "MSBuild")]
+#[case::project_without_the_packages(r#"echo '{"Properties":{"TargetFramework":"net12.0","TargetFrameworks":""}}'"#, "`Google.Protobuf` and `Grpc.Net.Client` and `Grpc.Tools`")]
+#[tokio::test]
+async fn packages_of_a_csharp_grpc_client_are_restored_with_the_build_secrets_of_its_app(#[case] answer: &str, #[case] reason: &str) -> Result<(), Box<dyn Error>> {
+    let shop = app("shop", dotnet("shop/Shop.csproj").secrets("FEED_TOKEN", secret(Unnamed)));
+    let restoring = format!("#!/bin/sh\necho \"$FEED_TOKEN\" > restored\n{answer}\n");
+    let (project, refused) = csharp_refusals(&calling(shop), &[("shop/dotnet", &restoring)]).await?;
+    assert_matches!(refused.as_slice(), [(_, RenderError::Project(refused))] if refused.path == *"shop/Shop.csproj" && refused.reason.contains(reason));
+    assert_eq!(fs_err::read_to_string(project.path("shop/restored"))?, "amber\n");
     Ok(())
 }
 
 #[tokio::test]
-async fn packages_of_a_csharp_grpc_client_are_restored_with_the_build_secrets_of_its_app() -> Result<(), Box<dyn Error>> {
-    let project = Project::new(Language::CSharp, APIS.into_iter().chain([("shop/dotnet", "#!/bin/sh\necho \"$FEED_TOKEN\" > restored\nexit 1\n")]))?;
-    let folder = project.path("shop");
-    fs_err::set_permissions(folder.join("dotnet"), Permissions::from_mode(0o700))?;
-    let document = document(&calling(app("shop", dotnet("shop/Shop.csproj").secrets("FEED_TOKEN", secret(Unnamed)))))?;
-    let tree = SourceTree { path: Some(folder.as_os_str()), ..project.tree() };
-    let interfaces = tree.interfaces(&document.apps).await.into_iter().map(|(process, interface)| interface.map(|interface| (process, interface))).collect::<Result<Vec<_>, _>>()?;
-    let generated = tree.stubs(&[(consumer(&document)?, &reader(Language::CSharp, Library::Embedded, &[]))], &interfaces, |_, _| Some("amber")).await;
-    assert_matches!(generated.as_slice(), [(_, _, Err(refused))] if refused.path == *"shop/Shop.csproj" && refused.reason.contains("MSBuild"));
-    assert_eq!(fs_err::read_to_string(folder.join("restored"))?, "amber\n");
+async fn two_processes_that_define_one_csharp_file_in_two_ways_are_refused_by_their_names() -> Result<(), Box<dyn Error>> {
+    const MSBUILD: &str = r#"#!/bin/sh
+case "$*" in
+*target:Restore*) echo "{\"Properties\":{\"TargetFramework\":\"net12.0\",\"TargetFrameworks\":\"\",\"ProjectAssetsFile\":\"$PWD/assets.json\"}}" ;;
+*) echo "{\"Properties\":{\"Protobuf_ProtocFullPath\":\"$PWD/protoc\",\"gRPC_PluginFullPath\":\"\"}}" ;;
+esac
+"#;
+    let files = [
+        ("api/depot/depot.proto", "syntax = \"proto3\";\npackage depot;\nmessage Item {}\nservice Depot { rpc Get(Item) returns (Item); }\n"),
+        ("shop/assets.json", r#"{ "targets": { "net12.0": { "Google.Protobuf/3.37.1": {}, "Grpc.Net.Client/2.85.0": {}, "Grpc.Tools/2.86.0": {} } } }"#),
+        ("shop/dotnet", MSBUILD),
+        ("shop/protoc", "#!/bin/sh\nwhile read -r _; do :; done\necho \"// $*\" > Item.g.cs\n"),
+    ];
+    let api = ["depot", "proto"].into_iter().fold(app("api", node("api")), |api, folder| api.processes(folder, Process::new().port(8000).api(grpc(folder))));
+    let shop = application("shop", Language::CSharp).resources("depot", api.select("depot")).resources("stock", api.select("proto"));
+    let (_project, refused) = csharp_refusals(&backend("readers").apps([api, shop]), &files).await?;
+    assert_matches!(
+        refused.as_slice(),
+        [(_, RenderError::Redefined { file, process, other })]
+            if file == Path::new("Item.g.cs") && [process, other].map(ToString::to_string).iter().sorted().eq(["app:api/process:depot", "app:api/process:proto"])
+    );
     Ok(())
 }

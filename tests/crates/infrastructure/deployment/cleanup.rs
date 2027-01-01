@@ -3,17 +3,19 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{Ready, Supervision, daemon};
+use zirbana_declarations::{Daemon, Lifecycle, Ready, backend, daemon, local};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use zirbana_deployment::machines::bootstrap::{EngineFiles, timer};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
-use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
-
-use crate::daemons::supervised;
+use zirbana_placement::placement::Intent;
+use zirbana_placement::resources::Resources;
+use zirbana_placement::services::NativeNames;
+use zirbana_project_tests::document;
+use zirbana_service_manager::supervision::{Manager, Scope};
+use zirbana_service_manager::{Service, ServiceId, ServiceManager};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,8 +37,8 @@ impl Unit {
         Ok(match self {
             Self::Timer => services.files(&timer(home, services.manager)?)?,
             Self::ProbedDaemon => {
-                let probe = Ready::exec(["test", "-e", "/run/relay"]).within("30s");
-                let declared = supervised([daemon("relay", ["/opt/relay"]).keep(Supervision::new().ready(probe))])?;
+                let probe = Ready::exec(["test", "-e", "/run/relay"]);
+                let declared = supervised(daemon("relay", ["/opt/relay"]).keep(Lifecycle::new().ready(probe).start_timeout("30s")))?;
                 let daemon = declared.daemons.first().ok_or("relay daemon")?;
                 services.files(&service(RESOURCE_PREFIX, daemon, &services.home, &services.home))?
             }
@@ -44,6 +46,13 @@ impl Unit {
             Self::Unreadable => services.files(&running(Path::new("/opt/sync")))?.into_keys().map(|path| (path, Content::file(b"[Service]\nExecStart=/opt/a \\\n", 0o644))).collect(),
         })
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn supervised(daemon: Daemon) -> Outcome<Resources> {
+    let document = document(&backend("tools").local(local().daemons(daemon)))?;
+    Ok(Intent::local(&document, Manager::Systemd, &NativeNames::default()).map_err(DeploymentError::from)?.resources)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -62,10 +71,8 @@ async fn only_engines_unreferenced_by_installed_units_can_be_removed(#[case] nat
     for unit in units {
         Machine::LOCAL.place(unit.files(&services, engine_home)?).await?;
     }
-    let engines = ENGINES.map(|version| (version.to_owned(), engine_home.path(Location::Engine { version })));
-    let current = current.map(|version| engine_home.path(Location::Engine { version }));
     let installed = services.installed(RESOURCE_PREFIX, Scope::User).await.map_err(DeploymentError::from)?;
-    let held = EngineFiles { current, engines: engines.into(), services: installed };
+    let held = EngineFiles { versions: ENGINES.map(str::to_owned).into(), current: current.map(str::to_owned), services: installed };
     assert_eq!(held.unused(engine_home), unused.iter().copied().map(str::to_owned).collect::<BTreeSet<_>>(), "{held:?}");
     Ok(())
 }

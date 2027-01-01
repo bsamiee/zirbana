@@ -24,7 +24,7 @@ pub trait Broker {
     type Status: Serialize;
     type Error: Error;
 
-    fn lend(&self, request: Self::Request, offer: Offer<Self::Error>) -> impl Future<Output = Lent<Self::Error>>;
+    fn lend(&self, request: Self::Request, departed: CancellationToken) -> impl Future<Output = Result<(impl Resource<Error = Self::Error>, impl Serialize), Self::Error>>;
     fn status(&self) -> Self::Status;
 
     fn pools(&self) -> Vec<&dyn Drain<Self::Error>> { Vec::new() }
@@ -38,21 +38,15 @@ pub trait Resource: Sized {
     type Error;
 
     fn perform(&mut self, action: Self::Action) -> impl Future<Output = Result<Self::Answer, Self::Error>>;
-    fn release(self) -> impl Future<Output = Result<(), Unreleased<Self, Self::Error>>>;
+    fn release(&mut self) -> impl Future<Output = Result<(), Self::Error>>;
 }
 
-impl<E, End: AsyncFnOnce() -> Result<(), E>> Resource for End {
+impl<E, End: AsyncFnMut() -> Result<(), E>> Resource for End {
     type Action = !;
     type Error = E;
 
     async fn perform(&mut self, action: !) -> Result<(), E> { match action {} }
-    async fn release(self) -> Result<(), Unreleased<Self, E>> { self().await.map_err(|error| Unreleased { left: None, error }) }
-}
-
-#[derive(Debug)]
-pub struct Unreleased<Resource, Error> {
-    pub left: Option<Resource>,
-    pub error: Error,
+    async fn release(&mut self) -> Result<(), E> { self().await }
 }
 
 struct Reply {
@@ -61,79 +55,15 @@ struct Reply {
 }
 
 impl Reply {
-    fn send(self, outcome: Result<&impl Serialize, Refusal>) {
+    fn send(self, outcome: Result<impl Serialize, Refusal>) {
         let Self { id, lines } = self;
-        let line = protocol::response(id.clone(), outcome).or_else(|error| protocol::response(id, Err::<&(), _>(Refusal::internal(error))));
+        let line = protocol::response(id.clone(), outcome).or_else(|error| protocol::response(id, Err::<(), _>(Refusal::internal(error))));
         line.into_iter().for_each(|line| lines.send(line).unwrap_or_default());
     }
 
-    fn refuse(self, refusal: Refusal) { self.send(Err::<&(), _>(refusal)); }
+    fn refuse(self, refusal: Refusal) { self.send(Err::<(), _>(refusal)); }
     fn refuse_handle(self) { self.refuse(protocol::invalid("this connection has no such lease", "handle")); }
 }
-
-#[derive(derive_more::Debug)]
-#[debug("Offer({handle})")]
-#[must_use = "its caller waits until something is lent or refused"]
-pub struct Offer<E> {
-    handle: Handle,
-    reply: Reply,
-    commands: UnboundedReceiver<(Command, Reply)>,
-    departed: CancellationToken,
-    refusal: fn(&E) -> Refusal,
-}
-
-impl<E> Offer<E> {
-    pub fn departed(&self) -> CancellationToken { self.departed.clone() }
-
-    pub async fn lend<R: Resource<Error = E>, V: Serialize>(self, acquiring: impl Future<Output = Result<(R, V), E>>) -> Lent<E> {
-        let Self { handle, reply, mut commands, refusal, .. } = self;
-        let leasing = async {
-            let mut resource = match acquiring.await {
-                Ok((resource, values)) => {
-                    reply.send(Ok(&Lease { handle, values }));
-                    resource
-                }
-                Err(refused) => {
-                    reply.refuse(refusal(&refused));
-                    return None;
-                }
-            };
-            loop {
-                resource = match commands.recv().await {
-                    None => break resource.release().await.err().map(|unreleased| unreleased.error),
-                    Some((Command::Perform(params), reply)) => {
-                        let performing = async {
-                            let Performance { handle: IgnoredAny, action } = protocol::decode(&params)?;
-                            resource.perform(action).await.map_err(|error| refusal(&error))
-                        };
-                        let performed = performing.await;
-                        reply.send(performed.as_ref().map_err(Refusal::clone));
-                        resource
-                    }
-                    Some((Command::Release, reply)) => match resource.release().await {
-                        Ok(()) => {
-                            reply.send(Ok(&()));
-                            break None;
-                        }
-                        Err(Unreleased { left, error }) => {
-                            reply.refuse(refusal(&error));
-                            left?
-                        }
-                    },
-                };
-            }
-        };
-        let unreleased = leasing.await;
-        commands.close();
-        while let Some((_, unanswered)) = commands.recv().await {
-            unanswered.refuse_handle();
-        }
-        Lent(unreleased)
-    }
-}
-
-#[derive(Debug)]
-pub struct Lent<E>(Option<E>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -152,7 +82,7 @@ pub async fn answer<B: Broker>(transport: impl AsyncRead + AsyncWrite, broker: &
                     let (handle, (lease, commands)) = (Handle::next(), unbounded_channel());
                     leases.retain(|_, lease| !lease.is_closed());
                     leases.insert(handle.clone(), lease);
-                    drop(requests.send((request, Offer { handle, reply, commands, departed: departed.token().clone(), refusal: B::refusal })));
+                    drop(requests.send(serve(broker, request, handle, reply, commands, departed.token().clone())));
                 }
                 Ok(Call::Command(handle, command)) => {
                     let unsent = match leases.get(&handle) {
@@ -161,17 +91,16 @@ pub async fn answer<B: Broker>(transport: impl AsyncRead + AsyncWrite, broker: &
                     };
                     unsent.into_iter().for_each(Reply::refuse_handle);
                 }
-                Ok(Call::Status) => reply.send(Ok(&broker.status())),
+                Ok(Call::Status) => reply.send(Ok(broker.status())),
                 Err(refusal) => reply.refuse(refusal),
             }
             ready(Ok(()))
         };
         input.take_until(closed).try_for_each(receive).await
     };
-    let lending = UnboundedReceiverStream::new(requested).map(|(request, offer)| broker.lend(request, offer)).buffer_unordered(usize::MAX);
-    let leasing = lending.filter_map(|Lent(unreleased)| ready(unreleased)).collect::<Vec<_>>();
+    let releasing = UnboundedReceiverStream::new(requested).buffer_unordered(usize::MAX).filter_map(ready).collect::<Vec<_>>();
     let replying = UnboundedReceiverStream::new(replies).map(Ok).forward(output);
-    let (read, unreleased, written) = tokio::join!(receiving, leasing, replying);
+    let (read, unreleased, written) = tokio::join!(receiving, releasing, replying);
     let served = match read.and(written).map_err(LeaseError::from) {
         Err(LeaseError::Io(source)) if matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected) => Ok(()),
         served => served,
@@ -179,9 +108,45 @@ pub async fn answer<B: Broker>(transport: impl AsyncRead + AsyncWrite, broker: &
     (served, unreleased)
 }
 
-// --- [STARTUP]
+async fn serve<B: Broker>(broker: &B, request: B::Request, handle: Handle, reply: Reply, mut commands: UnboundedReceiver<(Command, Reply)>, departed: CancellationToken) -> Option<B::Error> {
+    let leasing = async {
+        let (mut resource, values) = match broker.lend(request, departed).await {
+            Ok(lent) => lent,
+            Err(refused) => {
+                reply.refuse(B::refusal(&refused));
+                return None;
+            }
+        };
+        reply.send(Ok(Lease { handle, values }));
+        loop {
+            match commands.recv().await {
+                None => break resource.release().await.err(),
+                Some((Command::Perform(params), reply)) => {
+                    let performing = async {
+                        let Performance { handle: IgnoredAny, action } = protocol::decode(&params)?;
+                        resource.perform(action).await.map_err(|error| B::refusal(&error))
+                    };
+                    reply.send(performing.await);
+                }
+                Some((Command::Release, reply)) => match resource.release().await {
+                    Ok(()) => {
+                        reply.send(Ok(()));
+                        break None;
+                    }
+                    Err(error) => reply.refuse(B::refusal(&error)),
+                },
+            }
+        }
+    };
+    let unreleased = leasing.await;
+    commands.close();
+    while let Some((_, unanswered)) = commands.recv().await {
+        unanswered.refuse_handle();
+    }
+    unreleased
+}
 
-pub fn report_failure(output: impl Write, refusal: Refusal) -> Result<(), LeaseError> { report(output, Err(refusal)) }
+// --- [STARTUP]
 
 pub async fn wait_ready(input: impl AsyncRead + Unpin) -> Result<(), LeaseError> {
     let line = FramedRead::new(input, LinesCodec::new()).next().await.ok_or(LeaseError::Closed)??;
@@ -189,7 +154,7 @@ pub async fn wait_ready(input: impl AsyncRead + Unpin) -> Result<(), LeaseError>
     started.map(drop)
 }
 
-pub(crate) fn report(mut output: impl Write, started: Result<&(), Refusal>) -> Result<(), LeaseError> {
+pub fn report(mut output: impl Write, started: Result<(), Refusal>) -> Result<(), LeaseError> {
     let line = protocol::response(Id::Null, started).map_err(LeaseError::Encode)?;
     writeln!(output, "{line}")?;
     Ok(output.flush()?)

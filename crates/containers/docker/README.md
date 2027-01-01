@@ -73,14 +73,16 @@ Set `Project::journal` to the container labels that should accompany each messag
 To look at a plan before it runs, observe, plan and apply yourself. Each `Step` prints as a sentence, with the reasons for which a container is replaced, and `Step::interruption` says what it does to clients:
 
 ```rust
-use zirbana_docker::projects::plan::{Applied, Desired, Interruption, at_once};
-use zirbana_docker::{DockerError, ProjectClient};
+use std::collections::BTreeMap;
 
-pub async fn apply_quietly(shop: &ProjectClient, desired: &Desired) -> Result<Option<Applied>, DockerError> {
+use zirbana_docker::projects::plan::{Desired, Interruption};
+use zirbana_docker::{DockerError, ProjectClient, Resource};
+
+pub async fn apply_quietly(shop: &ProjectClient, desired: &Desired) -> Result<Option<BTreeMap<Resource, String>>, DockerError> {
     let plan = shop.plan(desired, &shop.observe().await?)?;
-    plan.with_provisions().for_each(|step| println!("{step} (interrupts: {})", step.interruption));
+    plan.steps.iter().for_each(|step| println!("{step} (interrupts: {})", step.interruption));
     let is_quiet = plan.steps.iter().all(|step| step.interruption < Interruption::Service);
-    Ok(if is_quiet { Some(shop.apply(plan, at_once).await) } else { None })
+    Ok(if is_quiet { Some(shop.apply(plan).await?) } else { None })
 }
 ```
 
@@ -88,28 +90,30 @@ pub async fn apply_quietly(shop: &ProjectClient, desired: &Desired) -> Result<Op
 - `Connections`: something answers all the time, and connections that outlast a drain or a change of networks end
 - `Service`: until the change is complete, or from then on, nothing answers under the name
 
-`Step::settles` names each interrupted [replacement](#02-replacement) that a step completes or rolls back before its own change. `Plan::steps` holds the changes, and `Plan::with_provisions` lists them after the images, networks and volumes they need. `Plan::step` finds what happens to one resource, and `Plan::replacement` the version that takes over from a container, with the reasons. `Applied` says what is complete, what failed and what was left as it was, because a step it needs failed. `Applied::causes` names every failure that kept a container as it was, its own and those of the images, volumes and containers it waited for. `Applied::failed` also has the failures that no container waited for, such as a network that could not be removed. `Applied::into_result` returns the IDs by resource, or all failures as one `DockerError`, which `DockerError::failures` lists.
+`Step::settles` names each interrupted [replacement](#02-replacement) that a step completes or rolls back before its own change. `Plan::steps` holds the changes after the images, networks and volumes they need, which `Step::is_provision` tells apart. `Plan::step` finds what happens to one resource, and `Plan::replacement` the version that takes over from a container, with the reasons. `ProjectClient::apply` returns the IDs by resource, or all failures as one `DockerError`, which `DockerError::failures` lists.
 
-`Plan::select` keeps the changes of the containers you choose, with what they need, and refuses a choice whose containers need a change of another one. `Plan::separate` divides a plan into parts that can run beside each other, and `Plan::containers` names the containers of a part.
+To learn what became of each resource, call `apply_with`, which also [asks you before a container stops](#021-versions_that_stop_first). Its `Applied` says what is complete, what failed and what was left as it was, because a step it needs failed. `Applied::causes` names every failure that kept a container as it was, its own and those of the images, volumes and containers it waited for. `Applied::failed` also has the failures that no container waited for, such as a network that could not be removed.
+
+`Plan::select` keeps the changes of the containers you choose, with what they need, and refuses a choice whose containers need a change of another one. `Plan::separate` divides a plan into parts that can run beside each other, and `Plan::containers` names the containers of a part. `Plan::split_removals` gives the changes first and then the removals that wait for none of them, for when something of yours comes in between.
 
 Containers you omit go once the new ones of the plan are ready, so whatever takes over from them can start beside them. When a new one needs their port, volume or device, they go first. When a new one fails, they stay.
 
-`Observation` holds what Docker reported, and `Desired` the containers and what you decide about the others:
+`Observation` holds what Docker reported, and `Desired` the containers and what you decide about the others. A `ContainerSpec` turns into a `Desired` that leaves all others alone:
 
-| [INDEX] | [DESIRED]          | [EFFECT]                                                                      |
-| :-----: | :----------------- | :---------------------------------------------------------------------------- |
-|  [01]   | `serving`          | Clients still use these containers, so a plan keeps them where it can choose  |
-|  [02]   | `ready`            | These containers passed their probe before, so a plan does not repeat it      |
-|  [03]   | `restarting`       | These containers are replaced although nothing about them changed             |
-|  [04]   | `removed_volumes`  | These volumes go with their data, after the containers that mount them        |
-|  [05]   | `keeps_undeclared` | Containers and networks that you omit stay                                    |
-|  [06]   | `home`             | Plan covers sessions of this `Owner::home`, by default the one of the project |
+| [INDEX] | [DESIRED]          | [EFFECT]                                                                                                        |
+| :-----: | :----------------- | :-------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `serving`          | Clients still use these containers, so a plan keeps them where it can choose and does not repeat a passed probe |
+|  [02]   | `restarting`       | These containers are replaced although nothing about them changed                                               |
+|  [03]   | `keeps_undeclared` | Containers and networks that you omit stay                                                                      |
+|  [04]   | `home`             | Plan covers sessions of this `Owner::home`, by default the one of the project                                   |
 
-No plan removes a volume you do not name in `removed_volumes`. A named one is refused when it belongs to somebody else or a container that stays mounts it. To remove a whole project with its data, name all its volumes of `Observation::volumes` there and state no container.
+Plans remove no volume. To remove a whole project with its data, apply the plan of an empty `Desired`, then pass the `Observation` from before it to `ProjectClient::remove_volumes`. It passes over volumes of others, which an observation also lists when their names begin with the name of the project. It refuses one that was made again since you observed it, and Docker refuses one that a container still mounts.
 
-`ProjectClient::drain_and_stop` ends a container: it takes its network names away, waits for its open connections as long as the container's `drain`, and stops it. A `limit` below `drain` ends that wait sooner, for example when a successor needs the same port. Pass `Duration::MAX` for the whole time. `ProjectClient::start_again` brings it back when you no longer have its specification. The container gets its names again, starts and is [asked](#03-readiness) with the probe it was created with, once at least and for as long as `patience` allows. `Returned::refusal` holds the last answer of one that is not ready by then, and another call asks it again. When you pass a restart policy, it applies once the container is ready. The call fails when the program ended before. Both can be repeated after an interruption, with the same ID. `ProjectClient::relaunch` does the same without a probe.
+`ProjectClient::drain_and_stop` ends a container: it takes its network names away, waits for its open connections as long as the container's `drain`, and stops it. A `limit` below `drain` ends that wait sooner, for example when a successor needs the same port. Pass `Duration::MAX` for the whole time. `ProjectClient::start_again` brings it back when you no longer have its specification. The container gets its names again, starts and is [asked](#03-readiness) with the probe it was created with, once at least and for as long as `patience` allows. It returns the container that runs, with the last answer of one that is not ready by then, and another call asks it again. When you pass a restart policy, it applies once the container is ready. The call fails when the program ended before. Both can be repeated after an interruption, with the same ID. `ProjectClient::relaunch` does the same without a probe.
 
-Stopped containers keep their host ports, but other programs do not know that. When a program took a port you left to Docker, the container starts as a copy of itself with another port: same settings, volumes and changed files, under its name and with a new ID. The first container goes once the copy runs, and so does a [version you still kept](#022-keep_the_old_version) from before it. Plans and `start_again` do this alike. A version that is kept or left aside beside its successor starts as it is, so `start_again` fails there, and `DockerError::allocated_port` names the port. `Returned::container` holds the one that runs, and `ProjectClient::current` finds it by the ID you knew, for example after a replacement went back. Read the ports from it. A port you stated is never changed, so the start fails in the same way.
+`Docker::terminate` is for a proxy, which finishes its open requests by itself. It sends `SIGTERM` and kills the container after `within`, or as soon as `is_idle` says that nobody uses it any more. Before a proxy leaves one of its networks, `ProjectClient::drain_network` waits until it has no connection there and returns the peers that are left.
+
+Stopped containers keep their host ports, but other programs do not know that. When a program took a port you left to Docker, the container starts as a copy of itself with another port: same settings, volumes and changed files, under its name and with a new ID. The first container goes once the copy runs, and so does a [version you still kept](#022-keep_the_old_version) from before it. Plans and `start_again` do this alike. A version that is kept or left aside beside its successor starts as it is, so `start_again` fails there, and `DockerError::allocated_port` names the port. `start_again` returns the one that runs, and `ProjectClient::current` finds it by the ID you knew, for example after a replacement went back. Read the ports from it. A port you stated is never changed, so the start fails in the same way.
 
 `Docker::containers` accepts Docker's list filters and returns summaries across projects, including stopped containers. `Docker::running_containers` lists those with a running program, also while it is paused. Pass a summary's ID to `Docker::container` to inspect it.
 
@@ -157,7 +161,7 @@ Names and labels of the containers hold the state of a replacement. After a kill
 
 ### [02.1]-[VERSIONS_THAT_STOP_FIRST]
 
-Old containers that have to stop first get no time to drain by themselves, as nothing answers new clients meanwhile. Take them out of your routes when `ProjectClient::apply` asks. It calls your closure once per replacement, after the new containers were created and before the first old one stops, with the running containers about to stop. It calls it for a running container you omit as well, which then drains by itself.
+Old containers that have to stop first get no time to drain by themselves, as nothing answers new clients meanwhile. Take them out of your routes when `ProjectClient::apply_with` asks. It calls your closure once per replacement, after the new containers were created and before the first old one stops, with the running containers about to stop. It calls it for a running container you omit as well, which then drains by itself.
 
 ```rust
 use core::time::Duration;
@@ -166,7 +170,7 @@ use zirbana_docker::containers::Container;
 use zirbana_docker::projects::plan::{Applied, Plan};
 use zirbana_docker::{DockerError, ProjectClient};
 
-pub async fn release(shop: &ProjectClient, plan: Plan, close_routes: impl AsyncFn(&str) -> Result<(), DockerError>) -> Applied {
+pub async fn release(shop: &ProjectClient, plan: Plan, close_routes: impl AsyncFn(&str) -> Result<(), DockerError>) -> Applied<DockerError> {
     let before_stop = async |stopping: &[Container]| {
         for container in stopping {
             close_routes(&container.id).await?;
@@ -174,7 +178,7 @@ pub async fn release(shop: &ProjectClient, plan: Plan, close_routes: impl AsyncF
         }
         Ok(())
     };
-    shop.apply(plan, before_stop).await
+    shop.apply_with(plan, before_stop).await
 }
 ```
 
@@ -204,9 +208,9 @@ For a program that watches its files, also state `Revision::update`: the digest 
 
 `Probe::check` decides when a new version is ready, within one minute by default. HTTP passes with a status below 400. HTTP and TCP probes dial the network address of the container, so its program has to listen on more than `127.0.0.1`. Without a check of yours, the one of the request or image counts, and then a connection to `Probe::port`, which `ContainerSpec::service` sets to its first port. Without any of them, a container is ready once it has run for `Probe::min_ready` without ending, counted from when its start was seen. That is no time by default, so a program that ends right after its start counts as ready. State a `within` longer than `min_ready`.
 
-Versions that end or do not become ready fail with `DockerError::NotReady`, which names the container. `NotReady::Exited` has the exit status, the cause where Docker knows one, and the last lines the program printed. `NotReady::Failed` has the same of a probe, with its command.
+Versions that end or do not become ready fail with `DockerError::NotReady`, which names the container. `NotReady::Exited` has the exit status, the cause where Docker knows one, and the last lines the program printed. `NotReady::Failed` has the same of a command, and of a connection that was refused. `NotReady::Unhealthy` has the check and what the server answered.
 
-`ProjectClient::readiness` asks a container once whether it answers now, with the probe it was created with, and returns why it does not. Every wait repeats this question until its time is over.
+`ProjectClient::wait_ready` waits for any container of a project, with the probe it was created with. `readiness` asks the same question until your `patience` is over, once for `Duration::ZERO`. It returns the container as it was last seen, and why it is not ready.
 
 Docker runs a command check by itself, four times a second while the container starts. Until the first success, the container is not ready, and the last failure in that run is the reason. From then on each question runs the command again, whatever Docker recorded.
 
@@ -239,7 +243,7 @@ During the startup period after a restart, a previous readiness record alone can
 ## [04]-[LOSSES]
 
 - Files outside volumes go with the old container
-- Named volumes stay until you name them in `Desired::removed_volumes`, call `remove_volume` or remove their session
+- Named volumes stay until you call `remove_volumes`, `remove_observed_volume` or `remove_volume`, or remove their session
 - Paths that an image declares as volumes get named volumes, which the next version finds again
 - Containers without a predecessor get new volumes for these paths. To give one back its files, record the volume's name and mount it by name
 - In containers of a session, with a deadline or with `AutoRemove`, these volumes are anonymous and go with the container
@@ -249,6 +253,7 @@ During the startup period after a restart, a previous readiness record alone can
 - Old containers with `AutoRemove` go when they stop. A copy takes their place if the new version fails, unless a warning says that Docker refused it
 - `prune_images` covers the whole engine. It asks `keep` about each unused image, so return `true` for names that are not yours
 - `remove_owned`, `remove_scope` and `stop_and_remove` stop containers without a drain, so open connections are cut
+- `drain_and_remove` waits for open connections as long as the container's `drain`, as plans do with a container you omit
 - `stop_and_remove` takes any container you name, also one of somebody else
 - `wait_removed` returns once a container is gone, also when it was gone before
 - `remove_scope` and `reaper` delete everything of a session, volumes with their data included
@@ -276,9 +281,27 @@ pub fn published_version(project: &Project, directory: &Path, version: &str) -> 
 
 To create a volume without a container, pass the request of `Project::volume` to `ProjectClient::ensure_volume`. `ContainerSpec::existing_volumes` names volumes that have to be there. A plan and `ProjectClient::create` make any other volume that a container states and nobody has made yet, and the network of its project.
 
-Pass the `Volume` returned by `Docker::volume` to `archive_volume` or `extract_volume`. Where programs mount one folder of it, state that folder as `subpath`, as for `read_volume_file` and `write_volume_file`. Both operations compare its identity and storage settings after mounting it. Extraction replaces all entries in that volume. It clears them first, so compare what the archive needs with the free room and `ProjectClient::volume_bytes`, the room its present files take, before you call it.
+`ProjectClient::with_volume` mounts a `Volume` on a temporary container and passes it to your closure as a `MountedVolume`. It refuses a volume that was made again since `Docker::volume` or `Observation::volumes` returned it. Where programs mount one folder of the volume, state that folder as `subpath`:
 
-`ProjectClient::rehearse_extraction` extracts such an archive into a volume without a name on a temporary container, and writes what that volume then holds to your writer, again as an archive. Compare it with what you captured. Docker removes both at the end, also when your program is killed in between.
+```rust
+use zirbana_docker::{DockerError, ProjectClient, volumes::MountedVolume};
+
+pub async fn save_settings(shop: &ProjectClient, name: &str, settings: Vec<u8>) -> Result<(), DockerError> {
+    let volume = shop.volume(name).await?.ok_or_else(|| DockerError::missing(name))?;
+    let saving = async |mounted: MountedVolume<'_>| {
+        mounted.write("settings.json", settings.into()).await?;
+        mounted.permit(None, Some(0o750)).await
+    };
+    shop.with_volume(&volume, None, saving).await
+}
+```
+
+- `read` and `write` take the path of a file, and `permit` gives the folder another owner or mode
+- `archive` packs all files into a tar archive, and `extract` replaces them by those of one
+- `clear` removes all files, and `extract` does so first
+- Compare what an archive needs with the free room and `bytes`, the room the present files take, before you extract it
+
+`ProjectClient::rehearse_extraction` extracts an archive into a volume without a name on a temporary container, and writes what that volume then holds to your writer, again as an archive. Compare it with what you captured. Docker removes both at the end, also when your program is killed in between.
 
 Nothing locks a project. A second process takes a replacement under way for an interrupted one and can undo it, so let one change a project at a time. If you hold a lock or lease, pass a closure that asks for it to `Docker::fenced`, which asks before each write. `create` asks once more when Docker has created the container. If the fence closed meanwhile, `create` removes that container again, unless somebody else has started it. Its `io::Error` comes back in `DockerError::Fenced`, and `DockerError::kind` answers with the kind it has.
 
@@ -290,7 +313,7 @@ What only cleans up behind your own calls goes on after `shutdown` and past a cl
 
 ## [05]-[TEMPORARY_CONTAINERS]
 
-`containers::temporary::Container::start` replaces the entry point and command with `cat` and keeps its input open without a terminal. Use an image that supplies `cat`. `beside` starts one with `curl` and a shell in the network of a running container, and `in_network` one in a network you name. Run programs through `commands` and call `close` to await removal, or use `scoped` to close the container on success or failure. Dropping the handle closes the stream and Docker removes the container on exit.
+`containers::temporary::Container::start` replaces the entry point and command with `cat` and keeps its input open without a terminal. Use an image that supplies `cat`. `beside` starts one with `curl` and a shell in the network of a running container, and `in_network` one in a network you name. Run programs through `commands` and call `close` to await removal, or use `scoped` to close the container on success or failure. Its closure can fail with an error type of your own that a `DockerError` turns into. That failure comes back, and one of the removal beside it goes to the log. Dropping the handle closes the stream and Docker removes the container on exit.
 
 `ProjectClient::isolated` runs a `ContainerSpec` for one piece of work, for example a server on the volume of a stopped one. It creates and starts the container, waits until it is ready, passes it to your closure and removes it, also when you drop the future. It refuses with `DockerError::VolumeInUse` while another active container mounts one of its volumes.
 
@@ -413,6 +436,8 @@ async fn move_orders(docker: &ProjectClient, from: &str, to: &str) -> Result<(),
 
 `ContainerSpec::uploads` puts files into a container before it starts. Without an `owner`, a file belongs to the user the container runs as. `FileOwner::Named` looks a user or group up in the image's own `/etc/passwd` and `/etc/group`, and a number needs no entry there.
 
+`ContainerSpec::initial` puts files there too, for a program whose files somebody changes while it runs. A new container starts with them, and no plan compares them afterwards.
+
 `ProjectClient::update_files` changes and removes files in a running container. It uploads all new versions beside their destinations, then one command deletes what you name in `removed` and moves the new versions into place in the order you give. No program reads half a file, and a program can see some files of an update before the others. A path in both is gone until its turn.
 
 Former files stay beside the new ones until all are in place. When a step fails, the command puts them back, so a failure changes nothing. A folder is no file to replace or remove, and goes with its last file. Images without a shell get the command from a helper container. A stopped or paused container takes new files alone.
@@ -444,7 +469,7 @@ Changed uploads replace the container, unless `Upload::on_change` says what else
 
 ### [05.3]-[RELAYS]
 
-`ProjectClient::relay` connects a project's network to a socket of this computer, with the `relay` feature. `Relay::answer_to` gives the socket a name on that network. Containers connect to the name and port, for example `telemetry:4318`, and reach the address you pass, even one on loopback.
+`ProjectClient::relay` connects a project's network to a socket of this computer, with the `relay` feature, and gives the socket a name on that network. Containers connect to the name and port, for example `telemetry:4318`, and reach the address you pass, even one on loopback.
 
 ```rust
 use core::net::SocketAddr;
@@ -455,8 +480,7 @@ use zirbana_docker::{DockerError, ProjectClient};
 
 pub async fn receive(shop: &ProjectClient, port: NonZero<u16>, receiver: SocketAddr) -> Result<Relay, DockerError> {
     shop.ensure_network(shop.project.network()).await?;
-    let relay = shop.relay(port, receiver).await?;
-    relay.answer_to("telemetry").await.map(|()| relay)
+    shop.relay("telemetry", port, receiver).await
 }
 ```
 
@@ -480,7 +504,7 @@ Rootless engines need cgroup v2 with systemd to pause a container. Paused server
 
 ## [06]-[PROGRESS_AND_LOGS]
 
-`Docker::observed` takes a function that hears each step of a pull as `progress::Progress`. A step named `pulling <reference>` has the layers as its parts, with their transferred bytes, and ends as completed or failed. Builds of [zirbana-build](../build/README.md) report through the same type, and `progress::Reporter` reports steps of your own.
+`Docker::observed` takes a function that hears each step of a pull as `progress::Progress`. A step named `pulling <reference>` has the layers as its parts, with their transferred bytes, and ends as completed or failed. Builds of [zirbana-build](../build/README.md) report through the same type, and `progress::Reporter` reports steps of your own. Pass what you hear to `progress::Steps::advance`, which answers whether `Steps::activity` changed: the step under way, its start and the bytes of all its layers, at most ten times a second.
 
 `Docker::follow` lists the running and stopped containers of your projects on one engine, then reports what they do, such as their starts, exits, health, changed limits or restart policies, and removal. Whenever the connection breaks or the engine restarts, you get the error, then after `pause` a new list and the events from there. Docker keeps its latest 256 events and none from before its own restart, so take the list for what happened in between. Events count by the clock of the engine.
 

@@ -1,20 +1,19 @@
-use core::iter;
 use std::path::{Path, PathBuf};
 
 use genco::lang::csharp;
 use genco::{quote, tokens::quoted};
-use heck::{AsShoutySnakeCase, AsUpperCamelCase};
+use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use strum::VariantArray;
 use zirbana::app::App;
-use zirbana::names::Name;
+use zirbana::names::{Key, Name};
 use zirbana::resource::Request;
-use zirbana::resource::connection::{Capability, Encoding, Interface, Property};
+use zirbana::resource::connection::{Audience, Capability, Encoding, Interface, Property};
 use zirbana_bindings::csharp::{Spelling, documentation};
 use zirbana_bindings::format_source;
 use zirbana_bindings::types::{Shape, Type, Types};
 
-use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
+use crate::access::{Access, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
 use crate::reader::{Files, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -49,13 +48,10 @@ pub(crate) fn declared_files(folder: &Path, app: &App) -> impl Iterator<Item = P
     files.into_iter().filter(|(_, is_declared)| *is_declared).map(|(name, _)| folder.join(LAYOUT.folder).join(name))
 }
 
-fn render(file: &Path, access: &Access<'_>) -> Files {
-    let connections = (access.library == Library::Embedded).then(|| (CONNECTIONS, connections(access)));
-    let messages = access.messages.declared().map(|types| (MESSAGES, messages(access, types)));
-    let queries = access.queries.map(|queries| queries::render(access, queries)).transpose()?.map(|text| (QUERIES, text));
-    let clients = access.clients.as_ref().map(|clients| clients::render(&file.with_file_name(CLIENTS), access, clients)).transpose()?;
-    let beside = iter::chain(connections, messages).chain(queries).map(|(name, text)| (file.with_file_name(name), text));
-    Ok(iter::once((file.to_owned(), reader(access))).chain(beside).chain(clients.into_iter().flatten()).collect())
+fn render(access: &Access<'_>) -> Vec<Files> {
+    let connections = (access.library == Library::Embedded).then(|| access.beside(CONNECTIONS, connections(access)));
+    let messages = access.messages.declared().map(|types| access.beside(MESSAGES, messages(access, types)));
+    access.files(reader(access), [connections, messages], queries::render, clients::render)
 }
 
 fn library() -> String {
@@ -136,7 +132,7 @@ fn declaration(interface: Interface, audience: Audience) -> csharp::Tokens {
     let urls = fields.iter().filter(|(.., field)| field.is_database_url).filter_map(|(member, property, _)| Some((member, member.strip_suffix("Url")?, *property == Property::PoolUrl)));
     let reads = fields.iter().map(|(_, property, field)| {
         let method = if property.is_nullable() { "OptionalText".to_owned() } else { reading(field.encoding) };
-        format!("variables.{method}(Variables.Part(name, \"{property}\"))")
+        format!("variables.{method}($\"{{name}}_{property}\")")
     });
     quote! {
         $(documentation("summary", interface.description()))
@@ -157,7 +153,8 @@ fn declaration(interface: Interface, audience: Audience) -> csharp::Tokens {
 // --- [RESOURCES]
 
 fn reader(access: &Access<'_>) -> String {
-    let (app, entries) = (&quote!($(quoted(access.app.as_ref()))), &access.entries);
+    let app = &quote!($(quoted(access.app.as_ref())));
+    let entries = &access.entries.iter().map(|entry| (AsUpperCamelCase(entry.key.as_ref()).to_string(), constant(entry.key), resource(access, entry))).collect_vec();
     let body: csharp::Tokens = quote! {
         namespace $(namespace(access));
         $['\n']
@@ -169,12 +166,12 @@ fn reader(access: &Access<'_>) -> String {
         $['\n']
         $(documentation("summary", &access.description()))
         public sealed record ResourceValues(
-            $(for entry in entries join (,$['\r']) => $(entry_type(access, &entry.form)) $(member(entry))));
+            $(for (member, _, (annotation, _)) in entries join (,$['\r']) => $annotation $member));
         $['\n']
         public static class Resources
         {
-            $(for entry in entries =>
-                public static readonly Resource<$(entry_type(access, &entry.form))> $(constant(entry)) = $(creation(access, entry));
+            $(for (_, constant, (annotation, arguments)) in entries =>
+                public static readonly Resource<$annotation> $constant = new($arguments);
                 $['\n']
             )
             $(if access.fixtures.is_some() =>
@@ -186,7 +183,7 @@ fn reader(access: &Access<'_>) -> String {
             public static ResourceValues Load(Func<string, string?>? source = null)
             {
                 Resource<ResourceValues> values = new($app, "", "ZIRBANA", static (variables, _) => new(
-                    $(for entry in entries join (,$['\r']) => $(constant(entry)).Find(variables))));
+                    $(for (_, constant, _) in entries join (,$['\r']) => $constant.Find(variables))));
                 return source is null ? values.Read() : values.Read(source);
             }
         }
@@ -198,8 +195,8 @@ fn reader(access: &Access<'_>) -> String {
 fn running(access: &Access<'_>, processes: &[(&Name, Option<Interface>)]) -> csharp::Tokens {
     let processes = processes.iter().map(|(name, interface)| {
         let connection = interface.map_or_else(|| "Unconnected".to_owned(), |interface| format!("{interface}Connection"));
-        let [key, variable] = [name.to_string(), AsShoutySnakeCase(name.as_ref()).to_string()];
-        format!("public static readonly Process<{connection}> {} = new({:?}, {key:?}, {variable:?}, {connection}.Read);", AsUpperCamelCase(name.as_ref()), access.app.as_ref())
+        let (app, name): (&str, &str) = (access.app.as_ref(), name.as_ref());
+        format!("public static readonly Process<{connection}> {} = new({app:?}, {name:?}, {connection}.Read);", AsUpperCamelCase(name))
     });
     quote! {
         $['\n']
@@ -211,36 +208,24 @@ fn running(access: &Access<'_>, processes: &[(&Name, Option<Interface>)]) -> csh
     }
 }
 
-fn creation(access: &Access<'_>, entry: &Entry<'_>) -> String {
+fn resource(access: &Access<'_>, entry: &Entry<'_>) -> (String, String) {
+    let (annotation, read, lease) = match &entry.form {
+        Form::Setting(encoding) => (scalar(*encoding).to_owned(), format!("static (variables, name) => variables.{}(name)", reading(*encoding)), None),
+        Form::Connection { interface, message: None, lease } => (format!("{interface}Connection"), format!("{interface}Connection.Read"), lease.as_ref()),
+        Form::Connection { interface, message: Some(message), lease } => {
+            let annotation = Spelling::new(&access.messages.types, CONTRACTS).annotation(&Type(Shape::Named(message.name.clone())));
+            let read = format!("static (variables, name) => new({interface}Connection.Read(variables, name), {})", raw_text(&message.schema.to_string()));
+            (format!("{interface}Connection<{annotation}>"), read, lease.as_ref())
+        }
+    };
     let (key, variable): (&str, &str) = (entry.key.as_ref(), entry.variable.as_ref());
-    let lease = entry.connection().and_then(|connection| connection.lease.as_ref()).zip(access.fixtures.as_ref());
-    let lease = lease.map_or_default(|(lease, fixtures)| format!(", {}, {}", raw_text(&lease.request), raw_text(&fixtures.local)));
-    format!("new({:?}, {key:?}, {variable:?}, {}{lease})", access.app.as_ref(), read(&entry.form))
+    let lease = lease.zip(access.fixtures.as_ref()).map_or_default(|(request, fixtures)| format!(", {}, {}", raw_text(request), raw_text(&fixtures.local)));
+    (annotation, format!("{:?}, {key:?}, {variable:?}, {read}{lease}", access.app.as_ref()))
 }
 
-fn read(form: &Form) -> String {
-    match form {
-        Form::Setting(encoding) => format!("static (variables, name) => variables.{}(name)", reading(*encoding)),
-        Form::Connection(Connection { interface, message: None, .. }) => format!("{interface}Connection.Read"),
-        Form::Connection(Connection { interface, message: Some(message), .. }) =>
-            format!("static (variables, name) => new({interface}Connection.Read(variables, name), {})", raw_text(&message.schema.to_string())),
-    }
-}
-
-fn entry_type(access: &Access<'_>, form: &Form) -> String {
-    match form {
-        Form::Setting(encoding) => scalar(*encoding).to_owned(),
-        Form::Connection(Connection { interface, message: None, .. }) => format!("{interface}Connection"),
-        Form::Connection(Connection { interface, message: Some(message), .. }) =>
-            format!("{interface}Connection<{}>", Spelling::new(&access.messages.types, CONTRACTS).annotation(&Type(Shape::Named(message.name.clone())))),
-    }
-}
-
-fn constant(entry: &Entry<'_>) -> String {
-    match member(entry) {
+fn constant(key: &Key) -> String {
+    match AsUpperCamelCase(key.as_ref()).to_string() {
         name if name == "App" => format!("{name}_"),
         name => name,
     }
 }
-
-fn member(entry: &Entry<'_>) -> String { AsUpperCamelCase(entry.key.as_ref()).to_string() }

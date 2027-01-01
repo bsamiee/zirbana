@@ -15,9 +15,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
-use zirbana::names::Name;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{Local, Ready, binary, container, daemon, local, volume};
+use zirbana_declarations::{Local, Ready, container, daemon, local, volume};
 use zirbana_deployment::host::paths::{EngineHome, LIMA_INSTANCE, Location};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_filesystem::existing;
@@ -36,7 +35,7 @@ impl Mac {
     fn new(purpose: &str) -> Outcome<Self> {
         let home = Arc::new(TempDir::new_in(fs_err::canonicalize("/tmp")?)?);
         link_sdk(home.path())?;
-        Ok(Self(Workspace::local(home, Name::try_new(unique(purpose))?)?))
+        Ok(Self(Workspace::local(home, unique(purpose).parse()?)?))
     }
 
     fn file(&self, location: Location<'_>) -> PathBuf { EngineHome::User(self.home.path()).path(location) }
@@ -81,7 +80,7 @@ async fn a_daemon_of_a_checkout_runs_each_build_of_its_program_and_leaves_with_i
         let is_loaded = Command::new("/bin/sh").args(["-c", LOADED, "sh", &label]).output()?.status.success();
         Ok([is_loaded, fs_err::exists(mac.agents().join(format!("{label}.plist")))?, fs_err::exists(mac.file(Location::Programs).join(&label))?])
     };
-    let sample = || local().daemons(daemon("sample", ["sample"]).binary(binary("./sample")));
+    let sample = || local().daemons(daemon("sample", ["sample"]).binary("./sample"));
     build("first")?;
     mac.apply(sample()).await?;
     ran("first\n").await?;

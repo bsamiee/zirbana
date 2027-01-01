@@ -92,6 +92,9 @@
   "shapes": {
     "$defs": {
       "Card": { "type": "object", "properties": { "kind": { "const": "card" }, "last4": { "type": "string" } }, "required": ["kind", "last4"] },
+      "Carrier": {
+        "oneOf": [{ "type": "string", "enum": ["post"] }, { "type": "object", "properties": { "courier": { "type": "string" } }, "required": ["courier"], "additionalProperties": false }]
+      },
       "Level": { "type": "string", "enum": ["low", "high"] }
     },
     "type": "object",
@@ -116,7 +119,8 @@
           { "allOf": [{ "type": "object", "properties": { "code": { "const": 2 }, "note": { "type": "string" } } }, { "required": ["code"] }] }
         ]
       },
-      "amount": { "type": ["string", "number"], "pattern": "^-?\\d+(\\.\\d+)?$" }
+      "amount": { "type": ["string", "number"], "pattern": "^-?\\d+(\\.\\d+)?$" },
+      "carriers": { "anyOf": [{ "$ref": "#/$defs/Carrier" }, { "type": "array", "items": { "type": "string" } }] }
     },
     "required": ["first", "paid", "effect", "levels", "status", "amount"]
   },

@@ -37,17 +37,16 @@ async fn a_command_keeps_its_status_and_both_streams_and_joins_another_by_a_pipe
     let (shop, id) = Shop::serving("commands").await?;
     let input = (0_u32..1 << 20).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
     let ran = async |script| timeout(ENDING, shop.commands(&id).with_input(&input).run(shell(script))).await;
-    let ended = |status, stdout: &str, stderr: &str| CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.into(), stderr: stderr.into() };
-    let digest = "1f7a6345e9b0e88fbda1b3deadf54bb6f18ccbf548a244bf2de33179c243c0ff  -\n";
-    assert_eq!(ran("sha256sum; echo done >&2").await??, ended(0, digest, "done\n"));
-    assert_eq!(ran("echo refused >&2; exit 9").await??, ended(9, "", "refused\n"), "a command that reads none of its input");
-    let CommandOutput { stdout, stderr, .. } = ran("cat >/tmp/record && cat /tmp/record && cat /tmp/record >&2").await??;
-    assert!([&stdout, &stderr] == [&input; 2], "{} and {} of {} bytes", stdout.len(), stderr.len(), input.len());
+    let CommandOutput { status, stdout, stderr } = ran("cat >/tmp/record; cat /tmp/record; cat /tmp/record >&2; exit 9").await??;
+    assert!((status, [&stdout, &stderr]) == (ExitStatus::Exited(9), [&input; 2]), "{status:?} with {} and {} of {} bytes", stdout.len(), stderr.len(), input.len());
+    assert_eq!(ran("exit 7").await??.status, ExitStatus::Exited(7), "a command that reads none of its input");
+
     let piped = async |sent| {
         let sent = shop.commands(&id).open(shell(sent)).await?;
-        shop.commands(&id).open(["sha256sum"]).await?.success(sent).await
+        shop.commands(&id).open(["cat"]).await?.success(sent).await
     };
-    assert_eq!(timeout(ENDING, piped("cat /tmp/record")).await??, digest.as_bytes());
+    let received = timeout(ENDING, piped("cat /tmp/record")).await??;
+    assert!(received == input, "{} of {} bytes came through a pipe", received.len(), input.len());
     assert_matches!(timeout(ENDING, piped("cat /tmp/record; exit 7")).await?, Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(7), .. }, .. }), "a pipe whose sender fails");
     Ok(())
 }

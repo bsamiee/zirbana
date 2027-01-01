@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json};
 use stringprep::saslprep;
 
-use crate::errors::PostgresError;
 use crate::server::{Server, execute_formatted, identifier, literal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -29,30 +28,20 @@ pub enum Claim {
     Another,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct OwnershipComment {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) owner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) adopted_from: Option<String>,
-    #[serde(skip_serializing_if = "core::ops::Not::not")]
-    pub(crate) settings_pending: bool,
+    pub(crate) owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) adopted_from: Option<String> = None,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub(crate) settings_pending: bool = false,
 }
 
 impl OwnershipComment {
-    pub(crate) fn new(owner: &str) -> Self { Self { owner: Some(owner.to_owned()), ..Self::default() } }
+    pub(crate) fn new(owner: &str) -> Self { Self { owner: owner.to_owned(), .. } }
 
-    pub(crate) fn decode(comment: Option<&str>, owner: &str) -> (Claim, Self) {
-        let fields = comment.and_then(|comment| comment.parse::<Value>().ok()).filter(Value::is_object);
-        let recorded_owner = fields.as_ref().and_then(|fields| fields.get("owner")?.as_str());
-        let record = fields.as_ref().and_then(|fields| Self::deserialize(fields).ok());
-        match (recorded_owner, record) {
-            (None, record) => (Claim::Nobody, record.unwrap_or_default()),
-            (Some(recorded_owner), Some(record)) if recorded_owner == owner => (Claim::Own, record),
-            (Some(_), _) => (Claim::Another, Self::default()),
-        }
-    }
+    #[cfg(feature = "docker")]
+    pub(crate) fn read(comment: Option<&str>, owner: &str) -> Option<Self> { Self::deserialize(comment?.parse::<Value>().ok()?).ok().filter(|mark| mark.owner == owner) }
 
     pub(crate) fn statement(&self, object: &str, name: &str) -> String { format!("COMMENT ON {object} {} IS {}", identifier(name), literal(&serde_json::json!(self).to_string())) }
 }
@@ -120,14 +109,6 @@ pub(crate) enum StoredPassword {
 }
 
 impl StoredPassword {
-    pub(crate) fn secret(&self) -> Option<SecretString> {
-        match self {
-            Self::Missing | Self::Hidden => None,
-            Self::Scram(verifier) => Some(verifier.secret()),
-        }
-    }
-
-    #[cfg(feature = "docker")]
     pub(crate) fn is_of(&self, role: &str, password: &SecretString) -> bool { matches!(self, Self::Scram(verifier) if *verifier == Verifier::new(role, password)) }
 }
 
@@ -155,12 +136,11 @@ impl Verifier {
 impl Server<'_> {
     pub(crate) async fn mark(&self, connection: &mut PgConnection, databases: &[&str], roles: &[&str], change: &Value) -> Result<(), sqlx::Error> {
         const MARKING: &str = "
-            WITH objects(object, name, comment) AS (
+            SELECT string_agg(format('COMMENT ON %s %I IS %L', object, name, next), '; ') FROM (
                 SELECT 'DATABASE', datname, shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname::text = ANY($1)
                 UNION ALL SELECT 'ROLE', rolname, shobj_description(oid, 'pg_authid') FROM pg_catalog.pg_roles WHERE rolname::text = ANY($2)
-            ), marks(object, name, mark) AS (SELECT object, name, CASE WHEN comment IS JSON OBJECT THEN comment::jsonb ELSE '{}' END FROM objects),
-            changed(object, name, mark, next) AS (SELECT object, name, mark, jsonb_strip_nulls(mark || $4) FROM marks WHERE coalesce(mark ->> 'owner' = $3, $4 ? 'owner'))
-            SELECT string_agg(format('COMMENT ON %s %I IS %L', object, name, next), '; ') FROM changed WHERE next <> mark HAVING count(*) > 0";
+            ) objects(object, name, comment) CROSS JOIN LATERAL (SELECT CASE WHEN comment IS JSON OBJECT THEN comment::jsonb ELSE '{}' END) m(mark)
+            CROSS JOIN LATERAL jsonb_strip_nulls(mark || $4) next WHERE coalesce(mark ->> 'owner' = $3, $4 ? 'owner') AND next <> mark HAVING count(*) > 0";
         execute_formatted(connection, sqlx::query_scalar(MARKING).bind(databases).bind(roles).bind(self.owner).bind(Json(change))).await
     }
 }
@@ -169,9 +149,3 @@ pub(crate) fn lock_names<'names>(names: impl IntoIterator<Item = &'names str>) -
     let locks = names.into_iter().sorted_unstable().dedup().map(|name| format!("; SELECT pg_advisory_lock(hashtextextended({}, 0))", literal(name)));
     format!("SET LOCAL lock_timeout = 0{}", locks.format(""))
 }
-
-pub(crate) async fn database_owner(connection: &mut PgConnection) -> Result<String, sqlx::Error> {
-    sqlx::query_scalar("SELECT pg_get_userbyid(datdba)::text FROM pg_catalog.pg_database WHERE datname = current_database()").fetch_one(connection).await
-}
-
-pub(crate) fn unowned(kind: &str, name: &str) -> PostgresError { PostgresError::refused(format_args!("{kind} `{name}`"), "exists without this owner's comment") }

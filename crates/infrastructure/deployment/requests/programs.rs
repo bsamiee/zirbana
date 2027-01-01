@@ -54,7 +54,7 @@ operations! {
         until: Option<Moment>,
     } = |context, reply| {
         let selection = Selection { since: since.map(|Moment(at)| at), until: until.map(|Moment(at)| at), tail, follow };
-        context.print_logs(&name, selection, timestamps, reply.output(None))
+        context.print_logs(&name, selection, timestamps, reply.console())
     } => Execution as Process, "Read the standard output and errors of every container of an app, process or service";
 
     daemon status: Read DaemonStatus(subject, target) {

@@ -11,12 +11,14 @@ use zirbana_accounts::{Location, Provider, azure, google};
 use zirbana_costs::charges::google::Export;
 use zirbana_costs::charges::{Billing, Statement};
 
+use super::Accounts;
 use super::credentials::{Azure, Digitalocean, Google, Hostinger};
-use super::{AccountError, Accounts};
+use crate::DeploymentError;
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BillingScope {
     #[serde(flatten)]
     pub account: BilledAccount,
@@ -55,17 +57,17 @@ pub enum BilledAccount {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub async fn statement(&self, scope: &BillingScope, period: Range<Date>, at: Timestamp) -> Result<Statement, AccountError> {
+    pub async fn statement(&self, scope: &BillingScope, period: Range<Date>, at: Timestamp) -> Result<Statement, DeploymentError> {
         let (accounts, location) = (self.scope(scope.credential.as_ref()), Location::default());
         let account: Box<dyn Billing> = match &scope.account {
-            BilledAccount::Aws { region } => Box::new(accounts.aws(Some(region), Provider::Aws).await?),
-            BilledAccount::Azure { subscription } => Box::new(azure::Subscription::new(accounts.client(Azure, Provider::Azure).await?, subscription, None, location)),
-            BilledAccount::Digitalocean => Box::new(accounts.client(Digitalocean, Provider::Digitalocean).await?),
+            BilledAccount::Aws { region } => Box::new(accounts.aws(Some(region)).await?),
+            BilledAccount::Azure { subscription } => Box::new(azure::Subscription::new(accounts.client(Azure).await?, subscription, None, location)),
+            BilledAccount::Digitalocean => Box::new(accounts.client(Digitalocean).await?),
             BilledAccount::Google { project, export } => {
-                let project = google::Project::new(accounts.client(Google, Provider::Google).await?, project, location);
+                let project = google::Project::new(accounts.client(Google).await?, project, location);
                 Box::new(Export { project, table: export.as_ref().map(ToString::to_string) })
             }
-            BilledAccount::Hostinger => Box::new(accounts.client(Hostinger, Provider::Hostinger).await?),
+            BilledAccount::Hostinger => Box::new(accounts.client(Hostinger).await?),
         };
         Ok(account.statement(period, at).await)
     }

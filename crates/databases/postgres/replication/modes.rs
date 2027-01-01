@@ -21,7 +21,7 @@ pub enum Mode {
 
 #[cfg(feature = "docker")]
 impl Mode {
-    pub(crate) fn of_signal(signal: Option<&str>) -> Self { signal.map_or(Self::Writing, |signal| signal.trim().parse().unwrap_or(Self::Following)) }
+    pub(crate) fn of_signal(signal: Option<&str>) -> Self { signal.map_or(Self::Waiting, |signal| signal.trim().parse().unwrap_or(Self::Following)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,21 +29,19 @@ pub struct DataDirectory {
     pub position: Position,
     pub ancestors: BTreeMap<u32, Lsn>,
     pub mode: Mode,
-    pub is_running: bool,
 }
 
 impl DataDirectory {
     pub fn judge<E: Display>(&self, answers: &BTreeMap<MemberName, Result<Member, E>>) -> Verdict {
         let others = answers.iter().filter_map(|(name, answer)| Some((name, answer.as_ref().ok()?)));
         let ahead = others.filter(|(_, member)| self.is_passed_by(member)).max_by_key(|(_, member)| member.precedence());
-        let objections = || answers.iter().filter_map(|(name, answer)| Some((name.clone(), self.objection(answer)?))).collect::<BTreeMap<_, _>>();
+        let objections = answers.iter().filter_map(|(name, answer)| Some((name.clone(), self.objection(answer)?))).collect::<BTreeMap<_, _>>();
         match (ahead.map(|(name, member)| (name.clone(), self.fork_from(member))), self.mode) {
             (Some((ahead, Some(fork))), _) if fork == self.position => Verdict::Behind { ahead },
             (Some((ahead, fork)), _) => Verdict::Diverged { ahead, fork },
-            (None, Mode::Writing) if self.is_running => Verdict::Writing,
-            (None, Mode::Writing | Mode::Waiting) =>
-                Some(objections()).filter(|objections| !objections.is_empty()).map_or(Verdict::Writing, |objections| Verdict::Undecided { mode: Mode::Waiting, objections }),
-            (None, mode @ (Mode::Following | Mode::Diverged)) => Verdict::Undecided { mode, objections: objections() },
+            (None, Mode::Writing) => Verdict::Writing,
+            (None, Mode::Waiting) if objections.is_empty() => Verdict::Writing,
+            (None, mode @ (Mode::Waiting | Mode::Following | Mode::Diverged)) => Verdict::Undecided { mode, objections },
         }
     }
 
@@ -56,11 +54,7 @@ impl DataDirectory {
 
     fn is_passed_by(&self, member: &Member) -> bool {
         let (own, other) = (self.position, member.position);
-        let has_written_alone = match self.mode {
-            Mode::Writing => !self.is_running,
-            Mode::Waiting | Mode::Diverged => true,
-            Mode::Following => false,
-        };
+        let has_written_alone = matches!(self.mode, Mode::Waiting | Mode::Diverged);
         other.system == own.system
             && match other.timeline.cmp(&own.timeline) {
                 Ordering::Greater => true,

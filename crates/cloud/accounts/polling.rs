@@ -10,6 +10,7 @@ use crate::errors::{ProviderError, Status};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
     pub concurrency: NonZero<usize> = NonZero::new(16).unwrap(),
+    pub repeats: usize = 3,
     pub pauses: ExponentialBuilder = ExponentialBuilder::new().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times(),
     pub throttling: Duration = Duration::from_mins(1),
     pub contention: Duration = Duration::from_mins(4),

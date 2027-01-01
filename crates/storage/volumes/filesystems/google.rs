@@ -54,6 +54,8 @@ fn timestamp(at: google_cloud_wkt::Timestamp) -> Option<Timestamp> { Timestamp::
 // --- [FILESYSTEMS]
 
 impl Natives<FilestoreInstance> for Project {
+    type Order = CreateInstanceRequest;
+
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<FilestoreInstance, ProviderError>> { instances(self).map_ok(FilestoreInstance).boxed() }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<FilestoreInstance>, ProviderError> {
@@ -65,6 +67,10 @@ impl Natives<FilestoreInstance> for Project {
             PROVIDER.unique(id, named.try_collect::<Vec<_>>().await?)?
         };
         Ok(native.map(FilestoreInstance))
+    }
+
+    async fn submit(&self, (): (), id: Option<String>, _: Uuid, order: CreateInstanceRequest) -> Result<Submission, ProviderError> {
+        order.submit(self).await.map(|operation| Submission { id, operation })
     }
 
     async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { DeleteInstanceRequest::new().set_name(&found.identity.id).submit(self).await }
@@ -126,9 +132,8 @@ impl Kind<Project> for SharedFilesystem {
         Ok(Some(format!("{}/instances/{}", parent(project, request.redundancy)?, instance_id(owner))))
     }
 
-    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn order(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<CreateInstanceRequest>, ProviderError> {
         const SHARE: &str = "share";
-        let (parent, id) = (parent(project, request.redundancy)?, instance_id(owner));
         let network = request.connection.map(|Connection { network, mode, range }| {
             let mode = match mode {
                 ConnectMode::DirectPeering => network_config::ConnectMode::DirectPeering,
@@ -144,8 +149,7 @@ impl Kind<Project> for SharedFilesystem {
             .set_file_shares([capacity.into_iter().fold(FileShareConfig::new().set_name(SHARE), FileShareConfig::set_capacity_gb)])
             .set_networks(network)
             .set_or_clear_performance_config(request.iops.map(performance));
-        let operation = CreateInstanceRequest::new().set_parent(&parent).set_instance_id(&id).set_instance(native).submit(project).await?;
-        Ok(Submission::new(format!("{parent}/instances/{id}"), operation))
+        Ok(Some(CreateInstanceRequest::new().set_parent(parent(project, request.redundancy)?).set_instance_id(instance_id(owner)).set_instance(native)))
     }
 
     async fn mark(project: &Project, filesystem: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
@@ -194,7 +198,6 @@ async fn update(project: &Project, native: Instance, fields: impl IntoIterator<I
 
 #[async_trait]
 impl Supplier<MountTarget> for Project {
-    fn guarantees(&self) -> Guarantees { Guarantees { .. } }
     fn list(&self) -> Discovery<'_, MountTarget> { stream::empty().boxed() }
 }
 

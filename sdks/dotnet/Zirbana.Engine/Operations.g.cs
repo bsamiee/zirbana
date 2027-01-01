@@ -57,28 +57,10 @@ file static class JsonExtensions
             : null;
 }
 
-[JsonUnion(TypeClassifier = typeof(AbsenceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Absence(AbsenceUnpinned, AbsenceWithheld, AbsenceUnlocated, AbsenceApart, AbsenceUnadmitted, AbsenceUnread, AbsenceName, JsonElement);
 
-public sealed class AbsenceClassifier : Operations.AlternativeClassifier<Absence>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unpinned") => typeof(AbsenceUnpinned),
-        _ when value.Has("withheld") => typeof(AbsenceWithheld),
-        _ when value.Has("unlocated") => typeof(AbsenceUnlocated),
-        _ when value.Has("apart") => typeof(AbsenceApart),
-        _ when value.Has("unadmitted") => typeof(AbsenceUnadmitted),
-        _ when value.Has("unread") => typeof(AbsenceUnread),
-        _ when value.ValueKind is JsonValueKind.String => typeof(AbsenceName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record AbsenceApart
-{
-    [JsonPropertyName("apart")] public required AbsenceApartFields Apart { get; init; }
-}
+public sealed record AbsenceApart { [JsonPropertyName("apart")] public required AbsenceApartFields Apart { get; init; } }
 
 public sealed record AbsenceApartFields
 {
@@ -91,19 +73,13 @@ public sealed record AbsenceApartFields
 public closed record AbsenceName : IWord<AbsenceName>
 {
     private AbsenceName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Ungranted() : AbsenceName("ungranted");
-
     public sealed record Withdrawn() : AbsenceName("withdrawn");
-
     public sealed record Revoked() : AbsenceName("revoked");
-
     public sealed record Unissued() : AbsenceName("unissued");
-
     public sealed record Unsealed() : AbsenceName("unsealed");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AbsenceName(Word);
 
@@ -116,59 +92,28 @@ public closed record AbsenceName : IWord<AbsenceName>
         "unsealed" => new Unsealed(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record AbsenceUnadmitted
-{
-    [JsonPropertyName("unadmitted")] public required AbsenceUnadmittedFields Unadmitted { get; init; }
-}
+public sealed record AbsenceUnadmitted { [JsonPropertyName("unadmitted")] public required AbsenceUnadmittedFields Unadmitted { get; init; } }
 
-public sealed record AbsenceUnadmittedFields
-{
-    [JsonPropertyName("target")] public required string Target { get; init; }
-}
+public sealed record AbsenceUnadmittedFields { [JsonPropertyName("target")] public required string Target { get; init; } }
 
-public sealed record AbsenceUnlocated
-{
-    [JsonPropertyName("unlocated")] public required AbsenceUnlocatedFields Unlocated { get; init; }
-}
+public sealed record AbsenceUnlocated { [JsonPropertyName("unlocated")] public required AbsenceUnlocatedFields Unlocated { get; init; } }
 
-public sealed record AbsenceUnlocatedFields
-{
-    [JsonPropertyName("target")] public required string Target { get; init; }
-}
+public sealed record AbsenceUnlocatedFields { [JsonPropertyName("target")] public required string Target { get; init; } }
 
-public sealed record AbsenceUnpinned
-{
-    [JsonPropertyName("unpinned")] public required AbsenceUnpinnedFields Unpinned { get; init; }
-}
+public sealed record AbsenceUnpinned { [JsonPropertyName("unpinned")] public required AbsenceUnpinnedFields Unpinned { get; init; } }
 
-public sealed record AbsenceUnpinnedFields
-{
-    [JsonPropertyName("pin")] public required string Pin { get; init; }
-}
+public sealed record AbsenceUnpinnedFields { [JsonPropertyName("pin")] public required string Pin { get; init; } }
 
-public sealed record AbsenceUnread
-{
-    [JsonPropertyName("unread")] public required AbsenceUnreadFields Unread { get; init; }
-}
+public sealed record AbsenceUnread { [JsonPropertyName("unread")] public required AbsenceUnreadFields Unread { get; init; } }
 
-public sealed record AbsenceUnreadFields
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record AbsenceUnreadFields { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
-public sealed record AbsenceWithheld
-{
-    [JsonPropertyName("withheld")] public required AbsenceWithheldFields Withheld { get; init; }
-}
+public sealed record AbsenceWithheld { [JsonPropertyName("withheld")] public required AbsenceWithheldFields Withheld { get; init; } }
 
-public sealed record AbsenceWithheldFields
-{
-    [JsonPropertyName("fields")] public required IReadOnlyList<Property> Fields { get; init; }
-}
+public sealed record AbsenceWithheldFields { [JsonPropertyName("fields")] public required IReadOnlyList<Property> Fields { get; init; } }
 
 public sealed record Accelerators
 {
@@ -176,34 +121,14 @@ public sealed record Accelerators
     [JsonPropertyName("devices")] public required IReadOnlyDictionary<string, IReadOnlyList<AcceleratorsHolder>> Devices { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(AcceleratorsHolderClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AcceleratorsHolder(AcceleratorsHolderWorkload, AcceleratorsHolderContainer, AcceleratorsHolderProcess, JsonElement);
 
-public sealed class AcceleratorsHolderClassifier : Operations.AlternativeClassifier<AcceleratorsHolder>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("workload") => typeof(AcceleratorsHolderWorkload),
-        _ when value.Has("container") => typeof(AcceleratorsHolderContainer),
-        _ when value.Has("process") => typeof(AcceleratorsHolderProcess),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record AcceleratorsHolderContainer { [JsonPropertyName("container")] public required string Container { get; init; } }
 
-public sealed record AcceleratorsHolderContainer
-{
-    [JsonPropertyName("container")] public required string Container { get; init; }
-}
+public sealed record AcceleratorsHolderProcess { [JsonPropertyName("process")] public required uint Process { get; init; } }
 
-public sealed record AcceleratorsHolderProcess
-{
-    [JsonPropertyName("process")] public required uint Process { get; init; }
-}
-
-public sealed record AcceleratorsHolderWorkload
-{
-    [JsonPropertyName("workload")] public required string Workload { get; init; }
-}
+public sealed record AcceleratorsHolderWorkload { [JsonPropertyName("workload")] public required string Workload { get; init; } }
 
 /// <summary>Existing bucket located by name in the provider account.</summary>
 public sealed record AccountBucket
@@ -226,18 +151,18 @@ public sealed record AccountInventory
 public sealed record AccountInventoryInventoryObject
 {
     [JsonPropertyName("kind")] public required string Kind { get; init; }
-    [JsonPropertyName("provider")] public required string Provider { get; init; }
+    [JsonPropertyName("provider")] public required Provider Provider { get; init; }
     [JsonPropertyName("account"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Account { get; init; }
-    [JsonPropertyName("region"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Region { get; init; }
-    [JsonPropertyName("zone"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Zone { get; init; }
-    [JsonPropertyName("parent"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required InventoryObjectIdentity? Parent { get; init; }
     [JsonPropertyName("id")] public required string Id { get; init; }
     [JsonPropertyName("immutable")] public required string Immutable { get; init; }
     [JsonPropertyName("name"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Name { get; init; }
     [JsonPropertyName("address"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Address { get; init; }
     [JsonPropertyName("holder"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Holder { get; init; }
     [JsonPropertyName("observed")] public required JsonElement Observed { get; init; }
+    [JsonPropertyName("parent")] public InventoryObjectIdentity? Parent { get; init; }
+    [JsonPropertyName("region")] public string? Region { get; init; }
     [JsonPropertyName("related")] public string? Related { get; init; }
+    [JsonPropertyName("zone")] public string? Zone { get; init; }
 }
 
 public sealed record AccountInventoryUnread
@@ -263,27 +188,17 @@ public sealed record Acme
 public closed record Action : IWord<Action>
 {
     private Action(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Keep() : Action("keep");
-
     public sealed record Check() : Action("check");
-
     public sealed record Create() : Action("create");
-
     public sealed record Read() : Action("read");
-
     public sealed record Adopt() : Action("adopt");
-
     public sealed record Update() : Action("update");
-
     public sealed record Replace() : Action("replace");
-
     public sealed record Remove() : Action("remove");
-
     public sealed record Run() : Action("run");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Action(Word);
 
@@ -300,23 +215,11 @@ public closed record Action : IWord<Action>
         "run" => new Run(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(ActionInputClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ActionInput(ActionInputPreview, ActionInputPipeline, ActionInputName);
-
-public sealed class ActionInputClassifier : Operations.AlternativeClassifier<ActionInput>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("preview") => typeof(ActionInputPreview),
-        _ when value.Has("pipeline") => typeof(ActionInputPipeline),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ActionInputName),
-        _ => null,
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<ActionInputName>))]
 public enum ActionInputName
@@ -328,10 +231,7 @@ public enum ActionInputName
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record ActionInputPipeline
-{
-    [JsonPropertyName("pipeline")] public required ActionInputPipelineFields Pipeline { get; init; }
-}
+public sealed record ActionInputPipeline { [JsonPropertyName("pipeline")] public required ActionInputPipelineFields Pipeline { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record ActionInputPipelineFields
@@ -352,38 +252,24 @@ public sealed record ActionInputPipelineFields
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record ActionInputPreview
-{
-    [JsonPropertyName("preview")] public required ActionInputPreviewFields Preview { get; init; }
-}
+public sealed record ActionInputPreview { [JsonPropertyName("preview")] public required ActionInputPreviewFields Preview { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record ActionInputPreviewFields
-{
-    [JsonPropertyName("number")] public required ulong Number { get; init; }
-}
+public sealed record ActionInputPreviewFields { [JsonPropertyName("number")] public required ulong Number { get; init; } }
 
 [JsonConverter(typeof(WordConverter<ActiveState>))]
 public closed record ActiveState : IWord<ActiveState>
 {
     private ActiveState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Active() : ActiveState("active");
-
     public sealed record Activating() : ActiveState("activating");
-
     public sealed record Reloading() : ActiveState("reloading");
-
     public sealed record Deactivating() : ActiveState("deactivating");
-
     public sealed record Inactive() : ActiveState("inactive");
-
     public sealed record Failed() : ActiveState("failed");
-
     public sealed record Other() : ActiveState("other");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ActiveState(Word);
 
@@ -398,7 +284,6 @@ public closed record ActiveState : IWord<ActiveState>
         "other" => new Other(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -429,13 +314,10 @@ public sealed record AddressAttachment
 public closed record AddressFamily : IWord<AddressFamily>
 {
     private AddressFamily(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Ipv4() : AddressFamily("ipv4");
-
     public sealed record Ipv6() : AddressFamily("ipv6");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AddressFamily(Word);
 
@@ -445,7 +327,6 @@ public closed record AddressFamily : IWord<AddressFamily>
         "ipv6" => new Ipv6(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -453,19 +334,13 @@ public closed record AddressFamily : IWord<AddressFamily>
 public closed record AddressScope : IWord<AddressScope>
 {
     private AddressScope(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Global() : AddressScope("global");
-
     public sealed record Site() : AddressScope("site");
-
     public sealed record Link() : AddressScope("link");
-
     public sealed record Host() : AddressScope("host");
-
     public sealed record Other() : AddressScope("other");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AddressScope(Word);
 
@@ -478,16 +353,7 @@ public closed record AddressScope : IWord<AddressScope>
         "other" => new Other(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
-}
-
-public sealed record AddressSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedAddress> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
 }
 
 public sealed record Addressed
@@ -502,12 +368,10 @@ public sealed record AddressedRoute
 {
     /// <summary>Process, container, or identity endpoint that receives matching requests.</summary>
     [JsonPropertyName("target")] public required AddressedRouteTarget Target { get; init; }
-    /// <summary>Who the route answers. <c>public</c> publishes its hostname in the DNS zone. <c>private</c> answers over HTTPS at port 8443 of the addresses the entrances have in the environment's networks, and a DNS zone at its provider leads the hostname there. (default: "public")</summary>
-    [JsonPropertyName("visibility")] public required RouteVisibility Visibility { get; init; }
+    /// <summary>Who the route answers, and how. <c>public</c> publishes its hostname in the DNS zone. <c>private</c> answers over HTTPS at port 8443 of the addresses the entrances have in the environment's networks, and a DNS zone at its provider leads the hostname there. A <c>cloudflare.tunnel</c> publishes it without opening a port of an entrance. Every public route of one hostname states the same. (default: "public")</summary>
+    [JsonPropertyName("exposure")] public required RouteExposure Exposure { get; init; }
     /// <summary>Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</summary>
     [JsonPropertyName("aliases")] public IReadOnlyList<string>? Aliases { get; init; }
-    /// <summary>Edge network that publishes the route without opening a port of an entrance. Every public route of one hostname states the same edge.</summary>
-    [JsonPropertyName("edge")] public Edge? Edge { get; init; }
     /// <summary>URL path prefix that matches the path and its descendants. Defaults to <c>/</c>.</summary>
     [JsonPropertyName("path")] public string? Path { get; init; }
     /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
@@ -525,11 +389,9 @@ public sealed record AddressedRoute
 public closed record AddressedRouteTarget : IWord<AddressedRouteTarget>
 {
     private AddressedRouteTarget(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Identity() : AddressedRouteTarget("identity");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AddressedRouteTarget(Word);
 
@@ -538,68 +400,32 @@ public closed record AddressedRouteTarget : IWord<AddressedRouteTarget>
         "identity" => new Identity(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 /// <summary>DNS zone at its provider. Without <c>existing</c> or <c>adopt</c>, the engine reads the one public zone the account holds for this domain.</summary>
-[JsonUnion(TypeClassifier = typeof(AddressedZoneClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AddressedZone(AddressedZoneCloudflareZone, AddressedZoneDigitaloceanZone, AddressedZoneAwsRoute53, AddressedZoneGoogleDns, AddressedZoneAzureDns, AddressedZoneExternalZone, JsonElement);
 
-public sealed class AddressedZoneClassifier : Operations.AlternativeClassifier<AddressedZone>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("cloudflare.zone") => typeof(AddressedZoneCloudflareZone),
-        _ when value.Has("digitalocean.zone") => typeof(AddressedZoneDigitaloceanZone),
-        _ when value.Has("aws.route53") => typeof(AddressedZoneAwsRoute53),
-        _ when value.Has("google.dns") => typeof(AddressedZoneGoogleDns),
-        _ when value.Has("azure.dns") => typeof(AddressedZoneAzureDns),
-        _ when value.Has("externalZone") => typeof(AddressedZoneExternalZone),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Amazon Route 53 public hosted zone. State its hosted zone ID as <c>existing</c> or <c>adopt</c> when the account holds several zones of the domain.</summary>
-public sealed record AddressedZoneAwsRoute53
-{
-    [JsonPropertyName("aws.route53")] public required AwsZone AwsRoute53 { get; init; }
-}
+public sealed record AddressedZoneAwsRoute53 { [JsonPropertyName("aws.route53")] public required AwsZone AwsRoute53 { get; init; } }
 
 /// <summary>A public Azure DNS zone in its subscription and resource group.</summary>
-public sealed record AddressedZoneAzureDns
-{
-    [JsonPropertyName("azure.dns")] public required AzureZone AzureDns { get; init; }
-}
+public sealed record AddressedZoneAzureDns { [JsonPropertyName("azure.dns")] public required AzureZone AzureDns { get; init; } }
 
 /// <summary>Cloudflare zone located by exact domain and optional account.</summary>
-public sealed record AddressedZoneCloudflareZone
-{
-    [JsonPropertyName("cloudflare.zone")] public required CloudflareZone CloudflareZone { get; init; }
-}
+public sealed record AddressedZoneCloudflareZone { [JsonPropertyName("cloudflare.zone")] public required CloudflareZone CloudflareZone { get; init; } }
 
 /// <summary>DigitalOcean DNS zone in the account selected by the credentials.</summary>
-public sealed record AddressedZoneDigitaloceanZone
-{
-    [JsonPropertyName("digitalocean.zone")] public required DigitaloceanZone DigitaloceanZone { get; init; }
-}
+public sealed record AddressedZoneDigitaloceanZone { [JsonPropertyName("digitalocean.zone")] public required DigitaloceanZone DigitaloceanZone { get; init; } }
 
 /// <summary>Domain managed outside the engine. DNS records are observed through DNS queries.</summary>
-public sealed record AddressedZoneExternalZone
-{
-    [JsonPropertyName("externalZone")] public required AddressedZoneExternalZoneFields ExternalZone { get; init; }
-}
+public sealed record AddressedZoneExternalZone { [JsonPropertyName("externalZone")] public required AddressedZoneExternalZoneFields ExternalZone { get; init; } }
 
-public sealed record AddressedZoneExternalZoneFields
-{
-    [JsonPropertyName("id")] public required string Id { get; init; }
-}
+public sealed record AddressedZoneExternalZoneFields { [JsonPropertyName("id")] public required string Id { get; init; } }
 
 /// <summary>Cloud DNS public managed zone in its Google Cloud project. State its name or ID as <c>existing</c> or <c>adopt</c> when the project holds several zones of the domain.</summary>
-public sealed record AddressedZoneGoogleDns
-{
-    [JsonPropertyName("google.dns")] public required GoogleZone GoogleDns { get; init; }
-}
+public sealed record AddressedZoneGoogleDns { [JsonPropertyName("google.dns")] public required GoogleZone GoogleDns { get; init; } }
 
 public sealed record AdministratorLogin
 {
@@ -612,15 +438,11 @@ public sealed record AdministratorLogin
 public closed record AdministratorSource : IWord<AdministratorSource>
 {
     private AdministratorSource(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Caller() : AdministratorSource("caller");
-
     public sealed record SecretStore() : AdministratorSource("secretStore");
-
     public sealed record Supplier() : AdministratorSource("supplier");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AdministratorSource(Word);
 
@@ -631,7 +453,6 @@ public closed record AdministratorSource : IWord<AdministratorSource>
         "supplier" => new Supplier(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -640,11 +461,9 @@ public closed record AdministratorSource : IWord<AdministratorSource>
 public closed record Admission : IWord<Admission>
 {
     private Admission(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Runner() : Admission("runner");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Admission(Word);
 
@@ -653,7 +472,6 @@ public closed record Admission : IWord<Admission>
         "runner" => new Runner(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -697,7 +515,7 @@ public sealed record AlertListInput
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     /// <summary>List firing alerts (default: false)</summary>
     [JsonPropertyName("active")] public bool? Active { get; init; }
-    /// <summary>Maximum number of alerts per machine. Defaults to 100</summary>
+    /// <summary>Maximum number of alerts per machine (default: 100)</summary>
     [JsonPropertyName("limit")] public uint? Limit { get; init; }
     /// <summary>Read the alert history of this machine in place of the first shared store that answers</summary>
     [JsonPropertyName("machine")] public string? Machine { get; init; }
@@ -705,10 +523,7 @@ public sealed record AlertListInput
     [JsonPropertyName("since")] public string? Since { get; init; }
 }
 
-public sealed record AlertListReport
-{
-    [JsonPropertyName("machines")] public required IReadOnlyDictionary<string, AlertListReportHistory> Machines { get; init; }
-}
+public sealed record AlertListReport { [JsonPropertyName("machines")] public required IReadOnlyDictionary<string, AlertListReportHistory> Machines { get; init; } }
 
 public sealed record AlertListReportHistory
 {
@@ -746,24 +561,17 @@ public sealed record AlertSilenceInput
     [JsonPropertyName("subject")] public IReadOnlyList<string>? Subject { get; init; }
 }
 
-public sealed record AlertSilenceReport
-{
-    [JsonPropertyName("machines")] public required IReadOnlyDictionary<string, Silence> Machines { get; init; }
-}
+public sealed record AlertSilenceReport { [JsonPropertyName("machines")] public required IReadOnlyDictionary<string, Silence> Machines { get; init; } }
 
 [JsonConverter(typeof(WordConverter<AlertState>))]
 public closed record AlertState : IWord<AlertState>
 {
     private AlertState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Clear() : AlertState("clear");
-
     public sealed record Undetermined() : AlertState("undetermined");
-
     public sealed record Firing() : AlertState("firing");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AlertState(Word);
 
@@ -774,31 +582,15 @@ public closed record AlertState : IWord<AlertState>
         "firing" => new Firing(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 /// <summary>Transport used to send alert notifications.</summary>
-[JsonUnion(TypeClassifier = typeof(AlertTransportClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AlertTransport(AlertTransportAlertWebhook, AlertTransportAlertSlack, AlertTransportAlertPagerDuty, AlertTransportAlertMail, JsonElement);
 
-public sealed class AlertTransportClassifier : Operations.AlternativeClassifier<AlertTransport>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("alertWebhook") => typeof(AlertTransportAlertWebhook),
-        _ when value.Has("alertSlack") => typeof(AlertTransportAlertSlack),
-        _ when value.Has("alertPagerDuty") => typeof(AlertTransportAlertPagerDuty),
-        _ when value.Has("alertMail") => typeof(AlertTransportAlertMail),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Send a message through an SMTP relay for each firing alert and its recovery.</summary>
-public sealed record AlertTransportAlertMail
-{
-    [JsonPropertyName("alertMail")] public required AlertTransportAlertMailFields AlertMail { get; init; }
-}
+public sealed record AlertTransportAlertMail { [JsonPropertyName("alertMail")] public required AlertTransportAlertMailFields AlertMail { get; init; } }
 
 public sealed record AlertTransportAlertMailFields
 {
@@ -809,10 +601,7 @@ public sealed record AlertTransportAlertMailFields
 }
 
 /// <summary>Trigger and resolve through the PagerDuty Events API v2 integration.</summary>
-public sealed record AlertTransportAlertPagerDuty
-{
-    [JsonPropertyName("alertPagerDuty")] public required AlertTransportAlertPagerDutyFields AlertPagerDuty { get; init; }
-}
+public sealed record AlertTransportAlertPagerDuty { [JsonPropertyName("alertPagerDuty")] public required AlertTransportAlertPagerDutyFields AlertPagerDuty { get; init; } }
 
 public sealed record AlertTransportAlertPagerDutyFields
 {
@@ -823,10 +612,7 @@ public sealed record AlertTransportAlertPagerDutyFields
 }
 
 /// <summary>Post firing and recovery messages through a Slack incoming webhook.</summary>
-public sealed record AlertTransportAlertSlack
-{
-    [JsonPropertyName("alertSlack")] public required AlertTransportAlertSlackFields AlertSlack { get; init; }
-}
+public sealed record AlertTransportAlertSlack { [JsonPropertyName("alertSlack")] public required AlertTransportAlertSlackFields AlertSlack { get; init; } }
 
 public sealed record AlertTransportAlertSlackFields
 {
@@ -835,10 +621,7 @@ public sealed record AlertTransportAlertSlackFields
 }
 
 /// <summary>POST a JSON notification to an HTTP or HTTPS receiver.</summary>
-public sealed record AlertTransportAlertWebhook
-{
-    [JsonPropertyName("alertWebhook")] public required AlertTransportAlertWebhookFields AlertWebhook { get; init; }
-}
+public sealed record AlertTransportAlertWebhook { [JsonPropertyName("alertWebhook")] public required AlertTransportAlertWebhookFields AlertWebhook { get; init; } }
 
 public sealed record AlertTransportAlertWebhookFields
 {
@@ -853,79 +636,12 @@ public sealed record Alias
     [JsonPropertyName("target")] public required string Target { get; init; }
 }
 
-public sealed record Allocation
-{
-    [JsonPropertyName("power")] public required PowerState Power { get; init; }
-    [JsonPropertyName("lifecycle")] public required AllocationLifecycle Lifecycle { get; init; }
-    [JsonPropertyName("disks")] public required IReadOnlyList<MachineDisk> Disks { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(AllocationLifecycleClassifier))]
-public union AllocationLifecycle(AllocationLifecyclePersistent, AllocationLifecycleName, JsonElement);
-
-public sealed class AllocationLifecycleClassifier : Operations.AlternativeClassifier<AllocationLifecycle>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("persistent") => typeof(AllocationLifecyclePersistent),
-        _ when value.ValueKind is JsonValueKind.String => typeof(AllocationLifecycleName),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(WordConverter<AllocationLifecycleName>))]
-public closed record AllocationLifecycleName : IWord<AllocationLifecycleName>
-{
-    private AllocationLifecycleName(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Ephemeral() : AllocationLifecycleName("ephemeral");
-
-    public sealed record Prepaid() : AllocationLifecycleName("prepaid");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : AllocationLifecycleName(Word);
-
-    public static AllocationLifecycleName Parse(string word) => word switch
-    {
-        "ephemeral" => new Ephemeral(),
-        "prepaid" => new Prepaid(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
-public sealed record AllocationLifecyclePersistent
-{
-    [JsonPropertyName("persistent")] public required AllocationLifecyclePersistentFields Persistent { get; init; }
-}
-
-public sealed record AllocationLifecyclePersistentFields
-{
-    [JsonPropertyName("local")] public required LocalStorage Local { get; init; }
-}
-
 /// <summary>Description of what a process answers.</summary>
-[JsonUnion(TypeClassifier = typeof(ApiClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Api(ApiOpenapi, ApiGrpc, JsonElement);
 
-public sealed class ApiClassifier : Operations.AlternativeClassifier<Api>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("openapi") => typeof(ApiOpenapi),
-        _ when value.Has("grpc") => typeof(ApiGrpc),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>gRPC services of <c>.proto</c> files. The proxy and the readiness probe speak HTTP/2 without TLS to the process then.</summary>
-public sealed record ApiGrpc
-{
-    [JsonPropertyName("grpc")] public required ApiGrpcFields Grpc { get; init; }
-}
+public sealed record ApiGrpc { [JsonPropertyName("grpc")] public required ApiGrpcFields Grpc { get; init; } }
 
 public sealed record ApiGrpcFields
 {
@@ -934,10 +650,7 @@ public sealed record ApiGrpcFields
 }
 
 /// <summary>HTTP operations of an OpenAPI document, version 3.0 to 3.2.</summary>
-public sealed record ApiOpenapi
-{
-    [JsonPropertyName("openapi")] public required ApiOpenapiFields Openapi { get; init; }
-}
+public sealed record ApiOpenapi { [JsonPropertyName("openapi")] public required ApiOpenapiFields Openapi { get; init; } }
 
 public sealed record ApiOpenapiFields
 {
@@ -985,26 +698,10 @@ public sealed record AppIdentity
     [JsonPropertyName("callback")] public string? Callback { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(AppImageClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AppImage(AppImageBuild, AppImageCopy, AppImageImage, AppImageOpen, AppImageTransfer, JsonElement);
 
-public sealed class AppImageClassifier : Operations.AlternativeClassifier<AppImage>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("build") => typeof(AppImageBuild),
-        _ when value.Has("copy") => typeof(AppImageCopy),
-        _ when value.Has("image") => typeof(AppImageImage),
-        _ when value.Has("open") => typeof(AppImageOpen),
-        _ when value.Has("transfer") => typeof(AppImageTransfer),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record AppImageBuild
-{
-    [JsonPropertyName("build")] public required AppImageBuildFields Build { get; init; }
-}
+public sealed record AppImageBuild { [JsonPropertyName("build")] public required AppImageBuildFields Build { get; init; } }
 
 public sealed record AppImageBuildFields
 {
@@ -1013,25 +710,13 @@ public sealed record AppImageBuildFields
     [JsonPropertyName("builders")] public IReadOnlyDictionary<string, string>? Builders { get; init; }
 }
 
-public sealed record AppImageCopy
-{
-    [JsonPropertyName("copy")] public required AppImageCopyFields Copy { get; init; }
-}
+public sealed record AppImageCopy { [JsonPropertyName("copy")] public required AppImageCopyFields Copy { get; init; } }
 
-public sealed record AppImageCopyFields
-{
-    [JsonPropertyName("from")] public required string From { get; init; }
-}
+public sealed record AppImageCopyFields { [JsonPropertyName("from")] public required string From { get; init; } }
 
-public sealed record AppImageImage
-{
-    [JsonPropertyName("image")] public required AppImageImageFields Image { get; init; }
-}
+public sealed record AppImageImage { [JsonPropertyName("image")] public required AppImageImageFields Image { get; init; } }
 
-public sealed record AppImageImageFields
-{
-    [JsonPropertyName("image")] public required string Image { get; init; }
-}
+public sealed record AppImageImageFields { [JsonPropertyName("image")] public required string Image { get; init; } }
 
 public sealed record AppImageMachineImage
 {
@@ -1039,32 +724,20 @@ public sealed record AppImageMachineImage
     [JsonPropertyName("from")] public string? From { get; init; }
 }
 
-public sealed record AppImageOpen
-{
-    [JsonPropertyName("open")] public required AppImageOpenFields Open { get; init; }
-}
+public sealed record AppImageOpen { [JsonPropertyName("open")] public required AppImageOpenFields Open { get; init; } }
 
-public sealed record AppImageOpenFields
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record AppImageOpenFields { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
-public sealed record AppImageTransfer
-{
-    [JsonPropertyName("transfer")] public required AppImageTransferFields Transfer { get; init; }
-}
+public sealed record AppImageTransfer { [JsonPropertyName("transfer")] public required AppImageTransferFields Transfer { get; init; } }
 
-public sealed record AppImageTransferFields
-{
-    [JsonPropertyName("images")] public required IReadOnlyDictionary<string, AppImageMachineImage> Images { get; init; }
-}
+public sealed record AppImageTransferFields { [JsonPropertyName("images")] public required IReadOnlyDictionary<string, AppImageMachineImage> Images { get; init; } }
 
 /// <summary>Application process or one-time task. Continuous processes restart after exit.</summary>
 public sealed record AppProcess
 {
     /// <summary>Run continuously, once per release, as a seed for a new database, on a schedule, or on request. (default: "continuous")</summary>
     [JsonPropertyName("run")] public required AppProcessRun Run { get; init; }
-    /// <summary>Readiness, liveness and shutdown behavior. (default: {"stop":{"within":"10s"}})</summary>
+    /// <summary>Readiness, liveness and shutdown behavior. (default: {"startTimeout":"1m","stop":{"within":"10s"}})</summary>
     [JsonPropertyName("keep")] public required ContainerLifecycle Keep { get; init; }
     /// <summary>Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.</summary>
     [JsonPropertyName("after")] public IReadOnlyList<string>? After { get; init; }
@@ -1095,33 +768,18 @@ public sealed record AppProcess
 }
 
 /// <summary>Run continuously, once per release, as a seed for a new database, on a schedule, or on request. (default: "continuous")</summary>
-[JsonUnion(TypeClassifier = typeof(AppProcessRunClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AppProcessRun(AppProcessRunSeed, AppProcessRunSchedule, AppProcessRunName, JsonElement);
-
-public sealed class AppProcessRunClassifier : Operations.AlternativeClassifier<AppProcessRun>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("seed") => typeof(AppProcessRunSeed),
-        _ when value.Has("schedule") => typeof(AppProcessRunSchedule),
-        _ when value.ValueKind is JsonValueKind.String => typeof(AppProcessRunName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<AppProcessRunName>))]
 public closed record AppProcessRunName : IWord<AppProcessRunName>
 {
     private AppProcessRunName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Continuous() : AppProcessRunName("continuous");
-
     public sealed record Release() : AppProcessRunName("release");
-
     public sealed record Manual() : AppProcessRunName("manual");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AppProcessRunName(Word);
 
@@ -1132,128 +790,56 @@ public closed record AppProcessRunName : IWord<AppProcessRunName>
         "manual" => new Manual(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record AppProcessRunSchedule
-{
-    [JsonPropertyName("schedule")] public required Schedule Schedule { get; init; }
-}
+public sealed record AppProcessRunSchedule { [JsonPropertyName("schedule")] public required Schedule Schedule { get; init; } }
 
-public sealed record AppProcessRunSeed
-{
-    [JsonPropertyName("seed")] public required string Seed { get; init; }
-}
+public sealed record AppProcessRunSeed { [JsonPropertyName("seed")] public required string Seed { get; init; } }
 
 /// <summary>Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.</summary>
-[JsonUnion(TypeClassifier = typeof(AppRequestClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AppRequest(AppRequestPostgres, AppRequestBucket, AppRequestCache, AppRequestKv, AppRequestStream, AppRequestQueue, AppRequestReceive, AppRequestIdentity, AppRequestProcess, JsonElement);
 
-public sealed class AppRequestClassifier : Operations.AlternativeClassifier<AppRequest>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("postgres") => typeof(AppRequestPostgres),
-        _ when value.Has("bucket") => typeof(AppRequestBucket),
-        _ when value.Has("cache") => typeof(AppRequestCache),
-        _ when value.Has("kv") => typeof(AppRequestKv),
-        _ when value.Has("stream") => typeof(AppRequestStream),
-        _ when value.Has("queue") => typeof(AppRequestQueue),
-        _ when value.Has("receive") => typeof(AppRequestReceive),
-        _ when value.Has("identity") => typeof(AppRequestIdentity),
-        _ when value.Has("process") => typeof(AppRequestProcess),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app.</summary>
-public sealed record AppRequestBucket
-{
-    [JsonPropertyName("bucket")] public required Bucket Bucket { get; init; }
-}
+public sealed record AppRequestBucket { [JsonPropertyName("bucket")] public required Bucket Bucket { get; init; } }
 
 /// <summary>Cache with isolated keys and pub/sub channels. The server can evict cached keys.</summary>
-public sealed record AppRequestCache
-{
-    [JsonPropertyName("cache")] public required ResourceOptions Cache { get; init; }
-}
+public sealed record AppRequestCache { [JsonPropertyName("cache")] public required ResourceOptions Cache { get; init; } }
 
 /// <summary>Request sign-in for an app. Identity provider deployment is unavailable.</summary>
-public sealed record AppRequestIdentity
-{
-    [JsonPropertyName("identity")] public required AppIdentity Identity { get; init; }
-}
+public sealed record AppRequestIdentity { [JsonPropertyName("identity")] public required AppIdentity Identity { get; init; } }
 
 /// <summary>Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.</summary>
-public sealed record AppRequestKv
-{
-    [JsonPropertyName("kv")] public required Kv Kv { get; init; }
-}
+public sealed record AppRequestKv { [JsonPropertyName("kv")] public required Kv Kv { get; init; } }
 
 /// <summary>A PostgreSQL database.</summary>
-public sealed record AppRequestPostgres
-{
-    [JsonPropertyName("postgres")] public required Postgres Postgres { get; init; }
-}
+public sealed record AppRequestPostgres { [JsonPropertyName("postgres")] public required Postgres Postgres { get; init; } }
 
 /// <summary>Another app's process, reached through its address.</summary>
-public sealed record AppRequestProcess
-{
-    [JsonPropertyName("process")] public required string Process { get; init; }
-}
+public sealed record AppRequestProcess { [JsonPropertyName("process")] public required string Process { get; init; } }
 
 /// <summary>Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.</summary>
-public sealed record AppRequestQueue
-{
-    [JsonPropertyName("queue")] public required Queue Queue { get; init; }
-}
+public sealed record AppRequestQueue { [JsonPropertyName("queue")] public required Queue Queue { get; init; } }
 
 /// <summary>Receive and process jobs from a named queue. Exactly one app can receive from each named queue.</summary>
-public sealed record AppRequestReceive
-{
-    [JsonPropertyName("receive")] public required Receive Receive { get; init; }
-}
+public sealed record AppRequestReceive { [JsonPropertyName("receive")] public required Receive Receive { get; init; } }
 
 /// <summary>Append-only event stream that keeps its entries for a declared time.</summary>
-public sealed record AppRequestStream
-{
-    [JsonPropertyName("stream")] public required Stream Stream { get; init; }
-}
+public sealed record AppRequestStream { [JsonPropertyName("stream")] public required Stream Stream { get; init; } }
 
 /// <summary>Application source to build, static files to serve, or an existing container image.</summary>
-[JsonUnion(TypeClassifier = typeof(AppSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AppSource(AppSourceFiles, AppSourceDockerfile, AppSourceImage, Base, JsonElement);
 
-public sealed class AppSourceClassifier : Operations.AlternativeClassifier<AppSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("files") => typeof(AppSourceFiles),
-        _ when value.Has("dockerfile") => typeof(AppSourceDockerfile),
-        _ when value.Has("image") => typeof(AppSourceImage),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(Base),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Build an existing Dockerfile. A process without an <c>entry</c> runs the image command.</summary>
-public sealed record AppSourceDockerfile
-{
-    [JsonPropertyName("dockerfile")] public required Dockerfile Dockerfile { get; init; }
-}
+public sealed record AppSourceDockerfile { [JsonPropertyName("dockerfile")] public required Dockerfile Dockerfile { get; init; } }
 
 /// <summary>Static files served directly or produced by an app build.</summary>
-public sealed record AppSourceFiles
-{
-    [JsonPropertyName("files")] public required Files Files { get; init; }
-}
+public sealed record AppSourceFiles { [JsonPropertyName("files")] public required Files Files { get; init; } }
 
 /// <summary>Existing container image pinned by digest.</summary>
-public sealed record AppSourceImage
-{
-    [JsonPropertyName("image")] public required BackendImage Image { get; init; }
-}
+public sealed record AppSourceImage { [JsonPropertyName("image")] public required BackendImage Image { get; init; } }
 
 public sealed record AppStatus
 {
@@ -1265,35 +851,24 @@ public sealed record AppStatus
 }
 
 /// <summary>How far a new version has taken over from the former one.</summary>
-[JsonUnion(TypeClassifier = typeof(AppStatusRolloutClassifier))]
-public union AppStatusRollout(AppStatusRolloutAdvancing, AppStatusRolloutReturning, JsonElement);
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union AppStatusRollout(AppStatusRolloutAdvancing, AppStatusRolloutReturning, AppStatusRolloutBeginning, JsonElement);
 
-public sealed class AppStatusRolloutClassifier : Operations.AlternativeClassifier<AppStatusRollout>
+[JsonConverter(typeof(JsonStringEnumConverter<AppStatusRolloutBeginning>))]
+public enum AppStatusRolloutBeginning
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("advancing") => typeof(AppStatusRolloutAdvancing),
-        _ when value.Has("returning") => typeof(AppStatusRolloutReturning),
-        _ => typeof(JsonElement),
-    };
+    [JsonStringEnumMemberName("beginning")] Beginning,
 }
 
-public sealed record AppStatusRolloutAdvancing
-{
-    [JsonPropertyName("advancing")] public required AppStatusRolloutAdvancingFields Advancing { get; init; }
-}
+public sealed record AppStatusRolloutAdvancing { [JsonPropertyName("advancing")] public required AppStatusRolloutAdvancingFields Advancing { get; init; } }
 
 public sealed record AppStatusRolloutAdvancingFields
 {
     [JsonPropertyName("weight")] public required double Weight { get; init; }
-    [JsonPropertyName("rollback")] public required Rollback Rollback { get; init; }
     [JsonPropertyName("progress")] public required RolloutProgress Progress { get; init; }
 }
 
-public sealed record AppStatusRolloutReturning
-{
-    [JsonPropertyName("returning")] public required RolloutCause Returning { get; init; }
-}
+public sealed record AppStatusRolloutReturning { [JsonPropertyName("returning")] public required Cause Returning { get; init; } }
 
 public sealed record Application
 {
@@ -1321,33 +896,18 @@ public sealed record ApplicationProcess
     [JsonPropertyName("timeout")] public string? Timeout { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ApplicationProcessRunClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ApplicationProcessRun(ApplicationProcessRunSeed, ApplicationProcessRunSchedule, ApplicationProcessRunName, JsonElement);
-
-public sealed class ApplicationProcessRunClassifier : Operations.AlternativeClassifier<ApplicationProcessRun>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("seed") => typeof(ApplicationProcessRunSeed),
-        _ when value.Has("schedule") => typeof(ApplicationProcessRunSchedule),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ApplicationProcessRunName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<ApplicationProcessRunName>))]
 public closed record ApplicationProcessRunName : IWord<ApplicationProcessRunName>
 {
     private ApplicationProcessRunName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Continuous() : ApplicationProcessRunName("continuous");
-
     public sealed record Release() : ApplicationProcessRunName("release");
-
     public sealed record Manual() : ApplicationProcessRunName("manual");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ApplicationProcessRunName(Word);
 
@@ -1358,35 +918,15 @@ public closed record ApplicationProcessRunName : IWord<ApplicationProcessRunName
         "manual" => new Manual(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record ApplicationProcessRunSchedule
-{
-    [JsonPropertyName("schedule")] public required Schedule Schedule { get; init; }
-}
+public sealed record ApplicationProcessRunSchedule { [JsonPropertyName("schedule")] public required Schedule Schedule { get; init; } }
 
-public sealed record ApplicationProcessRunSeed
-{
-    [JsonPropertyName("seed")] public required string Seed { get; init; }
-}
+public sealed record ApplicationProcessRunSeed { [JsonPropertyName("seed")] public required string Seed { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(ApplicationResourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ApplicationResource(ApplicationResourceEndpoint, ApplicationResourceService, ApplicationResourceProcess, ApplicationResourceGranted, ApplicationResourceUnresolved, JsonElement);
-
-public sealed class ApplicationResourceClassifier : Operations.AlternativeClassifier<ApplicationResource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("address") && value.Has("category") && value.Has("role") && value.Has("variables") && value.Has("owner") && value.Has("account") && value.Has("schema") => typeof(ApplicationResourceEndpoint),
-        _ when value.Has("address") && value.Has("category") && value.Has("role") && value.Has("variables") && value.Has("instance") && value.Has("owner") => typeof(ApplicationResourceService),
-        _ when value.Has("address") && value.Has("category") && value.Has("role") && value.Has("variables") && value.Has("process") => typeof(ApplicationResourceProcess),
-        _ when value.Has("address") && value.Has("category") && value.Has("role") && value.Has("variables") && value.Has("contract") => typeof(ApplicationResourceGranted),
-        _ when value.Has("address") && value.Has("category") && value.Has("role") && value.Has("variables") && value.Has("unresolved") => typeof(ApplicationResourceUnresolved),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record ApplicationResourceEndpoint
 {
@@ -1436,6 +976,24 @@ public sealed record ApplicationResourceUnresolved
     [JsonPropertyName("unresolved")] public required OperationResultFailure<JsonElement?> Unresolved { get; init; }
 }
 
+public sealed record AppliedMachine
+{
+    [JsonPropertyName("state")] public required string State { get; init; }
+    [JsonPropertyName("power")] public required PowerState Power { get; init; }
+    [JsonPropertyName("lifecycle")] public required MachineLifecycle Lifecycle { get; init; }
+    [JsonPropertyName("disks")] public required IReadOnlyList<MachineDisk> Disks { get; init; }
+    [JsonPropertyName("interfaces")] public required IReadOnlyList<string> Interfaces { get; init; }
+    [JsonPropertyName("public")] public required IReadOnlyList<string> Public { get; init; }
+    [JsonPropertyName("private")] public required IReadOnlyList<string> Private { get; init; }
+    [JsonPropertyName("architectures")] public IReadOnlyList<string>? Architectures { get; init; }
+    [JsonPropertyName("gpus")] public uint? Gpus { get; init; }
+    [JsonPropertyName("hardwareWarning")] public string? HardwareWarning { get; init; }
+    [JsonPropertyName("memoryBytes")] public ulong? MemoryBytes { get; init; }
+    [JsonPropertyName("recovery")] public MachineRecovery? Recovery { get; init; }
+    [JsonPropertyName("size")] public string? Size { get; init; }
+    [JsonPropertyName("vcpus")] public uint? Vcpus { get; init; }
+}
+
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record ApplyInput
 {
@@ -1451,13 +1009,15 @@ public sealed record ApplyInput
     [JsonPropertyName("submission")] public Submission? Submission { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<ApplyReport>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ApplyReportReceipt), "receipt")]
 [JsonDerivedType(typeof(ApplyReportApplied), "applied")]
 [JsonDerivedType(typeof(ApplyReportPartialPlan), "partialPlan")]
 [JsonDerivedType(typeof(ApplyReportRemoved), "removed")]
 [JsonDerivedType(typeof(ApplyReportArchiveRemoved), "archiveRemoved")]
 [JsonDerivedType(typeof(ApplyReportRestored), "restored")]
+[JsonDerivedType(typeof(ApplyReportHostedRestored), "hostedRestored")]
+[JsonDerivedType(typeof(ApplyReportHostedWithdrawn), "hostedWithdrawn")]
 [JsonDerivedType(typeof(ApplyReportFormerDataRemoved), "formerDataRemoved")]
 [JsonDerivedType(typeof(ApplyReportUnrecognized))]
 public closed record ApplyReport;
@@ -1467,15 +1027,9 @@ public sealed record ApplyReportUnrecognized : ApplyReport
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record ApplyReportApplied : ApplyReport
-{
-    [JsonPropertyName("value")] public required RestoredApplied Value { get; init; }
-}
+public sealed record ApplyReportApplied : ApplyReport { [JsonPropertyName("value")] public required HostedRestoredApplied Value { get; init; } }
 
-public sealed record ApplyReportArchiveRemoved : ApplyReport
-{
-    [JsonPropertyName("value")] public required FailureRemoved Value { get; init; }
-}
+public sealed record ApplyReportArchiveRemoved : ApplyReport { [JsonPropertyName("value")] public required FailureRemoved Value { get; init; } }
 
 public sealed record ApplyReportForgotten
 {
@@ -1484,30 +1038,19 @@ public sealed record ApplyReportForgotten
     [JsonPropertyName("removed")] public required IReadOnlyList<FormerDatabase> Removed { get; init; }
 }
 
-public sealed record ApplyReportFormerDataRemoved : ApplyReport
-{
-    [JsonPropertyName("value")] public required ApplyReportForgotten Value { get; init; }
-}
+public sealed record ApplyReportFormerDataRemoved : ApplyReport { [JsonPropertyName("value")] public required ApplyReportForgotten Value { get; init; } }
 
-public sealed record ApplyReportPartialPlan : ApplyReport
-{
-    [JsonPropertyName("value")] public required PromotePlan Value { get; init; }
-}
+public sealed record ApplyReportHostedRestored : ApplyReport { [JsonPropertyName("value")] public required HostedRestored Value { get; init; } }
 
-public sealed record ApplyReportReceipt : ApplyReport
-{
-    [JsonPropertyName("value")] public required RunHandle Value { get; init; }
-}
+public sealed record ApplyReportHostedWithdrawn : ApplyReport { [JsonPropertyName("value")] public required HostedWithdrawn Value { get; init; } }
 
-public sealed record ApplyReportRemoved : ApplyReport
-{
-    [JsonPropertyName("value")] public required FailureApplied Value { get; init; }
-}
+public sealed record ApplyReportPartialPlan : ApplyReport { [JsonPropertyName("value")] public required PromotePlan Value { get; init; } }
 
-public sealed record ApplyReportRestored : ApplyReport
-{
-    [JsonPropertyName("value")] public required Restored Value { get; init; }
-}
+public sealed record ApplyReportReceipt : ApplyReport { [JsonPropertyName("value")] public required RunHandle Value { get; init; } }
+
+public sealed record ApplyReportRemoved : ApplyReport { [JsonPropertyName("value")] public required RemovedApplied Value { get; init; } }
+
+public sealed record ApplyReportRestored : ApplyReport { [JsonPropertyName("value")] public required RestoredData Value { get; init; } }
 
 public sealed record Archive
 {
@@ -1533,63 +1076,23 @@ public sealed record ArchivedData
 {
     [JsonPropertyName("folder")] public required string Folder { get; init; }
     [JsonPropertyName("subject")] public required Subject Subject { get; init; }
-    [JsonPropertyName("data")] public required Selector Data { get; init; }
+    [JsonPropertyName("data")] public required string Data { get; init; }
 }
 
-public sealed record ArchiverActivity
-{
-    [JsonPropertyName("succeeded"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Succeeded { get; init; }
-    [JsonPropertyName("failed"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Failed { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(AssetDetailsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AssetDetails(AssetDetailsDisk, AssetDetailsSnapshot, AssetDetailsAddress, AssetDetailsImage, JsonElement);
 
-public sealed class AssetDetailsClassifier : Operations.AlternativeClassifier<AssetDetails>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("disk") => typeof(AssetDetailsDisk),
-        _ when value.Has("snapshot") => typeof(AssetDetailsSnapshot),
-        _ when value.Has("address") => typeof(AssetDetailsAddress),
-        _ when value.Has("image") => typeof(AssetDetailsImage),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record AssetDetailsAddress { [JsonPropertyName("address")] public required ObservedAssetDetailsAddress Address { get; init; } }
 
-public sealed record AssetDetailsAddress
-{
-    [JsonPropertyName("address")] public required ObservedAssetDetailsAddress Address { get; init; }
-}
+public sealed record AssetDetailsDisk { [JsonPropertyName("disk")] public required ObservedAssetDetailsDisk Disk { get; init; } }
 
-public sealed record AssetDetailsDisk
-{
-    [JsonPropertyName("disk")] public required ObservedAssetDetailsDisk Disk { get; init; }
-}
+public sealed record AssetDetailsImage { [JsonPropertyName("image")] public required ObservedAssetDetailsImage Image { get; init; } }
 
-public sealed record AssetDetailsImage
-{
-    [JsonPropertyName("image")] public required ObservedAssetDetailsImage Image { get; init; }
-}
-
-public sealed record AssetDetailsSnapshot
-{
-    [JsonPropertyName("snapshot")] public required ObservedAssetDetailsSnapshot Snapshot { get; init; }
-}
+public sealed record AssetDetailsSnapshot { [JsonPropertyName("snapshot")] public required ObservedAssetDetailsSnapshot Snapshot { get; init; } }
 
 /// <summary>Maximum start attempts. Accepts a positive count or <c>unlimited</c>.</summary>
-[JsonUnion(TypeClassifier = typeof(AttemptsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Attempts(AttemptsUnlimited, uint, JsonElement);
-
-public sealed class AttemptsClassifier : Operations.AlternativeClassifier<Attempts>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(AttemptsUnlimited),
-        _ when value.IsInteger() => typeof(uint),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<AttemptsUnlimited>))]
 public enum AttemptsUnlimited
@@ -1626,59 +1129,31 @@ public sealed record Autoscale
 }
 
 /// <summary>Use of the copies of a program, and the value to keep it at.</summary>
-[JsonUnion(TypeClassifier = typeof(AutoscaleScalingTargetClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AutoscaleScalingTarget(AutoscaleScalingTargetCpu, AutoscaleScalingTargetMemory, AutoscaleScalingTargetRequests, AutoscaleScalingTargetQueueAge, JsonElement);
 
-public sealed class AutoscaleScalingTargetClassifier : Operations.AlternativeClassifier<AutoscaleScalingTarget>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("cpu") => typeof(AutoscaleScalingTargetCpu),
-        _ when value.Has("memory") => typeof(AutoscaleScalingTargetMemory),
-        _ when value.Has("requests") => typeof(AutoscaleScalingTargetRequests),
-        _ when value.Has("queueAge") => typeof(AutoscaleScalingTargetQueueAge),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Part of its CPU limit that a copy uses, at most 0.9.</summary>
-public sealed record AutoscaleScalingTargetCpu
-{
-    [JsonPropertyName("cpu")] public required double Cpu { get; init; }
-}
+public sealed record AutoscaleScalingTargetCpu { [JsonPropertyName("cpu")] public required double Cpu { get; init; } }
 
 /// <summary>Part of its memory limit that a copy uses, at most 0.9.</summary>
-public sealed record AutoscaleScalingTargetMemory
-{
-    [JsonPropertyName("memory")] public required double Memory { get; init; }
-}
+public sealed record AutoscaleScalingTargetMemory { [JsonPropertyName("memory")] public required double Memory { get; init; } }
 
 /// <summary>Age that the oldest job ready for the program may reach.</summary>
-public sealed record AutoscaleScalingTargetQueueAge
-{
-    [JsonPropertyName("queueAge")] public required string QueueAge { get; init; }
-}
+public sealed record AutoscaleScalingTargetQueueAge { [JsonPropertyName("queueAge")] public required string QueueAge { get; init; } }
 
 /// <summary>Requests per second that a copy gets.</summary>
-public sealed record AutoscaleScalingTargetRequests
-{
-    [JsonPropertyName("requests")] public required double Requests { get; init; }
-}
+public sealed record AutoscaleScalingTargetRequests { [JsonPropertyName("requests")] public required double Requests { get; init; } }
 
 /// <summary>Auto-generated discriminant enum variants</summary>
 [JsonConverter(typeof(WordConverter<Awaited>))]
 public closed record Awaited : IWord<Awaited>
 {
     private Awaited(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Time() : Awaited("time");
-
     public sealed record NextRun() : Awaited("nextRun");
-
     public sealed record Action() : Awaited("action");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Awaited(Word);
 
@@ -1689,7 +1164,6 @@ public closed record Awaited : IWord<Awaited>
         "action" => new Action(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -1701,34 +1175,14 @@ public sealed record AwaitedArchive
     [JsonPropertyName("owners")] public required IReadOnlyList<string> Owners { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(AwaitedSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AwaitedSource(AwaitedSourceArchive, AwaitedSourceContinuous, JsonElement);
 
-public sealed class AwaitedSourceClassifier : Operations.AlternativeClassifier<AwaitedSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("archive") => typeof(AwaitedSourceArchive),
-        _ when value.Has("continuous") => typeof(AwaitedSourceContinuous),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record AwaitedSourceArchive { [JsonPropertyName("archive")] public required Archive Archive { get; init; } }
 
-public sealed record AwaitedSourceArchive
-{
-    [JsonPropertyName("archive")] public required Archive Archive { get; init; }
-}
+public sealed record AwaitedSourceContinuous { [JsonPropertyName("continuous")] public required AwaitedSourceContinuousFields Continuous { get; init; } }
 
-public sealed record AwaitedSourceContinuous
-{
-    [JsonPropertyName("continuous")] public required AwaitedSourceContinuousFields Continuous { get; init; }
-}
-
-public sealed record AwaitedSourceContinuousFields
-{
-    [JsonPropertyName("recovery")] public required ServerRecovery Recovery { get; init; }
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record AwaitedSourceContinuousFields { [JsonPropertyName("recovery")] public required ServerRecovery Recovery { get; init; } }
 
 /// <summary>An EC2 instance in an AWS region. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
 public sealed record AwsEc2
@@ -1807,32 +1261,19 @@ public sealed record AwsS3
 }
 
 /// <summary>Throughput mode of a shared filesystem.</summary>
-[JsonUnion(TypeClassifier = typeof(AwsThroughputClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AwsThroughput(AwsThroughputProvisioned, AwsThroughputName, JsonElement);
-
-public sealed class AwsThroughputClassifier : Operations.AlternativeClassifier<AwsThroughput>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("provisioned") => typeof(AwsThroughputProvisioned),
-        _ when value.ValueKind is JsonValueKind.String => typeof(AwsThroughputName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<AwsThroughputName>))]
 public closed record AwsThroughputName : IWord<AwsThroughputName>
 {
     private AwsThroughputName(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Follow the load, and pay for each byte read or written.</summary>
     public sealed record Elastic() : AwsThroughputName("elastic");
-
     /// <summary>Follow the amount of stored data, with credits for bursts.</summary>
     public sealed record Bursting() : AwsThroughputName("bursting");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AwsThroughputName(Word);
 
@@ -1842,15 +1283,11 @@ public closed record AwsThroughputName : IWord<AwsThroughputName>
         "bursting" => new Bursting(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 /// <summary>Hold a fixed throughput in MiB per second.</summary>
-public sealed record AwsThroughputProvisioned
-{
-    [JsonPropertyName("provisioned")] public required uint Provisioned { get; init; }
-}
+public sealed record AwsThroughputProvisioned { [JsonPropertyName("provisioned")] public required uint Provisioned { get; init; } }
 
 public sealed record AwsZone
 {
@@ -1918,8 +1355,6 @@ public sealed record AzureFlexibleServer
     [JsonPropertyName("region")] public required string Region { get; init; }
     /// <summary>Resource group of the server.</summary>
     [JsonPropertyName("resourceGroup")] public required string ResourceGroup { get; init; }
-    /// <summary>The Flexible Server SKU tier.</summary>
-    [JsonPropertyName("tier")] public required string Tier { get; init; }
     /// <summary>The Flexible Server SKU name.</summary>
     [JsonPropertyName("size")] public required string Size { get; init; }
     /// <summary>Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and <c>runner</c> for the computer that applies. Omit to admit those machines alone.</summary>
@@ -1928,28 +1363,12 @@ public sealed record AzureFlexibleServer
 }
 
 /// <summary>An Azure image resource ID or a version of a platform image.</summary>
-[JsonUnion(TypeClassifier = typeof(AzureImageClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union AzureImage(AzureImageId, AzureImageMarketplace, JsonElement);
 
-public sealed class AzureImageClassifier : Operations.AlternativeClassifier<AzureImage>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("id") => typeof(AzureImageId),
-        _ when value.Has("marketplace") => typeof(AzureImageMarketplace),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record AzureImageId { [JsonPropertyName("id")] public required string Id { get; init; } }
 
-public sealed record AzureImageId
-{
-    [JsonPropertyName("id")] public required string Id { get; init; }
-}
-
-public sealed record AzureImageMarketplace
-{
-    [JsonPropertyName("marketplace")] public required AzureImageMarketplaceFields Marketplace { get; init; }
-}
+public sealed record AzureImageMarketplace { [JsonPropertyName("marketplace")] public required AzureImageMarketplaceFields Marketplace { get; init; } }
 
 public sealed record AzureImageMarketplaceFields
 {
@@ -1974,15 +1393,12 @@ public sealed record AzureLaunch
 public closed record AzureRedundancy : IWord<AzureRedundancy>
 {
     private AzureRedundancy(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Keep copies in several availability zones.</summary>
     public sealed record Zone() : AzureRedundancy("zone");
-
     /// <summary>Keep copies in one datacenter.</summary>
     public sealed record Local() : AzureRedundancy("local");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AzureRedundancy(Word);
 
@@ -1992,7 +1408,6 @@ public closed record AzureRedundancy : IWord<AzureRedundancy>
         "local" => new Local(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -2001,13 +1416,10 @@ public closed record AzureRedundancy : IWord<AzureRedundancy>
 public closed record AzureSecurity : IWord<AzureSecurity>
 {
     private AzureSecurity(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Standard() : AzureSecurity("standard");
-
     public sealed record TrustedLaunch() : AzureSecurity("trusted-launch");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : AzureSecurity(Word);
 
@@ -2017,7 +1429,6 @@ public closed record AzureSecurity : IWord<AzureSecurity>
         "trusted-launch" => new TrustedLaunch(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -2103,10 +1514,8 @@ public sealed record BackendCount
     [JsonPropertyName("count")] public required ulong Count { get; init; }
 }
 
-public sealed record BackendDelivery
-{
-    [JsonPropertyName("github.delivery")] public required GithubDelivery GithubDelivery { get; init; }
-}
+/// <summary>How a code host promotes revisions and manages previews of a backend.</summary>
+public sealed record BackendDelivery { [JsonPropertyName("github.delivery")] public required GithubDelivery GithubDelivery { get; init; } }
 
 /// <summary>Prebuilt container image.</summary>
 public sealed record BackendImage
@@ -2126,11 +1535,9 @@ public sealed record BackendStatus
 public closed record BackendType : IWord<BackendType>
 {
     private BackendType(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record ClientBackend() : BackendType("client backend");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : BackendType(Word);
 
@@ -2139,7 +1546,6 @@ public closed record BackendType : IWord<BackendType>
         "client backend" => new ClientBackend(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -2177,15 +1583,11 @@ public sealed record BackupForgetInput
 public closed record BackupKind : IWord<BackupKind>
 {
     private BackupKind(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Full() : BackupKind("full");
-
     public sealed record Differential() : BackupKind("differential");
-
     public sealed record Incremental() : BackupKind("incremental");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : BackupKind(Word);
 
@@ -2196,14 +1598,10 @@ public closed record BackupKind : IWord<BackupKind>
         "incremental" => new Incremental(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record BackupListBackups
-{
-    [JsonPropertyName("stores")] public required IReadOnlyList<StoredArchives> Stores { get; init; }
-}
+public sealed record BackupListBackups { [JsonPropertyName("stores")] public required IReadOnlyList<StoredArchives> Stores { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record BackupListInput
@@ -2244,7 +1642,6 @@ public sealed record BackupRemoveInput
 
 public sealed record BackupRemoveRemoval
 {
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("store")] public required Store Store { get; init; }
     [JsonPropertyName("source")] public required ArchivedData Source { get; init; }
@@ -2317,20 +1714,8 @@ public sealed record Balance
 }
 
 /// <summary>Source project built with its language toolchain and package manager.</summary>
-[JsonUnion(TypeClassifier = typeof(BaseClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Base(BaseNode, BasePython, BaseDotnet, BaseRust, JsonElement);
-
-public sealed class BaseClassifier : Operations.AlternativeClassifier<Base>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("node") => typeof(BaseNode),
-        _ when value.Has("python") => typeof(BasePython),
-        _ when value.Has("dotnet") => typeof(BaseDotnet),
-        _ when value.Has("rust") => typeof(BaseRust),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record BaseBackup
 {
@@ -2358,28 +1743,16 @@ public sealed record BaseBackups
 }
 
 /// <summary>A .NET project file. A process without an <c>entry</c> runs the executable named after the file, unless <c>build</c> replaces the build.</summary>
-public sealed record BaseDotnet
-{
-    [JsonPropertyName("dotnet")] public required Package Dotnet { get; init; }
-}
+public sealed record BaseDotnet { [JsonPropertyName("dotnet")] public required Package Dotnet { get; init; } }
 
 /// <summary>A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an <c>entry</c> runs <c>npm start</c>.</summary>
-public sealed record BaseNode
-{
-    [JsonPropertyName("node")] public required NodePackage Node { get; init; }
-}
+public sealed record BaseNode { [JsonPropertyName("node")] public required NodePackage Node { get; init; } }
 
 /// <summary>A Python project folder locked by uv, Poetry or pip. Each process states its <c>entry</c>.</summary>
-public sealed record BasePython
-{
-    [JsonPropertyName("python")] public required Package Python { get; init; }
-}
+public sealed record BasePython { [JsonPropertyName("python")] public required Package Python { get; init; } }
 
 /// <summary>A crate folder of a Cargo workspace. A process without an <c>entry</c> runs <c>bin</c>, unless <c>build</c> replaces the build.</summary>
-public sealed record BaseRust
-{
-    [JsonPropertyName("rust")] public required Crate Rust { get; init; }
-}
+public sealed record BaseRust { [JsonPropertyName("rust")] public required Crate Rust { get; init; } }
 
 public sealed record Basis
 {
@@ -2395,7 +1768,7 @@ public sealed record BasisScope
     [JsonPropertyName("except")] public required IReadOnlyList<string> Except { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "signal", TypeClassifier = typeof(Operations.CaseClassifier<Batch>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "signal", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(BatchMetrics), "metrics")]
 [JsonDerivedType(typeof(BatchLogs), "logs")]
 [JsonDerivedType(typeof(BatchTraces), "traces")]
@@ -2407,20 +1780,11 @@ public sealed record BatchUnrecognized : Batch
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record BatchLogs : Batch
-{
-    [JsonPropertyName("data")] public required JsonElement Data { get; init; }
-}
+public sealed record BatchLogs : Batch { [JsonPropertyName("data")] public required JsonElement Data { get; init; } }
 
-public sealed record BatchMetrics : Batch
-{
-    [JsonPropertyName("data")] public required JsonElement Data { get; init; }
-}
+public sealed record BatchMetrics : Batch { [JsonPropertyName("data")] public required JsonElement Data { get; init; } }
 
-public sealed record BatchTraces : Batch
-{
-    [JsonPropertyName("data")] public required JsonElement Data { get; init; }
-}
+public sealed record BatchTraces : Batch { [JsonPropertyName("data")] public required JsonElement Data { get; init; } }
 
 public sealed record Begun
 {
@@ -2445,7 +1809,7 @@ public sealed record BillingPeriod
     [JsonPropertyName("until")] public required string Until { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "provider", TypeClassifier = typeof(Operations.CaseClassifier<BillingScope>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "provider", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(BillingScopeGoogle), "google")]
 [JsonDerivedType(typeof(BillingScopeAws), "aws")]
 [JsonDerivedType(typeof(BillingScopeAzure), "azure")]
@@ -2471,10 +1835,7 @@ public sealed record BillingScopeAzure : BillingScope
     [JsonPropertyName("subscription")] public required string Subscription { get; init; }
 }
 
-public sealed record BillingScopeDigitalocean : BillingScope
-{
-    [JsonPropertyName("credential"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Credential { get; init; }
-}
+public sealed record BillingScopeDigitalocean : BillingScope { [JsonPropertyName("credential"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Credential { get; init; } }
 
 public sealed record BillingScopeGoogle : BillingScope
 {
@@ -2483,76 +1844,23 @@ public sealed record BillingScopeGoogle : BillingScope
     [JsonPropertyName("export"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Export { get; init; }
 }
 
-public sealed record BillingScopeHostinger : BillingScope
-{
-    [JsonPropertyName("credential"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Credential { get; init; }
-}
-
-/// <summary>Source of the daemon executable.</summary>
-[JsonUnion(TypeClassifier = typeof(BinaryClassifier))]
-public union Binary(BinaryFile, BinaryPresent, JsonElement);
-
-public sealed class BinaryClassifier : Operations.AlternativeClassifier<Binary>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("file") => typeof(BinaryFile),
-        _ when value.ValueKind is JsonValueKind.String => typeof(BinaryPresent),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<BinaryPresent>))]
-public enum BinaryPresent
-{
-    [JsonStringEnumMemberName("present")] Present,
-}
-
-/// <summary>Upload an executable from a path relative to the project. It gets the name the daemon's command starts with.</summary>
-public sealed record BinaryFile
-{
-    [JsonPropertyName("file")] public required string File { get; init; }
-}
+public sealed record BillingScopeHostinger : BillingScope { [JsonPropertyName("credential"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Credential { get; init; } }
 
 /// <summary>Object that satisfies a request: <c>existing</c> or <c>adopt</c> names one on the server that serves the app, <c>granted</c> one another environment grants, <c>endpoint</c> one elsewhere.</summary>
-[JsonUnion(TypeClassifier = typeof(BindingClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Binding(BindingExisting, BindingAdopt, BindingGranted, BindingEndpoint, JsonElement);
 
-public sealed class BindingClassifier : Operations.AlternativeClassifier<Binding>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("existing") => typeof(BindingExisting),
-        _ when value.Has("adopt") => typeof(BindingAdopt),
-        _ when value.Has("granted") => typeof(BindingGranted),
-        _ when value.Has("endpoint") => typeof(BindingEndpoint),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Database or bucket on that server to take over. The engine then manages it as one it created.</summary>
-public sealed record BindingAdopt
-{
-    [JsonPropertyName("adopt")] public required string Adopt { get; init; }
-}
+public sealed record BindingAdopt { [JsonPropertyName("adopt")] public required string Adopt { get; init; } }
 
 /// <summary>Endpoint of an object nobody manages here.</summary>
-public sealed record BindingEndpoint
-{
-    [JsonPropertyName("endpoint")] public required ExternalEndpoint Endpoint { get; init; }
-}
+public sealed record BindingEndpoint { [JsonPropertyName("endpoint")] public required ExternalEndpoint Endpoint { get; init; } }
 
 /// <summary>Database or bucket on that server to use. The engine gives the app a login and never changes or removes the object.</summary>
-public sealed record BindingExisting
-{
-    [JsonPropertyName("existing")] public required string Existing { get; init; }
-}
+public sealed record BindingExisting { [JsonPropertyName("existing")] public required string Existing { get; init; } }
 
 /// <summary>Object another environment grants to this one, at the revision you reviewed: <c>&lt;backend>/&lt;environment>/&lt;address>@&lt;revision></c>.</summary>
-public sealed record BindingGranted
-{
-    [JsonPropertyName("granted")] public required string Granted { get; init; }
-}
+public sealed record BindingGranted { [JsonPropertyName("granted")] public required string Granted { get; init; } }
 
 /// <summary>Capacity and optional provider disk type for the boot disk of a new machine.</summary>
 public sealed record BootDisk
@@ -2577,15 +1885,8 @@ public sealed record BorrowedObject
 {
     [JsonPropertyName("program")] public required string Program { get; init; }
     [JsonPropertyName("contract")] public required string Contract { get; init; }
-    [JsonPropertyName("missing")] public Absence? Missing { get; init; }
-    [JsonPropertyName("terms")] public Terms? Terms { get; init; }
+    [JsonPropertyName("import")] public required ImportReport Import { get; init; }
     [JsonPropertyName("usage")] public ProgramUse? Usage { get; init; }
-}
-
-public sealed record Branch
-{
-    [JsonPropertyName("age")] public required string Age { get; init; }
-    [JsonPropertyName("expires"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Expires { get; init; }
 }
 
 public sealed record BranchedArchive
@@ -2593,13 +1894,6 @@ public sealed record BranchedArchive
     [JsonPropertyName("archive")] public required Guid Archive { get; init; }
     [JsonPropertyName("captured")] public required string Captured { get; init; }
     [JsonPropertyName("database")] public required string Database { get; init; }
-}
-
-public sealed record BranchedDatabase
-{
-    [JsonPropertyName("url")] public required string Url { get; init; }
-    [JsonPropertyName("environment")] public required string Environment { get; init; }
-    [JsonPropertyName("expires")] public string? Expires { get; init; }
 }
 
 /// <summary>Object storage bucket with optional sharing, public reads, expiration, and object locks.</summary>
@@ -2653,39 +1947,16 @@ public sealed record BucketRestore
     [JsonPropertyName("operations")] public required IReadOnlyDictionary<string, BucketRestoreOperation> Operations { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(BucketRestoreOperationClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union BucketRestoreOperation(BucketRestoreOperationAdd, BucketRestoreOperationReplace, BucketRestoreOperationRemove, JsonElement);
 
-public sealed class BucketRestoreOperationClassifier : Operations.AlternativeClassifier<BucketRestoreOperation>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("add") => typeof(BucketRestoreOperationAdd),
-        _ when value.Has("replace") => typeof(BucketRestoreOperationReplace),
-        _ when value.Has("remove") => typeof(BucketRestoreOperationRemove),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record BucketRestoreOperationAdd { [JsonPropertyName("add")] public required BucketRestoreOperationAddFields Add { get; init; } }
 
-public sealed record BucketRestoreOperationAdd
-{
-    [JsonPropertyName("add")] public required BucketRestoreOperationAddFields Add { get; init; }
-}
+public sealed record BucketRestoreOperationAddFields { [JsonPropertyName("version"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Version { get; init; } }
 
-public sealed record BucketRestoreOperationAddFields
-{
-    [JsonPropertyName("version"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Version { get; init; }
-}
+public sealed record BucketRestoreOperationRemove { [JsonPropertyName("remove")] public required OperationRevision Remove { get; init; } }
 
-public sealed record BucketRestoreOperationRemove
-{
-    [JsonPropertyName("remove")] public required OperationRevision Remove { get; init; }
-}
-
-public sealed record BucketRestoreOperationReplace
-{
-    [JsonPropertyName("replace")] public required BucketRestoreOperationReplaceFields Replace { get; init; }
-}
+public sealed record BucketRestoreOperationReplace { [JsonPropertyName("replace")] public required BucketRestoreOperationReplaceFields Replace { get; init; } }
 
 public sealed record BucketRestoreOperationReplaceFields
 {
@@ -2694,37 +1965,17 @@ public sealed record BucketRestoreOperationReplaceFields
 }
 
 /// <summary>Input of a Dockerfile beside its context.</summary>
-[JsonUnion(TypeClassifier = typeof(BuildContextClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union BuildContext(BuildContextApp, BuildContextFolder, BuildContextImage, JsonElement);
 
-public sealed class BuildContextClassifier : Operations.AlternativeClassifier<BuildContext>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("app") => typeof(BuildContextApp),
-        _ when value.Has("folder") => typeof(BuildContextFolder),
-        _ when value.Has("image") => typeof(BuildContextImage),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Image that another app of this backend builds or names, for the same platform.</summary>
-public sealed record BuildContextApp
-{
-    [JsonPropertyName("app")] public required string App { get; init; }
-}
+public sealed record BuildContextApp { [JsonPropertyName("app")] public required string App { get; init; } }
 
 /// <summary>Folder relative to the repository root.</summary>
-public sealed record BuildContextFolder
-{
-    [JsonPropertyName("folder")] public required string Folder { get; init; }
-}
+public sealed record BuildContextFolder { [JsonPropertyName("folder")] public required string Folder { get; init; } }
 
 /// <summary>Existing container image pinned by digest.</summary>
-public sealed record BuildContextImage
-{
-    [JsonPropertyName("image")] public required string Image { get; init; }
-}
+public sealed record BuildContextImage { [JsonPropertyName("image")] public required string Image { get; init; } }
 
 public sealed record BuildImages
 {
@@ -2739,19 +1990,8 @@ public sealed record BuildSource
 }
 
 /// <summary>Builder of container images, chosen independently of the machines that run them.</summary>
-[JsonUnion(TypeClassifier = typeof(BuilderClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Builder(BuilderMachine, BuilderBuildkit, BuilderLocal, JsonElement);
-
-public sealed class BuilderClassifier : Operations.AlternativeClassifier<Builder>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("machine") => typeof(BuilderMachine),
-        _ when value.Has("buildkit") => typeof(BuilderBuildkit),
-        _ when value.ValueKind is JsonValueKind.String => typeof(BuilderLocal),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<BuilderLocal>))]
 public enum BuilderLocal
@@ -2760,16 +2000,10 @@ public enum BuilderLocal
 }
 
 /// <summary>BuildKit server that the computer that deploys can reach.</summary>
-public sealed record BuilderBuildkit
-{
-    [JsonPropertyName("buildkit")] public required Buildkit Buildkit { get; init; }
-}
+public sealed record BuilderBuildkit { [JsonPropertyName("buildkit")] public required Buildkit Buildkit { get; init; } }
 
 /// <summary>Docker of a machine in this environment, or of a server from one of its machine pools. A deployment that builds orders a member of the pool and gives it back afterwards. Neither runs a workload unless <c>place</c> names it.</summary>
-public sealed record BuilderMachine
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-}
+public sealed record BuilderMachine { [JsonPropertyName("machine")] public required string Machine { get; init; } }
 
 /// <summary>Address and TLS settings of a BuildKit server.</summary>
 public sealed record Buildkit
@@ -2837,32 +2071,17 @@ public sealed record CallerPathRoute
     [JsonPropertyName("from"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required IReadOnlyList<string>? From { get; init; }
 }
 
-public sealed record CapturedStream
-{
-    [JsonPropertyName("value")] public required CapturedText Value { get; init; }
-    [JsonPropertyName("omittedBytes")] public required ulong OmittedBytes { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(CapturedTextClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union CapturedText(CapturedTextEnds, string, JsonElement);
-
-public sealed class CapturedTextClassifier : Operations.AlternativeClassifier<CapturedText>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("first") && value.Has("last") => typeof(CapturedTextEnds),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record CapturedTextEnds
 {
     [JsonPropertyName("first")] public required string First { get; init; }
     [JsonPropertyName("last")] public required string Last { get; init; }
+    [JsonPropertyName("omittedBytes")] public required ulong OmittedBytes { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "type", TypeClassifier = typeof(Operations.CaseClassifier<Carrier>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "type", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(CarrierPeering), "peering")]
 [JsonDerivedType(typeof(CarrierMesh), "mesh")]
 [JsonDerivedType(typeof(CarrierNetwork), "network")]
@@ -2890,10 +2109,7 @@ public sealed record CarrierMesh : Carrier
     [JsonPropertyName("device")] public string? Device { get; init; }
 }
 
-public sealed record CarrierNetwork : Carrier
-{
-    [JsonPropertyName("network")] public required string Network { get; init; }
-}
+public sealed record CarrierNetwork : Carrier { [JsonPropertyName("network")] public required string Network { get; init; } }
 
 public sealed record CarrierOwn : Carrier;
 
@@ -2903,13 +2119,21 @@ public sealed record CarrierPeering : Carrier
     [JsonPropertyName("peer")] public required string Peer { get; init; }
 }
 
+/// <summary>Why the former version returns.</summary>
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union Cause(CauseExceeded, CauseFailed, CauseRequested, JsonElement);
+
+public sealed record CauseExceeded { [JsonPropertyName("exceeded")] public required IReadOnlyList<CauseMeasure> Exceeded { get; init; } }
+
+public sealed record CauseFailed { [JsonPropertyName("failed")] public required string Failed { get; init; } }
+
 public sealed record CauseInterval
 {
     [JsonPropertyName("low")] public required Duration Low { get; init; }
     [JsonPropertyName("high")] public required Duration High { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "signal", TypeClassifier = typeof(Operations.CaseClassifier<CauseMeasure>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "signal", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(CauseMeasureLatency), "latency")]
 [JsonDerivedType(typeof(CauseMeasureErrors), "errors")]
 [JsonDerivedType(typeof(CauseMeasureRestarts), "restarts")]
@@ -2942,6 +2166,8 @@ public sealed record CauseMeasureRestarts : CauseMeasure
     [JsonPropertyName("limit")] public required uint Limit { get; init; }
 }
 
+public sealed record CauseRequested { [JsonPropertyName("requested")] public required string Requested { get; init; } }
+
 /// <summary>Certificate authority that issues over ACME, in place of Let's Encrypt.</summary>
 public sealed record CertificateAuthority
 {
@@ -2952,32 +2178,19 @@ public sealed record CertificateAuthority
 }
 
 /// <summary>Proof that a hostname is yours, as a certificate authority asks for it.</summary>
-[JsonUnion(TypeClassifier = typeof(ChallengeClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Challenge(ChallengeName, AddressedZone, JsonElement);
-
-public sealed class ChallengeClassifier : Operations.AlternativeClassifier<Challenge>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(ChallengeName),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(AddressedZone),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<ChallengeName>))]
 public closed record ChallengeName : IWord<ChallengeName>
 {
     private ChallengeName(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Answer at port 80 of the only entrance. It proves hostnames that lead there, and no wildcard.</summary>
     public sealed record Http() : ChallengeName("http");
-
     /// <summary>Record in the zone of the hostname, or in the environment's where the engine cannot write the former. It also proves wildcards and names nobody can reach yet.</summary>
     public sealed record Dns() : ChallengeName("dns");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ChallengeName(Word);
 
@@ -2987,45 +2200,17 @@ public closed record ChallengeName : IWord<ChallengeName>
         "dns" => new Dns(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
-
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<ChangeCapacity>))]
-[JsonDerivedType(typeof(ChangeCapacityExhausted), "exhausted")]
-[JsonDerivedType(typeof(ChangeCapacityEvicting), "evicting")]
-[JsonDerivedType(typeof(ChangeCapacitySufficient), "sufficient")]
-[JsonDerivedType(typeof(ChangeCapacityUnrecognized))]
-public closed record ChangeCapacity;
-
-public sealed record ChangeCapacityUnrecognized : ChangeCapacity
-{
-    [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
-}
-
-public sealed record ChangeCapacityEvicting : ChangeCapacity
-{
-    [JsonPropertyName("limit")] public required ulong Limit { get; init; }
-}
-
-public sealed record ChangeCapacityExhausted : ChangeCapacity
-{
-    [JsonPropertyName("limit")] public required ulong Limit { get; init; }
-}
-
-public sealed record ChangeCapacitySufficient : ChangeCapacity;
 
 [JsonConverter(typeof(WordConverter<ChangeEngine>))]
 public closed record ChangeEngine : IWord<ChangeEngine>
 {
     private ChangeEngine(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Valkey() : ChangeEngine("valkey");
-
     public sealed record Redis() : ChangeEngine("redis");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ChangeEngine(Word);
 
@@ -3035,7 +2220,6 @@ public closed record ChangeEngine : IWord<ChangeEngine>
         "redis" => new Redis(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -3049,19 +2233,13 @@ public sealed record ChangeFirewall
 public closed record ChangeInterruption : IWord<ChangeInterruption>
 {
     private ChangeInterruption(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record None() : ChangeInterruption("none");
-
     public sealed record Queries() : ChangeInterruption("queries");
-
     public sealed record Connections() : ChangeInterruption("connections");
-
     public sealed record Service() : ChangeInterruption("service");
-
     public sealed record Unknown() : ChangeInterruption("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ChangeInterruption(Word);
 
@@ -3074,7 +2252,33 @@ public closed record ChangeInterruption : IWord<ChangeInterruption>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
+    public sealed override string ToString() => Word;
+}
 
+/// <summary>Auto-generated discriminant enum variants</summary>
+[JsonConverter(typeof(WordConverter<ChangeKind>))]
+public closed record ChangeKind : IWord<ChangeKind>
+{
+    private ChangeKind(string word) => Word = word;
+    public string Word { get; }
+
+    public sealed record Drain() : ChangeKind("drain");
+    public sealed record Replacement() : ChangeKind("replacement");
+    public sealed record Resize() : ChangeKind("resize");
+    public sealed record Retirement() : ChangeKind("retirement");
+    public sealed record Update() : ChangeKind("update");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : ChangeKind(Word);
+
+    public static ChangeKind Parse(string word) => word switch
+    {
+        "drain" => new Drain(),
+        "replacement" => new Replacement(),
+        "resize" => new Resize(),
+        "retirement" => new Retirement(),
+        "update" => new Update(),
+        _ => new Unrecognized(word),
+    };
     public sealed override string ToString() => Word;
 }
 
@@ -3082,15 +2286,11 @@ public closed record ChangeInterruption : IWord<ChangeInterruption>
 public closed record ChangePart : IWord<ChangePart>
 {
     private ChangePart(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Sources() : ChangePart("sources");
-
     public sealed record Capacity() : ChangePart("capacity");
-
     public sealed record Endpoint() : ChangePart("endpoint");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ChangePart(Word);
 
@@ -3101,62 +2301,31 @@ public closed record ChangePart : IWord<ChangePart>
         "endpoint" => new Endpoint(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(ChangeReasonClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ChangeReason(ChangeReasonDeclared, ChangeReasonDrifted, ChangeReasonRequired, ChangeReasonAdopted, ChangeReasonName, JsonElement);
 
-public sealed class ChangeReasonClassifier : Operations.AlternativeClassifier<ChangeReason>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("declared") => typeof(ChangeReasonDeclared),
-        _ when value.Has("drifted") => typeof(ChangeReasonDrifted),
-        _ when value.Has("required") => typeof(ChangeReasonRequired),
-        _ when value.Has("adopted") => typeof(ChangeReasonAdopted),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ChangeReasonName),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record ChangeReasonAdopted { [JsonPropertyName("adopted")] public required string Adopted { get; init; } }
 
-public sealed record ChangeReasonAdopted
-{
-    [JsonPropertyName("adopted")] public required string Adopted { get; init; }
-}
+public sealed record ChangeReasonDeclared { [JsonPropertyName("declared")] public required IReadOnlyList<string> Declared { get; init; } }
 
-public sealed record ChangeReasonDeclared
-{
-    [JsonPropertyName("declared")] public required IReadOnlyList<string> Declared { get; init; }
-}
-
-public sealed record ChangeReasonDrifted
-{
-    [JsonPropertyName("drifted")] public required IReadOnlyList<string> Drifted { get; init; }
-}
+public sealed record ChangeReasonDrifted { [JsonPropertyName("drifted")] public required IReadOnlyList<string> Drifted { get; init; } }
 
 [JsonConverter(typeof(WordConverter<ChangeReasonName>))]
 public closed record ChangeReasonName : IWord<ChangeReasonName>
 {
     private ChangeReasonName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Missing() : ChangeReasonName("missing");
-
     public sealed record Unrecorded() : ChangeReasonName("unrecorded");
-
     public sealed record Undeclared() : ChangeReasonName("undeclared");
-
     public sealed record Unfinished() : ChangeReasonName("unfinished");
-
     public sealed record Stopped() : ChangeReasonName("stopped");
-
     public sealed record Requested() : ChangeReasonName("requested");
-
     public sealed record Standing() : ChangeReasonName("standing");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ChangeReasonName(Word);
 
@@ -3171,13 +2340,18 @@ public closed record ChangeReasonName : IWord<ChangeReasonName>
         "standing" => new Standing(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record ChangeReasonRequired
+public sealed record ChangeReasonRequired { [JsonPropertyName("required")] public required string Required { get; init; } }
+
+public sealed record ChangeRestoration
 {
-    [JsonPropertyName("required")] public required string Required { get; init; }
+    [JsonPropertyName("id")] public required Guid Id { get; init; }
+    [JsonPropertyName("system")] public required ulong System { get; init; }
+    [JsonPropertyName("database")] public required string Database { get; init; }
+    [JsonPropertyName("former")] public required uint Former { get; init; }
+    [JsonPropertyName("limit")] public required int Limit { get; init; }
 }
 
 public sealed record ChangedTable
@@ -3213,19 +2387,13 @@ public sealed record Charge
 public closed record ChargeCategory : IWord<ChargeCategory>
 {
     private ChargeCategory(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Usage() : ChargeCategory("Usage");
-
     public sealed record Purchase() : ChargeCategory("Purchase");
-
     public sealed record Tax() : ChargeCategory("Tax");
-
     public sealed record Credit() : ChargeCategory("Credit");
-
     public sealed record Adjustment() : ChargeCategory("Adjustment");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ChargeCategory(Word);
 
@@ -3238,7 +2406,6 @@ public closed record ChargeCategory : IWord<ChargeCategory>
         "Adjustment" => new Adjustment(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -3265,7 +2432,7 @@ public sealed record Checkout
 {
     [JsonPropertyName("folder")] public required OsString Folder { get; init; }
     [JsonPropertyName("containerPorts")] public IReadOnlyDictionary<string, int>? ContainerPorts { get; init; }
-    [JsonPropertyName("databases")] public IReadOnlyDictionary<string, BranchedDatabase>? Databases { get; init; }
+    [JsonPropertyName("databases")] public IReadOnlyDictionary<string, string>? Databases { get; init; }
     [JsonPropertyName("disk")] public OsString? Disk { get; init; }
     [JsonPropertyName("docker")] public CheckoutDocker? Docker { get; init; }
     [JsonPropertyName("guest")] public Docker? Guest { get; init; }
@@ -3277,13 +2444,6 @@ public sealed record CheckoutDocker
 {
     [JsonPropertyName("daemon")] public required string Daemon { get; init; }
     [JsonPropertyName("socket")] public required string Socket { get; init; }
-}
-
-public sealed record Checksums
-{
-    [JsonPropertyName("failures")] public required ulong Failures { get; init; }
-    [JsonPropertyName("databases")] public required IReadOnlyList<string> Databases { get; init; }
-    [JsonPropertyName("last_failure"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? LastFailure { get; init; }
 }
 
 public sealed record Choice
@@ -3308,23 +2468,8 @@ public sealed record ClaimRemovalHolder
     [JsonPropertyName("started")] public required string Started { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ClearedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Cleared(ClearedRows, ClearedUnmatched, ClearedCronJob, ClearedQueue, ClearedSubscription, ClearedForeignServer, ClearedLargeObjects, JsonElement);
-
-public sealed class ClearedClassifier : Operations.AlternativeClassifier<Cleared>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("rows") => typeof(ClearedRows),
-        _ when value.Has("unmatched") => typeof(ClearedUnmatched),
-        _ when value.Has("cron-job") => typeof(ClearedCronJob),
-        _ when value.Has("queue") => typeof(ClearedQueue),
-        _ when value.Has("subscription") => typeof(ClearedSubscription),
-        _ when value.Has("foreign-server") => typeof(ClearedForeignServer),
-        _ when value.Has("large-objects") => typeof(ClearedLargeObjects),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record ClearedCopy
 {
@@ -3333,40 +2478,19 @@ public sealed record ClearedCopy
     [JsonPropertyName("jobs")] public IReadOnlyDictionary<string, IReadOnlyDictionary<string, ulong>>? Jobs { get; init; }
 }
 
-public sealed record ClearedCronJob
-{
-    [JsonPropertyName("cron-job")] public required string CronJob { get; init; }
-}
+public sealed record ClearedCronJob { [JsonPropertyName("cron-job")] public required string CronJob { get; init; } }
 
-public sealed record ClearedForeignServer
-{
-    [JsonPropertyName("foreign-server")] public required string ForeignServer { get; init; }
-}
+public sealed record ClearedForeignServer { [JsonPropertyName("foreign-server")] public required string ForeignServer { get; init; } }
 
-public sealed record ClearedLargeObjects
-{
-    [JsonPropertyName("large-objects")] public required ulong LargeObjects { get; init; }
-}
+public sealed record ClearedLargeObjects { [JsonPropertyName("large-objects")] public required ulong LargeObjects { get; init; } }
 
-public sealed record ClearedQueue
-{
-    [JsonPropertyName("queue")] public required string Queue { get; init; }
-}
+public sealed record ClearedQueue { [JsonPropertyName("queue")] public required string Queue { get; init; } }
 
-public sealed record ClearedRows
-{
-    [JsonPropertyName("rows")] public required string Rows { get; init; }
-}
+public sealed record ClearedRows { [JsonPropertyName("rows")] public required string Rows { get; init; } }
 
-public sealed record ClearedSubscription
-{
-    [JsonPropertyName("subscription")] public required string Subscription { get; init; }
-}
+public sealed record ClearedSubscription { [JsonPropertyName("subscription")] public required string Subscription { get; init; } }
 
-public sealed record ClearedUnmatched
-{
-    [JsonPropertyName("unmatched")] public required string Unmatched { get; init; }
-}
+public sealed record ClearedUnmatched { [JsonPropertyName("unmatched")] public required string Unmatched { get; init; } }
 
 public sealed record ClosedEntrance
 {
@@ -3413,28 +2537,12 @@ public sealed record CloudflareZone
 }
 
 /// <summary>Cluster your team runs, or K3s that the engine installs.</summary>
-[JsonUnion(TypeClassifier = typeof(ClusterDistributionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ClusterDistribution(ClusterDistributionKubernetes, ClusterDistributionK3s, JsonElement);
 
-public sealed class ClusterDistributionClassifier : Operations.AlternativeClassifier<ClusterDistribution>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("kubernetes") => typeof(ClusterDistributionKubernetes),
-        _ when value.Has("k3s") => typeof(ClusterDistributionK3s),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record ClusterDistributionK3s { [JsonPropertyName("k3s")] public required K3s K3s { get; init; } }
 
-public sealed record ClusterDistributionK3s
-{
-    [JsonPropertyName("k3s")] public required K3s K3s { get; init; }
-}
-
-public sealed record ClusterDistributionKubernetes
-{
-    [JsonPropertyName("kubernetes")] public required Kubernetes Kubernetes { get; init; }
-}
+public sealed record ClusterDistributionKubernetes { [JsonPropertyName("kubernetes")] public required Kubernetes Kubernetes { get; init; } }
 
 public sealed record ClusterInstallation
 {
@@ -3443,23 +2551,10 @@ public sealed record ClusterInstallation
     [JsonPropertyName("libraries")] public IReadOnlyList<string>? Libraries { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ClusterProgramClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ClusterProgram(ClusterProgramVersion, ClusterProgramTask, JsonElement);
 
-public sealed class ClusterProgramClassifier : Operations.AlternativeClassifier<ClusterProgram>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("version") => typeof(ClusterProgramVersion),
-        _ when value.Has("task") => typeof(ClusterProgramTask),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record ClusterProgramTask
-{
-    [JsonPropertyName("task")] public required ClusterProgramTaskFields Task { get; init; }
-}
+public sealed record ClusterProgramTask { [JsonPropertyName("task")] public required ClusterProgramTaskFields Task { get; init; } }
 
 public sealed record ClusterProgramTaskFields
 {
@@ -3467,15 +2562,9 @@ public sealed record ClusterProgramTaskFields
     [JsonPropertyName("progress")] public required string Progress { get; init; }
 }
 
-public sealed record ClusterProgramVersion
-{
-    [JsonPropertyName("version")] public required ClusterProgramVersionFields Version { get; init; }
-}
+public sealed record ClusterProgramVersion { [JsonPropertyName("version")] public required ClusterProgramVersionFields Version { get; init; } }
 
-public sealed record ClusterProgramVersionFields
-{
-    [JsonPropertyName("copies")] public required uint Copies { get; init; }
-}
+public sealed record ClusterProgramVersionFields { [JsonPropertyName("copies")] public required uint Copies { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record ClusterRecoverInput
@@ -3590,7 +2679,7 @@ public sealed record Component
     [JsonPropertyName("exception"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required AppException? Exception { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "status", TypeClassifier = typeof(Operations.CaseClassifier<ComponentUpdate>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "status", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ComponentUpdateWaiting), "waiting")]
 [JsonDerivedType(typeof(ComponentUpdateStarted), "started")]
 [JsonDerivedType(typeof(ComponentUpdateSubmitted), "submitted")]
@@ -3614,10 +2703,7 @@ public sealed record ComponentUpdateAdvanced : ComponentUpdate
     [JsonPropertyName("activity"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Activity? Activity { get; init; }
 }
 
-public sealed record ComponentUpdateCompleted : ComponentUpdate
-{
-    [JsonPropertyName("since")] public required string Since { get; init; }
-}
+public sealed record ComponentUpdateCompleted : ComponentUpdate { [JsonPropertyName("since")] public required string Since { get; init; } }
 
 public sealed record ComponentUpdateFailed : ComponentUpdate
 {
@@ -3631,10 +2717,7 @@ public sealed record ComponentUpdatePending : ComponentUpdate
     [JsonPropertyName("reason")] public required string Reason { get; init; }
 }
 
-public sealed record ComponentUpdatePreparing : ComponentUpdate
-{
-    [JsonPropertyName("since")] public required string Since { get; init; }
-}
+public sealed record ComponentUpdatePreparing : ComponentUpdate { [JsonPropertyName("since")] public required string Since { get; init; } }
 
 public sealed record ComponentUpdateStarted : ComponentUpdate
 {
@@ -3667,17 +2750,12 @@ public sealed record ComponentUpdateWithheld : ComponentUpdate
 public closed record ComputeResource : IWord<ComputeResource>
 {
     private ComputeResource(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Cpu() : ComputeResource("cpu");
-
     public sealed record Memory() : ComputeResource("memory");
-
     public sealed record Gpu() : ComputeResource("gpu");
-
     public sealed record Disk() : ComputeResource("disk");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ComputeResource(Word);
 
@@ -3689,14 +2767,13 @@ public closed record ComputeResource : IWord<ComputeResource>
         "disk" => new Disk(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record ConfigInput;
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "by", TypeClassifier = typeof(Operations.CaseClassifier<Confirmation>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "by", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ConfirmationObservers), "observers")]
 [JsonDerivedType(typeof(ConfirmationOperator), "operator")]
 [JsonDerivedType(typeof(ConfirmationSupplier), "supplier")]
@@ -3720,24 +2797,17 @@ public sealed record ConfirmationOperator : Confirmation
     [JsonPropertyName("isOff")] public required bool IsOff { get; init; }
 }
 
-public sealed record ConfirmationSupplier : Confirmation
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record ConfirmationSupplier : Confirmation { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
 [JsonConverter(typeof(WordConverter<Conflict>))]
 public closed record Conflict : IWord<Conflict>
 {
     private Conflict(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Refuse() : Conflict("refuse");
-
     public sealed record Amend() : Conflict("amend");
-
     public sealed record Supersede() : Conflict("supersede");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Conflict(Word);
 
@@ -3748,7 +2818,6 @@ public closed record Conflict : IWord<Conflict>
         "supersede" => new Supersede(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -3794,13 +2863,10 @@ public sealed record Connection
 public closed record ConnectorStage : IWord<ConnectorStage>
 {
     private ConnectorStage(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Renewing() : ConnectorStage("renewing");
-
     public sealed record Ended() : ConnectorStage("ended");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ConnectorStage(Word);
 
@@ -3810,11 +2876,10 @@ public closed record ConnectorStage : IWord<ConnectorStage>
         "ended" => new Ended(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Consumer>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ConsumerDraining), "draining")]
 [JsonDerivedType(typeof(ConsumerJobs), "jobs")]
 [JsonDerivedType(typeof(ConsumerPlan), "plan")]
@@ -3835,22 +2900,13 @@ public sealed record ConsumerUnrecognized : Consumer
 
 public sealed record ConsumerCurrent : Consumer;
 
-public sealed record ConsumerDraining : Consumer
-{
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record ConsumerDraining : Consumer { [JsonPropertyName("until")] public required string Until { get; init; } }
 
 public sealed record ConsumerImport : Consumer;
 
-public sealed record ConsumerJobs : Consumer
-{
-    [JsonPropertyName("queue")] public required string Queue { get; init; }
-}
+public sealed record ConsumerJobs : Consumer { [JsonPropertyName("queue")] public required string Queue { get; init; } }
 
-public sealed record ConsumerPlan : Consumer
-{
-    [JsonPropertyName("id")] public required Guid Id { get; init; }
-}
+public sealed record ConsumerPlan : Consumer { [JsonPropertyName("id")] public required Guid Id { get; init; } }
 
 public sealed record ConsumerRecovery : Consumer;
 
@@ -3862,9 +2918,9 @@ public sealed record ConsumerServing : Consumer;
 
 public sealed record ConsumerUnreadJobs : Consumer;
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Contact>))]
-[JsonDerivedType(typeof(ContactReachable), "reachable")]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ContactSilent), "silent")]
+[JsonDerivedType(typeof(ContactReachable), "reachable")]
 [JsonDerivedType(typeof(ContactUnknown), "unknown")]
 [JsonDerivedType(typeof(ContactUnrecognized))]
 public closed record Contact;
@@ -3876,7 +2932,6 @@ public sealed record ContactUnrecognized : Contact
 
 public sealed record ContactReachable : Contact
 {
-    [JsonPropertyName("boot"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Guid? Boot { get; init; }
     [JsonPropertyName("at")] public required string At { get; init; }
     [JsonPropertyName("missed_by")] public required IReadOnlyList<string> MissedBy { get; init; }
 }
@@ -3888,21 +2943,20 @@ public sealed record ContactSilent : Contact
     [JsonPropertyName("of")] public required ulong Of { get; init; }
 }
 
-public sealed record ContactUnknown : Contact
-{
-    [JsonPropertyName("reason")] public required Unobserved Reason { get; init; }
-}
+public sealed record ContactUnknown : Contact { [JsonPropertyName("reason")] public required Unobserved Reason { get; init; } }
 
-/// <summary>Readiness, liveness and shutdown settings for an application process or container.</summary>
+/// <summary>Readiness, liveness and shutdown settings for a process, container or daemon.</summary>
 public sealed record ContainerLifecycle
 {
+    /// <summary>Time to become ready after a start. Defaults to <c>1m</c>. (default: "1m")</summary>
+    [JsonPropertyName("startTimeout")] public required string StartTimeout { get; init; }
     /// <summary>Shutdown signal and grace period. (default: {"within":"10s"})</summary>
     [JsonPropertyName("stop")] public required LifecycleStop Stop { get; init; }
     /// <summary>Time that open connections, such as WebSockets, may go on after a copy gets no new requests and before it is told to stop. It ends early once none is left. Defaults to the grace period of <c>stop</c>.</summary>
     [JsonPropertyName("drain")] public string? Drain { get; init; }
-    /// <summary>Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the copies when the database is down, and belongs in <c>ready</c>. Local runs do not probe.</summary>
+    /// <summary>Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the program when the database is down, and belongs in <c>ready</c>. Local runs do not probe.</summary>
     [JsonPropertyName("live")] public Live? Live { get; init; }
-    /// <summary>Readiness probe. By default the health check of the image decides, then a connection to <c>port</c>. Without either, it is ready once it runs.</summary>
+    /// <summary>Readiness probe. By default the health check of the image decides, then a connection to <c>port</c>. Without either, and for a daemon, it is ready once it runs.</summary>
     [JsonPropertyName("ready")] public Ready? Ready { get; init; }
     /// <summary>How the program takes up a file whose <c>change</c> is <c>reload</c>. By default it gets the signal <c>HUP</c>.</summary>
     [JsonPropertyName("reload")] public Reload? Reload { get; init; }
@@ -3930,54 +2984,23 @@ public sealed record ContainerUsage
     [JsonPropertyName("sample"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ContainerUsageSample? Sample { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ContainerUsageContainerClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ContainerUsageContainer(ContainerState, UnavailableReading, JsonElement);
 
-public sealed class ContainerUsageContainerClassifier : Operations.AlternativeClassifier<ContainerUsageContainer>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("time") && value.Has("status") && value.Has("started") && value.Has("finished") && value.Has("exit") && value.Has("restarts") && value.Has("health") && value.Has("failing_streak") && value.Has("cpu_limit") && value.Has("memory_limit_bytes") && value.Has("task_limit") && value.Has("network_mode") => typeof(ContainerState),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(ContainerUsageSampleClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ContainerUsageSample(Measurements, UnavailableReading, JsonElement);
 
-public sealed class ContainerUsageSampleClassifier : Operations.AlternativeClassifier<ContainerUsageSample>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("time") && value.Has("cpu") && value.Has("cores") && value.Has("online_cpus") && value.Has("throttling") && value.Has("memory") && value.Has("tasks") && value.Has("networks") && value.Has("disk_bytes") => typeof(Measurements),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(ContentionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Contention(ContentionName, ExclusiveUse, JsonElement);
-
-public sealed class ContentionClassifier : Operations.AlternativeClassifier<Contention>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ => typeof(ContentionName),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<ContentionName>))]
 public closed record ContentionName : IWord<ContentionName>
 {
     private ContentionName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Capacity() : ContentionName("capacity");
-
     public sealed record Surge() : ContentionName("surge");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ContentionName(Word);
 
@@ -3987,7 +3010,6 @@ public closed record ContentionName : IWord<ContentionName>
         "surge" => new Surge(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -4041,7 +3063,29 @@ public sealed record ControllerRemoveInput
     [JsonPropertyName("machine")] public required string Machine { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<ControllerStatus>))]
+[JsonConverter(typeof(WordConverter<ControllerRole>))]
+public closed record ControllerRole : IWord<ControllerRole>
+{
+    private ControllerRole(string word) => Word = word;
+    public string Word { get; }
+
+    public sealed record Standby() : ControllerRole("standby");
+    public sealed record Leader() : ControllerRole("leader");
+    public sealed record Offline() : ControllerRole("offline");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : ControllerRole(Word);
+
+    public static ControllerRole Parse(string word) => word switch
+    {
+        "standby" => new Standby(),
+        "leader" => new Leader(),
+        "offline" => new Offline(),
+        _ => new Unrecognized(word),
+    };
+    public sealed override string ToString() => Word;
+}
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ControllerStatusReported), "reported")]
 [JsonDerivedType(typeof(ControllerStatusMoved), "moved")]
 [JsonDerivedType(typeof(ControllerStatusEnrolled), "enrolled")]
@@ -4054,10 +3098,7 @@ public sealed record ControllerStatusUnrecognized : ControllerStatus
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record ControllerStatusEnrolled : ControllerStatus
-{
-    [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; }
-}
+public sealed record ControllerStatusEnrolled : ControllerStatus { [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; } }
 
 public sealed record ControllerStatusFailure
 {
@@ -4072,21 +3113,18 @@ public sealed record ControllerStatusInput
     [JsonPropertyName("environment")] public required string Environment { get; init; }
 }
 
-public sealed record ControllerStatusMoved : ControllerStatus
-{
-    [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; }
-}
+public sealed record ControllerStatusMoved : ControllerStatus { [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; } }
 
 public sealed record ControllerStatusReported : ControllerStatus
 {
     [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; }
-    [JsonPropertyName("active")] public required bool Active { get; init; }
+    [JsonPropertyName("role")] public required ControllerRole Role { get; init; }
     [JsonPropertyName("lastSeen")] public required string LastSeen { get; init; }
     [JsonPropertyName("engine")] public required RunningEngine Engine { get; init; }
     [JsonPropertyName("failures")] public required IReadOnlyDictionary<string, ControllerStatusFailure> Failures { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<ControllerStatusRequest>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ControllerStatusRequestOpen), "open")]
 [JsonDerivedType(typeof(ControllerStatusRequestWithheld), "withheld")]
 [JsonDerivedType(typeof(ControllerStatusRequestFulfilled), "fulfilled")]
@@ -4101,22 +3139,13 @@ public sealed record ControllerStatusRequestUnrecognized : ControllerStatusReque
 
 public sealed record ControllerStatusRequestFulfilled : ControllerStatusRequest;
 
-public sealed record ControllerStatusRequestOpen : ControllerStatusRequest
-{
-    [JsonPropertyName("version")] public required string Version { get; init; }
-}
+public sealed record ControllerStatusRequestOpen : ControllerStatusRequest { [JsonPropertyName("version")] public required string Version { get; init; } }
 
 public sealed record ControllerStatusRequestRefused : ControllerStatusRequest;
 
-public sealed record ControllerStatusRequestWithheld : ControllerStatusRequest
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record ControllerStatusRequestWithheld : ControllerStatusRequest { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
-public sealed record ControllerStatusUnread : ControllerStatus
-{
-    [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; }
-}
+public sealed record ControllerStatusUnread : ControllerStatus { [JsonPropertyName("requested"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ControllerStatusRequest? Requested { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record ControllerUpdateInput
@@ -4130,7 +3159,6 @@ public sealed record Copied
     [JsonPropertyName("copy")] public required DataCopy Copy { get; init; }
     [JsonPropertyName("empty")] public required IReadOnlyList<string> Empty { get; init; }
     [JsonPropertyName("omitted")] public required IReadOnlyList<string> Omitted { get; init; }
-    [JsonPropertyName("branches")] public IReadOnlyDictionary<string, Branch>? Branches { get; init; }
     [JsonPropertyName("original")] public Original? Original { get; init; }
     [JsonPropertyName("unbranched")] public IReadOnlyList<string>? Unbranched { get; init; }
 }
@@ -4161,15 +3189,11 @@ public sealed record CopyInput
 public closed record CopyMethod : IWord<CopyMethod>
 {
     private CopyMethod(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Branch() : CopyMethod("branch");
-
     public sealed record CloneCase() : CopyMethod("clone");
-
     public sealed record Restore() : CopyMethod("restore");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : CopyMethod(Word);
 
@@ -4180,7 +3204,6 @@ public closed record CopyMethod : IWord<CopyMethod>
         "restore" => new Restore(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -4212,82 +3235,35 @@ public sealed record CopyOrderNetwork
     [JsonPropertyName("public")] public bool? Public { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(CopyOrderSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union CopyOrderSource(CopyOrderSourceNetwork, CopyOrderSourceMachine, CopyOrderSourceTag, CopyOrderSourceSecurityGroup, CopyOrderSourceOther, JsonElement);
 
-public sealed class CopyOrderSourceClassifier : Operations.AlternativeClassifier<CopyOrderSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("network") => typeof(CopyOrderSourceNetwork),
-        _ when value.Has("machine") => typeof(CopyOrderSourceMachine),
-        _ when value.Has("tag") => typeof(CopyOrderSourceTag),
-        _ when value.Has("securityGroup") => typeof(CopyOrderSourceSecurityGroup),
-        _ when value.Has("other") => typeof(CopyOrderSourceOther),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record CopyOrderSourceMachine { [JsonPropertyName("machine")] public required string Machine { get; init; } }
 
-public sealed record CopyOrderSourceMachine
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-}
+public sealed record CopyOrderSourceNetwork { [JsonPropertyName("network")] public required string Network { get; init; } }
 
-public sealed record CopyOrderSourceNetwork
-{
-    [JsonPropertyName("network")] public required string Network { get; init; }
-}
+public sealed record CopyOrderSourceOther { [JsonPropertyName("other")] public required string Other { get; init; } }
 
-public sealed record CopyOrderSourceOther
-{
-    [JsonPropertyName("other")] public required string Other { get; init; }
-}
+public sealed record CopyOrderSourceSecurityGroup { [JsonPropertyName("securityGroup")] public required string SecurityGroup { get; init; } }
 
-public sealed record CopyOrderSourceSecurityGroup
-{
-    [JsonPropertyName("securityGroup")] public required string SecurityGroup { get; init; }
-}
+public sealed record CopyOrderSourceTag { [JsonPropertyName("tag")] public required string Tag { get; init; } }
 
-public sealed record CopyOrderSourceTag
-{
-    [JsonPropertyName("tag")] public required string Tag { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(CopySourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union CopySource(CopySourceCheckout, CopySourceEnvironment, CopySourceBranch, JsonElement);
 
-public sealed class CopySourceClassifier : Operations.AlternativeClassifier<CopySource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("checkout") => typeof(CopySourceCheckout),
-        _ when value.Has("environment") => typeof(CopySourceEnvironment),
-        _ when value.Has("branch") => typeof(CopySourceBranch),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record CopySourceBranch
-{
-    [JsonPropertyName("branch")] public required CopySourceBranchFields Branch { get; init; }
-}
+public sealed record CopySourceBranch { [JsonPropertyName("branch")] public required CopySourceBranchFields Branch { get; init; } }
 
 public sealed record CopySourceBranchFields
 {
     [JsonPropertyName("name")] public required string Name { get; init; }
     [JsonPropertyName("archive")] public required Guid Archive { get; init; }
     [JsonPropertyName("server")] public required string Server { get; init; }
+    [JsonPropertyName("expires"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Expires { get; init; }
 }
 
-public sealed record CopySourceCheckout
-{
-    [JsonPropertyName("checkout")] public required string Checkout { get; init; }
-}
+public sealed record CopySourceCheckout { [JsonPropertyName("checkout")] public required string Checkout { get; init; } }
 
-public sealed record CopySourceEnvironment
-{
-    [JsonPropertyName("environment")] public required CopySourceEnvironmentFields Environment { get; init; }
-}
+public sealed record CopySourceEnvironment { [JsonPropertyName("environment")] public required CopySourceEnvironmentFields Environment { get; init; } }
 
 public sealed record CopySourceEnvironmentFields
 {
@@ -4295,7 +3271,7 @@ public sealed record CopySourceEnvironmentFields
     [JsonPropertyName("archive")] public required Guid Archive { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<CopyStatus>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(CopyStatusStarting), "starting")]
 [JsonDerivedType(typeof(CopyStatusLeaving), "leaving")]
 [JsonDerivedType(typeof(CopyStatusServing), "serving")]
@@ -4406,8 +3382,8 @@ public sealed record Copying
 public sealed record CopyingBilling
 {
     [JsonPropertyName("includesCreation")] public required bool IncludesCreation { get; init; }
-    [JsonPropertyName("minimumSeconds")] public required ulong MinimumSeconds { get; init; }
-    [JsonPropertyName("incrementSeconds")] public required ulong IncrementSeconds { get; init; }
+    [JsonPropertyName("minimum")] public required string Minimum { get; init; }
+    [JsonPropertyName("increment")] public required string Increment { get; init; }
 }
 
 public sealed record Cores
@@ -4454,15 +3430,11 @@ public sealed record CostReport
 public closed record Course : IWord<Course>
 {
     private Course(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Forward() : Course("forward");
-
     public sealed record Withdraw() : Course("withdraw");
-
     public sealed record Forget() : Course("forget");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Course(Word);
 
@@ -4473,13 +3445,12 @@ public closed record Course : IWord<Course>
         "forget" => new Forget(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 public sealed record Coverage
 {
-    [JsonPropertyName("archived")] public required IReadOnlyList<Selector> Archived { get; init; }
+    [JsonPropertyName("archived")] public required IReadOnlyList<string> Archived { get; init; }
     [JsonPropertyName("excluded")] public required IReadOnlyList<Exclusion> Excluded { get; init; }
 }
 
@@ -4516,7 +3487,7 @@ public sealed record CreatedArchives
     [JsonPropertyName("failures")] public IReadOnlyList<OperationResultFailure<JsonElement?>>? Failures { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<Current>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(CurrentExternal), "external")]
 [JsonDerivedType(typeof(CurrentExited), "exited")]
 [JsonDerivedType(typeof(CurrentServing), "serving")]
@@ -4538,10 +3509,7 @@ public sealed record CurrentAccount
     [JsonPropertyName("isConfirmed")] public required bool IsConfirmed { get; init; }
 }
 
-public sealed record CurrentCompleted : Current
-{
-    [JsonPropertyName("source"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Source { get; init; }
-}
+public sealed record CurrentCompleted : Current { [JsonPropertyName("source"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Source { get; init; } }
 
 public sealed record CurrentExited : Current
 {
@@ -4572,32 +3540,30 @@ public sealed record CurrentServing : Current
     [JsonPropertyName("restarts")] public required uint Restarts { get; init; }
 }
 
-public sealed record Cutoff
-{
-    [JsonPropertyName("earliest")] public required string Earliest { get; init; }
-    [JsonPropertyName("latest")] public required string Latest { get; init; }
-}
-
 /// <summary>Native service managed by launchd on macOS or systemd on Linux.</summary>
 public sealed record Daemon
 {
     [JsonPropertyName("id")] public required string Id { get; init; }
     /// <summary>Program and its arguments. The program is a name on the search path of the host, a path from <c>/</c>, or the name an uploaded <c>binary</c> gets there.</summary>
     [JsonPropertyName("command")] public required IReadOnlyList<string> Command { get; init; }
-    /// <summary>Executable source. Defaults to a program already installed on the host. (default: "present")</summary>
-    [JsonPropertyName("binary")] public required Binary Binary { get; init; }
     /// <summary>Service manager scope. Defaults to the user scope locally and system scope in named environments.</summary>
     [JsonPropertyName("scope"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required DaemonScope? Scope { get; init; }
     /// <summary>Resource limits for the daemon. (default: {})</summary>
     [JsonPropertyName("limits")] public required Limits Limits { get; init; }
-    /// <summary>Startup, restart, readiness, liveness and shutdown settings. (default: {"attempts":"unlimited","start":"automatic","stop":{"within":"10s"}})</summary>
-    [JsonPropertyName("keep")] public required Supervision Keep { get; init; }
+    /// <summary>When it starts. Defaults to <c>automatic</c>, which is at login for user daemons and at boot for system daemons. (default: "automatic")</summary>
+    [JsonPropertyName("start")] public required Start Start { get; init; }
+    /// <summary>Maximum number of start attempts. Unlimited by default. (default: "unlimited")</summary>
+    [JsonPropertyName("attempts")] public required Attempts Attempts { get; init; }
+    /// <summary>Readiness, liveness and shutdown settings. (default: {"startTimeout":"1m","stop":{"within":"10s"}})</summary>
+    [JsonPropertyName("keep")] public required ContainerLifecycle Keep { get; init; }
     /// <summary>Native ID of an existing object to take over. The engine then manages it as one it created.</summary>
     [JsonPropertyName("adopt")] public string? Adopt { get; init; }
     /// <summary>Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and <c>apply</c> waits for the rest.</summary>
     [JsonPropertyName("after")] public IReadOnlyList<string>? After { get; init; }
     /// <summary>Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</summary>
     [JsonPropertyName("aliases")] public IReadOnlyList<string>? Aliases { get; init; }
+    /// <summary>Executable to upload, by its path relative to the project. It gets the name the command starts with. Omit for a program already installed on the host.</summary>
+    [JsonPropertyName("binary")] public string? Binary { get; init; }
     /// <summary>Working directory. Defaults to the engine directory for the service's scope.</summary>
     [JsonPropertyName("cwd")] public string? Cwd { get; init; }
     /// <summary>Process environment. The default <c>PATH</c> is used unless overridden here.</summary>
@@ -4610,14 +3576,20 @@ public sealed record Daemon
     [JsonPropertyName("logs")] public Logs? Logs { get; init; }
     /// <summary>UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</summary>
     [JsonPropertyName("mark")] public Guid? Mark { get; init; }
+    /// <summary>What the daemon tells systemd with <c>sd_notify</c>, in place of a probe in <c>keep.ready</c>.</summary>
+    [JsonPropertyName("notify")] public Notify? Notify { get; init; }
     /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
     [JsonPropertyName("protect")] public bool? Protect { get; init; }
+    /// <summary>Restart policy after exit. Daemons restart after failure by default.</summary>
+    [JsonPropertyName("restart")] public Restart? Restart { get; init; }
     /// <summary>Run the command to completion on a calendar instead of running as a continuous service.</summary>
     [JsonPropertyName("schedule")] public Schedule? Schedule { get; init; }
     /// <summary>Time a scheduled command may run before it is stopped.</summary>
     [JsonPropertyName("timeout")] public string? Timeout { get; init; }
     /// <summary>Username for a system service. Defaults to <c>root</c>.</summary>
     [JsonPropertyName("user")] public string? User { get; init; }
+    /// <summary>Longest time between two <c>WATCHDOG=1</c> messages of the daemon to systemd, which restarts it after a longer silence.</summary>
+    [JsonPropertyName("watchdog")] public string? Watchdog { get; init; }
 }
 
 public sealed record DaemonInstance
@@ -4653,15 +3625,12 @@ public sealed record DaemonRestartInput
 public closed record DaemonScope : IWord<DaemonScope>
 {
     private DaemonScope(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Run under the current user's service manager.</summary>
     public sealed record User() : DaemonScope("user");
-
     /// <summary>Run under the system service manager.</summary>
     public sealed record System() : DaemonScope("system");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DaemonScope(Word);
 
@@ -4671,7 +3640,6 @@ public closed record DaemonScope : IWord<DaemonScope>
         "system" => new System(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -4686,32 +3654,12 @@ public sealed record DaemonStatusInput
     [JsonPropertyName("machine")] public string? Machine { get; init; }
 }
 
-public sealed record Dashboard
-{
-    [JsonPropertyName("url")] public required string Url { get; init; }
-}
+public sealed record Dashboard { [JsonPropertyName("url")] public required string Url { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(DataClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Data(DataDatabase, DataKeyValue, DataKeys, DataBucket, DataVolume, DataServer, JsonElement);
 
-public sealed class DataClassifier : Operations.AlternativeClassifier<Data>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("database") => typeof(DataDatabase),
-        _ when value.Has("keyValue") => typeof(DataKeyValue),
-        _ when value.Has("keys") => typeof(DataKeys),
-        _ when value.Has("bucket") => typeof(DataBucket),
-        _ when value.Has("volume") => typeof(DataVolume),
-        _ when value.Has("server") => typeof(DataServer),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record DataBucket
-{
-    [JsonPropertyName("bucket")] public required DataBucketFields Bucket { get; init; }
-}
+public sealed record DataBucket { [JsonPropertyName("bucket")] public required DataBucketFields Bucket { get; init; } }
 
 public sealed record DataBucketFields
 {
@@ -4728,30 +3676,20 @@ public sealed record DataCopy
     [JsonPropertyName("schedules")] public string? Schedules { get; init; }
 }
 
-public sealed record DataDatabase
-{
-    [JsonPropertyName("database")] public required Database Database { get; init; }
-}
+public sealed record DataDatabase { [JsonPropertyName("database")] public required Database Database { get; init; } }
 
 [JsonConverter(typeof(WordConverter<DataEffect>))]
 public closed record DataEffect : IWord<DataEffect>
 {
     private DataEffect(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record None() : DataEffect("none");
-
     public sealed record Retained() : DataEffect("retained");
-
     public sealed record Copied() : DataEffect("copied");
-
     public sealed record Rewritten() : DataEffect("rewritten");
-
     public sealed record Deleted() : DataEffect("deleted");
-
     public sealed record Unknown() : DataEffect("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DataEffect(Word);
 
@@ -4765,19 +3703,12 @@ public closed record DataEffect : IWord<DataEffect>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record DataKeyValue
-{
-    [JsonPropertyName("keyValue")] public required string KeyValue { get; init; }
-}
+public sealed record DataKeyValue { [JsonPropertyName("keyValue")] public required string KeyValue { get; init; } }
 
-public sealed record DataKeys
-{
-    [JsonPropertyName("keys")] public required DataKeysFields Keys { get; init; }
-}
+public sealed record DataKeys { [JsonPropertyName("keys")] public required DataKeysFields Keys { get; init; } }
 
 public sealed record DataKeysFields
 {
@@ -4785,27 +3716,25 @@ public sealed record DataKeysFields
     [JsonPropertyName("namespace")] public required string Namespace { get; init; }
 }
 
-public sealed record DataServer
+public sealed record DataOutcome
 {
-    [JsonPropertyName("server")] public required string Server { get; init; }
+    [JsonPropertyName("data")] public required Data Data { get; init; }
+    [JsonPropertyName("on")] public required string On { get; init; }
+    [JsonPropertyName("owners")] public required IReadOnlyList<string> Owners { get; init; }
+    [JsonPropertyName("outcome")] public required RestoreOutcome Outcome { get; init; }
+    [JsonPropertyName("logins")] public RecoveredLogins? Logins { get; init; }
+    [JsonPropertyName("reached")] public RecoveryEnd? Reached { get; init; }
+    [JsonPropertyName("verified")] public VerifiedRestore? Verified { get; init; }
 }
 
-public sealed record DataVolume
-{
-    [JsonPropertyName("volume")] public required string Volume { get; init; }
-}
+public sealed record DataServer { [JsonPropertyName("server")] public required string Server { get; init; } }
+
+public sealed record DataVolume { [JsonPropertyName("volume")] public required string Volume { get; init; } }
 
 public sealed record Database
 {
     [JsonPropertyName("instance")] public required string Instance { get; init; }
     [JsonPropertyName("name")] public required string Name { get; init; }
-}
-
-public sealed record DatabaseAge
-{
-    [JsonPropertyName("transaction_age")] public required ulong TransactionAge { get; init; }
-    [JsonPropertyName("multixact_age")] public required ulong MultixactAge { get; init; }
-    [JsonPropertyName("nears_wraparound")] public required bool NearsWraparound { get; init; }
 }
 
 public sealed record DatabaseMember
@@ -4840,15 +3769,11 @@ public sealed record DatabaseReport<T>
 public closed record DatabaseRole : IWord<DatabaseRole>
 {
     private DatabaseRole(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Writer() : DatabaseRole("writer");
-
     public sealed record Standby() : DatabaseRole("standby");
-
     public sealed record Joining() : DatabaseRole("joining");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DatabaseRole(Word);
 
@@ -4859,7 +3784,6 @@ public closed record DatabaseRole : IWord<DatabaseRole>
         "joining" => new Joining(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -4914,6 +3838,32 @@ public sealed record Dataset
     [JsonPropertyName("image")] public required string Image { get; init; }
 }
 
+public sealed record DatasetRehearsal
+{
+    [JsonPropertyName("currentKeys")] public required ulong CurrentKeys { get; init; }
+    [JsonPropertyName("archivedKeys")] public required ulong ArchivedKeys { get; init; }
+    [JsonPropertyName("usedMemory")] public required ulong UsedMemory { get; init; }
+    [JsonPropertyName("capacity")] public required DatasetRehearsalCapacity Capacity { get; init; }
+}
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
+[JsonDerivedType(typeof(DatasetRehearsalCapacityExhausted), "exhausted")]
+[JsonDerivedType(typeof(DatasetRehearsalCapacityEvicting), "evicting")]
+[JsonDerivedType(typeof(DatasetRehearsalCapacitySufficient), "sufficient")]
+[JsonDerivedType(typeof(DatasetRehearsalCapacityUnrecognized))]
+public closed record DatasetRehearsalCapacity;
+
+public sealed record DatasetRehearsalCapacityUnrecognized : DatasetRehearsalCapacity
+{
+    [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
+}
+
+public sealed record DatasetRehearsalCapacityEvicting : DatasetRehearsalCapacity { [JsonPropertyName("limit")] public required ulong Limit { get; init; } }
+
+public sealed record DatasetRehearsalCapacityExhausted : DatasetRehearsalCapacity { [JsonPropertyName("limit")] public required ulong Limit { get; init; } }
+
+public sealed record DatasetRehearsalCapacitySufficient : DatasetRehearsalCapacity;
+
 public sealed record DatasetRestoration
 {
     [JsonPropertyName("id")] public required Guid Id { get; init; }
@@ -4940,21 +3890,14 @@ public sealed record DeadLetter
 public closed record DeadLetterCause : IWord<DeadLetterCause>
 {
     private DeadLetterCause(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Cancelled() : DeadLetterCause("cancelled");
-
     public sealed record Failed() : DeadLetterCause("failed");
-
     public sealed record Attempts() : DeadLetterCause("attempts");
-
     public sealed record Expired() : DeadLetterCause("expired");
-
     public sealed record Diverged() : DeadLetterCause("diverged");
-
     public sealed record Invalid() : DeadLetterCause("invalid");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DeadLetterCause(Word);
 
@@ -4968,22 +3911,11 @@ public closed record DeadLetterCause : IWord<DeadLetterCause>
         "invalid" => new Invalid(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(DecisionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Decision(DecisionId, DecisionAbsent);
-
-public sealed class DecisionClassifier : Operations.AlternativeClassifier<Decision>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("id") => typeof(DecisionId),
-        _ when value.ValueKind is JsonValueKind.String => typeof(DecisionAbsent),
-        _ => null,
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<DecisionAbsent>))]
 public enum DecisionAbsent
@@ -4992,50 +3924,30 @@ public enum DecisionAbsent
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record DecisionId
-{
-    [JsonPropertyName("id")] public required string Id { get; init; }
-}
+public sealed record DecisionId { [JsonPropertyName("id")] public required string Id { get; init; } }
 
 [JsonConverter(typeof(WordConverter<DefaultAlert>))]
 public closed record DefaultAlert : IWord<DefaultAlert>
 {
     private DefaultAlert(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record RouteUnreachable() : DefaultAlert("route-unreachable");
-
     public sealed record BackupLate() : DefaultAlert("backup-late");
-
     public sealed record RecoveryPointLate() : DefaultAlert("recovery-point-late");
-
     public sealed record CertificateExpiring() : DefaultAlert("certificate-expiring");
-
     public sealed record MachineSilent() : DefaultAlert("machine-silent");
-
     public sealed record CollectionLate() : DefaultAlert("collection-late");
-
     public sealed record DiskFull() : DefaultAlert("disk-full");
-
     public sealed record DeadJob() : DefaultAlert("dead-job");
-
     public sealed record RelayStuck() : DefaultAlert("relay-stuck");
-
     public sealed record RestartLoop() : DefaultAlert("restart-loop");
-
     public sealed record DatabaseUnreachable() : DefaultAlert("database-unreachable");
-
     public sealed record RehearsalLate() : DefaultAlert("rehearsal-late");
-
     public sealed record Drift() : DefaultAlert("drift");
-
     public sealed record DutyFailing() : DefaultAlert("duty-failing");
-
     public sealed record ControllerSilent() : DefaultAlert("controller-silent");
-
     public sealed record DemandUnmet() : DefaultAlert("demand-unmet");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DefaultAlert(Word);
 
@@ -5059,7 +3971,6 @@ public closed record DefaultAlert : IWord<DefaultAlert>
         "demand-unmet" => new DemandUnmet(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -5072,46 +3983,12 @@ public sealed record DefinitionRefusal
 
 public sealed record DefinitionSite
 {
-    [JsonPropertyName("subject")] public required DefinitionSubject Subject { get; init; }
+    [JsonPropertyName("subject")] public required string Subject { get; init; }
     [JsonPropertyName("field")] public required IReadOnlyList<DefinitionSiteFieldItem> Field { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(DefinitionSiteFieldItemClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union DefinitionSiteFieldItem(ulong, string, JsonElement);
-
-public sealed class DefinitionSiteFieldItemClassifier : Operations.AlternativeClassifier<DefinitionSiteFieldItem>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.IsInteger() => typeof(ulong),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(DefinitionSubjectClassifier))]
-public union DefinitionSubject(DefinitionSubjectDeclared, DefinitionSubjectBackend, JsonElement);
-
-public sealed class DefinitionSubjectClassifier : Operations.AlternativeClassifier<DefinitionSubject>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("declared") => typeof(DefinitionSubjectDeclared),
-        _ when value.ValueKind is JsonValueKind.String => typeof(DefinitionSubjectBackend),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<DefinitionSubjectBackend>))]
-public enum DefinitionSubjectBackend
-{
-    [JsonStringEnumMemberName("backend")] Backend,
-}
-
-public sealed record DefinitionSubjectDeclared
-{
-    [JsonPropertyName("declared")] public required string Declared { get; init; }
-}
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record DeliveryInput
@@ -5131,7 +4008,7 @@ public sealed record DeliveryInput
     [JsonPropertyName("repository")] public string? Repository { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<DeliveryReport>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(DeliveryReportWorkflow), "workflow")]
 [JsonDerivedType(typeof(DeliveryReportPlan), "plan")]
 [JsonDerivedType(typeof(DeliveryReportPreview), "preview")]
@@ -5145,48 +4022,27 @@ public sealed record DeliveryReportUnrecognized : DeliveryReport
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record DeliveryReportApplied : DeliveryReport
-{
-    [JsonPropertyName("value")] public required ApplyReport Value { get; init; }
-}
+public sealed record DeliveryReportApplied : DeliveryReport { [JsonPropertyName("value")] public required ApplyReport Value { get; init; } }
 
-public sealed record DeliveryReportDrift : DeliveryReport
-{
-    [JsonPropertyName("value")] public required DriftReport Value { get; init; }
-}
+public sealed record DeliveryReportDrift : DeliveryReport { [JsonPropertyName("value")] public required DriftReport Value { get; init; } }
 
-public sealed record DeliveryReportPlan : DeliveryReport
-{
-    [JsonPropertyName("value")] public required PromotePlan Value { get; init; }
-}
+public sealed record DeliveryReportPlan : DeliveryReport { [JsonPropertyName("value")] public required PromotePlan Value { get; init; } }
 
-public sealed record DeliveryReportPreview : DeliveryReport
-{
-    [JsonPropertyName("value")] public required Summary Value { get; init; }
-}
+public sealed record DeliveryReportPreview : DeliveryReport { [JsonPropertyName("value")] public required Summary Value { get; init; } }
 
-public sealed record DeliveryReportWorkflow : DeliveryReport
-{
-    [JsonPropertyName("value")] public required IReadOnlyDictionary<string, JsonElement> Value { get; init; }
-}
+public sealed record DeliveryReportWorkflow : DeliveryReport { [JsonPropertyName("value")] public required IReadOnlyDictionary<string, JsonElement> Value { get; init; } }
 
 [JsonConverter(typeof(WordConverter<DeliveryState>))]
 public closed record DeliveryState : IWord<DeliveryState>
 {
     private DeliveryState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Sending() : DeliveryState("sending");
-
     public sealed record Throttled() : DeliveryState("throttled");
-
     public sealed record Pending() : DeliveryState("pending");
-
     public sealed record Refused() : DeliveryState("refused");
-
     public sealed record Accepted() : DeliveryState("accepted");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DeliveryState(Word);
 
@@ -5199,36 +4055,21 @@ public closed record DeliveryState : IWord<DeliveryState>
         "accepted" => new Accepted(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(DeliveryWithheldClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union DeliveryWithheld(DeliveryWithheldRepeats, DeliveryWithheldName, JsonElement);
-
-public sealed class DeliveryWithheldClassifier : Operations.AlternativeClassifier<DeliveryWithheld>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("repeats") => typeof(DeliveryWithheldRepeats),
-        _ when value.ValueKind is JsonValueKind.String => typeof(DeliveryWithheldName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<DeliveryWithheldName>))]
 public closed record DeliveryWithheldName : IWord<DeliveryWithheldName>
 {
     private DeliveryWithheldName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Acknowledged() : DeliveryWithheldName("acknowledged");
-
     public sealed record Silenced() : DeliveryWithheldName("silenced");
-
     public sealed record Refused() : DeliveryWithheldName("refused");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DeliveryWithheldName(Word);
 
@@ -5239,14 +4080,10 @@ public closed record DeliveryWithheldName : IWord<DeliveryWithheldName>
         "refused" => new Refused(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record DeliveryWithheldRepeats
-{
-    [JsonPropertyName("repeats")] public required Guid Repeats { get; init; }
-}
+public sealed record DeliveryWithheldRepeats { [JsonPropertyName("repeats")] public required Guid Repeats { get; init; } }
 
 public sealed record Demand
 {
@@ -5298,7 +4135,6 @@ public sealed record DeploymentServer
 
 public sealed record Deployments
 {
-    /// <summary>(default: [])</summary>
     [JsonPropertyName("completed")] public required IReadOnlyList<Completion> Completed { get; init; }
     [JsonPropertyName("pending")] public Begun? Pending { get; init; }
 }
@@ -5409,13 +4245,10 @@ public sealed record DiskDiskKind
 public closed record DiskFilesystem : IWord<DiskFilesystem>
 {
     private DiskFilesystem(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Ext4() : DiskFilesystem("ext4");
-
     public sealed record Xfs() : DiskFilesystem("xfs");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DiskFilesystem(Word);
 
@@ -5425,45 +4258,17 @@ public closed record DiskFilesystem : IWord<DiskFilesystem>
         "xfs" => new Xfs(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
-}
-
-/// <summary>Azure resource group or Incus storage pool that holds the disk.</summary>
-[JsonUnion(TypeClassifier = typeof(DiskPlacementClassifier))]
-public union DiskPlacement(DiskPlacementResourceGroup, DiskPlacementStoragePool, JsonElement);
-
-public sealed class DiskPlacementClassifier : Operations.AlternativeClassifier<DiskPlacement>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("resourceGroup") => typeof(DiskPlacementResourceGroup),
-        _ when value.Has("storagePool") => typeof(DiskPlacementStoragePool),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record DiskPlacementResourceGroup
-{
-    [JsonPropertyName("resourceGroup")] public required string ResourceGroup { get; init; }
-}
-
-public sealed record DiskPlacementStoragePool
-{
-    [JsonPropertyName("storagePool")] public required string StoragePool { get; init; }
 }
 
 [JsonConverter(typeof(WordConverter<DiskRetention>))]
 public closed record DiskRetention : IWord<DiskRetention>
 {
     private DiskRetention(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Retain() : DiskRetention("retain");
-
     public sealed record Delete() : DiskRetention("delete");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DiskRetention(Word);
 
@@ -5473,32 +4278,7 @@ public closed record DiskRetention : IWord<DiskRetention>
         "delete" => new Delete(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
-}
-
-/// <summary>Position at which the provider attaches the disk.</summary>
-[JsonUnion(TypeClassifier = typeof(DiskSlotClassifier))]
-public union DiskSlot(DiskSlotDevice, DiskSlotLun, JsonElement);
-
-public sealed class DiskSlotClassifier : Operations.AlternativeClassifier<DiskSlot>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("device") => typeof(DiskSlotDevice),
-        _ when value.Has("lun") => typeof(DiskSlotLun),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record DiskSlotDevice
-{
-    [JsonPropertyName("device")] public required string Device { get; init; }
-}
-
-public sealed record DiskSlotLun
-{
-    [JsonPropertyName("lun")] public required uint Lun { get; init; }
 }
 
 /// <summary>Point-in-time copy of a disk.</summary>
@@ -5524,14 +4304,6 @@ public sealed record DiskSpace
 {
     [JsonPropertyName("capacityBytes")] public required ulong CapacityBytes { get; init; }
     [JsonPropertyName("availableBytes")] public required ulong AvailableBytes { get; init; }
-}
-
-public sealed record DiskSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedDisk> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
 }
 
 public sealed record Distribution
@@ -5562,7 +4334,7 @@ public sealed record DivergedMember
     [JsonPropertyName("messages")] public IReadOnlyList<DivergedMessages>? Messages { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<DivergedMessages>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(DivergedMessagesAccepted), "accepted")]
 [JsonDerivedType(typeof(DivergedMessagesUnsent), "unsent")]
 [JsonDerivedType(typeof(DivergedMessagesLost), "lost")]
@@ -5614,32 +4386,18 @@ public sealed record Docker
     [JsonPropertyName("start")] public DockerStart? Start { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(DockerCleanupClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union DockerCleanup(DockerCleanupNeeded, DockerCleanupName, JsonElement);
-
-public sealed class DockerCleanupClassifier : Operations.AlternativeClassifier<DockerCleanup>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("needed") => typeof(DockerCleanupNeeded),
-        _ when value.ValueKind is JsonValueKind.String => typeof(DockerCleanupName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<DockerCleanupName>))]
 public closed record DockerCleanupName : IWord<DockerCleanupName>
 {
     private DockerCleanupName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Absent() : DockerCleanupName("absent");
-
     public sealed record Foreign() : DockerCleanupName("foreign");
-
     public sealed record Removed() : DockerCleanupName("removed");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : DockerCleanupName(Word);
 
@@ -5650,14 +4408,10 @@ public closed record DockerCleanupName : IWord<DockerCleanupName>
         "removed" => new Removed(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record DockerCleanupNeeded
-{
-    [JsonPropertyName("needed")] public required IReadOnlyList<string> Needed { get; init; }
-}
+public sealed record DockerCleanupNeeded { [JsonPropertyName("needed")] public required IReadOnlyList<string> Needed { get; init; } }
 
 public sealed record DockerContainer
 {
@@ -5725,50 +4479,10 @@ public sealed record Duration
     [JsonPropertyName("nanos")] public required uint Nanos { get; init; }
 }
 
-public sealed record Edge
-{
-    [JsonPropertyName("cloudflare.tunnel")] public required CloudflareTunnel CloudflareTunnel { get; init; }
-}
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union Effect(EffectContainer, EffectNetwork, EffectProgram, EffectServer, EffectHost, EffectRecords, EffectObject, EffectRelease, EffectStorage, EffectForgotten, EffectName, JsonElement);
 
-[JsonUnion(TypeClassifier = typeof(EffectClassifier))]
-public union Effect(EffectContainer, EffectNetwork, EffectProgram, EffectServer, EffectHost, EffectRecords, EffectObject, EffectRelease, EffectStorage, EffectClaim, EffectForgotten, EffectName, JsonElement);
-
-public sealed class EffectClassifier : Operations.AlternativeClassifier<Effect>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("container") => typeof(EffectContainer),
-        _ when value.Has("network") => typeof(EffectNetwork),
-        _ when value.Has("program") => typeof(EffectProgram),
-        _ when value.Has("server") => typeof(EffectServer),
-        _ when value.Has("host") => typeof(EffectHost),
-        _ when value.Has("records") => typeof(EffectRecords),
-        _ when value.Has("object") => typeof(EffectObject),
-        _ when value.Has("release") => typeof(EffectRelease),
-        _ when value.Has("storage") => typeof(EffectStorage),
-        _ when value.Has("claim") => typeof(EffectClaim),
-        _ when value.Has("forgotten") => typeof(EffectForgotten),
-        _ when value.ValueKind is JsonValueKind.String => typeof(EffectName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record EffectClaim
-{
-    [JsonPropertyName("claim")] public required EffectClaimFields Claim { get; init; }
-}
-
-public sealed record EffectClaimFields
-{
-    [JsonPropertyName("cluster")] public required string Cluster { get; init; }
-    [JsonPropertyName("name")] public required string Name { get; init; }
-    [JsonPropertyName("uid")] public required string Uid { get; init; }
-}
-
-public sealed record EffectContainer
-{
-    [JsonPropertyName("container")] public required EffectContainerFields Container { get; init; }
-}
+public sealed record EffectContainer { [JsonPropertyName("container")] public required EffectContainerFields Container { get; init; } }
 
 public sealed record EffectContainerFields
 {
@@ -5779,15 +4493,9 @@ public sealed record EffectContainerFields
     [JsonPropertyName("volumes")] public required IReadOnlyList<string> Volumes { get; init; }
 }
 
-public sealed record EffectForgotten
-{
-    [JsonPropertyName("forgotten")] public required RemovalForgotten Forgotten { get; init; }
-}
+public sealed record EffectForgotten { [JsonPropertyName("forgotten")] public required RemovalForgotten Forgotten { get; init; } }
 
-public sealed record EffectHost
-{
-    [JsonPropertyName("host")] public required EffectHostFields Host { get; init; }
-}
+public sealed record EffectHost { [JsonPropertyName("host")] public required EffectHostFields Host { get; init; } }
 
 public sealed record EffectHostFields
 {
@@ -5799,13 +4507,10 @@ public sealed record EffectHostFields
 public closed record EffectName : IWord<EffectName>
 {
     private EffectName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Volume() : EffectName("volume");
-
     public sealed record Units() : EffectName("units");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : EffectName(Word);
 
@@ -5815,24 +4520,14 @@ public closed record EffectName : IWord<EffectName>
         "units" => new Units(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record EffectNetwork
-{
-    [JsonPropertyName("network")] public required IReadOnlyList<string> Network { get; init; }
-}
+public sealed record EffectNetwork { [JsonPropertyName("network")] public required IReadOnlyList<string> Network { get; init; } }
 
-public sealed record EffectObject
-{
-    [JsonPropertyName("object"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Object { get; init; }
-}
+public sealed record EffectObject { [JsonPropertyName("object"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Object { get; init; } }
 
-public sealed record EffectProgram
-{
-    [JsonPropertyName("program")] public required EffectProgramFields Program { get; init; }
-}
+public sealed record EffectProgram { [JsonPropertyName("program")] public required EffectProgramFields Program { get; init; } }
 
 public sealed record EffectProgramFields
 {
@@ -5840,25 +4535,13 @@ public sealed record EffectProgramFields
     [JsonPropertyName("program")] public required ClusterProgram Program { get; init; }
 }
 
-public sealed record EffectRecords
-{
-    [JsonPropertyName("records")] public required IReadOnlyList<RecordSetFields> Records { get; init; }
-}
+public sealed record EffectRecords { [JsonPropertyName("records")] public required IReadOnlyList<RecordSetFields> Records { get; init; } }
 
-public sealed record EffectRelease
-{
-    [JsonPropertyName("release")] public required string Release { get; init; }
-}
+public sealed record EffectRelease { [JsonPropertyName("release")] public required string Release { get; init; } }
 
-public sealed record EffectServer
-{
-    [JsonPropertyName("server")] public required ServerRemoval Server { get; init; }
-}
+public sealed record EffectServer { [JsonPropertyName("server")] public required ServerRemoval Server { get; init; } }
 
-public sealed record EffectStorage
-{
-    [JsonPropertyName("storage")] public required EffectStorageFields Storage { get; init; }
-}
+public sealed record EffectStorage { [JsonPropertyName("storage")] public required EffectStorageFields Storage { get; init; } }
 
 public sealed record EffectStorageFields
 {
@@ -5872,19 +4555,13 @@ public sealed record EffectStorageFields
 public closed record Encoding : IWord<Encoding>
 {
     private Encoding(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Text() : Encoding("text");
-
     public sealed record Secret() : Encoding("secret");
-
     public sealed record Port() : Encoding("port");
-
     public sealed record Flag() : Encoding("flag");
-
     public sealed record Integer() : Encoding("integer");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Encoding(Word);
 
@@ -5897,7 +4574,6 @@ public closed record Encoding : IWord<Encoding>
         "integer" => new Integer(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -5905,19 +4581,13 @@ public closed record Encoding : IWord<Encoding>
 public closed record Encryption : IWord<Encryption>
 {
     private Encryption(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Local() : Encryption("local");
-
     public sealed record Mesh() : Encryption("mesh");
-
     public sealed record Tls() : Encryption("tls");
-
     public sealed record Unverified() : Encryption("unverified");
-
     public sealed record None() : Encryption("none");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Encryption(Word);
 
@@ -5930,7 +4600,6 @@ public closed record Encryption : IWord<Encryption>
         "none" => new None(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -5947,15 +4616,11 @@ public sealed record Endpoint
 public closed record EndpointRole : IWord<EndpointRole>
 {
     private EndpointRole(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Primary() : EndpointRole("primary");
-
     public sealed record Replica() : EndpointRole("replica");
-
     public sealed record Unknown() : EndpointRole("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : EndpointRole(Word);
 
@@ -5966,7 +4631,6 @@ public closed record EndpointRole : IWord<EndpointRole>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -5974,17 +4638,12 @@ public closed record EndpointRole : IWord<EndpointRole>
 public closed record Enforcement : IWord<Enforcement>
 {
     private Enforcement(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Supported() : Enforcement("supported");
-
     public sealed record Requested() : Enforcement("requested");
-
     public sealed record Recoverable() : Enforcement("recoverable");
-
     public sealed record Unsupported() : Enforcement("unsupported");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Enforcement(Word);
 
@@ -5996,14 +4655,13 @@ public closed record Enforcement : IWord<Enforcement>
         "unsupported" => new Unsupported(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record EngineCluster
+public sealed record EntranceExposure
 {
-    [JsonPropertyName("installation")] public required ClusterInstallation Installation { get; init; }
-    [JsonPropertyName("system")] public ulong? System { get; init; }
+    [JsonPropertyName("public")] public required IReadOnlyList<string> Public { get; init; }
+    [JsonPropertyName("private")] public required IReadOnlyList<string> Private { get; init; }
 }
 
 public sealed record EntranceWithdrawal
@@ -6029,9 +4687,9 @@ public sealed record Entry
     [JsonPropertyName("space")] public RequiredSpace? Space { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<EntryChange>))]
-[JsonDerivedType(typeof(EntryChangeKeyValue), "keyValue")]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(EntryChangePostgres), "postgres")]
+[JsonDerivedType(typeof(EntryChangeKeyValue), "keyValue")]
 [JsonDerivedType(typeof(EntryChangeClaim), "claim")]
 [JsonDerivedType(typeof(EntryChangeRecovery), "recovery")]
 [JsonDerivedType(typeof(EntryChangeVolume), "volume")]
@@ -6046,10 +4704,7 @@ public sealed record EntryChangeUnrecognized : EntryChange
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record EntryChangeBucket : EntryChange
-{
-    [JsonPropertyName("restore")] public required BucketRestore Restore { get; init; }
-}
+public sealed record EntryChangeBucket : EntryChange { [JsonPropertyName("restore")] public required BucketRestore Restore { get; init; } }
 
 public sealed record EntryChangeClaim : EntryChange
 {
@@ -6070,32 +4725,26 @@ public sealed record EntryChangeKeyValue : EntryChange
     [JsonPropertyName("engine")] public required ChangeEngine Engine { get; init; }
     [JsonPropertyName("volume")] public required string Volume { get; init; }
     [JsonPropertyName("created"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Created { get; init; }
-    [JsonPropertyName("currentKeys")] public required ulong CurrentKeys { get; init; }
-    [JsonPropertyName("archivedKeys")] public required ulong ArchivedKeys { get; init; }
-    [JsonPropertyName("capacity")] public required ChangeCapacity Capacity { get; init; }
+    [JsonPropertyName("rehearsal")] public required DatasetRehearsal Rehearsal { get; init; }
 }
 
 public sealed record EntryChangePostgres : EntryChange
 {
-    [JsonPropertyName("restoration")] public required Restoration Restoration { get; init; }
-    [JsonPropertyName("sourceSystem")] public required ulong SourceSystem { get; init; }
+    [JsonPropertyName("restoration")] public required ChangeRestoration Restoration { get; init; }
+    [JsonPropertyName("source")] public required RehearsedSnapshot Source { get; init; }
     [JsonPropertyName("major")] public required int Major { get; init; }
     [JsonPropertyName("bytes")] public required ulong Bytes { get; init; }
     [JsonPropertyName("requiredBytes")] public required ulong RequiredBytes { get; init; }
     [JsonPropertyName("objects")] public required IReadOnlyList<InventoryDifference> Objects { get; init; }
-    [JsonPropertyName("excluded")] public IReadOnlyList<ExcludedExtension>? Excluded { get; init; }
 }
 
 public sealed record EntryChangeRecovery : EntryChange
 {
-    [JsonPropertyName("restoration")] public required Restoration Restoration { get; init; }
+    [JsonPropertyName("restoration")] public required ChangeRestoration Restoration { get; init; }
     [JsonPropertyName("recovery")] public required ServerRecovery Recovery { get; init; }
 }
 
-public sealed record EntryChangeServer : EntryChange
-{
-    [JsonPropertyName("successor")] public required JsonElement Successor { get; init; }
-}
+public sealed record EntryChangeServer : EntryChange { [JsonPropertyName("successor")] public required JsonElement Successor { get; init; } }
 
 public sealed record EntryChangeVolume : EntryChange
 {
@@ -6118,7 +4767,7 @@ public sealed record Environment
     /// <summary>Filesystems that several machines of this environment mount over NFS. (default: [])</summary>
     [JsonPropertyName("sharedFilesystems")] public required IReadOnlyList<SharedFilesystem> SharedFilesystems { get; init; }
     /// <summary>Named storage mounted by processes, containers and service instances. (default: [])</summary>
-    [JsonPropertyName("volumes")] public required IReadOnlyList<EnvironmentVolume> Volumes { get; init; }
+    [JsonPropertyName("volumes")] public required IReadOnlyList<Volume> Volumes { get; init; }
     /// <summary>Copies of disks. (default: [])</summary>
     [JsonPropertyName("snapshots")] public required IReadOnlyList<DiskSnapshot> Snapshots { get; init; }
     /// <summary>Public addresses owned independently of any machine. (default: [])</summary>
@@ -6219,6 +4868,8 @@ public sealed record EnvironmentBackups
     [JsonPropertyName("deletion")] public ArchiveDeletion? Deletion { get; init; }
     /// <summary>Duration of the object lock placed on every completed archive, starting at upload. It leaves out the files of <c>continuous</c>, as pgBackRest locks none. A default retention of the bucket locks those too.</summary>
     [JsonPropertyName("lock")] public string? Lock { get; init; }
+    /// <summary>Restore scheduled copies into disposable instances, and with <c>continuous</c> replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.</summary>
+    [JsonPropertyName("rehearsals")] public Rehearsals? Rehearsals { get; init; }
     /// <summary>Sanitized archives to make while the engine keeps running, from which checkouts and previews start. They hold the resources that state <c>copies</c>. Machines make those of their own data, and a controller those of PostgreSQL at a supplier, on a temporary copy of the server there. Omit to make them on request.</summary>
     [JsonPropertyName("sanitized")] public BackupSchedule? Sanitized { get; init; }
     /// <summary>Copies to take while the engine keeps running, one of each database, key-value store, bucket and volume. Omit to take copies on request.</summary>
@@ -6256,11 +4907,9 @@ public sealed record EnvironmentContainer
     [JsonPropertyName("id")] public required string Id { get; init; }
     /// <summary>Container image by tag or digest, such as <c>busybox:1.37.0</c>. Each deployment resolves a tag to the digest it names at that time.</summary>
     [JsonPropertyName("image")] public required string Image { get; init; }
-    /// <summary>Container removal policy. Defaults to <c>stable</c>. (default: "stable")</summary>
-    [JsonPropertyName("lifetime")] public required Lifetime Lifetime { get; init; }
     /// <summary>Run continuously or create a fresh container on request. (default: "continuous")</summary>
     [JsonPropertyName("run")] public required EnvironmentContainerRun Run { get; init; }
-    /// <summary>Readiness and shutdown settings. (default: {"stop":{"within":"10s"}})</summary>
+    /// <summary>Readiness and shutdown settings. (default: {"startTimeout":"1m","stop":{"within":"10s"}})</summary>
     [JsonPropertyName("keep")] public required ContainerLifecycle Keep { get; init; }
     /// <summary>Rotation policy for Docker's <c>json-file</c> logging driver. (default: {"maxFiles":1,"maxSize":"50000000"})</summary>
     [JsonPropertyName("logs")] public required Logs Logs { get; init; }
@@ -6282,6 +4931,8 @@ public sealed record EnvironmentContainer
     [JsonPropertyName("files")] public IReadOnlyDictionary<string, FileContent>? Files { get; init; }
     /// <summary>Refuse a routed replacement that would have to stop the running container before its successor is ready.</summary>
     [JsonPropertyName("keepRunning")] public bool? KeepRunning { get; init; }
+    /// <summary>Time after which the engine removes the container. Omit to keep it until it leaves the definition.</summary>
+    [JsonPropertyName("lifetime")] public Lifetime? Lifetime { get; init; }
     /// <summary>UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</summary>
     [JsonPropertyName("mark")] public Guid? Mark { get; init; }
     /// <summary>Memory requested and limited for this container. Omit for no limit.</summary>
@@ -6301,13 +4952,10 @@ public sealed record EnvironmentContainer
 public closed record EnvironmentContainerRun : IWord<EnvironmentContainerRun>
 {
     private EnvironmentContainerRun(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Continuous() : EnvironmentContainerRun("continuous");
-
     public sealed record Manual() : EnvironmentContainerRun("manual");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : EnvironmentContainerRun(Word);
 
@@ -6317,7 +4965,6 @@ public closed record EnvironmentContainerRun : IWord<EnvironmentContainerRun>
         "manual" => new Manual(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -6343,15 +4990,19 @@ public sealed record EnvironmentDisk
     [JsonPropertyName("kind")] public BootDiskDiskKind? Kind { get; init; }
     /// <summary>UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</summary>
     [JsonPropertyName("mark")] public Guid? Mark { get; init; }
-    [JsonPropertyName("placement")] public DiskPlacement? Placement { get; init; }
+    /// <summary>Azure resource group or Incus storage pool that holds the disk. Omit to use the one of the machine.</summary>
+    [JsonPropertyName("placement")] public string? Placement { get; init; }
     /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
     [JsonPropertyName("protect")] public bool? Protect { get; init; }
     /// <summary>Capacity. Required for a new disk. A larger size grows the disk.</summary>
     [JsonPropertyName("size")] public string? Size { get; init; }
-    [JsonPropertyName("slot")] public DiskSlot? Slot { get; init; }
+    [JsonPropertyName("slot")] public EnvironmentDiskSlot? Slot { get; init; }
     /// <summary>Snapshot whose contents a new disk starts with.</summary>
     [JsonPropertyName("snapshot")] public string? Snapshot { get; init; }
 }
+
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union EnvironmentDiskSlot(uint, string, JsonElement);
 
 /// <summary>Named service instance. Assign resources to it with <c>serves</c> and select its machine with a placement rule.</summary>
 public sealed record EnvironmentInstance
@@ -6387,19 +5038,8 @@ public sealed record EnvironmentInstance
     [JsonPropertyName("volume")] public string? Volume { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(EnvironmentInstanceSettingsValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union EnvironmentInstanceSettingsValue(string, long, bool, JsonElement);
-
-public sealed class EnvironmentInstanceSettingsValueClassifier : Operations.AlternativeClassifier<EnvironmentInstanceSettingsValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
 
 /// <summary>Machine available for deployment in an environment.</summary>
 public sealed record EnvironmentMachine
@@ -6473,83 +5113,55 @@ public sealed record EnvironmentPlace
 }
 
 /// <summary>Eligible machines and machine pools, or one cluster for a process or a volume. Omit to use every machine in the environment that is reserved for nothing else, and its machine pools for a continuous process that keeps no data on a machine. An instance with <c>hosted</c> takes no machine. One with <c>standbys</c> takes one more than their <c>count</c>.</summary>
-[JsonUnion(TypeClassifier = typeof(EnvironmentPlaceOnClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union EnvironmentPlaceOn(string, IReadOnlyList<string>, JsonElement);
 
-public sealed class EnvironmentPlaceOnClassifier : Operations.AlternativeClassifier<EnvironmentPlaceOn>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<string>),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>App, process, container, daemon, volume, named instance, or resource category to place. The <c>on</c> of an app holds for each of its processes, tasks included, whose own rule states none. Its other fields count and size its only process. A volume without a rule goes where the rules of the programs that mount it agree.</summary>
-[JsonUnion(TypeClassifier = typeof(EnvironmentPlaceWorkloadClassifier))]
-public union EnvironmentPlaceWorkload(ResourceKind, string, JsonElement);
-
-public sealed class EnvironmentPlaceWorkloadClassifier : Operations.AlternativeClassifier<EnvironmentPlaceWorkload>
+[JsonConverter(typeof(WordConverter<EnvironmentPlaceWorkload>))]
+public closed record EnvironmentPlaceWorkload : IWord<EnvironmentPlaceWorkload>
 {
-    protected override System.Type? Select(JsonElement value) => value switch
+    private EnvironmentPlaceWorkload(string word) => Word = word;
+    public string Word { get; }
+
+    /// <summary>PostgreSQL.</summary>
+    public sealed record Postgres() : EnvironmentPlaceWorkload("postgres");
+    /// <summary>Object storage.</summary>
+    public sealed record Bucket() : EnvironmentPlaceWorkload("bucket");
+    /// <summary>A cache.</summary>
+    public sealed record Cache() : EnvironmentPlaceWorkload("cache");
+    /// <summary>Durable key-value storage. Entries remain until deleted or expired.</summary>
+    public sealed record Kv() : EnvironmentPlaceWorkload("kv");
+    /// <summary>An append-only event stream backed by PostgreSQL.</summary>
+    public sealed record Stream() : EnvironmentPlaceWorkload("stream");
+    /// <summary>Identity provider for application sign-in.</summary>
+    public sealed record Identity() : EnvironmentPlaceWorkload("identity");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : EnvironmentPlaceWorkload(Word);
+
+    public static EnvironmentPlaceWorkload Parse(string word) => word switch
     {
-        _ => typeof(ResourceKind),
+        "postgres" => new Postgres(),
+        "bucket" => new Bucket(),
+        "cache" => new Cache(),
+        "kv" => new Kv(),
+        "stream" => new Stream(),
+        "identity" => new Identity(),
+        _ => new Unrecognized(word),
     };
+    public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(EnvironmentPostgresValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union EnvironmentPostgresValue(string, long, bool, JsonElement);
 
-public sealed class EnvironmentPostgresValueClassifier : Operations.AlternativeClassifier<EnvironmentPostgresValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>What controllers do when a machine is lost. By default they recover it as far as its supplier, its data and its price allow.</summary>
-[JsonUnion(TypeClassifier = typeof(EnvironmentRecoveryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union EnvironmentRecovery(AutomaticRecovery, EnvironmentRecoveryManual, JsonElement);
-
-public sealed class EnvironmentRecoveryClassifier : Operations.AlternativeClassifier<EnvironmentRecovery>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("after") && value.Has("replace") => typeof(AutomaticRecovery),
-        _ when value.ValueKind is JsonValueKind.String => typeof(EnvironmentRecoveryManual),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<EnvironmentRecoveryManual>))]
 public enum EnvironmentRecoveryManual
 {
     [JsonStringEnumMemberName("manual")] Manual,
-}
-
-/// <summary>Named storage that outlives the workloads mounting it.</summary>
-public sealed record EnvironmentVolume
-{
-    [JsonPropertyName("id")] public required string Id { get; init; }
-    /// <summary>Machines that can mount the volume at one time. Defaults to <c>single-machine</c>. On machines, the other choices need a shared filesystem as <c>storage</c>. (default: "single-machine")</summary>
-    [JsonPropertyName("access")] public required VolumeAccess Access { get; init; }
-    /// <summary>Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</summary>
-    [JsonPropertyName("aliases")] public IReadOnlyList<string>? Aliases { get; init; }
-    /// <summary>Permissions of the volume's root directory. They are set when the directory is created and when you change them. What programs change stays.</summary>
-    [JsonPropertyName("mode")] public string? Mode { get; init; }
-    /// <summary>Owner of the volume's root directory in numbers, as <c>user</c> or <c>user:group</c>. It is set when the directory is created and when you change it. What programs change stays.</summary>
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
-    [JsonPropertyName("protect")] public bool? Protect { get; init; }
-    /// <summary>Space for everything the volume holds: all versions it keeps, and a restore beside the present data. A cluster requests it for the volume's claim, and grows it when you raise it. Docker sets no limit on a machine. Leave it out beside <c>storage</c>.</summary>
-    [JsonPropertyName("size")] public string? Size { get; init; }
-    /// <summary>Disk or shared filesystem that holds the volume. Omit to keep it where its programs run: in Docker on their machine, or in the default storage of their cluster.</summary>
-    [JsonPropertyName("storage")] public string? Storage { get; init; }
 }
 
 public sealed record ErrorGroup
@@ -6590,7 +5202,7 @@ public sealed record Estimate
     [JsonPropertyName("high"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? High { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Evidence>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(EvidenceSupplier), "supplier")]
 [JsonDerivedType(typeof(EvidenceAttested), "attested")]
 [JsonDerivedType(typeof(EvidenceExcluded), "excluded")]
@@ -6603,53 +5215,21 @@ public sealed record EvidenceUnrecognized : Evidence
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record EvidenceAttested : Evidence
-{
-    [JsonPropertyName("holder")] public required ClaimRemovalHolder Holder { get; init; }
-}
+public sealed record EvidenceAttested : Evidence { [JsonPropertyName("holder")] public required ClaimRemovalHolder Holder { get; init; } }
 
-public sealed record EvidenceExcluded : Evidence
-{
-    [JsonPropertyName("filesystem")] public required string Filesystem { get; init; }
-}
+public sealed record EvidenceExcluded : Evidence { [JsonPropertyName("filesystem")] public required string Filesystem { get; init; } }
 
 public sealed record EvidenceHalted : Evidence;
 
-[JsonUnion(TypeClassifier = typeof(EvidenceOfListingClassifier))]
-public union EvidenceOfListing(EvidenceOfListingFailed, QuoteListing, JsonElement);
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union EvidenceOfListing(EvidenceOfListingFailed, ResourceOfferListing, JsonElement);
 
-public sealed class EvidenceOfListingClassifier : Operations.AlternativeClassifier<EvidenceOfListing>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("failure") => typeof(EvidenceOfListingFailed),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(QuoteListing),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record EvidenceOfListingFailed { [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; } }
 
-public sealed record EvidenceOfListingFailed
-{
-    [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(EvidenceOfStatementClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union EvidenceOfStatement(Statement, EvidenceOfStatementFailed, JsonElement);
 
-public sealed class EvidenceOfStatementClassifier : Operations.AlternativeClassifier<EvidenceOfStatement>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("charges") && value.Has("gaps") => typeof(Statement),
-        _ when value.Has("failure") => typeof(EvidenceOfStatementFailed),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record EvidenceOfStatementFailed
-{
-    [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; }
-}
+public sealed record EvidenceOfStatementFailed { [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; } }
 
 public sealed record EvidenceSupplier : Evidence
 {
@@ -6675,25 +5255,16 @@ public sealed record Exclusion
 public closed record ExclusionReason : IWord<ExclusionReason>
 {
     private ExclusionReason(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record HostedPostgres() : ExclusionReason("hosted-postgres");
-
     public sealed record ObjectStorage() : ExclusionReason("object-storage");
-
     public sealed record RetainedService() : ExclusionReason("retained-service");
-
     public sealed record RetainedVolume() : ExclusionReason("retained-volume");
-
     public sealed record Occupied() : ExclusionReason("occupied");
-
     public sealed record Endpoint() : ExclusionReason("endpoint");
-
     public sealed record Unpublished() : ExclusionReason("unpublished");
-
     public sealed record Awaited() : ExclusionReason("awaited");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ExclusionReason(Word);
 
@@ -6709,24 +5280,11 @@ public closed record ExclusionReason : IWord<ExclusionReason>
         "awaited" => new Awaited(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(ExclusiveUseClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ExclusiveUse(ExclusiveUsePort, ExclusiveUseVolume, ExclusiveUseImageVolume, ExclusiveUseGpu, JsonElement);
-
-public sealed class ExclusiveUseClassifier : Operations.AlternativeClassifier<ExclusiveUse>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("port") => typeof(ExclusiveUsePort),
-        _ when value.Has("volume") => typeof(ExclusiveUseVolume),
-        _ when value.Has("imageVolume") => typeof(ExclusiveUseImageVolume),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ExclusiveUseGpu),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<ExclusiveUseGpu>))]
 public enum ExclusiveUseGpu
@@ -6734,20 +5292,11 @@ public enum ExclusiveUseGpu
     [JsonStringEnumMemberName("gpu")] Gpu,
 }
 
-public sealed record ExclusiveUseImageVolume
-{
-    [JsonPropertyName("imageVolume")] public required string ImageVolume { get; init; }
-}
+public sealed record ExclusiveUseImageVolume { [JsonPropertyName("imageVolume")] public required string ImageVolume { get; init; } }
 
-public sealed record ExclusiveUsePort
-{
-    [JsonPropertyName("port")] public required int Port { get; init; }
-}
+public sealed record ExclusiveUsePort { [JsonPropertyName("port")] public required int Port { get; init; } }
 
-public sealed record ExclusiveUseVolume
-{
-    [JsonPropertyName("volume")] public required string Volume { get; init; }
-}
+public sealed record ExclusiveUseVolume { [JsonPropertyName("volume")] public required string Volume { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record ExecInput
@@ -6764,24 +5313,21 @@ public sealed record Execution
 {
     [JsonPropertyName("exitCode"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required uint? ExitCode { get; init; }
     [JsonPropertyName("signal"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required int? Signal { get; init; }
-    [JsonPropertyName("stdout")] public required CapturedStream Stdout { get; init; }
-    [JsonPropertyName("stderr")] public required CapturedStream Stderr { get; init; }
+    [JsonPropertyName("stdout")] public required CapturedText Stdout { get; init; }
+    [JsonPropertyName("stderr")] public required CapturedText Stderr { get; init; }
     [JsonPropertyName("interruption"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ExecutionInterruption? Interruption { get; init; }
 }
 
+/// <summary>Auto-generated discriminant enum variants</summary>
 [JsonConverter(typeof(WordConverter<ExecutionInterruption>))]
 public closed record ExecutionInterruption : IWord<ExecutionInterruption>
 {
     private ExecutionInterruption(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Cancelled() : ExecutionInterruption("cancelled");
-
     public sealed record Deadline() : ExecutionInterruption("deadline");
-
     public sealed record Signal() : ExecutionInterruption("signal");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ExecutionInterruption(Word);
 
@@ -6792,7 +5338,6 @@ public closed record ExecutionInterruption : IWord<ExecutionInterruption>
         "signal" => new Signal(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -6806,32 +5351,19 @@ public sealed record Exit
 }
 
 /// <summary>What ended a program that did not end by itself.</summary>
-[JsonUnion(TypeClassifier = typeof(ExitCauseClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ExitCause(ExitCauseRuntime, ExitCauseName, JsonElement);
-
-public sealed class ExitCauseClassifier : Operations.AlternativeClassifier<ExitCause>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("runtime") => typeof(ExitCauseRuntime),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ExitCauseName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<ExitCauseName>))]
 public closed record ExitCauseName : IWord<ExitCauseName>
 {
     private ExitCauseName(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>It needed more memory than its limit.</summary>
     public sealed record OutOfMemory() : ExitCauseName("outOfMemory");
-
     /// <summary>It ran for longer than its time limit.</summary>
     public sealed record TimeLimit() : ExitCauseName("timeLimit");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ExitCauseName(Word);
 
@@ -6841,68 +5373,32 @@ public closed record ExitCauseName : IWord<ExitCauseName>
         "timeLimit" => new TimeLimit(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 /// <summary>Words of Docker or of the cluster, for a person to read.</summary>
-public sealed record ExitCauseRuntime
-{
-    [JsonPropertyName("runtime")] public required string Runtime { get; init; }
-}
+public sealed record ExitCauseRuntime { [JsonPropertyName("runtime")] public required string Runtime { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(ExitStatusClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ExitStatus(ExitStatusExited, ExitStatusSignalled, JsonElement);
 
-public sealed class ExitStatusClassifier : Operations.AlternativeClassifier<ExitStatus>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("exited") => typeof(ExitStatusExited),
-        _ when value.Has("signalled") => typeof(ExitStatusSignalled),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record ExitStatusExited { [JsonPropertyName("exited")] public required uint Exited { get; init; } }
 
-public sealed record ExitStatusExited
-{
-    [JsonPropertyName("exited")] public required uint Exited { get; init; }
-}
+public sealed record ExitStatusSignalled { [JsonPropertyName("signalled")] public required int Signalled { get; init; } }
 
-public sealed record ExitStatusSignalled
-{
-    [JsonPropertyName("signalled")] public required int Signalled { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(ExpiryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Expiry(ExpiryAt, ExpiryName, JsonElement);
 
-public sealed class ExpiryClassifier : Operations.AlternativeClassifier<Expiry>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("at") => typeof(ExpiryAt),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ExpiryName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record ExpiryAt
-{
-    [JsonPropertyName("at")] public required string At { get; init; }
-}
+public sealed record ExpiryAt { [JsonPropertyName("at")] public required string At { get; init; } }
 
 [JsonConverter(typeof(WordConverter<ExpiryName>))]
 public closed record ExpiryName : IWord<ExpiryName>
 {
     private ExpiryName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Scheduled() : ExpiryName("scheduled");
-
     public sealed record Never() : ExpiryName("never");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ExpiryName(Word);
 
@@ -6912,7 +5408,6 @@ public closed record ExpiryName : IWord<ExpiryName>
         "never" => new Never(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -6925,39 +5420,12 @@ public sealed record Export
     [JsonPropertyName("failures")] public required IReadOnlyDictionary<string, OperationResultFailure<JsonElement?>> Failures { get; init; }
 }
 
-public sealed record Exposure
-{
-    [JsonPropertyName("public")] public required IReadOnlyList<string> Public { get; init; }
-    [JsonPropertyName("private")] public required IReadOnlyList<string> Private { get; init; }
-}
-
 /// <summary>Value a program, setting or build receives: a literal, a field of a declared object, a secret, a join of values, or structured data.</summary>
-[JsonUnion(TypeClassifier = typeof(ExpressionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Expression(ExpressionOutput, ExpressionSecret, ExpressionLocalValue, ExpressionJoin, ExpressionJson, ExpressionToml, ExpressionBase64, string, long, bool, JsonElement);
 
-public sealed class ExpressionClassifier : Operations.AlternativeClassifier<Expression>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("output") => typeof(ExpressionOutput),
-        _ when value.Has("secret") => typeof(ExpressionSecret),
-        _ when value.Has("localValue") => typeof(ExpressionLocalValue),
-        _ when value.Has("join") => typeof(ExpressionJoin),
-        _ when value.Has("json") => typeof(ExpressionJson),
-        _ when value.Has("toml") => typeof(ExpressionToml),
-        _ when value.Has("base64") => typeof(ExpressionBase64),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Bytes that Base64 text stands for, such as a keystore from a secret store.</summary>
-public sealed record ExpressionBase64
-{
-    [JsonPropertyName("base64")] public required ExpressionBase64Fields Base64 { get; init; }
-}
+public sealed record ExpressionBase64 { [JsonPropertyName("base64")] public required ExpressionBase64Fields Base64 { get; init; } }
 
 public sealed record ExpressionBase64Fields
 {
@@ -6966,16 +5434,10 @@ public sealed record ExpressionBase64Fields
 }
 
 /// <summary>Text of each part in order, with nothing between them.</summary>
-public sealed record ExpressionJoin
-{
-    [JsonPropertyName("join")] public required Join Join { get; init; }
-}
+public sealed record ExpressionJoin { [JsonPropertyName("join")] public required Join Join { get; init; } }
 
 /// <summary>Structured data as JSON text, each value with its type. Readers of YAML take it too.</summary>
-public sealed record ExpressionJson
-{
-    [JsonPropertyName("json")] public required ExpressionJsonFields Json { get; init; }
-}
+public sealed record ExpressionJson { [JsonPropertyName("json")] public required ExpressionJsonFields Json { get; init; } }
 
 public sealed record ExpressionJsonFields
 {
@@ -6984,28 +5446,16 @@ public sealed record ExpressionJsonFields
 }
 
 /// <summary>Value with another one of the same type on the development computer.</summary>
-public sealed record ExpressionLocalValue
-{
-    [JsonPropertyName("localValue")] public required LocalValue LocalValue { get; init; }
-}
+public sealed record ExpressionLocalValue { [JsonPropertyName("localValue")] public required LocalValue LocalValue { get; init; } }
 
 /// <summary>Field of a declared object, resolved for the program that reads it.</summary>
-public sealed record ExpressionOutput
-{
-    [JsonPropertyName("output")] public required Output Output { get; init; }
-}
+public sealed record ExpressionOutput { [JsonPropertyName("output")] public required Output Output { get; init; } }
 
 /// <summary>Entry of the application secret source.</summary>
-public sealed record ExpressionSecret
-{
-    [JsonPropertyName("secret")] public required Secret Secret { get; init; }
-}
+public sealed record ExpressionSecret { [JsonPropertyName("secret")] public required Secret Secret { get; init; } }
 
 /// <summary>Structured data as a TOML document, each value with its type.</summary>
-public sealed record ExpressionToml
-{
-    [JsonPropertyName("toml")] public required ExpressionTomlFields Toml { get; init; }
-}
+public sealed record ExpressionToml { [JsonPropertyName("toml")] public required ExpressionTomlFields Toml { get; init; } }
 
 public sealed record ExpressionTomlFields
 {
@@ -7014,18 +5464,8 @@ public sealed record ExpressionTomlFields
 }
 
 /// <summary>An extension name from the server catalog, optionally pinned to one of its versions.</summary>
-[JsonUnion(TypeClassifier = typeof(ExtensionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Extension(ExtensionVersion, string, JsonElement);
-
-public sealed class ExtensionClassifier : Operations.AlternativeClassifier<Extension>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("name") && value.Has("version") => typeof(ExtensionVersion),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record ExtensionChange
 {
@@ -7099,31 +5539,18 @@ public sealed record ExternalEndpointFields
     [JsonPropertyName("value")] public Expression? Value { get; init; }
 }
 
-public sealed record FailureApplied
-{
-    [JsonPropertyName("outcomes")] public required IReadOnlyList<Outcome> Outcomes { get; init; }
-    [JsonPropertyName("failures")] public required IReadOnlyList<OperationResultFailure<JsonElement?>> Failures { get; init; }
-}
-
 [JsonConverter(typeof(WordConverter<FailureClass>))]
 public closed record FailureClass : IWord<FailureClass>
 {
     private FailureClass(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Paused() : FailureClass("paused");
-
     public sealed record Unavailable() : FailureClass("unavailable");
-
     public sealed record Retry() : FailureClass("retry");
-
     public sealed record Refused() : FailureClass("refused");
-
     public sealed record Forbidden() : FailureClass("forbidden");
-
     public sealed record Defect() : FailureClass("defect");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : FailureClass(Word);
 
@@ -7137,7 +5564,6 @@ public closed record FailureClass : IWord<FailureClass>
         "defect" => new Defect(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -7164,7 +5590,7 @@ public sealed record Field
     [JsonPropertyName("subject")] public string? Subject { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<FieldReading>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(FieldReadingValue), "value")]
 [JsonDerivedType(typeof(FieldReadingUnknown), "unknown")]
 [JsonDerivedType(typeof(FieldReadingAbsent), "absent")]
@@ -7180,23 +5606,11 @@ public sealed record FieldReadingAbsent : FieldReading;
 
 public sealed record FieldReadingUnknown : FieldReading;
 
-public sealed record FieldReadingValue : FieldReading
-{
-    [JsonPropertyName("value")] public required JsonElement Value { get; init; }
-}
+public sealed record FieldReadingValue : FieldReading { [JsonPropertyName("value")] public required JsonElement Value { get; init; } }
 
 /// <summary>Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change.</summary>
-[JsonUnion(TypeClassifier = typeof(FileContentClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union FileContent(ProgramFile, Expression, JsonElement);
-
-public sealed class FileContentClassifier : Operations.AlternativeClassifier<FileContent>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("content") && value.Has("change") => typeof(ProgramFile),
-        _ => typeof(Expression),
-    };
-}
 
 /// <summary>Static files served from the repository or from a build output directory.</summary>
 public sealed record Files
@@ -7221,53 +5635,22 @@ public sealed record Filesystem
 }
 
 /// <summary>Where a shared filesystem keeps its files.</summary>
-[JsonUnion(TypeClassifier = typeof(FilesystemSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union FilesystemSource(FilesystemSourceNfs, FilesystemSourceNfsExport, FilesystemSourceAwsEfs, FilesystemSourceAzureFiles, FilesystemSourceGoogleFilestore, JsonElement);
 
-public sealed class FilesystemSourceClassifier : Operations.AlternativeClassifier<FilesystemSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("nfs") => typeof(FilesystemSourceNfs),
-        _ when value.Has("nfsExport") => typeof(FilesystemSourceNfsExport),
-        _ when value.Has("aws.efs") => typeof(FilesystemSourceAwsEfs),
-        _ when value.Has("azure.files") => typeof(FilesystemSourceAzureFiles),
-        _ when value.Has("google.filestore") => typeof(FilesystemSourceGoogleFilestore),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record FilesystemSourceAwsEfs { [JsonPropertyName("aws.efs")] public required AwsEfs AwsEfs { get; init; } }
 
-public sealed record FilesystemSourceAwsEfs
-{
-    [JsonPropertyName("aws.efs")] public required AwsEfs AwsEfs { get; init; }
-}
+public sealed record FilesystemSourceAzureFiles { [JsonPropertyName("azure.files")] public required AzureFiles AzureFiles { get; init; } }
 
-public sealed record FilesystemSourceAzureFiles
-{
-    [JsonPropertyName("azure.files")] public required AzureFiles AzureFiles { get; init; }
-}
-
-public sealed record FilesystemSourceGoogleFilestore
-{
-    [JsonPropertyName("google.filestore")] public required GoogleFilestore GoogleFilestore { get; init; }
-}
+public sealed record FilesystemSourceGoogleFilestore { [JsonPropertyName("google.filestore")] public required GoogleFilestore GoogleFilestore { get; init; } }
 
 /// <summary>Disk whose files the engine serves over NFS from the machine it is attached to.</summary>
-public sealed record FilesystemSourceNfs
-{
-    [JsonPropertyName("nfs")] public required FilesystemSourceNfsFields Nfs { get; init; }
-}
+public sealed record FilesystemSourceNfs { [JsonPropertyName("nfs")] public required FilesystemSourceNfsFields Nfs { get; init; } }
 
 /// <summary>Directory that an NFS server outside this environment exports.</summary>
-public sealed record FilesystemSourceNfsExport
-{
-    [JsonPropertyName("nfsExport")] public required FilesystemSourceNfsExportFields NfsExport { get; init; }
-}
+public sealed record FilesystemSourceNfsExport { [JsonPropertyName("nfsExport")] public required FilesystemSourceNfsExportFields NfsExport { get; init; } }
 
-public sealed record FilesystemSourceNfsExportFields
-{
-    [JsonPropertyName("location")] public required string Location { get; init; }
-}
+public sealed record FilesystemSourceNfsExportFields { [JsonPropertyName("location")] public required string Location { get; init; } }
 
 public sealed record FilesystemSourceNfsFields
 {
@@ -7284,7 +5667,6 @@ public sealed record FormerArchive
 public sealed record FormerContents
 {
     [JsonPropertyName("id")] public required Guid Id { get; init; }
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("keepUntil")] public required string KeepUntil { get; init; }
     [JsonPropertyName("retained")] public required IReadOnlyList<FormerDatabase> Retained { get; init; }
@@ -7302,19 +5684,16 @@ public sealed record FormerStore
     [JsonPropertyName("left")] public required string Left { get; init; }
 }
 
+/// <summary>What a limit compares.</summary>
 [JsonConverter(typeof(WordConverter<GapSignal>))]
 public closed record GapSignal : IWord<GapSignal>
 {
     private GapSignal(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Errors() : GapSignal("errors");
-
     public sealed record Latency() : GapSignal("latency");
-
     public sealed record Restarts() : GapSignal("restarts");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : GapSignal(Word);
 
@@ -7325,7 +5704,6 @@ public closed record GapSignal : IWord<GapSignal>
         "restarts" => new Restarts(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -7391,17 +5769,12 @@ public sealed record GithubPreviewPolicy
 public closed record Goal : IWord<Goal>
 {
     private Goal(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Domains() : Goal("domains");
-
     public sealed record Machines() : Goal("machines");
-
     public sealed record Running() : Goal("running");
-
     public sealed record Callers() : Goal("callers");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Goal(Word);
 
@@ -7413,7 +5786,6 @@ public closed record Goal : IWord<Goal>
         "callers" => new Callers(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -7487,30 +5859,14 @@ public sealed record GoogleLaunch
 }
 
 /// <summary>Region or zone that keeps the files of a Filestore instance.</summary>
-[JsonUnion(TypeClassifier = typeof(GoogleLocationClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union GoogleLocation(GoogleLocationRegion, GoogleLocationZone, JsonElement);
 
-public sealed class GoogleLocationClassifier : Operations.AlternativeClassifier<GoogleLocation>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("region") => typeof(GoogleLocationRegion),
-        _ when value.Has("zone") => typeof(GoogleLocationZone),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Keep the files in several zones of a region, such as <c>europe-west3</c>.</summary>
-public sealed record GoogleLocationRegion
-{
-    [JsonPropertyName("region")] public required string Region { get; init; }
-}
+public sealed record GoogleLocationRegion { [JsonPropertyName("region")] public required string Region { get; init; } }
 
 /// <summary>Keep the files in one zone, such as <c>europe-west3-a</c>.</summary>
-public sealed record GoogleLocationZone
-{
-    [JsonPropertyName("zone")] public required string Zone { get; init; }
-}
+public sealed record GoogleLocationZone { [JsonPropertyName("zone")] public required string Zone { get; init; } }
 
 public sealed record GoogleZone
 {
@@ -7546,15 +5902,12 @@ public sealed record Grant
 public closed record GrantAccess : IWord<GrantAccess>
 {
     private GrantAccess(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Read the data.</summary>
     public sealed record Read() : GrantAccess("read");
-
     /// <summary>Read and change the data.</summary>
     public sealed record Write() : GrantAccess("write");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : GrantAccess(Word);
 
@@ -7564,7 +5917,6 @@ public closed record GrantAccess : IWord<GrantAccess>
         "write" => new Write(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -7625,17 +5977,12 @@ public sealed record GraphChange
 public closed record GroupChange : IWord<GroupChange>
 {
     private GroupChange(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Applied() : GroupChange("applied");
-
     public sealed record Absent() : GroupChange("absent");
-
     public sealed record Busy() : GroupChange("busy");
-
     public sealed record HeldDeadLetters() : GroupChange("held_dead_letters");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : GroupChange(Word);
 
@@ -7647,7 +5994,6 @@ public closed record GroupChange : IWord<GroupChange>
         "held_dead_letters" => new HeldDeadLetters(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -7669,21 +6015,14 @@ public sealed record GroupStatistics
 public closed record Guarantee : IWord<Guarantee>
 {
     private Guarantee(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Spread() : Guarantee("spread");
-
     public sealed record Sole() : Guarantee("sole");
-
     public sealed record Drain() : Guarantee("drain");
-
     public sealed record Reload() : Guarantee("reload");
-
     public sealed record Liveness() : Guarantee("liveness");
-
     public sealed record Loopback() : Guarantee("loopback");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Guarantee(Word);
 
@@ -7697,7 +6036,6 @@ public closed record Guarantee : IWord<Guarantee>
         "loopback" => new Loopback(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -7723,18 +6061,8 @@ public sealed record Histogram
     [JsonPropertyName("totals")] public required IReadOnlyList<HistogramTotalsItem> Totals { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HoldClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Hold(HoldUntil, HoldIndefinite, JsonElement);
-
-public sealed class HoldClassifier : Operations.AlternativeClassifier<Hold>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("until") => typeof(HoldUntil),
-        _ when value.ValueKind is JsonValueKind.String => typeof(HoldIndefinite),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<HoldIndefinite>))]
 public enum HoldIndefinite
@@ -7742,62 +6070,12 @@ public enum HoldIndefinite
     [JsonStringEnumMemberName("indefinite")] Indefinite,
 }
 
-public sealed record HoldUntil
-{
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record HoldUntil { [JsonPropertyName("until")] public required string Until { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(HoldingsClassifier))]
-public union Holdings(HoldingsCompute, HoldingsNetworks, HoldingsDatabases, HoldingsZones, JsonElement);
-
-public sealed class HoldingsClassifier : Operations.AlternativeClassifier<Holdings>
+public sealed record Holdings
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("provider") && value.Has("location") && value.Has("compute") => typeof(HoldingsCompute),
-        _ when value.Has("provider") && value.Has("location") && value.Has("networks") => typeof(HoldingsNetworks),
-        _ when value.Has("provider") && value.Has("location") && value.Has("databases") => typeof(HoldingsDatabases),
-        _ when value.Has("provider") && value.Has("location") && value.Has("zones") => typeof(HoldingsZones),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record HoldingsCompute
-{
-    [JsonPropertyName("provider")] public required Provider Provider { get; init; }
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("compute")] public required Inventory Compute { get; init; }
-    [JsonPropertyName("account")] public string? Account { get; init; }
-}
-
-public sealed record HoldingsDatabases
-{
-    [JsonPropertyName("provider")] public required Provider Provider { get; init; }
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("databases")] public required ServerSurvey Databases { get; init; }
-    [JsonPropertyName("account")] public string? Account { get; init; }
-}
-
-public sealed record HoldingsNetworks
-{
-    [JsonPropertyName("provider")] public required Provider Provider { get; init; }
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("networks")] public required HoldingsNetworksFields Networks { get; init; }
-    [JsonPropertyName("account")] public string? Account { get; init; }
-}
-
-public sealed record HoldingsNetworksFields
-{
-    [JsonPropertyName("networks")] public required NetworkSurvey Networks { get; init; }
-    [JsonPropertyName("subnets")] public required SubnetSurvey Subnets { get; init; }
-}
-
-public sealed record HoldingsZones
-{
-    [JsonPropertyName("provider")] public required Provider Provider { get; init; }
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("zones")] public required ZoneSurvey Zones { get; init; }
-    [JsonPropertyName("account")] public string? Account { get; init; }
+    [JsonPropertyName("objects")] public required IReadOnlyList<AccountInventoryInventoryObject> Objects { get; init; }
+    [JsonPropertyName("unread")] public required IReadOnlyList<AccountInventoryUnread> Unread { get; init; }
 }
 
 public sealed record Host
@@ -7818,70 +6096,20 @@ public sealed record Host
     [JsonPropertyName("filesystems")] public required HostFilesystems Filesystems { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostBootIdClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostBootId(UnavailableReading, Guid, JsonElement);
 
-public sealed class HostBootIdClassifier : Operations.AlternativeClassifier<HostBootId>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.String => typeof(Guid),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostCpuSecondsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostCpuSeconds(UnavailableReading, IReadOnlyDictionary<string, double>, JsonElement);
 
-public sealed class HostCpuSecondsClassifier : Operations.AlternativeClassifier<HostCpuSeconds>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, double>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostCpusClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostCpus(UnavailableReading, uint, JsonElement);
 
-public sealed class HostCpusClassifier : Operations.AlternativeClassifier<HostCpus>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.IsInteger() => typeof(uint),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostDisksClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostDisks(UnavailableReading, IReadOnlyDictionary<string, DiskActivity>, JsonElement);
 
-public sealed class HostDisksClassifier : Operations.AlternativeClassifier<HostDisks>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, DiskActivity>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostDistributionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostDistribution(Distribution, UnavailableReading, JsonElement);
-
-public sealed class HostDistributionClassifier : Operations.AlternativeClassifier<HostDistribution>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("id") && value.Has("like") && value.Has("version") && value.Has("codename") && value.Has("name") => typeof(Distribution),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record HostFacts
 {
@@ -7903,135 +6131,35 @@ public sealed record HostFacts
     [JsonPropertyName("connectivity")] public required HostFactsConnectivity Connectivity { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostFactsBootIdClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsBootId(UnavailableReading, Guid, JsonElement);
 
-public sealed class HostFactsBootIdClassifier : Operations.AlternativeClassifier<HostFactsBootId>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.String => typeof(Guid),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsConnectivityClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsConnectivity(UnavailableReading, IReadOnlyList<Interface>, JsonElement);
 
-public sealed class HostFactsConnectivityClassifier : Operations.AlternativeClassifier<HostFactsConnectivity>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<Interface>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsCpuSecondsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsCpuSeconds(UnavailableReading, IReadOnlyDictionary<string, double>, JsonElement);
 
-public sealed class HostFactsCpuSecondsClassifier : Operations.AlternativeClassifier<HostFactsCpuSeconds>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, double>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsCpusClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsCpus(UnavailableReading, uint, JsonElement);
 
-public sealed class HostFactsCpusClassifier : Operations.AlternativeClassifier<HostFactsCpus>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.IsInteger() => typeof(uint),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsDisksClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsDisks(UnavailableReading, IReadOnlyDictionary<string, DiskActivity>, JsonElement);
 
-public sealed class HostFactsDisksClassifier : Operations.AlternativeClassifier<HostFactsDisks>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, DiskActivity>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsDistributionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsDistribution(Distribution, UnavailableReading, JsonElement);
 
-public sealed class HostFactsDistributionClassifier : Operations.AlternativeClassifier<HostFactsDistribution>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("id") && value.Has("like") && value.Has("version") && value.Has("codename") && value.Has("name") => typeof(Distribution),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsFilesystemsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsFilesystems(UnavailableReading, IReadOnlyList<Filesystem>, JsonElement);
 
-public sealed class HostFactsFilesystemsClassifier : Operations.AlternativeClassifier<HostFactsFilesystems>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<Filesystem>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsInterfacesClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsInterfaces(UnavailableReading, IReadOnlyDictionary<string, InterfaceActivity>, JsonElement);
 
-public sealed class HostFactsInterfacesClassifier : Operations.AlternativeClassifier<HostFactsInterfaces>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, InterfaceActivity>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsLoadClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsLoad(UnavailableReading, IReadOnlyList<double>, JsonElement);
 
-public sealed class HostFactsLoadClassifier : Operations.AlternativeClassifier<HostFactsLoad>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<double>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsMemoryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsMemory(SampleMemory, UnavailableReading, JsonElement);
-
-public sealed class HostFactsMemoryClassifier : Operations.AlternativeClassifier<HostFactsMemory>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("totalBytes") && value.Has("availableBytes") => typeof(SampleMemory),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record HostFactsPressure
 {
@@ -8040,57 +6168,17 @@ public sealed record HostFactsPressure
     [JsonPropertyName("memory")] public HostFactsPressureMemory? Memory { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostFactsPressureCpuClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsPressureCpu(Pressure, UnavailableReading, JsonElement);
 
-public sealed class HostFactsPressureCpuClassifier : Operations.AlternativeClassifier<HostFactsPressureCpu>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("some") => typeof(Pressure),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsPressureIoClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsPressureIo(Pressure, UnavailableReading, JsonElement);
 
-public sealed class HostFactsPressureIoClassifier : Operations.AlternativeClassifier<HostFactsPressureIo>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("some") => typeof(Pressure),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsPressureMemoryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsPressureMemory(Pressure, UnavailableReading, JsonElement);
 
-public sealed class HostFactsPressureMemoryClassifier : Operations.AlternativeClassifier<HostFactsPressureMemory>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("some") => typeof(Pressure),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostFactsUptimeSecondsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFactsUptimeSeconds(UnavailableReading, double, JsonElement);
-
-public sealed class HostFactsUptimeSecondsClassifier : Operations.AlternativeClassifier<HostFactsUptimeSeconds>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Number => typeof(double),
-        _ => typeof(JsonElement),
-    };
-}
 
 /// <summary>Contents and mode of a host file. Keep secrets in secret sources.</summary>
 public sealed record HostFile
@@ -8100,83 +6188,27 @@ public sealed record HostFile
     [JsonPropertyName("mode")] public required string Mode { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostFilesystemsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostFilesystems(UnavailableReading, IReadOnlyList<Filesystem>, JsonElement);
 
-public sealed class HostFilesystemsClassifier : Operations.AlternativeClassifier<HostFilesystems>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<Filesystem>),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>OpenSSH host verification by pinned key or certificate authority.</summary>
-[JsonUnion(TypeClassifier = typeof(HostIdentityClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostIdentity(HostIdentityHostKey, HostIdentityHostAuthority, JsonElement);
 
-public sealed class HostIdentityClassifier : Operations.AlternativeClassifier<HostIdentity>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("hostKey") => typeof(HostIdentityHostKey),
-        _ when value.Has("hostAuthority") => typeof(HostIdentityHostAuthority),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>OpenSSH public key of the authority trusted to sign host certificates.</summary>
-public sealed record HostIdentityHostAuthority
-{
-    [JsonPropertyName("hostAuthority")] public required string HostAuthority { get; init; }
-}
+public sealed record HostIdentityHostAuthority { [JsonPropertyName("hostAuthority")] public required string HostAuthority { get; init; } }
 
 /// <summary>Expected OpenSSH host public key.</summary>
-public sealed record HostIdentityHostKey
-{
-    [JsonPropertyName("hostKey")] public required string HostKey { get; init; }
-}
+public sealed record HostIdentityHostKey { [JsonPropertyName("hostKey")] public required string HostKey { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(HostInterfacesClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostInterfaces(UnavailableReading, IReadOnlyDictionary<string, InterfaceActivity>, JsonElement);
 
-public sealed class HostInterfacesClassifier : Operations.AlternativeClassifier<HostInterfaces>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, InterfaceActivity>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostLoadClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostLoad(UnavailableReading, IReadOnlyList<double>, JsonElement);
 
-public sealed class HostLoadClassifier : Operations.AlternativeClassifier<HostLoad>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<double>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostMemoryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostMemory(SampleMemory, UnavailableReading, JsonElement);
-
-public sealed class HostMemoryClassifier : Operations.AlternativeClassifier<HostMemory>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("totalBytes") && value.Has("availableBytes") => typeof(SampleMemory),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record HostPressure
 {
@@ -8185,44 +6217,14 @@ public sealed record HostPressure
     [JsonPropertyName("memory")] public HostPressureMemory? Memory { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostPressureCpuClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostPressureCpu(Pressure, UnavailableReading, JsonElement);
 
-public sealed class HostPressureCpuClassifier : Operations.AlternativeClassifier<HostPressureCpu>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("some") => typeof(Pressure),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostPressureIoClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostPressureIo(Pressure, UnavailableReading, JsonElement);
 
-public sealed class HostPressureIoClassifier : Operations.AlternativeClassifier<HostPressureIo>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("some") => typeof(Pressure),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostPressureMemoryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostPressureMemory(Pressure, UnavailableReading, JsonElement);
-
-public sealed class HostPressureMemoryClassifier : Operations.AlternativeClassifier<HostPressureMemory>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("some") => typeof(Pressure),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record HostResources
 {
@@ -8235,7 +6237,7 @@ public sealed record HostResources
     [JsonPropertyName("vcpus")] public uint? Vcpus { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<HostRuntime>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(HostRuntimeAnswering), "answering")]
 [JsonDerivedType(typeof(HostRuntimeAbsent), "absent")]
 [JsonDerivedType(typeof(HostRuntimeUnread), "unread")]
@@ -8248,10 +6250,7 @@ public sealed record HostRuntimeUnrecognized : HostRuntime
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record HostRuntimeAbsent : HostRuntime
-{
-    [JsonPropertyName("reason")] public required OperationResultFailure<JsonElement?> Reason { get; init; }
-}
+public sealed record HostRuntimeAbsent : HostRuntime { [JsonPropertyName("reason")] public required OperationResultFailure<JsonElement?> Reason { get; init; } }
 
 public sealed record HostRuntimeAnswering : HostRuntime
 {
@@ -8269,75 +6268,22 @@ public sealed record HostRuntimeAnswering : HostRuntime
     [JsonPropertyName("warnings")] public IReadOnlyList<string>? Warnings { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostRuntimeAnsweringAcceleratorsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostRuntimeAnsweringAccelerators(Accelerators, UnavailableReading, JsonElement);
 
-public sealed class HostRuntimeAnsweringAcceleratorsClassifier : Operations.AlternativeClassifier<HostRuntimeAnsweringAccelerators>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("assignable") && value.Has("devices") => typeof(Accelerators),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostRuntimeAnsweringContainersClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostRuntimeAnsweringContainers(UnavailableReading, IReadOnlyDictionary<string, DockerContainer>, JsonElement);
 
-public sealed class HostRuntimeAnsweringContainersClassifier : Operations.AlternativeClassifier<HostRuntimeAnsweringContainers>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, DockerContainer>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostRuntimeAnsweringFilesystemClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostRuntimeAnsweringFilesystem(Filesystem, UnavailableReading, JsonElement);
 
-public sealed class HostRuntimeAnsweringFilesystemClassifier : Operations.AlternativeClassifier<HostRuntimeAnsweringFilesystem>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("device") && value.Has("kind") && value.Has("mount") && value.Has("readOnly") && value.Has("capacityBytes") && value.Has("freeBytes") && value.Has("availableBytes") && value.Has("totalInodes") && value.Has("freeInodes") => typeof(Filesystem),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostRuntimeAnsweringMissingRegistriesClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostRuntimeAnsweringMissingRegistries(UnavailableReading, IReadOnlyList<string>, JsonElement);
 
-public sealed class HostRuntimeAnsweringMissingRegistriesClassifier : Operations.AlternativeClassifier<HostRuntimeAnsweringMissingRegistries>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<string>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(HostRuntimeAnsweringUsageClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostRuntimeAnsweringUsage(Usage, UnavailableReading, JsonElement);
 
-public sealed class HostRuntimeAnsweringUsageClassifier : Operations.AlternativeClassifier<HostRuntimeAnsweringUsage>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("ownBytes") && value.Has("promisedBytes") => typeof(Usage),
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record HostRuntimeUnread : HostRuntime
-{
-    [JsonPropertyName("reason")] public required OperationResultFailure<JsonElement?> Reason { get; init; }
-}
+public sealed record HostRuntimeUnread : HostRuntime { [JsonPropertyName("reason")] public required OperationResultFailure<JsonElement?> Reason { get; init; } }
 
 public sealed record HostRuntimeUnused : HostRuntime;
 
@@ -8345,17 +6291,12 @@ public sealed record HostRuntimeUnused : HostRuntime;
 public closed record HostSetting : IWord<HostSetting>
 {
     private HostSetting(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Mounts() : HostSetting("mounts");
-
     public sealed record Exports() : HostSetting("exports");
-
     public sealed record Firewall() : HostSetting("firewall");
-
     public sealed record Sysctls() : HostSetting("sysctls");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : HostSetting(Word);
 
@@ -8367,7 +6308,6 @@ public closed record HostSetting : IWord<HostSetting>
         "sysctls" => new Sysctls(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -8378,17 +6318,37 @@ public sealed record HostUpdate
     [JsonPropertyName("outcome")] public required UpdateOutcome Outcome { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(HostUptimeSecondsClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostUptimeSeconds(UnavailableReading, double, JsonElement);
 
-public sealed class HostUptimeSecondsClassifier : Operations.AlternativeClassifier<HostUptimeSeconds>
+public sealed record HostedRestoration
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("error") => typeof(UnavailableReading),
-        _ when value.ValueKind is JsonValueKind.Number => typeof(double),
-        _ => typeof(JsonElement),
-    };
+    [JsonPropertyName("environment")] public required string Environment { get; init; }
+    [JsonPropertyName("instance")] public required string Instance { get; init; }
+    [JsonPropertyName("order")] public required RestoredServerOrder Order { get; init; }
+    [JsonPropertyName("databases")] public required IReadOnlyList<string> Databases { get; init; }
+    [JsonPropertyName("borrowers")] public IReadOnlyList<string>? Borrowers { get; init; }
+}
+
+public sealed record HostedRestored
+{
+    [JsonPropertyName("instance")] public required string Instance { get; init; }
+    [JsonPropertyName("server")] public required ObjectReference Server { get; init; }
+    [JsonPropertyName("former")] public required ObjectReference Former { get; init; }
+    [JsonPropertyName("applied")] public HostedRestoredApplied? Applied { get; init; }
+    [JsonPropertyName("returnedDatabases")] public IReadOnlyList<string>? ReturnedDatabases { get; init; }
+}
+
+public sealed record HostedRestoredApplied
+{
+    [JsonPropertyName("plan")] public required PromotePlan Plan { get; init; }
+    [JsonPropertyName("release"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required DeploymentIdentity? Release { get; init; }
+    [JsonPropertyName("released")] public required IReadOnlyList<string> Released { get; init; }
+    [JsonPropertyName("removed")] public required IReadOnlyList<string> Removed { get; init; }
+    [JsonPropertyName("machines")] public required IReadOnlyDictionary<string, MachineApplied> Machines { get; init; }
+    [JsonPropertyName("notes")] public required IReadOnlyList<Note> Notes { get; init; }
+    [JsonPropertyName("unfinished")] public required IReadOnlyDictionary<string, Unfinished> Unfinished { get; init; }
+    [JsonPropertyName("failures")] public required IReadOnlyList<OperationResultFailure<JsonElement?>> Failures { get; init; }
 }
 
 public sealed record HostedServer
@@ -8413,88 +6373,50 @@ public sealed record HostedServerOrigin
 }
 
 /// <summary>Hosted service for a resource category. Regional offerings specify their own provider and region.</summary>
-[JsonUnion(TypeClassifier = typeof(HostedServiceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union HostedService(HostedServiceAwsRds, HostedServiceAzureFlexibleServer, HostedServiceGoogleCloudSql, HostedServiceDigitaloceanPostgres, HostedServiceNeonPostgres, HostedServiceAwsObjectStorage, HostedServiceDigitaloceanSpaces, HostedServiceCloudflareObjectStorage, JsonElement);
 
-public sealed class HostedServiceClassifier : Operations.AlternativeClassifier<HostedService>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("aws.rds") => typeof(HostedServiceAwsRds),
-        _ when value.Has("azure.flexibleServer") => typeof(HostedServiceAzureFlexibleServer),
-        _ when value.Has("google.cloudSql") => typeof(HostedServiceGoogleCloudSql),
-        _ when value.Has("digitalocean.postgres") => typeof(HostedServiceDigitaloceanPostgres),
-        _ when value.Has("neon.postgres") => typeof(HostedServiceNeonPostgres),
-        _ when value.Has("aws.objectStorage") => typeof(HostedServiceAwsObjectStorage),
-        _ when value.Has("digitalocean.spaces") => typeof(HostedServiceDigitaloceanSpaces),
-        _ when value.Has("cloudflare.objectStorage") => typeof(HostedServiceCloudflareObjectStorage),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Amazon S3 for app object storage. Provisioning is unavailable.</summary>
-public sealed record HostedServiceAwsObjectStorage
-{
-    [JsonPropertyName("aws.objectStorage")] public required ObjectStorage AwsObjectStorage { get; init; }
-}
+public sealed record HostedServiceAwsObjectStorage { [JsonPropertyName("aws.objectStorage")] public required ObjectStorage AwsObjectStorage { get; init; } }
 
-public sealed record HostedServiceAwsRds
-{
-    [JsonPropertyName("aws.rds")] public required AwsRds AwsRds { get; init; }
-}
+public sealed record HostedServiceAwsRds { [JsonPropertyName("aws.rds")] public required AwsRds AwsRds { get; init; } }
 
-public sealed record HostedServiceAzureFlexibleServer
-{
-    [JsonPropertyName("azure.flexibleServer")] public required AzureFlexibleServer AzureFlexibleServer { get; init; }
-}
+public sealed record HostedServiceAzureFlexibleServer { [JsonPropertyName("azure.flexibleServer")] public required AzureFlexibleServer AzureFlexibleServer { get; init; } }
 
 /// <summary>Cloudflare R2 for app object storage. Provisioning is unavailable.</summary>
-public sealed record HostedServiceCloudflareObjectStorage
-{
-    [JsonPropertyName("cloudflare.objectStorage")] public required HostedServiceCloudflareObjectStorageFields CloudflareObjectStorage { get; init; }
-}
+public sealed record HostedServiceCloudflareObjectStorage { [JsonPropertyName("cloudflare.objectStorage")] public required HostedServiceCloudflareObjectStorageFields CloudflareObjectStorage { get; init; } }
 
 public sealed record HostedServiceCloudflareObjectStorageFields;
 
-public sealed record HostedServiceDigitaloceanPostgres
-{
-    [JsonPropertyName("digitalocean.postgres")] public required DigitaloceanPostgres DigitaloceanPostgres { get; init; }
-}
+public sealed record HostedServiceDigitaloceanPostgres { [JsonPropertyName("digitalocean.postgres")] public required DigitaloceanPostgres DigitaloceanPostgres { get; init; } }
 
 /// <summary>DigitalOcean Spaces for app object storage. Provisioning is unavailable.</summary>
-public sealed record HostedServiceDigitaloceanSpaces
+public sealed record HostedServiceDigitaloceanSpaces { [JsonPropertyName("digitalocean.spaces")] public required ObjectStorage DigitaloceanSpaces { get; init; } }
+
+public sealed record HostedServiceGoogleCloudSql { [JsonPropertyName("google.cloudSql")] public required GoogleCloudSql GoogleCloudSql { get; init; } }
+
+public sealed record HostedServiceNeonPostgres { [JsonPropertyName("neon.postgres")] public required NeonPostgres NeonPostgres { get; init; } }
+
+public sealed record HostedWithdrawal
 {
-    [JsonPropertyName("digitalocean.spaces")] public required ObjectStorage DigitaloceanSpaces { get; init; }
+    [JsonPropertyName("id")] public required Guid Id { get; init; }
+    [JsonPropertyName("environment")] public required string Environment { get; init; }
+    [JsonPropertyName("instance")] public required string Instance { get; init; }
+    [JsonPropertyName("point")] public required Point Point { get; init; }
+    [JsonPropertyName("source")] public required string Source { get; init; }
+    [JsonPropertyName("replacements")] public required IReadOnlyList<string> Replacements { get; init; }
 }
 
-public sealed record HostedServiceGoogleCloudSql
+public sealed record HostedWithdrawn
 {
-    [JsonPropertyName("google.cloudSql")] public required GoogleCloudSql GoogleCloudSql { get; init; }
+    [JsonPropertyName("instance")] public required string Instance { get; init; }
+    [JsonPropertyName("server")] public required string Server { get; init; }
 }
 
-public sealed record HostedServiceNeonPostgres
-{
-    [JsonPropertyName("neon.postgres")] public required NeonPostgres NeonPostgres { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(HostingClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Hosting(HostingMachines, HostingProvider, HostingUnserved, JsonElement);
 
-public sealed class HostingClassifier : Operations.AlternativeClassifier<Hosting>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("machines") => typeof(HostingMachines),
-        _ when value.Has("provider") => typeof(HostingProvider),
-        _ when value.Has("unserved") => typeof(HostingUnserved),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record HostingMachines
-{
-    [JsonPropertyName("machines")] public required HostingMachinesFields Machines { get; init; }
-}
+public sealed record HostingMachines { [JsonPropertyName("machines")] public required HostingMachinesFields Machines { get; init; } }
 
 public sealed record HostingMachinesFields
 {
@@ -8502,10 +6424,7 @@ public sealed record HostingMachinesFields
     [JsonPropertyName("on")] public required IReadOnlyList<string> On { get; init; }
 }
 
-public sealed record HostingProvider
-{
-    [JsonPropertyName("provider")] public required HostingProviderFields Provider { get; init; }
-}
+public sealed record HostingProvider { [JsonPropertyName("provider")] public required HostingProviderFields Provider { get; init; } }
 
 public sealed record HostingProviderFields
 {
@@ -8513,10 +6432,7 @@ public sealed record HostingProviderFields
     [JsonPropertyName("major"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required int? Major { get; init; }
 }
 
-public sealed record HostingUnserved
-{
-    [JsonPropertyName("unserved")] public required ServiceEngine Unserved { get; init; }
-}
+public sealed record HostingUnserved { [JsonPropertyName("unserved")] public required ServiceEngine Unserved { get; init; } }
 
 /// <summary>Purchase and set up a prepaid VPS in the selected data center.</summary>
 public sealed record HostingerOrder
@@ -8560,24 +6476,10 @@ public sealed record ImageNeed
     [JsonPropertyName("reason")] public required ImageReason Reason { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ImageObstacleClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ImageObstacle(ImageObstacleUnread, ImageObstacleClaimed, ImageObstacleUnshared, JsonElement);
 
-public sealed class ImageObstacleClassifier : Operations.AlternativeClassifier<ImageObstacle>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unread") => typeof(ImageObstacleUnread),
-        _ when value.Has("claimed") => typeof(ImageObstacleClaimed),
-        _ when value.Has("unshared") => typeof(ImageObstacleUnshared),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record ImageObstacleClaimed
-{
-    [JsonPropertyName("claimed")] public required ImageObstacleClaimedFields Claimed { get; init; }
-}
+public sealed record ImageObstacleClaimed { [JsonPropertyName("claimed")] public required ImageObstacleClaimedFields Claimed { get; init; } }
 
 public sealed record ImageObstacleClaimedFields
 {
@@ -8585,10 +6487,7 @@ public sealed record ImageObstacleClaimedFields
     [JsonPropertyName("holder")] public required ClaimRemovalHolder Holder { get; init; }
 }
 
-public sealed record ImageObstacleUnread
-{
-    [JsonPropertyName("unread")] public required ImageObstacleUnreadFields Unread { get; init; }
-}
+public sealed record ImageObstacleUnread { [JsonPropertyName("unread")] public required ImageObstacleUnreadFields Unread { get; init; } }
 
 public sealed record ImageObstacleUnreadFields
 {
@@ -8596,30 +6495,12 @@ public sealed record ImageObstacleUnreadFields
     [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; }
 }
 
-public sealed record ImageObstacleUnshared
-{
-    [JsonPropertyName("unshared")] public required ImageObstacleUnsharedFields Unshared { get; init; }
-}
+public sealed record ImageObstacleUnshared { [JsonPropertyName("unshared")] public required ImageObstacleUnsharedFields Unshared { get; init; } }
 
-public sealed record ImageObstacleUnsharedFields
-{
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
-}
+public sealed record ImageObstacleUnsharedFields { [JsonPropertyName("backend")] public required string Backend { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(ImageReasonClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ImageReason(ImageReasonArchive, ImageReasonRelease, ImageReasonPlan, ImageReasonDefinition, JsonElement);
-
-public sealed class ImageReasonClassifier : Operations.AlternativeClassifier<ImageReason>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("archive") => typeof(ImageReasonArchive),
-        _ when value.Has("release") => typeof(ImageReasonRelease),
-        _ when value.Has("plan") => typeof(ImageReasonPlan),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ImageReasonDefinition),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<ImageReasonDefinition>))]
 public enum ImageReasonDefinition
@@ -8627,10 +6508,7 @@ public enum ImageReasonDefinition
     [JsonStringEnumMemberName("definition")] Definition,
 }
 
-public sealed record ImageReasonArchive
-{
-    [JsonPropertyName("archive")] public required ImageReasonArchiveFields Archive { get; init; }
-}
+public sealed record ImageReasonArchive { [JsonPropertyName("archive")] public required ImageReasonArchiveFields Archive { get; init; } }
 
 public sealed record ImageReasonArchiveFields
 {
@@ -8638,10 +6516,7 @@ public sealed record ImageReasonArchiveFields
     [JsonPropertyName("until")] public required string Until { get; init; }
 }
 
-public sealed record ImageReasonPlan
-{
-    [JsonPropertyName("plan")] public required ImageReasonPlanFields Plan { get; init; }
-}
+public sealed record ImageReasonPlan { [JsonPropertyName("plan")] public required ImageReasonPlanFields Plan { get; init; } }
 
 public sealed record ImageReasonPlanFields
 {
@@ -8649,10 +6524,7 @@ public sealed record ImageReasonPlanFields
     [JsonPropertyName("saved")] public required ClaimRemovalHolder Saved { get; init; }
 }
 
-public sealed record ImageReasonRelease
-{
-    [JsonPropertyName("release")] public required IReadOnlyList<Consumer> Release { get; init; }
-}
+public sealed record ImageReasonRelease { [JsonPropertyName("release")] public required IReadOnlyList<Consumer> Release { get; init; } }
 
 public sealed record ImageReport
 {
@@ -8660,14 +6532,6 @@ public sealed record ImageReport
     [JsonPropertyName("applied")] public required bool Applied { get; init; }
     [JsonPropertyName("repositories")] public required IReadOnlyList<RepositoryReport> Repositories { get; init; }
     [JsonPropertyName("obstacles")] public required IReadOnlyList<ImageObstacle> Obstacles { get; init; }
-}
-
-public sealed record ImageSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedImage> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -8702,28 +6566,12 @@ public sealed record ImportReportCallerPath
     [JsonPropertyName("to")] public string? To { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(IncusEndpointClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union IncusEndpoint(IncusEndpointUnix, IncusEndpointHttps, JsonElement);
 
-public sealed class IncusEndpointClassifier : Operations.AlternativeClassifier<IncusEndpoint>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unix") => typeof(IncusEndpointUnix),
-        _ when value.Has("https") => typeof(IncusEndpointHttps),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record IncusEndpointHttps { [JsonPropertyName("https")] public required string Https { get; init; } }
 
-public sealed record IncusEndpointHttps
-{
-    [JsonPropertyName("https")] public required string Https { get; init; }
-}
-
-public sealed record IncusEndpointUnix
-{
-    [JsonPropertyName("unix")] public required string Unix { get; init; }
-}
+public sealed record IncusEndpointUnix { [JsonPropertyName("unix")] public required string Unix { get; init; } }
 
 /// <summary>Image and network of an Incus VM to create.</summary>
 public sealed record IncusLaunch
@@ -8754,24 +6602,11 @@ public sealed record IncusMachine
 }
 
 /// <summary>Answers that an objective counts.</summary>
-[JsonUnion(TypeClassifier = typeof(IndicatorClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Indicator(IndicatorProbe, IndicatorRequests, JsonElement);
 
-public sealed class IndicatorClassifier : Operations.AlternativeClassifier<Indicator>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("probe") => typeof(IndicatorProbe),
-        _ when value.Has("requests") => typeof(IndicatorRequests),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Checks of an endpoint, one in each interval. Any failure in an interval counts once.</summary>
-public sealed record IndicatorProbe
-{
-    [JsonPropertyName("probe")] public required IndicatorProbeFields Probe { get; init; }
-}
+public sealed record IndicatorProbe { [JsonPropertyName("probe")] public required IndicatorProbeFields Probe { get; init; } }
 
 public sealed record IndicatorProbeFields
 {
@@ -8785,10 +6620,7 @@ public sealed record IndicatorProbeFields
 }
 
 /// <summary>Requests that visitors send to a process or container over its routes, counted by the proxy. An answer with status 500 or above is bad.</summary>
-public sealed record IndicatorRequests
-{
-    [JsonPropertyName("requests")] public required IndicatorRequestsFields Requests { get; init; }
-}
+public sealed record IndicatorRequests { [JsonPropertyName("requests")] public required IndicatorRequestsFields Requests { get; init; } }
 
 public sealed record IndicatorRequestsFields
 {
@@ -8819,34 +6651,11 @@ public sealed record IngressEntrance
 }
 
 /// <summary>Machines that answer the requests, each with all routes and certificates, and gateways of Kubernetes clusters. DNS records lead to every one of them. Several keep the routes up when one is lost. State a machine with <c>addresses</c> where others than its own lead to it.</summary>
-[JsonUnion(TypeClassifier = typeof(IngressEntrancesClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union IngressEntrances(Gateway, IngressEntrance, string, IReadOnlyList<IngressEntrancesItem>, JsonElement);
 
-public sealed class IngressEntrancesClassifier : Operations.AlternativeClassifier<IngressEntrances>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("cluster") && value.Has("name") && value.Has("listener") => typeof(Gateway),
-        _ when value.Has("machine") && value.Has("addresses") => typeof(IngressEntrance),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<IngressEntrancesItem>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(IngressEntrancesItemClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union IngressEntrancesItem(Gateway, IngressEntrance, string, JsonElement);
-
-public sealed class IngressEntrancesItemClassifier : Operations.AlternativeClassifier<IngressEntrancesItem>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("cluster") && value.Has("name") && value.Has("listener") => typeof(Gateway),
-        _ when value.Has("machine") && value.Has("addresses") => typeof(IngressEntrance),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record IngressRule
 {
@@ -8880,7 +6689,7 @@ public sealed record InitInstallation
     [JsonPropertyName("domain"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Domain { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<Input>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(InputPending), "pending")]
 [JsonDerivedType(typeof(InputFailed), "failed")]
 [JsonDerivedType(typeof(InputKnown), "known")]
@@ -8913,19 +6722,8 @@ public sealed record InputKnown : Input
     [JsonPropertyName("value")] public InputKnownValue? Value { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(InputKnownValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union InputKnownValue(string, long, bool, JsonElement);
-
-public sealed class InputKnownValueClassifier : Operations.AlternativeClassifier<InputKnownValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record InputNull : Input
 {
@@ -8952,28 +6750,12 @@ public sealed record InputPrivate : Input
     [JsonPropertyName("sources")] public IReadOnlyList<InputSource>? Sources { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(InputSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union InputSource(InputSourceOutput, InputSourceSecret, JsonElement);
 
-public sealed class InputSourceClassifier : Operations.AlternativeClassifier<InputSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("output") => typeof(InputSourceOutput),
-        _ when value.Has("secret") => typeof(InputSourceSecret),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record InputSourceOutput { [JsonPropertyName("output")] public required Output Output { get; init; } }
 
-public sealed record InputSourceOutput
-{
-    [JsonPropertyName("output")] public required Output Output { get; init; }
-}
-
-public sealed record InputSourceSecret
-{
-    [JsonPropertyName("secret")] public required string Secret { get; init; }
-}
+public sealed record InputSourceSecret { [JsonPropertyName("secret")] public required string Secret { get; init; } }
 
 public sealed record InputVaries : Input
 {
@@ -9005,32 +6787,15 @@ public sealed record InspectionRecord
     [JsonPropertyName("latest"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required RecordRequest? Latest { get; init; }
 }
 
-[JsonConverter(typeof(WordConverter<InstanceEngine>))]
-public closed record InstanceEngine : IWord<InstanceEngine>
+public sealed record InstanceCluster
 {
-    private InstanceEngine(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Seaweedfs() : InstanceEngine("seaweedfs");
-
-    public sealed record Rustfs() : InstanceEngine("rustfs");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : InstanceEngine(Word);
-
-    public static InstanceEngine Parse(string word) => word switch
-    {
-        "seaweedfs" => new Seaweedfs(),
-        "rustfs" => new Rustfs(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
+    [JsonPropertyName("installation")] public required ClusterInstallation Installation { get; init; }
+    [JsonPropertyName("system")] public ulong? System { get; init; }
 }
 
 public sealed record InstanceMember
 {
+    [JsonPropertyName("dialed")] public IReadOnlyList<string>? Dialed { get; init; }
     [JsonPropertyName("directory")] public string? Directory { get; init; }
     [JsonPropertyName("duty")] public MemberDuty? Duty { get; init; }
     [JsonPropertyName("fronts")] public IReadOnlyDictionary<string, int>? Fronts { get; init; }
@@ -9040,19 +6805,41 @@ public sealed record InstanceMember
     [JsonPropertyName("volume")] public VolumeSource? Volume { get; init; }
 }
 
+[JsonConverter(typeof(WordConverter<Instrument>))]
+public closed record Instrument : IWord<Instrument>
+{
+    private Instrument(string word) => Word = word;
+    public string Word { get; }
+
+    public sealed record Counter() : Instrument("counter");
+    public sealed record UpDownCounter() : Instrument("up_down_counter");
+    public sealed record Gauge() : Instrument("gauge");
+    public sealed record Delta() : Instrument("delta");
+    public sealed record UpDownDelta() : Instrument("up_down_delta");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : Instrument(Word);
+
+    public static Instrument Parse(string word) => word switch
+    {
+        "counter" => new Counter(),
+        "up_down_counter" => new UpDownCounter(),
+        "gauge" => new Gauge(),
+        "delta" => new Delta(),
+        "up_down_delta" => new UpDownDelta(),
+        _ => new Unrecognized(word),
+    };
+    public sealed override string ToString() => Word;
+}
+
 [JsonConverter(typeof(WordConverter<Integrity>))]
 public closed record Integrity : IWord<Integrity>
 {
     private Integrity(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Intact() : Integrity("intact");
-
     public sealed record Stale() : Integrity("stale");
-
     public sealed record Ended() : Integrity("ended");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Integrity(Word);
 
@@ -9063,7 +6850,6 @@ public closed record Integrity : IWord<Integrity>
         "ended" => new Ended(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -9098,10 +6884,7 @@ public sealed record InterfaceAddress
     [JsonPropertyName("tentative")] public bool? Tentative { get; init; }
 }
 
-public sealed record InterfaceLink
-{
-    [JsonPropertyName("kind")] public string? Kind { get; init; }
-}
+public sealed record InterfaceLink { [JsonPropertyName("kind")] public string? Kind { get; init; } }
 
 public sealed record InternetAccess
 {
@@ -9123,15 +6906,6 @@ public sealed record InternetAccessFirewall
     [JsonPropertyName("internet_gateway")] public string? InternetGateway { get; init; }
 }
 
-public sealed record Inventory
-{
-    [JsonPropertyName("machines")] public required MachineSurvey Machines { get; init; }
-    [JsonPropertyName("disks"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required DiskSurvey? Disks { get; init; }
-    [JsonPropertyName("snapshots"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required SnapshotSurvey? Snapshots { get; init; }
-    [JsonPropertyName("images"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ImageSurvey? Images { get; init; }
-    [JsonPropertyName("addresses"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required AddressSurvey? Addresses { get; init; }
-}
-
 public sealed record InventoryDifference
 {
     [JsonPropertyName("object")] public required InventoryDifferenceInventoryObject Object { get; init; }
@@ -9139,7 +6913,7 @@ public sealed record InventoryDifference
     [JsonPropertyName("actual")] public required JsonElement Actual { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<InventoryDifferenceInventoryObject>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(InventoryDifferenceInventoryObjectLocale), "locale")]
 [JsonDerivedType(typeof(InventoryDifferenceInventoryObjectSequence), "sequence")]
 [JsonDerivedType(typeof(InventoryDifferenceInventoryObjectTable), "table")]
@@ -9155,37 +6929,19 @@ public sealed record InventoryDifferenceInventoryObjectUnrecognized : InventoryD
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record InventoryDifferenceInventoryObjectExtension : InventoryDifferenceInventoryObject
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record InventoryDifferenceInventoryObjectExtension : InventoryDifferenceInventoryObject { [JsonPropertyName("name")] public required string Name { get; init; } }
 
 public sealed record InventoryDifferenceInventoryObjectLargeObjects : InventoryDifferenceInventoryObject;
 
-public sealed record InventoryDifferenceInventoryObjectLocale : InventoryDifferenceInventoryObject
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record InventoryDifferenceInventoryObjectLocale : InventoryDifferenceInventoryObject { [JsonPropertyName("name")] public required string Name { get; init; } }
 
-public sealed record InventoryDifferenceInventoryObjectMaterializedView : InventoryDifferenceInventoryObject
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record InventoryDifferenceInventoryObjectMaterializedView : InventoryDifferenceInventoryObject { [JsonPropertyName("name")] public required string Name { get; init; } }
 
-public sealed record InventoryDifferenceInventoryObjectSequence : InventoryDifferenceInventoryObject
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record InventoryDifferenceInventoryObjectSequence : InventoryDifferenceInventoryObject { [JsonPropertyName("name")] public required string Name { get; init; } }
 
-public sealed record InventoryDifferenceInventoryObjectSubscription : InventoryDifferenceInventoryObject
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record InventoryDifferenceInventoryObjectSubscription : InventoryDifferenceInventoryObject { [JsonPropertyName("name")] public required string Name { get; init; } }
 
-public sealed record InventoryDifferenceInventoryObjectTable : InventoryDifferenceInventoryObject
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record InventoryDifferenceInventoryObjectTable : InventoryDifferenceInventoryObject { [JsonPropertyName("name")] public required string Name { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record InventoryInput
@@ -9210,45 +6966,18 @@ public sealed record IpForwarding
     [JsonPropertyName("nextHops")] public required IReadOnlyList<NextHop> NextHops { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(JobStatusClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union JobStatus(JobStatusPending, JobStatusCompleted, JobStatusFailed, JobStatusCancelled, JsonElement);
 
-public sealed class JobStatusClassifier : Operations.AlternativeClassifier<JobStatus>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("pending") => typeof(JobStatusPending),
-        _ when value.Has("completed") => typeof(JobStatusCompleted),
-        _ when value.Has("failed") => typeof(JobStatusFailed),
-        _ when value.Has("cancelled") => typeof(JobStatusCancelled),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record JobStatusCancelled { [JsonPropertyName("cancelled")] public required JobStatusCancelledFields Cancelled { get; init; } }
 
-public sealed record JobStatusCancelled
-{
-    [JsonPropertyName("cancelled")] public required JobStatusCancelledFields Cancelled { get; init; }
-}
+public sealed record JobStatusCancelledFields { [JsonPropertyName("at")] public required string At { get; init; } }
 
-public sealed record JobStatusCancelledFields
-{
-    [JsonPropertyName("at")] public required string At { get; init; }
-}
+public sealed record JobStatusCompleted { [JsonPropertyName("completed")] public required JobStatusCompletedFields Completed { get; init; } }
 
-public sealed record JobStatusCompleted
-{
-    [JsonPropertyName("completed")] public required JobStatusCompletedFields Completed { get; init; }
-}
+public sealed record JobStatusCompletedFields { [JsonPropertyName("at")] public required string At { get; init; } }
 
-public sealed record JobStatusCompletedFields
-{
-    [JsonPropertyName("at")] public required string At { get; init; }
-}
-
-public sealed record JobStatusFailed
-{
-    [JsonPropertyName("failed")] public required JobStatusFailedFields Failed { get; init; }
-}
+public sealed record JobStatusFailed { [JsonPropertyName("failed")] public required JobStatusFailedFields Failed { get; init; } }
 
 public sealed record JobStatusFailedFields
 {
@@ -9257,20 +6986,11 @@ public sealed record JobStatusFailedFields
     [JsonPropertyName("failure")] public string? Failure { get; init; }
 }
 
-public sealed record JobStatusPending
-{
-    [JsonPropertyName("pending")] public required JobStatusPendingFields Pending { get; init; }
-}
+public sealed record JobStatusPending { [JsonPropertyName("pending")] public required JobStatusPendingFields Pending { get; init; } }
 
-public sealed record JobStatusPendingFields
-{
-    [JsonPropertyName("leased")] public required bool Leased { get; init; }
-}
+public sealed record JobStatusPendingFields { [JsonPropertyName("leased")] public required bool Leased { get; init; } }
 
-public sealed record Join
-{
-    [JsonPropertyName("parts")] public required IReadOnlyList<Expression> Parts { get; init; }
-}
+public sealed record Join { [JsonPropertyName("parts")] public required IReadOnlyList<Expression> Parts { get; init; } }
 
 /// <summary>K3s on machines of this environment. The engine installs its members, upgrades and replaces them one at a time and keeps the quorum of its control plane.</summary>
 public sealed record K3s
@@ -9290,42 +7010,11 @@ public sealed record K3s
 }
 
 /// <summary>Value of a K3s option, or a list for an option that repeats.</summary>
-[JsonUnion(TypeClassifier = typeof(K3sSettingClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union K3sSetting(string, long, bool, IReadOnlyList<K3sSettingItem>, JsonElement);
 
-public sealed class K3sSettingClassifier : Operations.AlternativeClassifier<K3sSetting>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ when value.ValueKind is JsonValueKind.Array => typeof(IReadOnlyList<K3sSettingItem>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(K3sSettingItemClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union K3sSettingItem(string, long, bool, JsonElement);
-
-public sealed class K3sSettingItemClassifier : Operations.AlternativeClassifier<K3sSettingItem>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record Keyspace
-{
-    [JsonPropertyName("keys")] public required ulong Keys { get; init; }
-    [JsonPropertyName("expires")] public required ulong Expires { get; init; }
-    [JsonPropertyName("avg_ttl")] public required ulong AvgTtl { get; init; }
-    [JsonPropertyName("hashes_with_expiring_fields")] public required ulong HashesWithExpiringFields { get; init; }
-}
 
 /// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME>_KUBECONFIG</c>.</summary>
 public sealed record Kubernetes
@@ -9386,35 +7075,10 @@ public sealed record LifecycleStop
     [JsonPropertyName("signal")] public StopSignal? Signal { get; init; }
 }
 
-/// <summary>When the engine removes a container.</summary>
-[JsonUnion(TypeClassifier = typeof(LifetimeClassifier))]
-public union Lifetime(LifetimeExpiring, LifetimeStable, JsonElement);
-
-public sealed class LifetimeClassifier : Operations.AlternativeClassifier<Lifetime>
+/// <summary>How long a temporary container exists.</summary>
+public sealed record Lifetime
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("expiring") => typeof(LifetimeExpiring),
-        _ when value.ValueKind is JsonValueKind.String => typeof(LifetimeStable),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<LifetimeStable>))]
-public enum LifetimeStable
-{
-    [JsonStringEnumMemberName("stable")] Stable,
-}
-
-/// <summary>Remove once the time has passed.</summary>
-public sealed record LifetimeExpiring
-{
-    [JsonPropertyName("expiring")] public required LifetimeExpiringFields Expiring { get; init; }
-}
-
-public sealed record LifetimeExpiringFields
-{
-    /// <summary>Lifetime before automatic removal.</summary>
+    /// <summary>Time from the start of the container to its removal.</summary>
     [JsonPropertyName("time")] public required string Time { get; init; }
     /// <summary>Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.</summary>
     [JsonPropertyName("renew")] public bool? Renew { get; init; }
@@ -9443,23 +7107,15 @@ public sealed record Limits
 public closed record LinkState : IWord<LinkState>
 {
     private LinkState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Up() : LinkState("UP");
-
     public sealed record Down() : LinkState("DOWN");
-
     public sealed record Lowerlayerdown() : LinkState("LOWERLAYERDOWN");
-
     public sealed record Dormant() : LinkState("DORMANT");
-
     public sealed record Testing() : LinkState("TESTING");
-
     public sealed record Notpresent() : LinkState("NOTPRESENT");
-
     public sealed record Unknown() : LinkState("UNKNOWN");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : LinkState(Word);
 
@@ -9474,7 +7130,6 @@ public closed record LinkState : IWord<LinkState>
         "UNKNOWN" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -9484,87 +7139,56 @@ public sealed record Listed
     [JsonPropertyName("previews")] public required IReadOnlyList<Summary> Previews { get; init; }
 }
 
-/// <summary>The workload is restarted once the probe has failed this many times in a row.</summary>
-[JsonUnion(TypeClassifier = typeof(LiveClassifier))]
+/// <summary>The program is restarted once the probe has failed this many times in a row.</summary>
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Live(LiveHttp, LiveGrpc, LiveTcp, LiveExec, JsonElement);
-
-public sealed class LiveClassifier : Operations.AlternativeClassifier<Live>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("http") => typeof(LiveHttp),
-        _ when value.Has("grpc") => typeof(LiveGrpc),
-        _ when value.Has("tcp") => typeof(LiveTcp),
-        _ when value.Has("exec") => typeof(LiveExec),
-        _ => typeof(JsonElement),
-    };
-}
 
 /// <summary>Passes once a command exits with success.</summary>
 public sealed record LiveExec
 {
-    [JsonPropertyName("exec")] public required IReadOnlyList<string> Exec { get; init; }
     /// <summary>Time between two probes. Defaults to <c>10s</c>. (default: "10s")</summary>
-    [JsonPropertyName("every")] public string? Every { get; init; }
-    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
-    [JsonPropertyName("failures")] public uint? Failures { get; init; }
+    [JsonPropertyName("every")] public required string Every { get; init; }
     /// <summary>Time one probe has to pass. Defaults to <c>2s</c>. (default: "2s")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
+    [JsonPropertyName("within")] public required string Within { get; init; }
+    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
+    [JsonPropertyName("failures")] public required uint Failures { get; init; }
+    [JsonPropertyName("exec")] public required IReadOnlyList<string> Exec { get; init; }
 }
 
 /// <summary>Passes once the gRPC health service of the server answers <c>SERVING</c>.</summary>
 public sealed record LiveGrpc
 {
-    [JsonPropertyName("grpc")] public required string Grpc { get; init; }
     /// <summary>Time between two probes. Defaults to <c>10s</c>. (default: "10s")</summary>
-    [JsonPropertyName("every")] public string? Every { get; init; }
-    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
-    [JsonPropertyName("failures")] public uint? Failures { get; init; }
+    [JsonPropertyName("every")] public required string Every { get; init; }
     /// <summary>Time one probe has to pass. Defaults to <c>2s</c>. (default: "2s")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
+    [JsonPropertyName("within")] public required string Within { get; init; }
+    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
+    [JsonPropertyName("failures")] public required uint Failures { get; init; }
+    [JsonPropertyName("grpc")] public required string Grpc { get; init; }
 }
 
 /// <summary>Passes once an HTTP request answers.</summary>
 public sealed record LiveHttp
 {
-    [JsonPropertyName("http")] public required string Http { get; init; }
     /// <summary>Time between two probes. Defaults to <c>10s</c>. (default: "10s")</summary>
-    [JsonPropertyName("every")] public string? Every { get; init; }
-    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
-    [JsonPropertyName("failures")] public uint? Failures { get; init; }
+    [JsonPropertyName("every")] public required string Every { get; init; }
     /// <summary>Time one probe has to pass. Defaults to <c>2s</c>. (default: "2s")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
+    [JsonPropertyName("within")] public required string Within { get; init; }
+    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
+    [JsonPropertyName("failures")] public required uint Failures { get; init; }
+    [JsonPropertyName("http")] public required string Http { get; init; }
 }
 
 /// <summary>Passes once a port accepts a connection.</summary>
 public sealed record LiveTcp
 {
-    [JsonPropertyName("tcp")] public required int Tcp { get; init; }
     /// <summary>Time between two probes. Defaults to <c>10s</c>. (default: "10s")</summary>
-    [JsonPropertyName("every")] public string? Every { get; init; }
-    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
-    [JsonPropertyName("failures")] public uint? Failures { get; init; }
+    [JsonPropertyName("every")] public required string Every { get; init; }
     /// <summary>Time one probe has to pass. Defaults to <c>2s</c>. (default: "2s")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(LivenessClassifier))]
-public union Liveness(LivenessNotify, Live, JsonElement);
-
-public sealed class LivenessClassifier : Operations.AlternativeClassifier<Liveness>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("notify") => typeof(LivenessNotify),
-        _ when value.Has("every", "failures", "within") => typeof(Live),
-        _ => typeof(JsonElement),
-    };
-}
-
-/// <summary>Longest time between two <c>WATCHDOG=1</c> messages of the daemon to systemd, which restarts it after a longer silence.</summary>
-public sealed record LivenessNotify
-{
-    [JsonPropertyName("notify")] public required string Notify { get; init; }
+    [JsonPropertyName("within")] public required string Within { get; init; }
+    /// <summary>Failures in a row before the restart. Defaults to 3. (default: 3)</summary>
+    [JsonPropertyName("failures")] public required uint Failures { get; init; }
+    [JsonPropertyName("tcp")] public required int Tcp { get; init; }
 }
 
 /// <summary>Development configuration for the computer running the engine.</summary>
@@ -9575,7 +7199,7 @@ public sealed record Local
     /// <summary>Named local service instances. Individual requests without an assignment get their own instance. (default: [])</summary>
     [JsonPropertyName("instances")] public required IReadOnlyList<EnvironmentInstance> Instances { get; init; }
     /// <summary>Named volumes held by the development computer's Docker engine. (default: [])</summary>
-    [JsonPropertyName("volumes")] public required IReadOnlyList<EnvironmentVolume> Volumes { get; init; }
+    [JsonPropertyName("volumes")] public required IReadOnlyList<Volume> Volumes { get; init; }
     /// <summary>Docker startup and macOS Linux guest settings. (default: {})</summary>
     [JsonPropertyName("docker")] public required Docker Docker { get; init; }
     /// <summary>Startup settings for local PostgreSQL servers. Idle transactions time out after one minute by default. (default: {})</summary>
@@ -9590,33 +7214,18 @@ public sealed record Local
     [JsonPropertyName("secrets")] public SecretSource? Secrets { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(LocalPostgresValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union LocalPostgresValue(string, long, bool, JsonElement);
-
-public sealed class LocalPostgresValueClassifier : Operations.AlternativeClassifier<LocalPostgresValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<LocalStorage>))]
 public closed record LocalStorage : IWord<LocalStorage>
 {
     private LocalStorage(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record None() : LocalStorage("none");
-
     public sealed record Temporary() : LocalStorage("temporary");
-
     public sealed record Data() : LocalStorage("data");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : LocalStorage(Word);
 
@@ -9627,7 +7236,6 @@ public closed record LocalStorage : IWord<LocalStorage>
         "data" => new Data(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -9645,24 +7253,6 @@ public sealed record Location
     [JsonPropertyName("zone")] public string? Zone { get; init; }
 }
 
-public sealed record LockWait
-{
-    [JsonPropertyName("duration")] public required double Duration { get; init; }
-    [JsonPropertyName("blockers")] public required ulong Blockers { get; init; }
-    [JsonPropertyName("blocker"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required LockWaitSession? Blocker { get; init; }
-}
-
-public sealed record LockWaitSession
-{
-    [JsonPropertyName("pid")] public required uint Pid { get; init; }
-    [JsonPropertyName("database"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Database { get; init; }
-    [JsonPropertyName("role"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Role { get; init; }
-    [JsonPropertyName("application"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Application { get; init; }
-    [JsonPropertyName("status"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required BackendStatus? Status { get; init; }
-    [JsonPropertyName("transaction_duration"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? TransactionDuration { get; init; }
-    [JsonPropertyName("statement_duration"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? StatementDuration { get; init; }
-}
-
 [JsonConverter(typeof(JsonStringEnumConverter<LogSeverity>))]
 public enum LogSeverity
 {
@@ -9678,15 +7268,11 @@ public enum LogSeverity
 public closed record LoginStage : IWord<LoginStage>
 {
     private LoginStage(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Waiting() : LoginStage("waiting");
-
     public sealed record Issued() : LoginStage("issued");
-
     public sealed record Ending() : LoginStage("ending");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : LoginStage(Word);
 
@@ -9697,7 +7283,6 @@ public closed record LoginStage : IWord<LoginStage>
         "ending" => new Ending(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -9727,47 +7312,11 @@ public sealed record LogsInput
     [JsonPropertyName("until")] public string? Until { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(LostCommitsClassifier))]
-public union LostCommits(LostCommitsExactly, LostCommitsAtLeast, LostCommitsNothing, JsonElement);
-
-public sealed class LostCommitsClassifier : Operations.AlternativeClassifier<LostCommits>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("exactly") => typeof(LostCommitsExactly),
-        _ when value.Has("atLeast") => typeof(LostCommitsAtLeast),
-        _ when value.ValueKind is JsonValueKind.String => typeof(LostCommitsNothing),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<LostCommitsNothing>))]
-public enum LostCommitsNothing
-{
-    [JsonStringEnumMemberName("nothing")] Nothing,
-}
-
-public sealed record LostCommitsAtLeast
-{
-    [JsonPropertyName("atLeast")] public required LostCommitsAtLeastFields AtLeast { get; init; }
-}
-
-public sealed record LostCommitsAtLeastFields
+public sealed record LostCommits
 {
     [JsonPropertyName("bytes")] public required ulong Bytes { get; init; }
     [JsonPropertyName("until")] public required string Until { get; init; }
-    [JsonPropertyName("at")] public required string At { get; init; }
-}
-
-public sealed record LostCommitsExactly
-{
-    [JsonPropertyName("exactly")] public required LostCommitsExactlyFields Exactly { get; init; }
-}
-
-public sealed record LostCommitsExactlyFields
-{
-    [JsonPropertyName("bytes")] public required ulong Bytes { get; init; }
-    [JsonPropertyName("until")] public required string Until { get; init; }
+    [JsonPropertyName("observed"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Observed { get; init; }
 }
 
 public sealed record MachineApplied
@@ -9778,58 +7327,77 @@ public sealed record MachineApplied
 }
 
 /// <summary>Server at a provider, or an existing machine reached over SSH.</summary>
-[JsonUnion(TypeClassifier = typeof(MachineCapacityClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union MachineCapacity(MachineCapacitySsh, MachineCapacityDigitaloceanDroplet, MachineCapacityAwsEc2, MachineCapacityAzureVirtualMachine, MachineCapacityGoogleCompute, MachineCapacityHostingerVps, MachineCapacityIncusMachine, JsonElement);
 
-public sealed class MachineCapacityClassifier : Operations.AlternativeClassifier<MachineCapacity>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("ssh") => typeof(MachineCapacitySsh),
-        _ when value.Has("digitalocean.droplet") => typeof(MachineCapacityDigitaloceanDroplet),
-        _ when value.Has("aws.ec2") => typeof(MachineCapacityAwsEc2),
-        _ when value.Has("azure.virtualMachine") => typeof(MachineCapacityAzureVirtualMachine),
-        _ when value.Has("google.compute") => typeof(MachineCapacityGoogleCompute),
-        _ when value.Has("hostinger.vps") => typeof(MachineCapacityHostingerVps),
-        _ when value.Has("incus.machine") => typeof(MachineCapacityIncusMachine),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record MachineCapacityAwsEc2 { [JsonPropertyName("aws.ec2")] public required AwsEc2 AwsEc2 { get; init; } }
 
-public sealed record MachineCapacityAwsEc2
-{
-    [JsonPropertyName("aws.ec2")] public required AwsEc2 AwsEc2 { get; init; }
-}
+public sealed record MachineCapacityAzureVirtualMachine { [JsonPropertyName("azure.virtualMachine")] public required AzureVirtualMachine AzureVirtualMachine { get; init; } }
 
-public sealed record MachineCapacityAzureVirtualMachine
-{
-    [JsonPropertyName("azure.virtualMachine")] public required AzureVirtualMachine AzureVirtualMachine { get; init; }
-}
+public sealed record MachineCapacityDigitaloceanDroplet { [JsonPropertyName("digitalocean.droplet")] public required DigitaloceanDroplet DigitaloceanDroplet { get; init; } }
 
-public sealed record MachineCapacityDigitaloceanDroplet
-{
-    [JsonPropertyName("digitalocean.droplet")] public required DigitaloceanDroplet DigitaloceanDroplet { get; init; }
-}
+public sealed record MachineCapacityGoogleCompute { [JsonPropertyName("google.compute")] public required GoogleCompute GoogleCompute { get; init; } }
 
-public sealed record MachineCapacityGoogleCompute
-{
-    [JsonPropertyName("google.compute")] public required GoogleCompute GoogleCompute { get; init; }
-}
+public sealed record MachineCapacityHostingerVps { [JsonPropertyName("hostinger.vps")] public required HostingerVps HostingerVps { get; init; } }
 
-public sealed record MachineCapacityHostingerVps
-{
-    [JsonPropertyName("hostinger.vps")] public required HostingerVps HostingerVps { get; init; }
-}
-
-public sealed record MachineCapacityIncusMachine
-{
-    [JsonPropertyName("incus.machine")] public required IncusMachine IncusMachine { get; init; }
-}
+public sealed record MachineCapacityIncusMachine { [JsonPropertyName("incus.machine")] public required IncusMachine IncusMachine { get; init; } }
 
 /// <summary>Existing machine reached over SSH.</summary>
-public sealed record MachineCapacitySsh
+public sealed record MachineCapacitySsh { [JsonPropertyName("ssh")] public required Ssh Ssh { get; init; } }
+
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union MachineConflict(MachineConflictUnsuitable, MachineConflictUnreachable, MachineConflictCapacity, MachineConflictPort, MachineConflictTaken, MachineConflictUnpriced, JsonElement);
+
+public sealed record MachineConflictCapacity { [JsonPropertyName("capacity")] public required MachineConflictCapacityFields Capacity { get; init; } }
+
+public sealed record MachineConflictCapacityFields
 {
-    [JsonPropertyName("ssh")] public required Ssh Ssh { get; init; }
+    [JsonPropertyName("resource")] public required ComputeResource Resource { get; init; }
+    [JsonPropertyName("needed")] public required IReadOnlyDictionary<string, ulong> Needed { get; init; }
+    [JsonPropertyName("held")] public required IReadOnlyDictionary<string, ulong> Held { get; init; }
+    [JsonPropertyName("observed"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? Observed { get; init; }
+    [JsonPropertyName("others"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? Others { get; init; }
+}
+
+public sealed record MachineConflictPort { [JsonPropertyName("port")] public required MachineConflictPortFields Port { get; init; } }
+
+public sealed record MachineConflictPortFields
+{
+    [JsonPropertyName("port")] public required int Port { get; init; }
+    [JsonPropertyName("claims")] public required IReadOnlyList<DefinitionSite> Claims { get; init; }
+}
+
+public sealed record MachineConflictTaken { [JsonPropertyName("taken")] public required MachineConflictTakenFields Taken { get; init; } }
+
+public sealed record MachineConflictTakenFields
+{
+    [JsonPropertyName("port")] public required int Port { get; init; }
+    [JsonPropertyName("claim")] public required DefinitionSite Claim { get; init; }
+}
+
+public sealed record MachineConflictUnpriced { [JsonPropertyName("unpriced")] public required MachineConflictUnpricedFields Unpriced { get; init; } }
+
+public sealed record MachineConflictUnpricedFields
+{
+    [JsonPropertyName("pool")] public required string Pool { get; init; }
+    [JsonPropertyName("currency")] public required string Currency { get; init; }
+}
+
+public sealed record MachineConflictUnreachable { [JsonPropertyName("unreachable")] public required MachineConflictUnreachableFields Unreachable { get; init; } }
+
+public sealed record MachineConflictUnreachableFields
+{
+    [JsonPropertyName("workload")] public required string Workload { get; init; }
+    [JsonPropertyName("destination")] public required string Destination { get; init; }
+    [JsonPropertyName("isRunning")] public required bool IsRunning { get; init; }
+}
+
+public sealed record MachineConflictUnsuitable { [JsonPropertyName("unsuitable")] public required MachineConflictUnsuitableFields Unsuitable { get; init; } }
+
+public sealed record MachineConflictUnsuitableFields
+{
+    [JsonPropertyName("workload")] public required string Workload { get; init; }
+    [JsonPropertyName("reason")] public required UnsuitableReason Reason { get; init; }
 }
 
 /// <summary>SSH authentication, host verification, and connection settings.</summary>
@@ -9889,6 +7457,23 @@ public sealed record MachineFenceInput
     [JsonPropertyName("off")] public bool? Off { get; init; }
 }
 
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union MachineLifecycle(MachineLifecyclePersistent, MachineLifecyclePrepaid, MachineLifecycleEphemeral, JsonElement);
+
+[JsonConverter(typeof(JsonStringEnumConverter<MachineLifecycleEphemeral>))]
+public enum MachineLifecycleEphemeral
+{
+    [JsonStringEnumMemberName("ephemeral")] Ephemeral,
+}
+
+public sealed record MachineLifecyclePersistent { [JsonPropertyName("persistent")] public required MachineLifecyclePersistentFields Persistent { get; init; } }
+
+public sealed record MachineLifecyclePersistentFields { [JsonPropertyName("local")] public required LocalStorage Local { get; init; } }
+
+public sealed record MachineLifecyclePrepaid { [JsonPropertyName("prepaid")] public required MachineLifecyclePrepaidFields Prepaid { get; init; } }
+
+public sealed record MachineLifecyclePrepaidFields { [JsonPropertyName("renews"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required bool? Renews { get; init; } }
+
 /// <summary>Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as <c>machine:burst-1</c>.</summary>
 public sealed record MachinePool
 {
@@ -9916,19 +7501,8 @@ public sealed record MachinePool
     [JsonPropertyName("upkeep")] public Upkeep? Upkeep { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(MachineRecoveryClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union MachineRecovery(MachineRecoveryFormerHost, MachineRecoveryGroup, MachineRecoveryCapacity, JsonElement);
-
-public sealed class MachineRecoveryClassifier : Operations.AlternativeClassifier<MachineRecovery>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("former-host") => typeof(MachineRecoveryFormerHost),
-        _ when value.Has("group") => typeof(MachineRecoveryGroup),
-        _ when value.ValueKind is JsonValueKind.String => typeof(MachineRecoveryCapacity),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<MachineRecoveryCapacity>))]
 public enum MachineRecoveryCapacity
@@ -9936,15 +7510,9 @@ public enum MachineRecoveryCapacity
     [JsonStringEnumMemberName("capacity")] Capacity,
 }
 
-public sealed record MachineRecoveryFormerHost
-{
-    [JsonPropertyName("former-host")] public required string FormerHost { get; init; }
-}
+public sealed record MachineRecoveryFormerHost { [JsonPropertyName("former-host")] public required string FormerHost { get; init; } }
 
-public sealed record MachineRecoveryGroup
-{
-    [JsonPropertyName("group")] public required string Group { get; init; }
-}
+public sealed record MachineRecoveryGroup { [JsonPropertyName("group")] public required string Group { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record MachineReplaceInput
@@ -9989,10 +7557,11 @@ public sealed record MachineService
     [JsonPropertyName("volume")] public string? Volume { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<MachineStatus>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(MachineStatusCordoned), "cordoned")]
 [JsonDerivedType(typeof(MachineStatusLost), "lost")]
 [JsonDerivedType(typeof(MachineStatusOrdered), "ordered")]
+[JsonDerivedType(typeof(MachineStatusReturning), "returning")]
 [JsonDerivedType(typeof(MachineStatusOff), "off")]
 [JsonDerivedType(typeof(MachineStatusAbsent), "absent")]
 [JsonDerivedType(typeof(MachineStatusActive), "active")]
@@ -10006,7 +7575,6 @@ public sealed record MachineStatusUnrecognized : MachineStatus
 
 public sealed record MachineStatusAbsent : MachineStatus
 {
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
     [JsonPropertyName("contact")] public Contact? Contact { get; init; }
@@ -10021,7 +7589,6 @@ public sealed record MachineStatusAbsent : MachineStatus
 
 public sealed record MachineStatusActive : MachineStatus
 {
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
     [JsonPropertyName("contact")] public Contact? Contact { get; init; }
@@ -10034,47 +7601,10 @@ public sealed record MachineStatusActive : MachineStatus
     [JsonPropertyName("waiting")] public Waiting? Waiting { get; init; }
 }
 
-[JsonConverter(typeof(WordConverter<MachineStatusCause>))]
-public closed record MachineStatusCause : IWord<MachineStatusCause>
-{
-    private MachineStatusCause(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Drain() : MachineStatusCause("drain");
-
-    public sealed record Replacement() : MachineStatusCause("replacement");
-
-    public sealed record Resize() : MachineStatusCause("resize");
-
-    public sealed record Retirement() : MachineStatusCause("retirement");
-
-    public sealed record Return() : MachineStatusCause("return");
-
-    public sealed record Update() : MachineStatusCause("update");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : MachineStatusCause(Word);
-
-    public static MachineStatusCause Parse(string word) => word switch
-    {
-        "drain" => new Drain(),
-        "replacement" => new Replacement(),
-        "resize" => new Resize(),
-        "retirement" => new Retirement(),
-        "return" => new Return(),
-        "update" => new Update(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
 public sealed record MachineStatusCordoned : MachineStatus
 {
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
-    [JsonPropertyName("cause")] public required MachineStatusCause Cause { get; init; }
+    [JsonPropertyName("cause")] public required ChangeKind Cause { get; init; }
     [JsonPropertyName("since")] public required string Since { get; init; }
     [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
     [JsonPropertyName("contact")] public Contact? Contact { get; init; }
@@ -10096,7 +7626,6 @@ public sealed record MachineStatusInput
 
 public sealed record MachineStatusLost : MachineStatus
 {
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("since")] public required string Since { get; init; }
     [JsonPropertyName("confirmation")] public required Confirmation Confirmation { get; init; }
@@ -10113,7 +7642,6 @@ public sealed record MachineStatusLost : MachineStatus
 
 public sealed record MachineStatusOff : MachineStatus
 {
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("since")] public required string Since { get; init; }
     [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
@@ -10129,7 +7657,6 @@ public sealed record MachineStatusOff : MachineStatus
 
 public sealed record MachineStatusOrdered : MachineStatus
 {
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("since")] public required string Since { get; init; }
     [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
@@ -10143,30 +7670,19 @@ public sealed record MachineStatusOrdered : MachineStatus
     [JsonPropertyName("waiting")] public Waiting? Waiting { get; init; }
 }
 
-public sealed record MachineSurvey
+public sealed record MachineStatusReturning : MachineStatus
 {
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedMachine> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
-}
-
-public sealed record MachineSurveyMachine
-{
-    [JsonPropertyName("state")] public required string State { get; init; }
-    [JsonPropertyName("power")] public required PowerState Power { get; init; }
-    [JsonPropertyName("lifecycle")] public required AllocationLifecycle Lifecycle { get; init; }
-    [JsonPropertyName("disks")] public required IReadOnlyList<MachineDisk> Disks { get; init; }
-    [JsonPropertyName("interfaces")] public required IReadOnlyList<NetworkInterface> Interfaces { get; init; }
-    [JsonPropertyName("public")] public required IReadOnlyList<string> Public { get; init; }
-    [JsonPropertyName("private")] public required IReadOnlyList<string> Private { get; init; }
-    [JsonPropertyName("architectures")] public IReadOnlyList<string>? Architectures { get; init; }
-    [JsonPropertyName("gpus")] public uint? Gpus { get; init; }
-    [JsonPropertyName("hardwareWarning")] public string? HardwareWarning { get; init; }
-    [JsonPropertyName("memoryBytes")] public ulong? MemoryBytes { get; init; }
-    [JsonPropertyName("recovery")] public MachineRecovery? Recovery { get; init; }
-    [JsonPropertyName("size")] public string? Size { get; init; }
-    [JsonPropertyName("vcpus")] public uint? Vcpus { get; init; }
+    [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
+    [JsonPropertyName("since")] public required string Since { get; init; }
+    [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
+    [JsonPropertyName("contact")] public Contact? Contact { get; init; }
+    [JsonPropertyName("entrance")] public ClosedEntrance? Entrance { get; init; }
+    [JsonPropertyName("fences")] public IReadOnlyDictionary<string, Fenced>? Fences { get; init; }
+    [JsonPropertyName("mounts")] public IReadOnlyList<MountStatus>? Mounts { get; init; }
+    [JsonPropertyName("stage")] public string? Stage { get; init; }
+    [JsonPropertyName("successor")] public NextServer? Successor { get; init; }
+    [JsonPropertyName("updated")] public HostUpdate? Updated { get; init; }
+    [JsonPropertyName("waiting")] public Waiting? Waiting { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -10189,13 +7705,10 @@ public sealed record MaintenanceReport
 public closed record Manager : IWord<Manager>
 {
     private Manager(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Launchd() : Manager("launchd");
-
     public sealed record Systemd() : Manager("systemd");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Manager(Word);
 
@@ -10205,7 +7718,6 @@ public closed record Manager : IWord<Manager>
         "systemd" => new Systemd(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -10213,6 +7725,16 @@ public sealed record MeasureInterval
 {
     [JsonPropertyName("low")] public required double Low { get; init; }
     [JsonPropertyName("high")] public required double High { get; init; }
+}
+
+public sealed record Measurement
+{
+    [JsonPropertyName("name")] public required string Name { get; init; }
+    [JsonPropertyName("unit")] public required string Unit { get; init; }
+    [JsonPropertyName("instrument")] public required Instrument Instrument { get; init; }
+    [JsonPropertyName("value")] public required double Value { get; init; }
+    [JsonPropertyName("attributes")] public required IReadOnlyDictionary<string, JsonElement> Attributes { get; init; }
+    [JsonPropertyName("start"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Start { get; init; }
 }
 
 public sealed record Measurements
@@ -10253,32 +7775,17 @@ public sealed record MemberDuty
     [JsonPropertyName("engine")] public required string Engine { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(MemberReasonClassifier))]
-public union MemberReason(PlacementConflictLink, MemberReasonName, JsonElement);
-
-public sealed class MemberReasonClassifier : Operations.AlternativeClassifier<MemberReason>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("from") && value.Has("relation") && value.Has("to") => typeof(PlacementConflictLink),
-        _ when value.ValueKind is JsonValueKind.String => typeof(MemberReasonName),
-        _ => typeof(JsonElement),
-    };
-}
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union MemberReason(ReasonLink, MemberReasonName, JsonElement);
 
 [JsonConverter(typeof(WordConverter<MemberReasonName>))]
 public closed record MemberReasonName : IWord<MemberReasonName>
 {
     private MemberReasonName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Chosen() : MemberReasonName("chosen");
-
     public sealed record Absent() : MemberReasonName("absent");
-
-    public sealed record Retained() : MemberReasonName("retained");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : MemberReasonName(Word);
 
@@ -10286,10 +7793,8 @@ public closed record MemberReasonName : IWord<MemberReasonName>
     {
         "chosen" => new Chosen(),
         "absent" => new Absent(),
-        "retained" => new Retained(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -10297,15 +7802,11 @@ public closed record MemberReasonName : IWord<MemberReasonName>
 public closed record MemberRole : IWord<MemberRole>
 {
     private MemberRole(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Included() : MemberRole("included");
-
     public sealed record Required() : MemberRole("required");
-
     public sealed record Affected() : MemberRole("affected");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : MemberRole(Word);
 
@@ -10316,11 +7817,10 @@ public closed record MemberRole : IWord<MemberRole>
         "affected" => new Affected(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<MemberService>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(MemberServiceStarting), "starting")]
 [JsonDerivedType(typeof(MemberServiceLeaving), "leaving")]
 [JsonDerivedType(typeof(MemberServiceServing), "serving")]
@@ -10333,17 +7833,11 @@ public sealed record MemberServiceUnrecognized : MemberService
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record MemberServiceLeaving : MemberService
-{
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record MemberServiceLeaving : MemberService { [JsonPropertyName("until")] public required string Until { get; init; } }
 
 public sealed record MemberServiceServing : MemberService;
 
-public sealed record MemberServiceStarting : MemberService
-{
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record MemberServiceStarting : MemberService { [JsonPropertyName("until")] public required string Until { get; init; } }
 
 public sealed record MemberServiceStopped : MemberService;
 
@@ -10354,25 +7848,11 @@ public sealed record MemberStatus
 }
 
 /// <summary>Encrypted network that connects the machines of an environment across suppliers.</summary>
-[JsonUnion(TypeClassifier = typeof(MeshClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Mesh(MeshTailscaleTailnet, MeshNetbirdNetwork, MeshWireguardNetwork, JsonElement);
 
-public sealed class MeshClassifier : Operations.AlternativeClassifier<Mesh>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("tailscale.tailnet") => typeof(MeshTailscaleTailnet),
-        _ when value.Has("netbird.network") => typeof(MeshNetbirdNetwork),
-        _ when value.Has("wireguard.network") => typeof(MeshWireguardNetwork),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>NetBird network, hosted or on your own server.</summary>
-public sealed record MeshNetbirdNetwork
-{
-    [JsonPropertyName("netbird.network")] public required MeshNetbirdNetworkFields NetbirdNetwork { get; init; }
-}
+public sealed record MeshNetbirdNetwork { [JsonPropertyName("netbird.network")] public required MeshNetbirdNetworkFields NetbirdNetwork { get; init; } }
 
 public sealed record MeshNetbirdNetworkFields
 {
@@ -10384,10 +7864,7 @@ public sealed record MeshNetbirdNetworkFields
 }
 
 /// <summary>Tailscale network, reached with the account that owns it.</summary>
-public sealed record MeshTailscaleTailnet
-{
-    [JsonPropertyName("tailscale.tailnet")] public required MeshTailscaleTailnetFields TailscaleTailnet { get; init; }
-}
+public sealed record MeshTailscaleTailnet { [JsonPropertyName("tailscale.tailnet")] public required MeshTailscaleTailnetFields TailscaleTailnet { get; init; } }
 
 public sealed record MeshTailscaleTailnetFields
 {
@@ -10398,10 +7875,7 @@ public sealed record MeshTailscaleTailnetFields
 }
 
 /// <summary>WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it.</summary>
-public sealed record MeshWireguardNetwork
-{
-    [JsonPropertyName("wireguard.network")] public required MeshWireguardNetworkFields WireguardNetwork { get; init; }
-}
+public sealed record MeshWireguardNetwork { [JsonPropertyName("wireguard.network")] public required MeshWireguardNetworkFields WireguardNetwork { get; init; } }
 
 public sealed record MeshWireguardNetworkFields
 {
@@ -10416,32 +7890,11 @@ public sealed record MeshWireguardNetworkFields
 }
 
 /// <summary>JSON Schema of a message, as <c>schemars</c>, Pydantic, Zod or <c>JsonSchemaExporter</c> writes it. Draft 2020-12, with every <c>$ref</c> inside the schema itself.</summary>
-[JsonUnion(TypeClassifier = typeof(MessageClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Message(bool, IReadOnlyDictionary<string, JsonElement>, JsonElement);
 
-public sealed class MessageClassifier : Operations.AlternativeClassifier<Message>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(IReadOnlyDictionary<string, JsonElement>),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(MessageBindingClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union MessageBinding(MessageBindingQueue, MessageBindingStream, MessageBindingForwarded, JsonElement);
-
-public sealed class MessageBindingClassifier : Operations.AlternativeClassifier<MessageBinding>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("name") && value.Has("native") && value.Has("queue") => typeof(MessageBindingQueue),
-        _ when value.Has("name") && value.Has("native") && value.Has("stream") => typeof(MessageBindingStream),
-        _ when value.Has("name") && value.Has("native") && value.Has("forwarded") => typeof(MessageBindingForwarded),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record MessageBindingForwarded
 {
@@ -10502,15 +7955,11 @@ public sealed record MetricsInput
 public closed record MissedTimes : IWord<MissedTimes>
 {
     private MissedTimes(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Newest() : MissedTimes("newest");
-
     public sealed record All() : MissedTimes("all");
-
     public sealed record Skip() : MissedTimes("skip");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : MissedTimes(Word);
 
@@ -10521,7 +7970,6 @@ public closed record MissedTimes : IWord<MissedTimes>
         "skip" => new Skip(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -10536,8 +7984,6 @@ public sealed record Monitoring
     [JsonPropertyName("keep")] public string? Keep { get; init; }
     /// <summary>Machine that probes routes and objectives from outside their entrances. Omit to use the first shared store that is no entrance and answers, or the first other machine in name order.</summary>
     [JsonPropertyName("probeFrom")] public string? ProbeFrom { get; init; }
-    /// <summary>Restore scheduled copies into disposable instances, and with <c>continuous</c> replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.</summary>
-    [JsonPropertyName("rehearsals")] public Rehearsals? Rehearsals { get; init; }
 }
 
 public sealed record MountPoint
@@ -10566,17 +8012,12 @@ public sealed record Move
 public closed record MoveStage : IWord<MoveStage>
 {
     private MoveStage(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Reserved() : MoveStage("reserved");
-
     public sealed record Closing() : MoveStage("closing");
-
     public sealed record Frozen() : MoveStage("frozen");
-
     public sealed record Copied() : MoveStage("copied");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : MoveStage(Word);
 
@@ -10588,7 +8029,6 @@ public closed record MoveStage : IWord<MoveStage>
         "copied" => new Copied(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -10630,41 +8070,21 @@ public sealed record NativeScope
     [JsonPropertyName("location")] public required Location Location { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(NeedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Need(NeedUntil, NeedHeld, NeedReserved, NeedName, JsonElement);
 
-public sealed class NeedClassifier : Operations.AlternativeClassifier<Need>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("until") => typeof(NeedUntil),
-        _ when value.Has("held") => typeof(NeedHeld),
-        _ when value.Has("reserved") => typeof(NeedReserved),
-        _ when value.ValueKind is JsonValueKind.String => typeof(NeedName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record NeedHeld
-{
-    [JsonPropertyName("held")] public required Hold Held { get; init; }
-}
+public sealed record NeedHeld { [JsonPropertyName("held")] public required Hold Held { get; init; } }
 
 [JsonConverter(typeof(WordConverter<NeedName>))]
 public closed record NeedName : IWord<NeedName>
 {
     private NeedName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Recent() : NeedName("recent");
-
     public sealed record Requested() : NeedName("requested");
-
     public sealed record Proven() : NeedName("proven");
-
     public sealed record Overdue() : NeedName("overdue");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : NeedName(Word);
 
@@ -10676,24 +8096,14 @@ public closed record NeedName : IWord<NeedName>
         "overdue" => new Overdue(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record NeedReserved
-{
-    [JsonPropertyName("reserved")] public required NeedReservedFields Reserved { get; init; }
-}
+public sealed record NeedReserved { [JsonPropertyName("reserved")] public required NeedReservedFields Reserved { get; init; } }
 
-public sealed record NeedReservedFields
-{
-    [JsonPropertyName("request")] public required Guid Request { get; init; }
-}
+public sealed record NeedReservedFields { [JsonPropertyName("request")] public required Guid Request { get; init; } }
 
-public sealed record NeedUntil
-{
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record NeedUntil { [JsonPropertyName("until")] public required string Until { get; init; } }
 
 /// <summary>Smallest and largest compute of a Neon server.</summary>
 public sealed record NeonAutoscaling
@@ -10724,11 +8134,9 @@ public sealed record NeonPostgres
 public closed record NeonSuspendTimeout : IWord<NeonSuspendTimeout>
 {
     private NeonSuspendTimeout(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Never() : NeonSuspendTimeout("never");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : NeonSuspendTimeout(Word);
 
@@ -10737,37 +8145,15 @@ public closed record NeonSuspendTimeout : IWord<NeonSuspendTimeout>
         "never" => new Never(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record NetworkInterface
-{
-    [JsonPropertyName("id")] public required string Id { get; init; }
-    [JsonPropertyName("primary")] public required bool Primary { get; init; }
-}
-
 /// <summary>Cloud provider, account, and location of the private network.</summary>
-[JsonUnion(TypeClassifier = typeof(NetworkProviderClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union NetworkProvider(NetworkProviderAwsVpc, NetworkProviderAzureVirtualNetwork, NetworkProviderDigitaloceanVpc, NetworkProviderGoogleVpc, JsonElement);
 
-public sealed class NetworkProviderClassifier : Operations.AlternativeClassifier<NetworkProvider>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("aws.vpc") => typeof(NetworkProviderAwsVpc),
-        _ when value.Has("azure.virtualNetwork") => typeof(NetworkProviderAzureVirtualNetwork),
-        _ when value.Has("digitalocean.vpc") => typeof(NetworkProviderDigitaloceanVpc),
-        _ when value.Has("google.vpc") => typeof(NetworkProviderGoogleVpc),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Amazon VPC in one region.</summary>
-public sealed record NetworkProviderAwsVpc
-{
-    [JsonPropertyName("aws.vpc")] public required NetworkProviderAwsVpcFields AwsVpc { get; init; }
-}
+public sealed record NetworkProviderAwsVpc { [JsonPropertyName("aws.vpc")] public required NetworkProviderAwsVpcFields AwsVpc { get; init; } }
 
 public sealed record NetworkProviderAwsVpcFields
 {
@@ -10776,10 +8162,7 @@ public sealed record NetworkProviderAwsVpcFields
 }
 
 /// <summary>Azure virtual network in one region of a resource group.</summary>
-public sealed record NetworkProviderAzureVirtualNetwork
-{
-    [JsonPropertyName("azure.virtualNetwork")] public required NetworkProviderAzureVirtualNetworkFields AzureVirtualNetwork { get; init; }
-}
+public sealed record NetworkProviderAzureVirtualNetwork { [JsonPropertyName("azure.virtualNetwork")] public required NetworkProviderAzureVirtualNetworkFields AzureVirtualNetwork { get; init; } }
 
 public sealed record NetworkProviderAzureVirtualNetworkFields
 {
@@ -10790,10 +8173,7 @@ public sealed record NetworkProviderAzureVirtualNetworkFields
 }
 
 /// <summary>DigitalOcean VPC network in one region.</summary>
-public sealed record NetworkProviderDigitaloceanVpc
-{
-    [JsonPropertyName("digitalocean.vpc")] public required NetworkProviderDigitaloceanVpcFields DigitaloceanVpc { get; init; }
-}
+public sealed record NetworkProviderDigitaloceanVpc { [JsonPropertyName("digitalocean.vpc")] public required NetworkProviderDigitaloceanVpcFields DigitaloceanVpc { get; init; } }
 
 public sealed record NetworkProviderDigitaloceanVpcFields
 {
@@ -10802,10 +8182,7 @@ public sealed record NetworkProviderDigitaloceanVpcFields
 }
 
 /// <summary>Google Cloud VPC network of a project. Each of its subnets states a region.</summary>
-public sealed record NetworkProviderGoogleVpc
-{
-    [JsonPropertyName("google.vpc")] public required NetworkProviderGoogleVpcFields GoogleVpc { get; init; }
-}
+public sealed record NetworkProviderGoogleVpc { [JsonPropertyName("google.vpc")] public required NetworkProviderGoogleVpcFields GoogleVpc { get; init; } }
 
 public sealed record NetworkProviderGoogleVpcFields
 {
@@ -10813,118 +8190,39 @@ public sealed record NetworkProviderGoogleVpcFields
     [JsonPropertyName("credential")] public string? Credential { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(NetworkResourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union NetworkResource(NetworkResourceNetwork, NetworkResourceSubnet, NetworkResourceFirewall, NetworkResourceNatGateway, NetworkResourcePeering, NetworkResourceIpForwarding, NetworkResourceRouteTable, JsonElement);
 
-public sealed class NetworkResourceClassifier : Operations.AlternativeClassifier<NetworkResource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("network") => typeof(NetworkResourceNetwork),
-        _ when value.Has("subnet") => typeof(NetworkResourceSubnet),
-        _ when value.Has("firewall") => typeof(NetworkResourceFirewall),
-        _ when value.Has("natGateway") => typeof(NetworkResourceNatGateway),
-        _ when value.Has("peering") => typeof(NetworkResourcePeering),
-        _ when value.Has("ipForwarding") => typeof(NetworkResourceIpForwarding),
-        _ when value.Has("routeTable") => typeof(NetworkResourceRouteTable),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record NetworkResourceFirewall { [JsonPropertyName("firewall")] public required InternetAccessFirewall Firewall { get; init; } }
 
-public sealed record NetworkResourceFirewall
-{
-    [JsonPropertyName("firewall")] public required InternetAccessFirewall Firewall { get; init; }
-}
+public sealed record NetworkResourceIpForwarding { [JsonPropertyName("ipForwarding")] public required IpForwarding IpForwarding { get; init; } }
 
-public sealed record NetworkResourceIpForwarding
-{
-    [JsonPropertyName("ipForwarding")] public required IpForwarding IpForwarding { get; init; }
-}
+public sealed record NetworkResourceNatGateway { [JsonPropertyName("natGateway")] public required NatGateway NatGateway { get; init; } }
 
-public sealed record NetworkResourceNatGateway
-{
-    [JsonPropertyName("natGateway")] public required NatGateway NatGateway { get; init; }
-}
+public sealed record NetworkResourceNetwork { [JsonPropertyName("network")] public required ObservedResourceNetwork Network { get; init; } }
 
-public sealed record NetworkResourceNetwork
-{
-    [JsonPropertyName("network")] public required ObservedResourceNetwork Network { get; init; }
-}
+public sealed record NetworkResourcePeering { [JsonPropertyName("peering")] public required Peering Peering { get; init; } }
 
-public sealed record NetworkResourcePeering
-{
-    [JsonPropertyName("peering")] public required Peering Peering { get; init; }
-}
+public sealed record NetworkResourceRouteTable { [JsonPropertyName("routeTable")] public required RouteTable RouteTable { get; init; } }
 
-public sealed record NetworkResourceRouteTable
-{
-    [JsonPropertyName("routeTable")] public required RouteTable RouteTable { get; init; }
-}
+public sealed record NetworkResourceSubnet { [JsonPropertyName("subnet")] public required ObservedResourceSubnet Subnet { get; init; } }
 
-public sealed record NetworkResourceSubnet
-{
-    [JsonPropertyName("subnet")] public required ObservedResourceSubnet Subnet { get; init; }
-}
-
-public sealed record NetworkSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedNetwork> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(NextHopClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union NextHop(NextHopAddress, NextHopInterface, NextHopInternetGateway, NextHopMachine, NextHopNatGateway, NextHopPeering, JsonElement);
 
-public sealed class NextHopClassifier : Operations.AlternativeClassifier<NextHop>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("address") => typeof(NextHopAddress),
-        _ when value.Has("interface") => typeof(NextHopInterface),
-        _ when value.Has("internetGateway") => typeof(NextHopInternetGateway),
-        _ when value.Has("machine") => typeof(NextHopMachine),
-        _ when value.Has("natGateway") => typeof(NextHopNatGateway),
-        _ when value.Has("peering") => typeof(NextHopPeering),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record NextHopAddress { [JsonPropertyName("address")] public required string Address { get; init; } }
 
-public sealed record NextHopAddress
-{
-    [JsonPropertyName("address")] public required string Address { get; init; }
-}
+public sealed record NextHopInterface { [JsonPropertyName("interface")] public required string Interface { get; init; } }
 
-public sealed record NextHopInterface
-{
-    [JsonPropertyName("interface")] public required string Interface { get; init; }
-}
+public sealed record NextHopInternetGateway { [JsonPropertyName("internetGateway")] public required string InternetGateway { get; init; } }
 
-public sealed record NextHopInternetGateway
-{
-    [JsonPropertyName("internetGateway")] public required string InternetGateway { get; init; }
-}
+public sealed record NextHopMachine { [JsonPropertyName("machine")] public required string Machine { get; init; } }
 
-public sealed record NextHopMachine
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-}
+public sealed record NextHopNatGateway { [JsonPropertyName("natGateway")] public required string NatGateway { get; init; } }
 
-public sealed record NextHopNatGateway
-{
-    [JsonPropertyName("natGateway")] public required string NatGateway { get; init; }
-}
+public sealed record NextHopPeering { [JsonPropertyName("peering")] public required string Peering { get; init; } }
 
-public sealed record NextHopPeering
-{
-    [JsonPropertyName("peering")] public required string Peering { get; init; }
-}
-
-public sealed record NextServer
-{
-    [JsonPropertyName("id")] public string? Id { get; init; }
-}
+public sealed record NextServer { [JsonPropertyName("id")] public string? Id { get; init; } }
 
 /// <summary>Build settings for a Node package.</summary>
 public sealed record NodePackage
@@ -10949,7 +8247,7 @@ public sealed record NodePackage
     [JsonPropertyName("packages")] public SystemPackages? Packages { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Note>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(NoteUnplacedCopies), "unplacedCopies")]
 [JsonDerivedType(typeof(NoteSharedQuorum), "sharedQuorum")]
 [JsonDerivedType(typeof(NoteClosedPort), "closedPort")]
@@ -10980,6 +8278,7 @@ public sealed record NodePackage
 [JsonDerivedType(typeof(NoteUnencryptedMount), "unencryptedMount")]
 [JsonDerivedType(typeof(NoteOpenMountTarget), "openMountTarget")]
 [JsonDerivedType(typeof(NoteDelegatedName), "delegatedName")]
+[JsonDerivedType(typeof(NoteZoneObstacles), "zoneObstacles")]
 [JsonDerivedType(typeof(NoteUnmanagedName), "unmanagedName")]
 [JsonDerivedType(typeof(NoteCertificateRenewals), "certificateRenewals")]
 [JsonDerivedType(typeof(NoteUnreadTraffic), "unreadTraffic")]
@@ -11074,10 +8373,7 @@ public sealed record NoteDueMove : Note
     [JsonPropertyName("to")] public required string To { get; init; }
 }
 
-public sealed record NoteEmptiedDisk : Note
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-}
+public sealed record NoteEmptiedDisk : Note { [JsonPropertyName("machine")] public required string Machine { get; init; } }
 
 public sealed record NoteExternalPolicy : Note
 {
@@ -11147,10 +8443,7 @@ public sealed record NoteRelayedTraffic : Note
     [JsonPropertyName("pairs")] public required IReadOnlyList<IReadOnlyList<string>> Pairs { get; init; }
 }
 
-public sealed record NoteRemainingBackups : Note
-{
-    [JsonPropertyName("filesystem")] public required string Filesystem { get; init; }
-}
+public sealed record NoteRemainingBackups : Note { [JsonPropertyName("filesystem")] public required string Filesystem { get; init; } }
 
 public sealed record NoteResizedMachine : Note
 {
@@ -11250,10 +8543,7 @@ public sealed record NoteUnknownSites : Note
     [JsonPropertyName("workloads")] public required IReadOnlyList<string> Workloads { get; init; }
 }
 
-public sealed record NoteUnlistedQuota : Note
-{
-    [JsonPropertyName("order")] public required string Order { get; init; }
-}
+public sealed record NoteUnlistedQuota : Note { [JsonPropertyName("order")] public required string Order { get; init; } }
 
 public sealed record NoteUnmanagedName : Note
 {
@@ -11269,15 +8559,9 @@ public sealed record NoteUnplacedCopies : Note
     [JsonPropertyName("limits")] public required IReadOnlyList<string> Limits { get; init; }
 }
 
-public sealed record NoteUnreadEntrance : Note
-{
-    [JsonPropertyName("entrance")] public required string Entrance { get; init; }
-}
+public sealed record NoteUnreadEntrance : Note { [JsonPropertyName("entrance")] public required string Entrance { get; init; } }
 
-public sealed record NoteUnreadGrants : Note
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record NoteUnreadGrants : Note { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
 public sealed record NoteUnreadQuota : Note
 {
@@ -11329,10 +8613,7 @@ public sealed record NoteWiderRules : Note
     [JsonPropertyName("rules")] public required IReadOnlyList<string> Rules { get; init; }
 }
 
-public sealed record NoteWithoutController : Note
-{
-    [JsonPropertyName("work")] public required IReadOnlyList<Unattended> Work { get; init; }
-}
+public sealed record NoteWithoutController : Note { [JsonPropertyName("work")] public required IReadOnlyList<Unattended> Work { get; init; } }
 
 public sealed record NoteWithoutData : Note
 {
@@ -11344,6 +8625,35 @@ public sealed record NoteYieldingUse : Note
 {
     [JsonPropertyName("object")] public required string Object { get; init; }
     [JsonPropertyName("users")] public required IReadOnlyList<string> Users { get; init; }
+}
+
+public sealed record NoteZoneObstacles : Note
+{
+    [JsonPropertyName("zone")] public required string Zone { get; init; }
+    [JsonPropertyName("obstacles")] public required IReadOnlyList<string> Obstacles { get; init; }
+}
+
+/// <summary>Which messages of a daemon systemd waits for.</summary>
+[JsonConverter(typeof(WordConverter<Notify>))]
+public closed record Notify : IWord<Notify>
+{
+    private Notify(string word) => Word = word;
+    public string Word { get; }
+
+    /// <summary><c>READY=1</c> once the daemon has started.</summary>
+    public sealed record Ready() : Notify("ready");
+    /// <summary><c>READY=1</c> once it has started, and again after each reload, which systemd asks for with a signal.</summary>
+    public sealed record Reload() : Notify("reload");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : Notify(Word);
+
+    public static Notify Parse(string word) => word switch
+    {
+        "ready" => new Ready(),
+        "reload" => new Reload(),
+        _ => new Unrecognized(word),
+    };
+    public sealed override string ToString() => Word;
 }
 
 public sealed record ObjectLock
@@ -11358,37 +8668,22 @@ public sealed record ObjectLock
 public closed record ObjectProperty : IWord<ObjectProperty>
 {
     private ObjectProperty(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record ContentType() : ObjectProperty("contentType");
-
     public sealed record ContentEncoding() : ObjectProperty("contentEncoding");
-
     public sealed record ContentDisposition() : ObjectProperty("contentDisposition");
-
     public sealed record ContentLanguage() : ObjectProperty("contentLanguage");
-
     public sealed record CacheControl() : ObjectProperty("cacheControl");
-
     public sealed record Expires() : ObjectProperty("expires");
-
     public sealed record WebsiteRedirect() : ObjectProperty("websiteRedirect");
-
     public sealed record UserMetadata() : ObjectProperty("userMetadata");
-
     public sealed record Tags() : ObjectProperty("tags");
-
     public sealed record VersionId() : ObjectProperty("versionId");
-
     public sealed record LastModified() : ObjectProperty("lastModified");
-
     public sealed record Retention() : ObjectProperty("retention");
-
     public sealed record LegalHold() : ObjectProperty("legalHold");
-
     public sealed record EventHold() : ObjectProperty("eventHold");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ObjectProperty(Word);
 
@@ -11410,7 +8705,6 @@ public closed record ObjectProperty : IWord<ObjectProperty>
         "eventHold" => new EventHold(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -11499,37 +8793,20 @@ public sealed record ObservedAssetDetailsAddress
     [JsonPropertyName("replaces")] public string? Replaces { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ObservedAssetDetailsConditionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ObservedAssetDetailsCondition(ObservedAssetDetailsConditionFailed, ObservedAssetDetailsConditionName, JsonElement);
 
-public sealed class ObservedAssetDetailsConditionClassifier : Operations.AlternativeClassifier<ObservedAssetDetailsCondition>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("failed") => typeof(ObservedAssetDetailsConditionFailed),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ObservedAssetDetailsConditionName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record ObservedAssetDetailsConditionFailed
-{
-    [JsonPropertyName("failed")] public required string Failed { get; init; }
-}
+public sealed record ObservedAssetDetailsConditionFailed { [JsonPropertyName("failed")] public required string Failed { get; init; } }
 
 [JsonConverter(typeof(WordConverter<ObservedAssetDetailsConditionName>))]
 public closed record ObservedAssetDetailsConditionName : IWord<ObservedAssetDetailsConditionName>
 {
     private ObservedAssetDetailsConditionName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Ready() : ObservedAssetDetailsConditionName("ready");
-
     public sealed record Pending() : ObservedAssetDetailsConditionName("pending");
-
     public sealed record Leaving() : ObservedAssetDetailsConditionName("leaving");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ObservedAssetDetailsConditionName(Word);
 
@@ -11540,7 +8817,6 @@ public closed record ObservedAssetDetailsConditionName : IWord<ObservedAssetDeta
         "leaving" => new Leaving(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -11581,7 +8857,7 @@ public sealed record ObservedMachine
     /// <summary>(default: {})</summary>
     [JsonPropertyName("location")] public required Location Location { get; init; }
     [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required MachineSurveyMachine Observed { get; init; }
+    [JsonPropertyName("observed")] public required AppliedMachine Observed { get; init; }
     [JsonPropertyName("name")] public string? Name { get; init; }
     [JsonPropertyName("owner")] public string? Owner { get; init; }
     [JsonPropertyName("revision")] public string? Revision { get; init; }
@@ -11675,13 +8951,10 @@ public sealed record Offer
 public closed record OfferEngine : IWord<OfferEngine>
 {
     private OfferEngine(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Postgres() : OfferEngine("postgres");
-
     public sealed record Valkey() : OfferEngine("valkey");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : OfferEngine(Word);
 
@@ -11691,7 +8964,6 @@ public closed record OfferEngine : IWord<OfferEngine>
         "valkey" => new Valkey(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -11715,30 +8987,14 @@ public sealed record Offering
     [JsonPropertyName("vcpus")] public uint? Vcpus { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(OfferingGapClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union OfferingGap(OfferingGapOmitted, OfferingGapUnread, JsonElement);
 
-public sealed class OfferingGapClassifier : Operations.AlternativeClassifier<OfferingGap>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("omitted") => typeof(OfferingGapOmitted),
-        _ when value.Has("unread") => typeof(OfferingGapUnread),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>What nobody states, so asking again changes nothing.</summary>
-public sealed record OfferingGapOmitted
-{
-    [JsonPropertyName("omitted")] public required string Omitted { get; init; }
-}
+public sealed record OfferingGapOmitted { [JsonPropertyName("omitted")] public required string Omitted { get; init; } }
 
 /// <summary>What could not be read this time.</summary>
-public sealed record OfferingGapUnread
-{
-    [JsonPropertyName("unread")] public required string Unread { get; init; }
-}
+public sealed record OfferingGapUnread { [JsonPropertyName("unread")] public required string Unread { get; init; } }
 
 public sealed record OfferingPlace
 {
@@ -11751,11 +9007,22 @@ public sealed record OfferingPlace
 
 public sealed record Oldest
 {
-    [JsonPropertyName("transaction"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required LockWaitSession? Transaction { get; init; }
-    [JsonPropertyName("statement"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required LockWaitSession? Statement { get; init; }
+    [JsonPropertyName("transaction"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OldestSession? Transaction { get; init; }
+    [JsonPropertyName("statement"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OldestSession? Statement { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Omitted>))]
+public sealed record OldestSession
+{
+    [JsonPropertyName("pid")] public required uint Pid { get; init; }
+    [JsonPropertyName("database"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Database { get; init; }
+    [JsonPropertyName("role"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Role { get; init; }
+    [JsonPropertyName("application"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Application { get; init; }
+    [JsonPropertyName("status"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required BackendStatus? Status { get; init; }
+    [JsonPropertyName("transaction_duration"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? TransactionDuration { get; init; }
+    [JsonPropertyName("statement_duration"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? StatementDuration { get; init; }
+}
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(OmittedRecords), "records")]
 [JsonDerivedType(typeof(OmittedBefore), "before")]
 [JsonDerivedType(typeof(OmittedUnrecognized))]
@@ -11766,33 +9033,23 @@ public sealed record OmittedUnrecognized : Omitted
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record OmittedBefore : Omitted
-{
-    [JsonPropertyName("value")] public required long Value { get; init; }
-}
+public sealed record OmittedBefore : Omitted { [JsonPropertyName("value")] public required long Value { get; init; } }
 
-public sealed record OmittedRecords : Omitted
-{
-    [JsonPropertyName("value")] public required ulong Value { get; init; }
-}
+public sealed record OmittedRecords : Omitted { [JsonPropertyName("value")] public required ulong Value { get; init; } }
 
 /// <summary>What a program needs when this file alone changes.</summary>
 [JsonConverter(typeof(WordConverter<OnChange>))]
 public closed record OnChange : IWord<OnChange>
 {
     private OnChange(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Restart it.</summary>
     public sealed record Restart() : OnChange("restart");
-
     /// <summary>Reload it and leave it running.</summary>
     public sealed record Reload() : OnChange("reload");
-
     /// <summary>Leave it running, as it watches the file.</summary>
     public sealed record None() : OnChange("none");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : OnChange(Word);
 
@@ -11803,7 +9060,6 @@ public closed record OnChange : IWord<OnChange>
         "none" => new None(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -11833,18 +9089,8 @@ public sealed record OpenRequest
     [JsonPropertyName("withdrawal"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OpenRequestWithdrawal? Withdrawal { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(OpenRequestWithdrawalClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union OpenRequestWithdrawal(OpenRequestWithdrawalRequested, OpenRequestWithdrawalSuperseded, JsonElement);
-
-public sealed class OpenRequestWithdrawalClassifier : Operations.AlternativeClassifier<OpenRequestWithdrawal>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("requested") => typeof(OpenRequestWithdrawalRequested),
-        _ when value.ValueKind is JsonValueKind.String => typeof(OpenRequestWithdrawalSuperseded),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<OpenRequestWithdrawalSuperseded>))]
 public enum OpenRequestWithdrawalSuperseded
@@ -11852,15 +9098,13 @@ public enum OpenRequestWithdrawalSuperseded
     [JsonStringEnumMemberName("superseded")] Superseded,
 }
 
-public sealed record OpenRequestWithdrawalRequested
-{
-    [JsonPropertyName("requested")] public required string Requested { get; init; }
-}
+public sealed record OpenRequestWithdrawalRequested { [JsonPropertyName("requested")] public required string Requested { get; init; } }
 
 public sealed record OpenRollout
 {
     [JsonPropertyName("release")] public required Guid Release { get; init; }
-    [JsonPropertyName("stage")] public AppStatusRollout? Stage { get; init; }
+    [JsonPropertyName("stage")] public required AppStatusRollout Stage { get; init; }
+    [JsonPropertyName("obstacles")] public IReadOnlyList<string>? Obstacles { get; init; }
     [JsonPropertyName("waiting")] public Waiting? Waiting { get; init; }
 }
 
@@ -11881,15 +9125,9 @@ public sealed record OpenWork
 [JsonDerivedType(typeof(OperationResultFailed<>), "failed")]
 public closed record OperationResult<T>;
 
-public sealed record OperationResultCompleted<T> : OperationResult<T>
-{
-    [JsonPropertyName("result")] public required T Result { get; init; }
-}
+public sealed record OperationResultCompleted<T> : OperationResult<T> { [JsonPropertyName("result")] public required T Result { get; init; } }
 
-public sealed record OperationResultFailed<T> : OperationResult<T>
-{
-    [JsonPropertyName("failure")] public required OperationResultFailure<T> Failure { get; init; }
-}
+public sealed record OperationResultFailed<T> : OperationResult<T> { [JsonPropertyName("failure")] public required OperationResultFailure<T> Failure { get; init; } }
 
 public sealed record OperationResultFailure<T>
 {
@@ -11920,28 +9158,12 @@ public sealed record Original
     [JsonPropertyName("connected")] public required IReadOnlyList<Connection> Connected { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(OsStringClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union OsString(OsStringUnix, OsStringWindows, JsonElement);
 
-public sealed class OsStringClassifier : Operations.AlternativeClassifier<OsString>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("Unix") => typeof(OsStringUnix),
-        _ when value.Has("Windows") => typeof(OsStringWindows),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record OsStringUnix { [JsonPropertyName("Unix")] public required IReadOnlyList<int> Unix { get; init; } }
 
-public sealed record OsStringUnix
-{
-    [JsonPropertyName("Unix")] public required IReadOnlyList<int> Unix { get; init; }
-}
-
-public sealed record OsStringWindows
-{
-    [JsonPropertyName("Windows")] public required IReadOnlyList<int> Windows { get; init; }
-}
+public sealed record OsStringWindows { [JsonPropertyName("Windows")] public required IReadOnlyList<int> Windows { get; init; } }
 
 /// <summary>OTLP endpoint that receives one signal in place of the collector.</summary>
 public sealed record Otlp
@@ -11956,15 +9178,11 @@ public sealed record Otlp
 public closed record OtlpProtocol : IWord<OtlpProtocol>
 {
     private OtlpProtocol(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Grpc() : OtlpProtocol("grpc");
-
     public sealed record HttpProtobuf() : OtlpProtocol("http/protobuf");
-
     public sealed record HttpJson() : OtlpProtocol("http/json");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : OtlpProtocol(Word);
 
@@ -11975,7 +9193,6 @@ public closed record OtlpProtocol : IWord<OtlpProtocol>
         "http/json" => new HttpJson(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -12024,24 +9241,17 @@ public sealed record Output
     [JsonPropertyName("field")] public required Property Field { get; init; }
 }
 
-public sealed record Outputs
-{
-    [JsonPropertyName("values")] public required JsonElement Values { get; init; }
-}
+public sealed record Outputs { [JsonPropertyName("values")] public required JsonElement Values { get; init; } }
 
 [JsonConverter(typeof(WordConverter<Overlap>))]
 public closed record Overlap : IWord<Overlap>
 {
     private Overlap(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Skip() : Overlap("skip");
-
     public sealed record Queue() : Overlap("queue");
-
     public sealed record Allow() : Overlap("allow");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Overlap(Word);
 
@@ -12052,7 +9262,6 @@ public closed record Overlap : IWord<Overlap>
         "allow" => new Allow(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -12083,47 +9292,11 @@ public sealed record OverrideRollout
 public sealed record Ownership
 {
     [JsonPropertyName("category")] public required ServiceKind Category { get; init; }
-    [JsonPropertyName("engine")] public required OwnershipEngine Engine { get; init; }
+    [JsonPropertyName("engine")] public required ServiceEngine Engine { get; init; }
     [JsonPropertyName("declared"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Declared { get; init; }
     [JsonPropertyName("shares")] public required IReadOnlyDictionary<string, string> Shares { get; init; }
     [JsonPropertyName("former")] public IReadOnlyDictionary<string, string>? Former { get; init; }
     [JsonPropertyName("readers")] public IReadOnlyDictionary<string, Reader>? Readers { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(OwnershipEngineClassifier))]
-public union OwnershipEngine(OwnershipEnginePostgres, OwnershipEngineKeyValue, OwnershipEngineObjectStorage, OwnershipEngineReverseProxy, JsonElement);
-
-public sealed class OwnershipEngineClassifier : Operations.AlternativeClassifier<OwnershipEngine>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("postgres") => typeof(OwnershipEnginePostgres),
-        _ when value.Has("key-value") => typeof(OwnershipEngineKeyValue),
-        _ when value.Has("object-storage") => typeof(OwnershipEngineObjectStorage),
-        _ when value.ValueKind is JsonValueKind.String => typeof(OwnershipEngineReverseProxy),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<OwnershipEngineReverseProxy>))]
-public enum OwnershipEngineReverseProxy
-{
-    [JsonStringEnumMemberName("reverse-proxy")] ReverseProxy,
-}
-
-public sealed record OwnershipEngineKeyValue
-{
-    [JsonPropertyName("key-value")] public required ChangeEngine KeyValue { get; init; }
-}
-
-public sealed record OwnershipEngineObjectStorage
-{
-    [JsonPropertyName("object-storage")] public required InstanceEngine ObjectStorage { get; init; }
-}
-
-public sealed record OwnershipEnginePostgres
-{
-    [JsonPropertyName("postgres"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required EngineCluster? Postgres { get; init; }
 }
 
 /// <summary>Build settings for a project of the repository.</summary>
@@ -12170,7 +9343,7 @@ public sealed record PartialOfQuota
     [JsonPropertyName("gaps")] public IReadOnlyList<OfferingGap>? Gaps { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Partition>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(PartitionEnvironment), "environment")]
 [JsonDerivedType(typeof(PartitionPreview), "preview")]
 [JsonDerivedType(typeof(PartitionPreviewIndex), "previewIndex")]
@@ -12182,30 +9355,14 @@ public sealed record PartitionUnrecognized : Partition
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record PartitionEnvironment : Partition
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record PartitionEnvironment : Partition { [JsonPropertyName("name")] public required string Name { get; init; } }
 
-public sealed record PartitionPreview : Partition
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-}
+public sealed record PartitionPreview : Partition { [JsonPropertyName("name")] public required string Name { get; init; } }
 
 public sealed record PartitionPreviewIndex : Partition;
 
-[JsonUnion(TypeClassifier = typeof(PartitioningClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Partitioning(PartitioningTime, PartitioningCount, JsonElement);
-
-public sealed class PartitioningClassifier : Operations.AlternativeClassifier<Partitioning>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.Object && value.TryGetProperty("every", out var part) && (part.ValueKind is JsonValueKind.String) => typeof(PartitioningTime),
-        _ when value.ValueKind is JsonValueKind.Object && value.TryGetProperty("every", out var part) && (part.IsInteger() || part.ValueKind is JsonValueKind.Number) => typeof(PartitioningCount),
-        _ => typeof(JsonElement),
-    };
-}
 
 /// <summary>Partitions by a growing number.</summary>
 public sealed record PartitioningCount
@@ -12229,32 +9386,12 @@ public sealed record PartitioningTime
     [JsonPropertyName("keep")] public string? Keep { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PassedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Passed(PassedRefused, PassedMember, PassedFewer, PassedCosts, PassedIncomparable, PassedName, JsonElement);
 
-public sealed class PassedClassifier : Operations.AlternativeClassifier<Passed>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("refused") => typeof(PassedRefused),
-        _ when value.Has("member") => typeof(PassedMember),
-        _ when value.Has("fewer") => typeof(PassedFewer),
-        _ when value.Has("costs") => typeof(PassedCosts),
-        _ when value.Has("incomparable") => typeof(PassedIncomparable),
-        _ when value.ValueKind is JsonValueKind.String => typeof(PassedName),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record PassedCosts { [JsonPropertyName("costs")] public required Cost Costs { get; init; } }
 
-public sealed record PassedCosts
-{
-    [JsonPropertyName("costs")] public required Cost Costs { get; init; }
-}
-
-public sealed record PassedFewer
-{
-    [JsonPropertyName("fewer")] public required PassedFewerFields Fewer { get; init; }
-}
+public sealed record PassedFewer { [JsonPropertyName("fewer")] public required PassedFewerFields Fewer { get; init; } }
 
 public sealed record PassedFewerFields
 {
@@ -12263,10 +9400,7 @@ public sealed record PassedFewerFields
     [JsonPropertyName("kept")] public required ulong Kept { get; init; }
 }
 
-public sealed record PassedIncomparable
-{
-    [JsonPropertyName("incomparable")] public required PassedIncomparableFields Incomparable { get; init; }
-}
+public sealed record PassedIncomparable { [JsonPropertyName("incomparable")] public required PassedIncomparableFields Incomparable { get; init; } }
 
 public sealed record PassedIncomparableFields
 {
@@ -12274,24 +9408,17 @@ public sealed record PassedIncomparableFields
     [JsonPropertyName("cost"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Cost? Cost { get; init; }
 }
 
-public sealed record PassedMember
-{
-    [JsonPropertyName("member")] public required string Member { get; init; }
-}
+public sealed record PassedMember { [JsonPropertyName("member")] public required string Member { get; init; } }
 
 [JsonConverter(typeof(WordConverter<PassedName>))]
 public closed record PassedName : IWord<PassedName>
 {
     private PassedName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Cordoned() : PassedName("cordoned");
-
     public sealed record Equal() : PassedName("equal");
-
     public sealed record Better() : PassedName("better");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PassedName(Word);
 
@@ -12302,67 +9429,27 @@ public closed record PassedName : IWord<PassedName>
         "better" => new Better(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record PassedRefused
-{
-    [JsonPropertyName("refused")] public required PlacementConflict Refused { get; init; }
-}
+public sealed record PassedRefused { [JsonPropertyName("refused")] public required PlacementConflict Refused { get; init; } }
 
 /// <summary>Why a step waits for a person.</summary>
-[JsonUnion(TypeClassifier = typeof(PauseClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Pause(PauseInconclusive, PauseIrreversible, JsonElement);
 
-public sealed class PauseClassifier : Operations.AlternativeClassifier<Pause>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("inconclusive") => typeof(PauseInconclusive),
-        _ when value.Has("irreversible") => typeof(PauseIrreversible),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonUnion(TypeClassifier = typeof(PauseGapClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PauseGap(PauseGapUnread, PauseGapUndecided, PauseGapCoarse, JsonElement);
 
-public sealed class PauseGapClassifier : Operations.AlternativeClassifier<PauseGap>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unread") => typeof(PauseGapUnread),
-        _ when value.Has("undecided") => typeof(PauseGapUndecided),
-        _ when value.Has("coarse") => typeof(PauseGapCoarse),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record PauseGapCoarse { [JsonPropertyName("coarse")] public required CauseMeasure Coarse { get; init; } }
 
-public sealed record PauseGapCoarse
-{
-    [JsonPropertyName("coarse")] public required CauseMeasure Coarse { get; init; }
-}
+public sealed record PauseGapUndecided { [JsonPropertyName("undecided")] public required CauseMeasure Undecided { get; init; } }
 
-public sealed record PauseGapUndecided
-{
-    [JsonPropertyName("undecided")] public required CauseMeasure Undecided { get; init; }
-}
+public sealed record PauseGapUnread { [JsonPropertyName("unread")] public required GapSignal Unread { get; init; } }
 
-public sealed record PauseGapUnread
-{
-    [JsonPropertyName("unread")] public required GapSignal Unread { get; init; }
-}
+public sealed record PauseInconclusive { [JsonPropertyName("inconclusive")] public required IReadOnlyList<PauseGap> Inconclusive { get; init; } }
 
-public sealed record PauseInconclusive
-{
-    [JsonPropertyName("inconclusive")] public required IReadOnlyList<PauseGap> Inconclusive { get; init; }
-}
-
-public sealed record PauseIrreversible
-{
-    [JsonPropertyName("irreversible")] public required PauseIrreversibleFields Irreversible { get; init; }
-}
+public sealed record PauseIrreversible { [JsonPropertyName("irreversible")] public required PauseIrreversibleFields Irreversible { get; init; } }
 
 public sealed record PauseIrreversibleFields
 {
@@ -12386,34 +9473,14 @@ public sealed record PendingEffect
     [JsonPropertyName("receipt"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Receipt { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PendingWorkClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PendingWork(PendingWorkRun, PendingWorkBackup, PendingWorkCopies, JsonElement);
 
-public sealed class PendingWorkClassifier : Operations.AlternativeClassifier<PendingWork>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("run") => typeof(PendingWorkRun),
-        _ when value.Has("backup") => typeof(PendingWorkBackup),
-        _ when value.Has("copies") => typeof(PendingWorkCopies),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record PendingWorkBackup { [JsonPropertyName("backup")] public required string Backup { get; init; } }
 
-public sealed record PendingWorkBackup
-{
-    [JsonPropertyName("backup")] public required string Backup { get; init; }
-}
+public sealed record PendingWorkCopies { [JsonPropertyName("copies")] public required string Copies { get; init; } }
 
-public sealed record PendingWorkCopies
-{
-    [JsonPropertyName("copies")] public required string Copies { get; init; }
-}
-
-public sealed record PendingWorkRun
-{
-    [JsonPropertyName("run")] public required PendingWorkRunFields Run { get; init; }
-}
+public sealed record PendingWorkRun { [JsonPropertyName("run")] public required PendingWorkRunFields Run { get; init; } }
 
 public sealed record PendingWorkRunFields
 {
@@ -12425,15 +9492,11 @@ public sealed record PendingWorkRunFields
 public closed record Permit : IWord<Permit>
 {
     private Permit(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Offered() : Permit("offered");
-
     public sealed record Withdrawn() : Permit("withdrawn");
-
     public sealed record Revoked() : Permit("revoked");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Permit(Word);
 
@@ -12444,7 +9507,6 @@ public closed record Permit : IWord<Permit>
         "revoked" => new Revoked(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -12452,15 +9514,11 @@ public closed record Permit : IWord<Permit>
 public closed record PlaceAvailability : IWord<PlaceAvailability>
 {
     private PlaceAvailability(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Offered() : PlaceAvailability("offered");
-
     public sealed record Unknown() : PlaceAvailability("unknown");
-
     public sealed record Unavailable() : PlaceAvailability("unavailable");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PlaceAvailability(Word);
 
@@ -12471,24 +9529,12 @@ public closed record PlaceAvailability : IWord<PlaceAvailability>
         "unavailable" => new Unavailable(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 /// <summary>Number of copies, <c>each</c> for one on every eligible machine, or a range that follows the use of the process.</summary>
-[JsonUnion(TypeClassifier = typeof(PlaceReplicasClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PlaceReplicas(PlaceReplicasAutoscale, PlaceReplicasEach, int, JsonElement);
-
-public sealed class PlaceReplicasClassifier : Operations.AlternativeClassifier<PlaceReplicas>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("autoscale") => typeof(PlaceReplicasAutoscale),
-        _ when value.ValueKind is JsonValueKind.String => typeof(PlaceReplicasEach),
-        _ when value.IsInteger() => typeof(int),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<PlaceReplicasEach>))]
 public enum PlaceReplicasEach
@@ -12496,22 +9542,17 @@ public enum PlaceReplicasEach
     [JsonStringEnumMemberName("each")] Each,
 }
 
-public sealed record PlaceReplicasAutoscale
-{
-    [JsonPropertyName("autoscale")] public required Autoscale Autoscale { get; init; }
-}
+public sealed record PlaceReplicasAutoscale { [JsonPropertyName("autoscale")] public required Autoscale Autoscale { get; init; } }
 
 public sealed record PlacedContainer
 {
-    [JsonPropertyName("on"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? On { get; init; }
+    [JsonPropertyName("on")] public required IReadOnlyList<string> On { get; init; }
     [JsonPropertyName("id")] public required string Id { get; init; }
     /// <summary>Container image by tag or digest, such as <c>busybox:1.37.0</c>. Each deployment resolves a tag to the digest it names at that time.</summary>
     [JsonPropertyName("image")] public required string Image { get; init; }
-    /// <summary>Container removal policy. Defaults to <c>stable</c>. (default: "stable")</summary>
-    [JsonPropertyName("lifetime")] public required Lifetime Lifetime { get; init; }
     /// <summary>Run continuously or create a fresh container on request. (default: "continuous")</summary>
     [JsonPropertyName("run")] public required PlacedContainerRun Run { get; init; }
-    /// <summary>Readiness and shutdown settings. (default: {"stop":{"within":"10s"}})</summary>
+    /// <summary>Readiness and shutdown settings. (default: {"startTimeout":"1m","stop":{"within":"10s"}})</summary>
     [JsonPropertyName("keep")] public required ContainerLifecycle Keep { get; init; }
     /// <summary>Rotation policy for Docker's <c>json-file</c> logging driver. (default: {"maxFiles":1,"maxSize":"50000000"})</summary>
     [JsonPropertyName("logs")] public required Logs Logs { get; init; }
@@ -12533,6 +9574,8 @@ public sealed record PlacedContainer
     [JsonPropertyName("files")] public IReadOnlyDictionary<string, FileContent>? Files { get; init; }
     /// <summary>Refuse a routed replacement that would have to stop the running container before its successor is ready.</summary>
     [JsonPropertyName("keepRunning")] public bool? KeepRunning { get; init; }
+    /// <summary>Time after which the engine removes the container. Omit to keep it until it leaves the definition.</summary>
+    [JsonPropertyName("lifetime")] public Lifetime? Lifetime { get; init; }
     /// <summary>UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</summary>
     [JsonPropertyName("mark")] public Guid? Mark { get; init; }
     /// <summary>Memory requested and limited for this container. Omit for no limit.</summary>
@@ -12552,13 +9595,10 @@ public sealed record PlacedContainer
 public closed record PlacedContainerRun : IWord<PlacedContainerRun>
 {
     private PlacedContainerRun(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Continuous() : PlacedContainerRun("continuous");
-
     public sealed record Manual() : PlacedContainerRun("manual");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PlacedContainerRun(Word);
 
@@ -12568,30 +9608,33 @@ public closed record PlacedContainerRun : IWord<PlacedContainerRun>
         "manual" => new Manual(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 public sealed record PlacedDaemon
 {
-    [JsonPropertyName("on"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? On { get; init; }
+    [JsonPropertyName("on")] public required IReadOnlyList<string> On { get; init; }
     [JsonPropertyName("id")] public required string Id { get; init; }
     /// <summary>Program and its arguments. The program is a name on the search path of the host, a path from <c>/</c>, or the name an uploaded <c>binary</c> gets there.</summary>
     [JsonPropertyName("command")] public required IReadOnlyList<string> Command { get; init; }
-    /// <summary>Executable source. Defaults to a program already installed on the host. (default: "present")</summary>
-    [JsonPropertyName("binary")] public required Binary Binary { get; init; }
     /// <summary>Service manager scope. Defaults to the user scope locally and system scope in named environments.</summary>
     [JsonPropertyName("scope")] public required DaemonScope Scope { get; init; }
     /// <summary>Resource limits for the daemon. (default: {})</summary>
     [JsonPropertyName("limits")] public required Limits Limits { get; init; }
-    /// <summary>Startup, restart, readiness, liveness and shutdown settings. (default: {"attempts":"unlimited","start":"automatic","stop":{"within":"10s"}})</summary>
-    [JsonPropertyName("keep")] public required Supervision Keep { get; init; }
+    /// <summary>When it starts. Defaults to <c>automatic</c>, which is at login for user daemons and at boot for system daemons. (default: "automatic")</summary>
+    [JsonPropertyName("start")] public required Start Start { get; init; }
+    /// <summary>Maximum number of start attempts. Unlimited by default. (default: "unlimited")</summary>
+    [JsonPropertyName("attempts")] public required Attempts Attempts { get; init; }
+    /// <summary>Readiness, liveness and shutdown settings. (default: {"startTimeout":"1m","stop":{"within":"10s"}})</summary>
+    [JsonPropertyName("keep")] public required ContainerLifecycle Keep { get; init; }
     /// <summary>Native ID of an existing object to take over. The engine then manages it as one it created.</summary>
     [JsonPropertyName("adopt")] public string? Adopt { get; init; }
     /// <summary>Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and <c>apply</c> waits for the rest.</summary>
     [JsonPropertyName("after")] public IReadOnlyList<string>? After { get; init; }
     /// <summary>Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</summary>
     [JsonPropertyName("aliases")] public IReadOnlyList<string>? Aliases { get; init; }
+    /// <summary>Executable to upload, by its path relative to the project. It gets the name the command starts with. Omit for a program already installed on the host.</summary>
+    [JsonPropertyName("binary")] public string? Binary { get; init; }
     /// <summary>Working directory. Defaults to the engine directory for the service's scope.</summary>
     [JsonPropertyName("cwd")] public string? Cwd { get; init; }
     /// <summary>Process environment. The default <c>PATH</c> is used unless overridden here.</summary>
@@ -12604,57 +9647,52 @@ public sealed record PlacedDaemon
     [JsonPropertyName("logs")] public Logs? Logs { get; init; }
     /// <summary>UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</summary>
     [JsonPropertyName("mark")] public Guid? Mark { get; init; }
+    /// <summary>What the daemon tells systemd with <c>sd_notify</c>, in place of a probe in <c>keep.ready</c>.</summary>
+    [JsonPropertyName("notify")] public Notify? Notify { get; init; }
     /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
     [JsonPropertyName("protect")] public bool? Protect { get; init; }
+    /// <summary>Restart policy after exit. Daemons restart after failure by default.</summary>
+    [JsonPropertyName("restart")] public Restart? Restart { get; init; }
     /// <summary>Run the command to completion on a calendar instead of running as a continuous service.</summary>
     [JsonPropertyName("schedule")] public Schedule? Schedule { get; init; }
     /// <summary>Time a scheduled command may run before it is stopped.</summary>
     [JsonPropertyName("timeout")] public string? Timeout { get; init; }
     /// <summary>Username for a system service. Defaults to <c>root</c>.</summary>
     [JsonPropertyName("user")] public string? User { get; init; }
+    /// <summary>Longest time between two <c>WATCHDOG=1</c> messages of the daemon to systemd, which restarts it after a longer silence.</summary>
+    [JsonPropertyName("watchdog")] public string? Watchdog { get; init; }
+}
+
+public sealed record PlacedVolume
+{
+    [JsonPropertyName("on")] public required IReadOnlyList<string> On { get; init; }
+    [JsonPropertyName("id")] public required string Id { get; init; }
+    /// <summary>Machines that can mount the volume at one time. Defaults to <c>single-machine</c>. On machines, the other choices need a shared filesystem as <c>storage</c>. (default: "single-machine")</summary>
+    [JsonPropertyName("access")] public required VolumeAccess Access { get; init; }
+    /// <summary>Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</summary>
+    [JsonPropertyName("aliases")] public IReadOnlyList<string>? Aliases { get; init; }
+    /// <summary>Permissions of the volume's root directory. They are set when the directory is created and when you change them. What programs change stays.</summary>
+    [JsonPropertyName("mode")] public string? Mode { get; init; }
+    /// <summary>Owner of the volume's root directory in numbers, as <c>user</c> or <c>user:group</c>. It is set when the directory is created and when you change it. What programs change stays.</summary>
+    [JsonPropertyName("owner")] public string? Owner { get; init; }
+    /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
+    [JsonPropertyName("protect")] public bool? Protect { get; init; }
+    /// <summary>Space for everything the volume holds: all versions it keeps, and a restore beside the present data. A cluster requests it for the volume's claim, and grows it when you raise it. Docker sets no limit on a machine. Leave it out beside <c>storage</c>.</summary>
+    [JsonPropertyName("size")] public string? Size { get; init; }
+    /// <summary>Disk or shared filesystem that holds the volume. Omit to keep it where its programs run: in Docker on their machine, or in the default storage of their cluster.</summary>
+    [JsonPropertyName("storage")] public string? Storage { get; init; }
 }
 
 public sealed record Placement
 {
     [JsonPropertyName("network")] public required string Network { get; init; }
     [JsonPropertyName("subnet"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Subnet { get; init; }
-    /// <summary>(default: false)</summary>
-    [JsonPropertyName("defaultGateway")] public required bool DefaultGateway { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PlacementConflictClassifier))]
-public union PlacementConflict(PlacementConflictUnknown, PlacementConflictStranded, PlacementConflictInvalid, PlacementConflictCount, PlacementConflictUnsuitable, PlacementConflictStored, PlacementConflictApart, PlacementConflictUnreachable, PlacementConflictCapacity, PlacementConflictPort, PlacementConflictTaken, PlacementConflictQuota, PlacementConflictMembers, PlacementConflictSpend, PlacementConflictUnpriced, PlacementConflictConnections, PlacementConflictJoint, PlacementConflictUntried, JsonElement);
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union PlacementConflict(PlacementConflictUnknown, PlacementConflictInvalid, PlacementConflictMachine, PlacementConflictCount, PlacementConflictStored, PlacementConflictApart, PlacementConflictQuota, PlacementConflictMembers, PlacementConflictSpend, PlacementConflictConnections, PlacementConflictJoint, PlacementConflictUntried, JsonElement);
 
-public sealed class PlacementConflictClassifier : Operations.AlternativeClassifier<PlacementConflict>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unknown") => typeof(PlacementConflictUnknown),
-        _ when value.Has("stranded") => typeof(PlacementConflictStranded),
-        _ when value.Has("invalid") => typeof(PlacementConflictInvalid),
-        _ when value.Has("count") => typeof(PlacementConflictCount),
-        _ when value.Has("unsuitable") => typeof(PlacementConflictUnsuitable),
-        _ when value.Has("stored") => typeof(PlacementConflictStored),
-        _ when value.Has("apart") => typeof(PlacementConflictApart),
-        _ when value.Has("unreachable") => typeof(PlacementConflictUnreachable),
-        _ when value.Has("capacity") => typeof(PlacementConflictCapacity),
-        _ when value.Has("port") => typeof(PlacementConflictPort),
-        _ when value.Has("taken") => typeof(PlacementConflictTaken),
-        _ when value.Has("quota") => typeof(PlacementConflictQuota),
-        _ when value.Has("members") => typeof(PlacementConflictMembers),
-        _ when value.Has("spend") => typeof(PlacementConflictSpend),
-        _ when value.Has("unpriced") => typeof(PlacementConflictUnpriced),
-        _ when value.Has("connections") => typeof(PlacementConflictConnections),
-        _ when value.Has("joint") => typeof(PlacementConflictJoint),
-        _ when value.Has("untried") => typeof(PlacementConflictUntried),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record PlacementConflictApart
-{
-    [JsonPropertyName("apart")] public required PlacementConflictApartFields Apart { get; init; }
-}
+public sealed record PlacementConflictApart { [JsonPropertyName("apart")] public required PlacementConflictApartFields Apart { get; init; } }
 
 public sealed record PlacementConflictApartFields
 {
@@ -12664,25 +9702,7 @@ public sealed record PlacementConflictApartFields
     [JsonPropertyName("held")] public required PlacementLocation Held { get; init; }
 }
 
-public sealed record PlacementConflictCapacity
-{
-    [JsonPropertyName("capacity")] public required PlacementConflictCapacityFields Capacity { get; init; }
-}
-
-public sealed record PlacementConflictCapacityFields
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("resource")] public required ComputeResource Resource { get; init; }
-    [JsonPropertyName("needed")] public required IReadOnlyDictionary<string, ulong> Needed { get; init; }
-    [JsonPropertyName("held")] public required IReadOnlyDictionary<string, ulong> Held { get; init; }
-    [JsonPropertyName("observed"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? Observed { get; init; }
-    [JsonPropertyName("others"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? Others { get; init; }
-}
-
-public sealed record PlacementConflictConnections
-{
-    [JsonPropertyName("connections")] public required PlacementConflictConnectionsFields Connections { get; init; }
-}
+public sealed record PlacementConflictConnections { [JsonPropertyName("connections")] public required PlacementConflictConnectionsFields Connections { get; init; } }
 
 public sealed record PlacementConflictConnectionsFields
 {
@@ -12691,10 +9711,7 @@ public sealed record PlacementConflictConnectionsFields
     [JsonPropertyName("most")] public required ulong Most { get; init; }
 }
 
-public sealed record PlacementConflictCount
-{
-    [JsonPropertyName("count")] public required PlacementConflictCountFields Count { get; init; }
-}
+public sealed record PlacementConflictCount { [JsonPropertyName("count")] public required PlacementConflictCountFields Count { get; init; } }
 
 public sealed record PlacementConflictCountFields
 {
@@ -12703,27 +9720,19 @@ public sealed record PlacementConflictCountFields
     [JsonPropertyName("assigned")] public required ulong Assigned { get; init; }
 }
 
-public sealed record PlacementConflictInvalid
+public sealed record PlacementConflictInvalid { [JsonPropertyName("invalid")] public required DefinitionRefusal Invalid { get; init; } }
+
+public sealed record PlacementConflictJoint { [JsonPropertyName("joint")] public required IReadOnlyList<string> Joint { get; init; } }
+
+public sealed record PlacementConflictMachine { [JsonPropertyName("machine")] public required PlacementConflictMachineFields Machine { get; init; } }
+
+public sealed record PlacementConflictMachineFields
 {
-    [JsonPropertyName("invalid")] public required DefinitionRefusal Invalid { get; init; }
+    [JsonPropertyName("name")] public required string Name { get; init; }
+    [JsonPropertyName("conflict")] public required MachineConflict Conflict { get; init; }
 }
 
-public sealed record PlacementConflictJoint
-{
-    [JsonPropertyName("joint")] public required IReadOnlyList<string> Joint { get; init; }
-}
-
-public sealed record PlacementConflictLink
-{
-    [JsonPropertyName("from")] public required string From { get; init; }
-    [JsonPropertyName("relation")] public required Relation Relation { get; init; }
-    [JsonPropertyName("to")] public required string To { get; init; }
-}
-
-public sealed record PlacementConflictMembers
-{
-    [JsonPropertyName("members")] public required PlacementConflictMembersFields Members { get; init; }
-}
+public sealed record PlacementConflictMembers { [JsonPropertyName("members")] public required PlacementConflictMembersFields Members { get; init; } }
 
 public sealed record PlacementConflictMembersFields
 {
@@ -12731,22 +9740,7 @@ public sealed record PlacementConflictMembersFields
     [JsonPropertyName("members")] public required ulong Members { get; init; }
 }
 
-public sealed record PlacementConflictPort
-{
-    [JsonPropertyName("port")] public required PlacementConflictPortFields Port { get; init; }
-}
-
-public sealed record PlacementConflictPortFields
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("port")] public required int Port { get; init; }
-    [JsonPropertyName("claims")] public required IReadOnlyList<DefinitionSite> Claims { get; init; }
-}
-
-public sealed record PlacementConflictQuota
-{
-    [JsonPropertyName("quota")] public required PlacementConflictQuotaFields Quota { get; init; }
-}
+public sealed record PlacementConflictQuota { [JsonPropertyName("quota")] public required PlacementConflictQuotaFields Quota { get; init; } }
 
 public sealed record PlacementConflictQuotaFields
 {
@@ -12756,10 +9750,7 @@ public sealed record PlacementConflictQuotaFields
     [JsonPropertyName("remaining")] public required ulong Remaining { get; init; }
 }
 
-public sealed record PlacementConflictSpend
-{
-    [JsonPropertyName("spend")] public required PlacementConflictSpendFields Spend { get; init; }
-}
+public sealed record PlacementConflictSpend { [JsonPropertyName("spend")] public required PlacementConflictSpendFields Spend { get; init; } }
 
 public sealed record PlacementConflictSpendFields
 {
@@ -12767,10 +9758,7 @@ public sealed record PlacementConflictSpendFields
     [JsonPropertyName("members")] public required ulong Members { get; init; }
 }
 
-public sealed record PlacementConflictStored
-{
-    [JsonPropertyName("stored")] public required PlacementConflictStoredFields Stored { get; init; }
-}
+public sealed record PlacementConflictStored { [JsonPropertyName("stored")] public required PlacementConflictStoredFields Stored { get; init; } }
 
 public sealed record PlacementConflictStoredFields
 {
@@ -12779,83 +9767,12 @@ public sealed record PlacementConflictStoredFields
     [JsonPropertyName("to")] public required PlacementLocation To { get; init; }
 }
 
-public sealed record PlacementConflictStranded
-{
-    [JsonPropertyName("stranded")] public required PlacementConflictLink Stranded { get; init; }
-}
+public sealed record PlacementConflictUnknown { [JsonPropertyName("unknown")] public required string Unknown { get; init; } }
 
-public sealed record PlacementConflictTaken
-{
-    [JsonPropertyName("taken")] public required PlacementConflictTakenFields Taken { get; init; }
-}
+public sealed record PlacementConflictUntried { [JsonPropertyName("untried")] public required SearchInterruption Untried { get; init; } }
 
-public sealed record PlacementConflictTakenFields
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("port")] public required int Port { get; init; }
-    [JsonPropertyName("claim")] public required DefinitionSite Claim { get; init; }
-}
-
-public sealed record PlacementConflictUnknown
-{
-    [JsonPropertyName("unknown")] public required string Unknown { get; init; }
-}
-
-public sealed record PlacementConflictUnpriced
-{
-    [JsonPropertyName("unpriced")] public required PlacementConflictUnpricedFields Unpriced { get; init; }
-}
-
-public sealed record PlacementConflictUnpricedFields
-{
-    [JsonPropertyName("pool")] public required string Pool { get; init; }
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("currency")] public required string Currency { get; init; }
-}
-
-public sealed record PlacementConflictUnreachable
-{
-    [JsonPropertyName("unreachable")] public required PlacementConflictUnreachableFields Unreachable { get; init; }
-}
-
-public sealed record PlacementConflictUnreachableFields
-{
-    [JsonPropertyName("workload")] public required string Workload { get; init; }
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("destination")] public required string Destination { get; init; }
-    [JsonPropertyName("isRunning")] public required bool IsRunning { get; init; }
-}
-
-public sealed record PlacementConflictUnsuitable
-{
-    [JsonPropertyName("unsuitable")] public required PlacementConflictUnsuitableFields Unsuitable { get; init; }
-}
-
-public sealed record PlacementConflictUnsuitableFields
-{
-    [JsonPropertyName("workload")] public required string Workload { get; init; }
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("reason")] public required UnsuitableReason Reason { get; init; }
-}
-
-public sealed record PlacementConflictUntried
-{
-    [JsonPropertyName("untried")] public required SearchInterruption Untried { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(PlacementLocationClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PlacementLocation(PlacementLocationCluster, PlacementLocationSupplier, PlacementLocationMachine, JsonElement);
-
-public sealed class PlacementLocationClassifier : Operations.AlternativeClassifier<PlacementLocation>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("cluster") => typeof(PlacementLocationCluster),
-        _ when value.Has("supplier") => typeof(PlacementLocationSupplier),
-        _ when value.ValueKind is JsonValueKind.String => typeof(PlacementLocationMachine),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<PlacementLocationMachine>))]
 public enum PlacementLocationMachine
@@ -12863,15 +9780,9 @@ public enum PlacementLocationMachine
     [JsonStringEnumMemberName("machine")] Machine,
 }
 
-public sealed record PlacementLocationCluster
-{
-    [JsonPropertyName("cluster")] public required string Cluster { get; init; }
-}
+public sealed record PlacementLocationCluster { [JsonPropertyName("cluster")] public required string Cluster { get; init; } }
 
-public sealed record PlacementLocationSupplier
-{
-    [JsonPropertyName("supplier")] public required HostedService Supplier { get; init; }
-}
+public sealed record PlacementLocationSupplier { [JsonPropertyName("supplier")] public required HostedService Supplier { get; init; } }
 
 public sealed record PlanCallerPath
 {
@@ -12908,7 +9819,7 @@ public sealed record PlanInput
 public sealed record PlanMachine
 {
     [JsonPropertyName("capacity")] public required string Capacity { get; init; }
-    [JsonPropertyName("observed"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Offering? Observed { get; init; }
+    [JsonPropertyName("offer")] public required ResourceOffer Offer { get; init; }
     [JsonPropertyName("host")] public HostFacts? Host { get; init; }
     [JsonPropertyName("provision")] public Provision? Provision { get; init; }
     [JsonPropertyName("requested")] public Demand? Requested { get; init; }
@@ -12930,7 +9841,7 @@ public sealed record PlanNetwork
     [JsonPropertyName("internetAccess")] public InternetAccess? InternetAccess { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<PlanOrigin>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(PlanOriginHistory), "history")]
 [JsonDerivedType(typeof(PlanOriginEnvironment), "environment")]
 [JsonDerivedType(typeof(PlanOriginDefinition), "definition")]
@@ -12960,23 +9871,15 @@ public sealed record PlanOriginHistory : PlanOrigin
 public closed record PlanPhase : IWord<PlanPhase>
 {
     private PlanPhase(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Issuing() : PlanPhase("issuing");
-
     public sealed record Moving() : PlanPhase("moving");
-
     public sealed record Retiring() : PlanPhase("retiring");
-
     public sealed record Complete() : PlanPhase("complete");
-
     public sealed record Returning() : PlanPhase("returning");
-
     public sealed record Withdrawing() : PlanPhase("withdrawing");
-
     public sealed record Withdrawn() : PlanPhase("withdrawn");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PlanPhase(Word);
 
@@ -12991,11 +9894,10 @@ public closed record PlanPhase : IWord<PlanPhase>
         "withdrawn" => new Withdrawn(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<PlanRollout>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(PlanRolloutFirst), "first")]
 [JsonDerivedType(typeof(PlanRolloutReplacement), "replacement")]
 [JsonDerivedType(typeof(PlanRolloutUnchanged), "unchanged")]
@@ -13007,10 +9909,7 @@ public sealed record PlanRolloutUnrecognized : PlanRollout
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record PlanRolloutFirst : PlanRollout
-{
-    [JsonPropertyName("copies")] public required IReadOnlyDictionary<string, ulong> Copies { get; init; }
-}
+public sealed record PlanRolloutFirst : PlanRollout { [JsonPropertyName("copies")] public required IReadOnlyDictionary<string, ulong> Copies { get; init; } }
 
 public sealed record PlanRolloutReplacement : PlanRollout
 {
@@ -13048,26 +9947,8 @@ public sealed record PlanService
     [JsonPropertyName("volume")] public string? Volume { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PlanServiceSettingsValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PlanServiceSettingsValue(string, long, bool, JsonElement);
-
-public sealed class PlanServiceSettingsValueClassifier : Operations.AlternativeClassifier<PlanServiceSettingsValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record PlanVolume
-{
-    [JsonPropertyName("id")] public required string Id { get; init; }
-    [JsonPropertyName("on")] public IReadOnlyList<string>? On { get; init; }
-    [JsonPropertyName("storage")] public string? Storage { get; init; }
-}
 
 public sealed record PlanZone
 {
@@ -13075,7 +9956,7 @@ public sealed record PlanZone
     [JsonPropertyName("provider"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Provider? Provider { get; init; }
     [JsonPropertyName("account"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Account { get; init; }
     [JsonPropertyName("status"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Status { get; init; }
-    [JsonPropertyName("visibility"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ZoneVisibility? Visibility { get; init; }
+    [JsonPropertyName("visibility"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Visibility? Visibility { get; init; }
     [JsonPropertyName("nameServers")] public required IReadOnlyList<string> NameServers { get; init; }
 }
 
@@ -13086,39 +9967,14 @@ public sealed record PlannedImage
     [JsonPropertyName("image")] public string? Image { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PodObstacleClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PodObstacle(PodObstacleRefused, PodObstacleContainer, PodObstacleExited, PodObstacleUnhealthy, PodObstacleUnschedulable, PodObstacleEnding, PodObstacleWaiting, PodObstacleName, JsonElement);
 
-public sealed class PodObstacleClassifier : Operations.AlternativeClassifier<PodObstacle>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("refused") => typeof(PodObstacleRefused),
-        _ when value.Has("container") => typeof(PodObstacleContainer),
-        _ when value.Has("exited") => typeof(PodObstacleExited),
-        _ when value.Has("unhealthy") => typeof(PodObstacleUnhealthy),
-        _ when value.Has("unschedulable") => typeof(PodObstacleUnschedulable),
-        _ when value.Has("ending") => typeof(PodObstacleEnding),
-        _ when value.Has("waiting") => typeof(PodObstacleWaiting),
-        _ when value.ValueKind is JsonValueKind.String => typeof(PodObstacleName),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record PodObstacleContainer { [JsonPropertyName("container")] public required string Container { get; init; } }
 
-public sealed record PodObstacleContainer
-{
-    [JsonPropertyName("container")] public required string Container { get; init; }
-}
+public sealed record PodObstacleEnding { [JsonPropertyName("ending")] public required uint Ending { get; init; } }
 
-public sealed record PodObstacleEnding
-{
-    [JsonPropertyName("ending")] public required uint Ending { get; init; }
-}
-
-public sealed record PodObstacleExited
-{
-    [JsonPropertyName("exited")] public required PodObstacleExitedFields Exited { get; init; }
-}
+public sealed record PodObstacleExited { [JsonPropertyName("exited")] public required PodObstacleExitedFields Exited { get; init; } }
 
 public sealed record PodObstacleExitedFields
 {
@@ -13131,13 +9987,10 @@ public sealed record PodObstacleExitedFields
 public closed record PodObstacleName : IWord<PodObstacleName>
 {
     private PodObstacleName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Interrupted() : PodObstacleName("interrupted");
-
     public sealed record Starting() : PodObstacleName("starting");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PodObstacleName(Word);
 
@@ -13147,93 +10000,40 @@ public closed record PodObstacleName : IWord<PodObstacleName>
         "starting" => new Starting(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record PodObstacleRefused
+public sealed record PodObstacleRefused { [JsonPropertyName("refused")] public required string Refused { get; init; } }
+
+public sealed record PodObstacleUnhealthy { [JsonPropertyName("unhealthy")] public required string Unhealthy { get; init; } }
+
+public sealed record PodObstacleUnschedulable { [JsonPropertyName("unschedulable")] public required string Unschedulable { get; init; } }
+
+public sealed record PodObstacleWaiting { [JsonPropertyName("waiting")] public required string Waiting { get; init; } }
+
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union PodProgress(PodProgressFailed, PodProgressPending, PodProgressReady, JsonElement);
+
+[JsonConverter(typeof(JsonStringEnumConverter<PodProgressReady>))]
+public enum PodProgressReady
 {
-    [JsonPropertyName("refused")] public required string Refused { get; init; }
+    [JsonStringEnumMemberName("ready")] Ready,
 }
 
-public sealed record PodObstacleUnhealthy
-{
-    [JsonPropertyName("unhealthy")] public required string Unhealthy { get; init; }
-}
+public sealed record PodProgressFailed { [JsonPropertyName("failed")] public required PodObstacle Failed { get; init; } }
 
-public sealed record PodObstacleUnschedulable
-{
-    [JsonPropertyName("unschedulable")] public required string Unschedulable { get; init; }
-}
-
-public sealed record PodObstacleWaiting
-{
-    [JsonPropertyName("waiting")] public required string Waiting { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(PodStateClassifier))]
-public union PodState(PodStateUnready, PodStateName, JsonElement);
-
-public sealed class PodStateClassifier : Operations.AlternativeClassifier<PodState>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unready") => typeof(PodStateUnready),
-        _ when value.ValueKind is JsonValueKind.String => typeof(PodStateName),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(WordConverter<PodStateName>))]
-public closed record PodStateName : IWord<PodStateName>
-{
-    private PodStateName(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Ready() : PodStateName("ready");
-
-    public sealed record Ending() : PodStateName("ending");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : PodStateName(Word);
-
-    public static PodStateName Parse(string word) => word switch
-    {
-        "ready" => new Ready(),
-        "ending" => new Ending(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
-public sealed record PodStateUnready
-{
-    [JsonPropertyName("unready")] public required PodObstacle Unready { get; init; }
-}
+public sealed record PodProgressPending { [JsonPropertyName("pending")] public required PodObstacle Pending { get; init; } }
 
 public sealed record PodStatus
 {
     [JsonPropertyName("name")] public required string Name { get; init; }
     [JsonPropertyName("node"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Node { get; init; }
     [JsonPropertyName("created")] public required string Created { get; init; }
-    [JsonPropertyName("state")] public required PodState State { get; init; }
+    [JsonPropertyName("progress")] public required PodProgress Progress { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PointClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Point(PointBackup, PointTime, PointLatest, JsonElement);
-
-public sealed class PointClassifier : Operations.AlternativeClassifier<Point>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("backup") => typeof(PointBackup),
-        _ when value.Has("time") => typeof(PointTime),
-        _ when value.ValueKind is JsonValueKind.String => typeof(PointLatest),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<PointLatest>))]
 public enum PointLatest
@@ -13241,15 +10041,9 @@ public enum PointLatest
     [JsonStringEnumMemberName("latest")] Latest,
 }
 
-public sealed record PointBackup
-{
-    [JsonPropertyName("backup")] public required string Backup { get; init; }
-}
+public sealed record PointBackup { [JsonPropertyName("backup")] public required string Backup { get; init; } }
 
-public sealed record PointTime
-{
-    [JsonPropertyName("time")] public required string Time { get; init; }
-}
+public sealed record PointTime { [JsonPropertyName("time")] public required string Time { get; init; } }
 
 public sealed record Pool
 {
@@ -13269,15 +10063,11 @@ public sealed record Pool
 public closed record PoolAccess : IWord<PoolAccess>
 {
     private PoolAccess(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Session() : PoolAccess("session");
-
     public sealed record Transaction() : PoolAccess("transaction");
-
     public sealed record Reading() : PoolAccess("reading");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PoolAccess(Word);
 
@@ -13288,7 +10078,6 @@ public closed record PoolAccess : IWord<PoolAccess>
         "reading" => new Reading(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -13354,68 +10143,37 @@ public sealed record PostgresLimits
     [JsonPropertyName("tempFiles")] public double? TempFiles { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PostgresSettingsValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PostgresSettingsValue(string, long, bool, JsonElement);
-
-public sealed class PostgresSettingsValueClassifier : Operations.AlternativeClassifier<PostgresSettingsValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record PostgresStore
 {
+    /// <summary>PostgreSQL connection URI without a password, such as <c>postgresql://zirbana@state.internal/deployments?sslmode=verify-full</c>.</summary>
     [JsonPropertyName("url")] public required string Url { get; init; }
     /// <summary>Credential variable prefix for the login's password.</summary>
     [JsonPropertyName("credential")] public string? Credential { get; init; }
 }
 
 /// <summary>Desired schema, specified by a SQL folder path or a schema configuration with renames, allowed changes and partitions.</summary>
-[JsonUnion(TypeClassifier = typeof(PostgresStructureClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union PostgresStructure(Structure, string, JsonElement);
-
-public sealed class PostgresStructureClassifier : Operations.AlternativeClassifier<PostgresStructure>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("folder") && value.Has("lockTimeout") && value.Has("renames") && value.Has("allow") && value.Has("partitions") => typeof(Structure),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<PowerState>))]
 public closed record PowerState : IWord<PowerState>
 {
     private PowerState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Starting() : PowerState("starting");
-
     public sealed record Running() : PowerState("running");
-
     public sealed record Paused() : PowerState("paused");
-
     public sealed record Stopping() : PowerState("stopping");
-
     public sealed record ShutDown() : PowerState("shut-down");
-
     public sealed record Stopped() : PowerState("stopped");
-
     public sealed record Suspended() : PowerState("suspended");
-
     public sealed record Deleting() : PowerState("deleting");
-
     public sealed record Deleted() : PowerState("deleted");
-
     public sealed record Unknown() : PowerState("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PowerState(Word);
 
@@ -13433,7 +10191,6 @@ public closed record PowerState : IWord<PowerState>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -13470,12 +10227,10 @@ public sealed record PreviewRemoveRemoved
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("preview")] public required string Preview { get; init; }
-    [JsonPropertyName("found")] public required bool Found { get; init; }
-    [JsonPropertyName("pending")] public required bool Pending { get; init; }
-    [JsonPropertyName("outcomes")] public required IReadOnlyList<Outcome> Outcomes { get; init; }
+    [JsonPropertyName("applied"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required RemovedApplied? Applied { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "charge", TypeClassifier = typeof(Operations.CaseClassifier<Price>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "charge", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(PriceUsage), "usage")]
 [JsonDerivedType(typeof(PriceMetered), "metered")]
 [JsonDerivedType(typeof(PricePrepaid), "prepaid")]
@@ -13491,13 +10246,10 @@ public sealed record PriceUnrecognized : Price
 public closed record PriceMeasure : IWord<PriceMeasure>
 {
     private PriceMeasure(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Gibibyte() : PriceMeasure("gibibyte");
-
     public sealed record Gigabyte() : PriceMeasure("gigabyte");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PriceMeasure(Word);
 
@@ -13507,7 +10259,6 @@ public closed record PriceMeasure : IWord<PriceMeasure>
         "gigabyte" => new Gigabyte(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -13547,19 +10298,77 @@ public sealed record ProbeIdentity
     [JsonPropertyName("location")] public required string Location { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ProcessStateClassifier))]
-public union ProcessState(ProcessStateRunning, ProcessStateNotLoaded, ExitStatus, JsonElement);
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union Problem(ProblemDamagedPages, ProblemWraparound, ProblemConnectionLimit, ProblemRoleConnectionLimit, ProblemLockWait, ProblemArchiving, ProblemReplay, ProblemReplicationSlot, JsonElement);
 
-public sealed class ProcessStateClassifier : Operations.AlternativeClassifier<ProcessState>
+public sealed record ProblemArchiving { [JsonPropertyName("archiving")] public required ProblemArchivingFields Archiving { get; init; } }
+
+public sealed record ProblemArchivingFields
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("running") => typeof(ProcessStateRunning),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ProcessStateNotLoaded),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(ExitStatus),
-        _ => typeof(JsonElement),
-    };
+    [JsonPropertyName("failed")] public required string Failed { get; init; }
+    [JsonPropertyName("succeeded"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Succeeded { get; init; }
 }
+
+public sealed record ProblemConnectionLimit { [JsonPropertyName("connection_limit")] public required ProblemConnectionLimitFields ConnectionLimit { get; init; } }
+
+public sealed record ProblemConnectionLimitFields
+{
+    [JsonPropertyName("role"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Role { get; init; }
+    [JsonPropertyName("state")] public required SessionState State { get; init; }
+    [JsonPropertyName("count")] public required ulong Count { get; init; }
+}
+
+public sealed record ProblemDamagedPages { [JsonPropertyName("damaged_pages")] public required ProblemDamagedPagesFields DamagedPages { get; init; } }
+
+public sealed record ProblemDamagedPagesFields
+{
+    [JsonPropertyName("failures")] public required ulong Failures { get; init; }
+    [JsonPropertyName("databases")] public required IReadOnlyList<string> Databases { get; init; }
+}
+
+public sealed record ProblemLockWait { [JsonPropertyName("lock_wait")] public required ProblemLockWaitFields LockWait { get; init; } }
+
+public sealed record ProblemLockWaitFields
+{
+    [JsonPropertyName("duration")] public required double Duration { get; init; }
+    [JsonPropertyName("blockers")] public required ulong Blockers { get; init; }
+    [JsonPropertyName("blocker"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OldestSession? Blocker { get; init; }
+}
+
+public sealed record ProblemReplay { [JsonPropertyName("replay")] public required ProblemReplayFields Replay { get; init; } }
+
+public sealed record ProblemReplayFields { [JsonPropertyName("is_paused")] public required bool IsPaused { get; init; } }
+
+public sealed record ProblemReplicationSlot { [JsonPropertyName("replication_slot")] public required ProblemReplicationSlotFields ReplicationSlot { get; init; } }
+
+public sealed record ProblemReplicationSlotFields
+{
+    [JsonPropertyName("name")] public required string Name { get; init; }
+    [JsonPropertyName("state")] public required SlotState State { get; init; }
+    [JsonPropertyName("inactive_duration"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? InactiveDuration { get; init; }
+    [JsonPropertyName("retained_wal_bytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? RetainedWalBytes { get; init; }
+    [JsonPropertyName("safe_wal_bytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? SafeWalBytes { get; init; }
+}
+
+public sealed record ProblemRoleConnectionLimit { [JsonPropertyName("role_connection_limit")] public required ProblemRoleConnectionLimitFields RoleConnectionLimit { get; init; } }
+
+public sealed record ProblemRoleConnectionLimitFields
+{
+    [JsonPropertyName("role")] public required string Role { get; init; }
+    [JsonPropertyName("limit")] public required ulong Limit { get; init; }
+}
+
+public sealed record ProblemWraparound { [JsonPropertyName("wraparound")] public required ProblemWraparoundFields Wraparound { get; init; } }
+
+public sealed record ProblemWraparoundFields
+{
+    [JsonPropertyName("database")] public required string Database { get; init; }
+    [JsonPropertyName("transaction_age")] public required ulong TransactionAge { get; init; }
+    [JsonPropertyName("multixact_age")] public required ulong MultixactAge { get; init; }
+}
+
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union ProcessState(ProcessStateRunning, ProcessStateNotLoaded, ExitStatus, JsonElement);
 
 [JsonConverter(typeof(JsonStringEnumConverter<ProcessStateNotLoaded>))]
 public enum ProcessStateNotLoaded
@@ -13567,15 +10376,9 @@ public enum ProcessStateNotLoaded
     [JsonStringEnumMemberName("not-loaded")] NotLoaded,
 }
 
-public sealed record ProcessStateRunning
-{
-    [JsonPropertyName("running")] public required ProcessStateRunningFields Running { get; init; }
-}
+public sealed record ProcessStateRunning { [JsonPropertyName("running")] public required ProcessStateRunningFields Running { get; init; } }
 
-public sealed record ProcessStateRunningFields
-{
-    [JsonPropertyName("pid")] public required uint Pid { get; init; }
-}
+public sealed record ProcessStateRunningFields { [JsonPropertyName("pid")] public required uint Pid { get; init; } }
 
 public sealed record Program
 {
@@ -13604,7 +10407,7 @@ public sealed record ProgramUse
     [JsonPropertyName("yields")] public required bool Yields { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Progress>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ProgressRunEvent), "runEvent")]
 [JsonDerivedType(typeof(ProgressServerCopy), "serverCopy")]
 [JsonDerivedType(typeof(ProgressResend), "resend")]
@@ -13646,10 +10449,7 @@ public sealed record ProgressCurrent : Progress
     [JsonPropertyName("current")] public required Current Current { get; init; }
 }
 
-public sealed record ProgressDashboard : Progress
-{
-    [JsonPropertyName("url")] public required string Url { get; init; }
-}
+public sealed record ProgressDashboard : Progress { [JsonPropertyName("url")] public required string Url { get; init; } }
 
 public sealed record ProgressException : Progress
 {
@@ -13657,10 +10457,7 @@ public sealed record ProgressException : Progress
     [JsonPropertyName("exception")] public required AppException Exception { get; init; }
 }
 
-public sealed record ProgressFailed : Progress
-{
-    [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; }
-}
+public sealed record ProgressFailed : Progress { [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; } }
 
 public sealed record ProgressOutput : Progress
 {
@@ -13668,7 +10465,7 @@ public sealed record ProgressOutput : Progress
     [JsonPropertyName("text")] public required string Text { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "status", TypeClassifier = typeof(Operations.CaseClassifier<ProgressPhase>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "status", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ProgressPhaseWaiting), "waiting")]
 [JsonDerivedType(typeof(ProgressPhaseStarted), "started")]
 [JsonDerivedType(typeof(ProgressPhaseSubmitted), "submitted")]
@@ -13686,22 +10483,13 @@ public sealed record ProgressPhaseUnrecognized : ProgressPhase
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record ProgressPhaseAdvanced : ProgressPhase
-{
-    [JsonPropertyName("activity"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Activity? Activity { get; init; }
-}
+public sealed record ProgressPhaseAdvanced : ProgressPhase { [JsonPropertyName("activity"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Activity? Activity { get; init; } }
 
 public sealed record ProgressPhaseCompleted : ProgressPhase;
 
-public sealed record ProgressPhaseFailed : ProgressPhase
-{
-    [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; }
-}
+public sealed record ProgressPhaseFailed : ProgressPhase { [JsonPropertyName("failure")] public required OperationResultFailure<JsonElement?> Failure { get; init; } }
 
-public sealed record ProgressPhasePending : ProgressPhase
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record ProgressPhasePending : ProgressPhase { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
 public sealed record ProgressPhasePreparing : ProgressPhase;
 
@@ -13711,10 +10499,7 @@ public sealed record ProgressPhaseStarted : ProgressPhase
     [JsonPropertyName("resumed")] public required bool Resumed { get; init; }
 }
 
-public sealed record ProgressPhaseSubmitted : ProgressPhase
-{
-    [JsonPropertyName("object"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Object { get; init; }
-}
+public sealed record ProgressPhaseSubmitted : ProgressPhase { [JsonPropertyName("object"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Object { get; init; } }
 
 public sealed record ProgressPhaseWaiting : ProgressPhase
 {
@@ -13723,10 +10508,7 @@ public sealed record ProgressPhaseWaiting : ProgressPhase
     [JsonPropertyName("retryIn"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Duration? RetryIn { get; init; }
 }
 
-public sealed record ProgressPhaseWithheld : ProgressPhase
-{
-    [JsonPropertyName("needs")] public required IReadOnlyDictionary<string, Wait> Needs { get; init; }
-}
+public sealed record ProgressPhaseWithheld : ProgressPhase { [JsonPropertyName("needs")] public required IReadOnlyDictionary<string, Wait> Needs { get; init; } }
 
 public sealed record ProgressResend : Progress
 {
@@ -13735,10 +10517,7 @@ public sealed record ProgressResend : Progress
     [JsonPropertyName("occurrence")] public required Guid Occurrence { get; init; }
 }
 
-public sealed record ProgressRevision : Progress
-{
-    [JsonPropertyName("revision"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Revision { get; init; }
-}
+public sealed record ProgressRevision : Progress { [JsonPropertyName("revision"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Revision { get; init; } }
 
 public sealed record ProgressRun : Progress
 {
@@ -13785,7 +10564,7 @@ public sealed record PromoteInput
     /// <summary>The environment that runs the tested releases, such as <c>staging</c></summary>
     [JsonPropertyName("from")] public required string From { get; init; }
     /// <summary>The environment that gets them, such as <c>production</c></summary>
-    [JsonPropertyName("to")] public required string To { get; init; }
+    [JsonPropertyName("environment")] public required string Environment { get; init; }
     /// <summary>Change these apps alone, with what they need, such as <c>app:shop</c>. Defaults to every app (default: [])</summary>
     [JsonPropertyName("apps")] public IReadOnlyList<string>? Apps { get; init; }
     /// <summary>Save the plan to this file for <c>apply</c></summary>
@@ -13823,8 +10602,8 @@ public sealed record PromotePlan
     [JsonPropertyName("copies")] public IReadOnlyDictionary<string, CopiedResource>? Copies { get; init; }
     [JsonPropertyName("drift")] public DriftReport? Drift { get; init; }
     [JsonPropertyName("exec")] public IReadOnlyDictionary<string, IReadOnlyList<string>>? Exec { get; init; }
-    [JsonPropertyName("exposures")] public IReadOnlyDictionary<string, Exposure>? Exposures { get; init; }
-    [JsonPropertyName("holdings")] public IReadOnlyList<Holdings>? Holdings { get; init; }
+    [JsonPropertyName("exposures")] public IReadOnlyDictionary<string, EntranceExposure>? Exposures { get; init; }
+    [JsonPropertyName("holdings")] public Holdings? Holdings { get; init; }
     [JsonPropertyName("images")] public IReadOnlyList<string>? Images { get; init; }
     [JsonPropertyName("imports")] public IReadOnlyDictionary<string, ImportReport>? Imports { get; init; }
     [JsonPropertyName("inputs")] public IReadOnlyDictionary<string, Inputs>? Inputs { get; init; }
@@ -13840,78 +10619,46 @@ public sealed record PromotePlan
     [JsonPropertyName("selection")] public IReadOnlyDictionary<string, PlanMember>? Selection { get; init; }
     [JsonPropertyName("undeclared")] public IReadOnlyDictionary<string, Stays>? Undeclared { get; init; }
     [JsonPropertyName("unscheduled")] public OperationResultFailure<JsonElement?>? Unscheduled { get; init; }
-    [JsonPropertyName("volumes")] public IReadOnlyList<PlanVolume>? Volumes { get; init; }
+    [JsonPropertyName("volumes")] public IReadOnlyList<PlacedVolume>? Volumes { get; init; }
 }
 
 [JsonConverter(typeof(WordConverter<Property>))]
 public closed record Property : IWord<Property>
 {
     private Property(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Host() : Property("host");
-
     public sealed record Port() : Property("port");
-
     public sealed record User() : Property("user");
-
     public sealed record Password() : Property("password");
-
     public sealed record Database() : Property("database");
-
     public sealed record Url() : Property("url");
-
     public sealed record PoolUrl() : Property("poolUrl");
-
     public sealed record Endpoint() : Property("endpoint");
-
     public sealed record Region() : Property("region");
-
     public sealed record Bucket() : Property("bucket");
-
     public sealed record AccessKeyId() : Property("accessKeyId");
-
     public sealed record SecretAccessKey() : Property("secretAccessKey");
-
     public sealed record ForcePathStyle() : Property("forcePathStyle");
-
     public sealed record RequestChecksumCalculation() : Property("requestChecksumCalculation");
-
     public sealed record Prefix() : Property("prefix");
-
     public sealed record Store() : Property("store");
-
     public sealed record Name() : Property("name");
-
     public sealed record App() : Property("app");
-
     public sealed record ReadUrl() : Property("readUrl");
-
     public sealed record Tls() : Property("tls");
-
     public sealed record Authority() : Property("authority");
-
     public sealed record Issuer() : Property("issuer");
-
     public sealed record DiscoveryUrl() : Property("discoveryUrl");
-
     public sealed record JwksUrl() : Property("jwksUrl");
-
     public sealed record Audience() : Property("audience");
-
     public sealed record ClientId() : Property("clientId");
-
     public sealed record ClientSecret() : Property("clientSecret");
-
     public sealed record Callback() : Property("callback");
-
     public sealed record Scopes() : Property("scopes");
-
     public sealed record PublicUrl() : Property("publicUrl");
-
     public sealed record Value() : Property("value");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Property(Word);
 
@@ -13950,35 +10697,20 @@ public closed record Property : IWord<Property>
         "value" => new Value(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(ProtocolClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Protocol(ProtocolTcp, ProtocolUdp, ProtocolName, JsonElement);
-
-public sealed class ProtocolClassifier : Operations.AlternativeClassifier<Protocol>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("tcp") => typeof(ProtocolTcp),
-        _ when value.Has("udp") => typeof(ProtocolUdp),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ProtocolName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<ProtocolName>))]
 public closed record ProtocolName : IWord<ProtocolName>
 {
     private ProtocolName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Icmp() : ProtocolName("icmp");
-
     public sealed record Any() : ProtocolName("any");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ProtocolName(Word);
 
@@ -13988,61 +10720,36 @@ public closed record ProtocolName : IWord<ProtocolName>
         "any" => new Any(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record ProtocolTcp
-{
-    [JsonPropertyName("tcp")] public required string Tcp { get; init; }
-}
+public sealed record ProtocolTcp { [JsonPropertyName("tcp")] public required string Tcp { get; init; } }
 
-public sealed record ProtocolUdp
-{
-    [JsonPropertyName("udp")] public required string Udp { get; init; }
-}
+public sealed record ProtocolUdp { [JsonPropertyName("udp")] public required string Udp { get; init; } }
 
 [JsonConverter(typeof(WordConverter<Provider>))]
 public closed record Provider : IWord<Provider>
 {
     private Provider(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Aws() : Provider("aws");
-
     public sealed record Azure() : Provider("azure");
-
     public sealed record Backblaze() : Provider("backblaze");
-
     public sealed record Cloudflare() : Provider("cloudflare");
-
     public sealed record Digitalocean() : Provider("digitalocean");
-
     public sealed record Doppler() : Provider("doppler");
-
     public sealed record Github() : Provider("github");
-
     public sealed record Google() : Provider("google");
-
     public sealed record Hostinger() : Provider("hostinger");
-
     public sealed record Incus() : Provider("incus");
-
     public sealed record Neon() : Provider("neon");
-
     public sealed record Netbird() : Provider("netbird");
-
     public sealed record OpenBao() : Provider("open-bao");
-
     public sealed record Rustfs() : Provider("rustfs");
-
     public sealed record S3Compatible() : Provider("s3-compatible");
-
     public sealed record Seaweedfs() : Provider("seaweedfs");
-
     public sealed record Tailscale() : Provider("tailscale");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Provider(Word);
 
@@ -14067,7 +10774,6 @@ public closed record Provider : IWord<Provider>
         "tailscale" => new Tailscale(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -14075,19 +10781,13 @@ public closed record Provider : IWord<Provider>
 public closed record Provision : IWord<Provision>
 {
     private Provision(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Allocate() : Provision("allocate");
-
     public sealed record Initialize() : Provision("initialize");
-
     public sealed record Adopt() : Provision("adopt");
-
     public sealed record Resize() : Provision("resize");
-
     public sealed record Start() : Provision("start");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Provision(Word);
 
@@ -14100,7 +10800,6 @@ public closed record Provision : IWord<Provision>
         "start" => new Start(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -14141,17 +10840,12 @@ public sealed record PrunedSubject
 public closed record PublicAccessBlock : IWord<PublicAccessBlock>
 {
     private PublicAccessBlock(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record BlockPublicAcls() : PublicAccessBlock("blockPublicAcls");
-
     public sealed record BlockPublicPolicy() : PublicAccessBlock("blockPublicPolicy");
-
     public sealed record IgnorePublicAcls() : PublicAccessBlock("ignorePublicAcls");
-
     public sealed record RestrictPublicBuckets() : PublicAccessBlock("restrictPublicBuckets");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : PublicAccessBlock(Word);
 
@@ -14163,7 +10857,6 @@ public closed record PublicAccessBlock : IWord<PublicAccessBlock>
         "restrictPublicBuckets" => new RestrictPublicBuckets(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -14186,23 +10879,10 @@ public sealed record PublishedService
     [JsonPropertyName("endpoint")] public required string Endpoint { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(PurposeClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Purpose(PurposeRelease, PurposeSeed, JsonElement);
 
-public sealed class PurposeClassifier : Operations.AlternativeClassifier<Purpose>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("release") => typeof(PurposeRelease),
-        _ when value.Has("seed") => typeof(PurposeSeed),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record PurposeRelease
-{
-    [JsonPropertyName("release")] public required PurposeReleaseFields Release { get; init; }
-}
+public sealed record PurposeRelease { [JsonPropertyName("release")] public required PurposeReleaseFields Release { get; init; } }
 
 public sealed record PurposeReleaseFields
 {
@@ -14210,10 +10890,7 @@ public sealed record PurposeReleaseFields
     [JsonPropertyName("data")] public required string Data { get; init; }
 }
 
-public sealed record PurposeSeed
-{
-    [JsonPropertyName("seed")] public required string Seed { get; init; }
-}
+public sealed record PurposeSeed { [JsonPropertyName("seed")] public required string Seed { get; init; } }
 
 /// <summary>Auto-generated discriminant enum variants</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<QueryKind>))]
@@ -14230,30 +10907,14 @@ public enum QueryKind
     [JsonStringEnumMemberName("traces")] Traces,
 }
 
-[JsonUnion(TypeClassifier = typeof(QuerySourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union QuerySource(QuerySourceHistory, QuerySourceShared);
 
-public sealed class QuerySourceClassifier : Operations.AlternativeClassifier<QuerySource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("history") => typeof(QuerySourceHistory),
-        _ when value.Has("shared") => typeof(QuerySourceShared),
-        _ => null,
-    };
-}
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record QuerySourceHistory { [JsonPropertyName("history"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? History { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record QuerySourceHistory
-{
-    [JsonPropertyName("history"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? History { get; init; }
-}
-
-[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record QuerySourceShared
-{
-    [JsonPropertyName("shared")] public required string Shared { get; init; }
-}
+public sealed record QuerySourceShared { [JsonPropertyName("shared")] public required string Shared { get; init; } }
 
 /// <summary>Job queue. A name lets another app receive its jobs. A queue without a name belongs to its app.</summary>
 public sealed record Queue
@@ -14275,7 +10936,7 @@ public sealed record Queue
 public sealed record QueueActivity
 {
     [JsonPropertyName("statistics")] public required Statistics Statistics { get; init; }
-    [JsonPropertyName("open_work")] public required IReadOnlyList<OpenWork> OpenWork { get; init; }
+    [JsonPropertyName("openWork")] public required IReadOnlyList<OpenWork> OpenWork { get; init; }
     [JsonPropertyName("moving"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OpenMove? Moving { get; init; }
 }
 
@@ -14288,7 +10949,7 @@ public sealed record QueueCancelInput
     [JsonPropertyName("job")] public required Guid Job { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14301,9 +10962,9 @@ public sealed record QueueConflictsInput
     [JsonPropertyName("after")] public string? After { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
-    /// <summary>Maximum conflicting messages to return per sending database. Defaults to 100</summary>
+    /// <summary>Maximum conflicting messages to return per sending database (default: 100)</summary>
     [JsonPropertyName("limit")] public int? Limit { get; init; }
 }
 
@@ -14318,13 +10979,13 @@ public sealed record QueueDeadInput
     [JsonPropertyName("cause")] public DeadLetterCause? Cause { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
     /// <summary>Read dead letters for this consumer group</summary>
     [JsonPropertyName("group")] public string? Group { get; init; }
     /// <summary>Find dead letters by the job key or stream ordering key</summary>
     [JsonPropertyName("key")] public string? Key { get; init; }
-    /// <summary>Maximum dead letters to return. Defaults to 100</summary>
+    /// <summary>Maximum dead letters to return (default: 100)</summary>
     [JsonPropertyName("limit")] public int? Limit { get; init; }
 }
 
@@ -14337,7 +10998,7 @@ public sealed record QueueDiscardInput
     [JsonPropertyName("letter")] public required string Letter { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14348,7 +11009,7 @@ public sealed record QueueForgetInput
     [JsonPropertyName("address")] public required string Address { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14361,7 +11022,7 @@ public sealed record QueueJobInput
     [JsonPropertyName("job")] public required Guid Job { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14372,7 +11033,7 @@ public sealed record QueuePauseInput
     [JsonPropertyName("address")] public required string Address { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
     /// <summary>Resume leasing new deliveries (default: false)</summary>
     [JsonPropertyName("resume")] public bool? Resume { get; init; }
@@ -14387,7 +11048,7 @@ public sealed record QueueReleaseInput
     [JsonPropertyName("letter")] public required string Letter { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14400,7 +11061,7 @@ public sealed record QueueReplayInput
     [JsonPropertyName("letter")] public required string Letter { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14421,7 +11082,7 @@ public sealed record QueueResolveInput
     [JsonPropertyName("resolution")] public required ConflictResolution Resolution { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14436,7 +11097,7 @@ public sealed record QueueSeekInput
     [JsonPropertyName("position")] public required string Position { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14475,7 +11136,7 @@ public sealed record QueueStatusInput
     [JsonPropertyName("address")] public required string Address { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
@@ -14488,7 +11149,7 @@ public sealed record QueueVersionInput
     [JsonPropertyName("version")] public required string Version { get; init; }
     /// <summary>One of the databases that hold it, such as main/shop_db</summary>
     [JsonPropertyName("database")] public Database? Database { get; init; }
-    /// <summary>The environment (default: "local")</summary>
+    /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
     /// <summary>For a stream, select the consumer group to route</summary>
     [JsonPropertyName("group")] public string? Group { get; init; }
@@ -14530,35 +11191,6 @@ public sealed record Quote
     [JsonPropertyName("evidence")] public required EvidenceOfListing Evidence { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(QuoteListingClassifier))]
-public union QuoteListing(QuoteListingMachine, QuoteListingAsset, QuoteListingDatabase, JsonElement);
-
-public sealed class QuoteListingClassifier : Operations.AlternativeClassifier<QuoteListing>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("machine") => typeof(QuoteListingMachine),
-        _ when value.Has("asset") => typeof(QuoteListingAsset),
-        _ when value.Has("database") => typeof(QuoteListingDatabase),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record QuoteListingAsset
-{
-    [JsonPropertyName("asset")] public required PartialOfPrice Asset { get; init; }
-}
-
-public sealed record QuoteListingDatabase
-{
-    [JsonPropertyName("database")] public required Offer Database { get; init; }
-}
-
-public sealed record QuoteListingMachine
-{
-    [JsonPropertyName("machine")] public required Offering Machine { get; init; }
-}
-
 public sealed record RangeOfString
 {
     [JsonPropertyName("start")] public required string Start { get; init; }
@@ -14580,21 +11212,14 @@ public sealed record Rate
 public closed record RatePeriod : IWord<RatePeriod>
 {
     private RatePeriod(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Second() : RatePeriod("second");
-
     public sealed record Hour() : RatePeriod("hour");
-
     public sealed record Day() : RatePeriod("day");
-
     public sealed record Week() : RatePeriod("week");
-
     public sealed record Month() : RatePeriod("month");
-
     public sealed record Year() : RatePeriod("year");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RatePeriod(Word);
 
@@ -14608,7 +11233,6 @@ public closed record RatePeriod : IWord<RatePeriod>
         "year" => new Year(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -14616,13 +11240,10 @@ public closed record RatePeriod : IWord<RatePeriod>
 public closed record Reached : IWord<Reached>
 {
     private Reached(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Target() : Reached("target");
-
     public sealed record EndOfWal() : Reached("endOfWal");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Reached(Word);
 
@@ -14632,7 +11253,6 @@ public closed record Reached : IWord<Reached>
         "endOfWal" => new EndOfWal(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -14648,179 +11268,61 @@ public sealed record Readers
     [JsonPropertyName("containers")] public required IReadOnlyList<string> Containers { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ReadinessClassifier))]
-public union Readiness(ReadinessNotify, Ready, JsonElement);
-
-public sealed class ReadinessClassifier : Operations.AlternativeClassifier<Readiness>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(ReadinessNotify),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(Ready),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<ReadinessNotify>))]
-public enum ReadinessNotify
-{
-    [JsonStringEnumMemberName("notify")] Notify,
-}
-
-[JsonConverter(typeof(WordConverter<ReadingInstrument>))]
-public closed record ReadingInstrument : IWord<ReadingInstrument>
-{
-    private ReadingInstrument(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Counter() : ReadingInstrument("counter");
-
-    public sealed record UpDownCounter() : ReadingInstrument("up_down_counter");
-
-    public sealed record Gauge() : ReadingInstrument("gauge");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : ReadingInstrument(Word);
-
-    public static ReadingInstrument Parse(string word) => word switch
-    {
-        "counter" => new Counter(),
-        "up_down_counter" => new UpDownCounter(),
-        "gauge" => new Gauge(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
-[JsonUnion(TypeClassifier = typeof(ReadingSampleClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ReadingSample(ReadingSampleHost, ReadingSampleListing, ReadingSampleContainer, ReadingSamplePostgres, ReadingSamplePooler, ReadingSampleKeyValue, ReadingSampleExposition, ReadingSampleMetrics, JsonElement);
 
-public sealed class ReadingSampleClassifier : Operations.AlternativeClassifier<ReadingSample>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("host") => typeof(ReadingSampleHost),
-        _ when value.Has("listing") => typeof(ReadingSampleListing),
-        _ when value.Has("container") => typeof(ReadingSampleContainer),
-        _ when value.Has("postgres") => typeof(ReadingSamplePostgres),
-        _ when value.Has("pooler") => typeof(ReadingSamplePooler),
-        _ when value.Has("keyValue") => typeof(ReadingSampleKeyValue),
-        _ when value.Has("exposition") => typeof(ReadingSampleExposition),
-        _ when value.Has("metrics") => typeof(ReadingSampleMetrics),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record ReadingSampleContainer { [JsonPropertyName("container")] public required ContainerUsage Container { get; init; } }
 
-public sealed record ReadingSampleContainer
-{
-    [JsonPropertyName("container")] public required ContainerUsage Container { get; init; }
-}
+public sealed record ReadingSampleExposition { [JsonPropertyName("exposition")] public required Batch Exposition { get; init; } }
 
-public sealed record ReadingSampleExposition
-{
-    [JsonPropertyName("exposition")] public required Batch Exposition { get; init; }
-}
+public sealed record ReadingSampleHost { [JsonPropertyName("host")] public required Host Host { get; init; } }
 
-public sealed record ReadingSampleHost
-{
-    [JsonPropertyName("host")] public required Host Host { get; init; }
-}
+public sealed record ReadingSampleKeyValue { [JsonPropertyName("keyValue")] public required ReadingServerSample KeyValue { get; init; } }
 
-public sealed record ReadingSampleKeyValue
-{
-    [JsonPropertyName("keyValue")] public required ReadingServerSample KeyValue { get; init; }
-}
+public sealed record ReadingSampleListing { [JsonPropertyName("listing")] public required ulong Listing { get; init; } }
 
-public sealed record ReadingSampleListing
-{
-    [JsonPropertyName("listing")] public required ulong Listing { get; init; }
-}
+public sealed record ReadingSampleMetrics { [JsonPropertyName("metrics")] public required IReadOnlyList<JsonElement> Metrics { get; init; } }
 
-public sealed record ReadingSampleMetrics
-{
-    [JsonPropertyName("metrics")] public required IReadOnlyList<JsonElement> Metrics { get; init; }
-}
+public sealed record ReadingSamplePooler { [JsonPropertyName("pooler")] public required PoolerSample Pooler { get; init; } }
 
-public sealed record ReadingSamplePooler
-{
-    [JsonPropertyName("pooler")] public required PoolerSample Pooler { get; init; }
-}
-
-public sealed record ReadingSamplePostgres
-{
-    [JsonPropertyName("postgres")] public required SampleServerSample Postgres { get; init; }
-}
+public sealed record ReadingSamplePostgres { [JsonPropertyName("postgres")] public required SampleServerSample Postgres { get; init; } }
 
 public sealed record ReadingServerSample
 {
     [JsonPropertyName("time")] public required string Time { get; init; }
     [JsonPropertyName("info")] public required IReadOnlyDictionary<string, ReadingServerSampleInfoValue> Info { get; init; }
-    [JsonPropertyName("databases")] public required IReadOnlyDictionary<string, Keyspace> Databases { get; init; }
+    [JsonPropertyName("databases")] public required IReadOnlyDictionary<string, IReadOnlyDictionary<string, ulong>> Databases { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ReadingServerSampleInfoValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ReadingServerSampleInfoValue(ulong, bool, string, JsonElement);
-
-public sealed class ReadingServerSampleInfoValueClassifier : Operations.AlternativeClassifier<ReadingServerSampleInfoValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.IsInteger() => typeof(ulong),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<ReadingSource>))]
 public closed record ReadingSource : IWord<ReadingSource>
 {
     private ReadingSource(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Certificate() : ReadingSource("certificate");
-
     public sealed record Container() : ReadingSource("container");
-
     public sealed record Containers() : ReadingSource("containers");
-
     public sealed record Daemon() : ReadingSource("daemon");
-
     public sealed record Docker() : ReadingSource("docker");
-
     public sealed record HostedPostgres() : ReadingSource("hosted-postgres");
-
     public sealed record Host() : ReadingSource("host");
-
     public sealed record KeyValue() : ReadingSource("key-value");
-
     public sealed record Liveness() : ReadingSource("liveness");
-
     public sealed record Pgbouncer() : ReadingSource("pgbouncer");
-
     public sealed record Placements() : ReadingSource("placements");
-
     public sealed record Postgres() : ReadingSource("postgres");
-
     public sealed record PostgresArchive() : ReadingSource("postgres-archive");
-
     public sealed record PostgresSizes() : ReadingSource("postgres-sizes");
-
     public sealed record PostgresState() : ReadingSource("postgres-state");
-
     public sealed record Prometheus() : ReadingSource("prometheus");
-
     public sealed record Queue() : ReadingSource("queue");
-
     public sealed record Route() : ReadingSource("route");
-
     public sealed record RouteTraffic() : ReadingSource("route-traffic");
-
     public sealed record Services() : ReadingSource("services");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ReadingSource(Word);
 
@@ -14848,56 +11350,30 @@ public closed record ReadingSource : IWord<ReadingSource>
         "services" => new Services(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-/// <summary>The workload is ready once the probe answers.</summary>
-[JsonUnion(TypeClassifier = typeof(ReadyClassifier))]
+/// <summary>The program is ready once the probe passes.</summary>
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Ready(ReadyHttp, ReadyGrpc, ReadyTcp, ReadyExec, JsonElement);
 
-public sealed class ReadyClassifier : Operations.AlternativeClassifier<Ready>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("http") => typeof(ReadyHttp),
-        _ when value.Has("grpc") => typeof(ReadyGrpc),
-        _ when value.Has("tcp") => typeof(ReadyTcp),
-        _ when value.Has("exec") => typeof(ReadyExec),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Passes once a command exits with success.</summary>
-public sealed record ReadyExec
-{
-    [JsonPropertyName("exec")] public required IReadOnlyList<string> Exec { get; init; }
-    /// <summary>Time to become ready after a start. Defaults to <c>1m</c>. (default: "1m")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
-}
+public sealed record ReadyExec { [JsonPropertyName("exec")] public required IReadOnlyList<string> Exec { get; init; } }
 
 /// <summary>Passes once the gRPC health service of the server answers <c>SERVING</c>.</summary>
-public sealed record ReadyGrpc
-{
-    [JsonPropertyName("grpc")] public required string Grpc { get; init; }
-    /// <summary>Time to become ready after a start. Defaults to <c>1m</c>. (default: "1m")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
-}
+public sealed record ReadyGrpc { [JsonPropertyName("grpc")] public required string Grpc { get; init; } }
 
 /// <summary>Passes once an HTTP request answers.</summary>
-public sealed record ReadyHttp
-{
-    [JsonPropertyName("http")] public required string Http { get; init; }
-    /// <summary>Time to become ready after a start. Defaults to <c>1m</c>. (default: "1m")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
-}
+public sealed record ReadyHttp { [JsonPropertyName("http")] public required string Http { get; init; } }
 
 /// <summary>Passes once a port accepts a connection.</summary>
-public sealed record ReadyTcp
+public sealed record ReadyTcp { [JsonPropertyName("tcp")] public required int Tcp { get; init; } }
+
+public sealed record ReasonLink
 {
-    [JsonPropertyName("tcp")] public required int Tcp { get; init; }
-    /// <summary>Time to become ready after a start. Defaults to <c>1m</c>. (default: "1m")</summary>
-    [JsonPropertyName("within")] public string? Within { get; init; }
+    [JsonPropertyName("from")] public required string From { get; init; }
+    [JsonPropertyName("relation")] public required Relation Relation { get; init; }
+    [JsonPropertyName("to")] public required string To { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -14916,10 +11392,7 @@ public sealed record Rebound
     [JsonPropertyName("docker")] public required CheckoutDocker Docker { get; init; }
 }
 
-public sealed record Rebuilt
-{
-    [JsonPropertyName("databases")] public required IReadOnlyDictionary<string, OutdatedIndexes> Databases { get; init; }
-}
+public sealed record Rebuilt { [JsonPropertyName("databases")] public required IReadOnlyDictionary<string, OutdatedIndexes> Databases { get; init; } }
 
 /// <summary>Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database.</summary>
 public sealed record Receive
@@ -14966,6 +11439,7 @@ public sealed record RecipientDelivery
 
 public sealed record RecordInstance
 {
+    [JsonPropertyName("cluster")] public InstanceCluster? Cluster { get; init; }
     [JsonPropertyName("copies")] public IReadOnlyDictionary<string, ulong>? Copies { get; init; }
     [JsonPropertyName("cpus")] public double? Cpus { get; init; }
     [JsonPropertyName("members")] public IReadOnlyDictionary<string, InstanceMember>? Members { get; init; }
@@ -14975,19 +11449,8 @@ public sealed record RecordInstance
     [JsonPropertyName("startup")] public IReadOnlyDictionary<string, RecordInstanceStartupValue>? Startup { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RecordInstanceStartupValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RecordInstanceStartupValue(string, long, bool, JsonElement);
-
-public sealed class RecordInstanceStartupValueClassifier : Operations.AlternativeClassifier<RecordInstanceStartupValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record RecordRequest
 {
@@ -15018,12 +11481,15 @@ public sealed record RecordSetFields
 
 public sealed record RecoverableInterval
 {
+    [JsonPropertyName("system")] public required ulong System { get; init; }
     [JsonPropertyName("timeline")] public required uint Timeline { get; init; }
+    [JsonPropertyName("followed")] public required uint Followed { get; init; }
     [JsonPropertyName("from")] public required string From { get; init; }
     [JsonPropertyName("until")] public required string Until { get; init; }
+    [JsonPropertyName("start")] public required string Start { get; init; }
+    [JsonPropertyName("end")] public required string End { get; init; }
     [JsonPropertyName("isCurrent")] public required bool IsCurrent { get; init; }
-    [JsonPropertyName("baseBackups")] public required IReadOnlyList<string> BaseBackups { get; init; }
-    [JsonPropertyName("images")] public IReadOnlyList<string>? Images { get; init; }
+    [JsonPropertyName("backups")] public required IReadOnlyList<BaseBackup> Backups { get; init; }
 }
 
 public sealed record RecoveredLogins
@@ -15037,23 +11503,12 @@ public sealed record RecoveryEnd
 {
     [JsonPropertyName("timeline")] public required uint Timeline { get; init; }
     [JsonPropertyName("position")] public required string Position { get; init; }
-    [JsonPropertyName("committed"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Committed { get; init; }
+    [JsonPropertyName("until")] public required string Until { get; init; }
     [JsonPropertyName("reached")] public required Reached Reached { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RecoveryTargetClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RecoveryTarget(RecoveryTargetInstant, RecoveryTargetPosition, RecoveryTargetNewest, JsonElement);
-
-public sealed class RecoveryTargetClassifier : Operations.AlternativeClassifier<RecoveryTarget>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("instant") => typeof(RecoveryTargetInstant),
-        _ when value.Has("position") => typeof(RecoveryTargetPosition),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RecoveryTargetNewest),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RecoveryTargetNewest>))]
 public enum RecoveryTargetNewest
@@ -15061,10 +11516,7 @@ public enum RecoveryTargetNewest
     [JsonStringEnumMemberName("newest")] Newest,
 }
 
-public sealed record RecoveryTargetInstant
-{
-    [JsonPropertyName("instant")] public required RecoveryTargetInstantFields Instant { get; init; }
-}
+public sealed record RecoveryTargetInstant { [JsonPropertyName("instant")] public required RecoveryTargetInstantFields Instant { get; init; } }
 
 public sealed record RecoveryTargetInstantFields
 {
@@ -15072,46 +11524,23 @@ public sealed record RecoveryTargetInstantFields
     [JsonPropertyName("timeline"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required uint? Timeline { get; init; }
 }
 
-public sealed record RecoveryTargetPosition
-{
-    [JsonPropertyName("position")] public required string Position { get; init; }
-}
+public sealed record RecoveryTargetPosition { [JsonPropertyName("position")] public required string Position { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(RefusalClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Refusal(RefusalState, RefusalUnsupported, RefusalInvalid, RefusalName, JsonElement);
 
-public sealed class RefusalClassifier : Operations.AlternativeClassifier<Refusal>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("state") => typeof(RefusalState),
-        _ when value.Has("unsupported") => typeof(RefusalUnsupported),
-        _ when value.Has("invalid") => typeof(RefusalInvalid),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RefusalName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record RefusalInvalid
-{
-    [JsonPropertyName("invalid")] public required string Invalid { get; init; }
-}
+public sealed record RefusalInvalid { [JsonPropertyName("invalid")] public required string Invalid { get; init; } }
 
 [JsonConverter(typeof(WordConverter<RefusalName>))]
 public closed record RefusalName : IWord<RefusalName>
 {
     private RefusalName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Absent() : RefusalName("absent");
-
     public sealed record Replaced() : RefusalName("replaced");
-
     public sealed record Foreign() : RefusalName("foreign");
-
     public sealed record Unproven() : RefusalName("unproven");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RefusalName(Word);
 
@@ -15123,19 +11552,12 @@ public closed record RefusalName : IWord<RefusalName>
         "unproven" => new Unproven(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record RefusalState
-{
-    [JsonPropertyName("state")] public required string State { get; init; }
-}
+public sealed record RefusalState { [JsonPropertyName("state")] public required string State { get; init; } }
 
-public sealed record RefusalUnsupported
-{
-    [JsonPropertyName("unsupported")] public required string Unsupported { get; init; }
-}
+public sealed record RefusalUnsupported { [JsonPropertyName("unsupported")] public required string Unsupported { get; init; } }
 
 public sealed record RefusedBatch
 {
@@ -15152,18 +11574,8 @@ public sealed record RefusedStart
 }
 
 /// <summary>How the engine, its builders and the Docker of each machine connect to an image registry.</summary>
-[JsonUnion(TypeClassifier = typeof(RegistryConnectionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RegistryConnection(RegistryConnectionAuthority, RegistryConnectionHttp, JsonElement);
-
-public sealed class RegistryConnectionClassifier : Operations.AlternativeClassifier<RegistryConnection>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("authority") => typeof(RegistryConnectionAuthority),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RegistryConnectionHttp),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RegistryConnectionHttp>))]
 public enum RegistryConnectionHttp
@@ -15172,10 +11584,7 @@ public enum RegistryConnectionHttp
 }
 
 /// <summary>HTTPS with a certificate of the authority in this PEM file, stated by its content.</summary>
-public sealed record RegistryConnectionAuthority
-{
-    [JsonPropertyName("authority")] public required string Authority { get; init; }
-}
+public sealed record RegistryConnectionAuthority { [JsonPropertyName("authority")] public required string Authority { get; init; } }
 
 public sealed record Rehearsal
 {
@@ -15188,25 +11597,11 @@ public sealed record Rehearsal
     [JsonPropertyName("machine")] public string? Machine { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RehearsalSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RehearsalSource(RehearsalSourceLive, RehearsalSourceArchived, RehearsalSourceInstant);
 
-public sealed class RehearsalSourceClassifier : Operations.AlternativeClassifier<RehearsalSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("live") => typeof(RehearsalSourceLive),
-        _ when value.Has("archived") => typeof(RehearsalSourceArchived),
-        _ when value.Has("instant") => typeof(RehearsalSourceInstant),
-        _ => null,
-    };
-}
-
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record RehearsalSourceArchived
-{
-    [JsonPropertyName("archived")] public required RehearsalSourceArchivedFields Archived { get; init; }
-}
+public sealed record RehearsalSourceArchived { [JsonPropertyName("archived")] public required RehearsalSourceArchivedFields Archived { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record RehearsalSourceArchivedFields
@@ -15217,10 +11612,7 @@ public sealed record RehearsalSourceArchivedFields
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record RehearsalSourceInstant
-{
-    [JsonPropertyName("instant")] public required RehearsalSourceInstantFields Instant { get; init; }
-}
+public sealed record RehearsalSourceInstant { [JsonPropertyName("instant")] public required RehearsalSourceInstantFields Instant { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record RehearsalSourceInstantFields
@@ -15231,10 +11623,7 @@ public sealed record RehearsalSourceInstantFields
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record RehearsalSourceLive
-{
-    [JsonPropertyName("live")] public required string Live { get; init; }
-}
+public sealed record RehearsalSourceLive { [JsonPropertyName("live")] public required string Live { get; init; } }
 
 public sealed record Rehearsals
 {
@@ -15248,7 +11637,7 @@ public sealed record Rehearsals
     [JsonPropertyName("within")] public string? Within { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Rehearsed>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(RehearsedVolume), "volume")]
 [JsonDerivedType(typeof(RehearsedPostgres), "postgres")]
 [JsonDerivedType(typeof(RehearsedKeyValue), "keyValue")]
@@ -15280,10 +11669,7 @@ public sealed record RehearsedPostgres : Rehearsed
     [JsonPropertyName("restored")] public required VerifiedRestore Restored { get; init; }
 }
 
-public sealed record RehearsedRecovered : Rehearsed
-{
-    [JsonPropertyName("end")] public required RecoveryEnd End { get; init; }
-}
+public sealed record RehearsedRecovered : Rehearsed { [JsonPropertyName("end")] public required RecoveryEnd End { get; init; } }
 
 public sealed record RehearsedSnapshot
 {
@@ -15316,27 +11702,18 @@ public sealed record ReindexInput
 public closed record Relation : IWord<Relation>
 {
     private Relation(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Runs() : Relation("runs");
-
     public sealed record Needs() : Relation("needs");
-
     public sealed record Configures() : Relation("configures");
-
     public sealed record Serves() : Relation("serves");
-
     public sealed record Uses() : Relation("uses");
-
+    public sealed record Reads() : Relation("reads");
     public sealed record Calls() : Relation("calls");
-
     public sealed record References() : Relation("references");
-
     public sealed record Follows() : Relation("follows");
-
     public sealed record RunsOn() : Relation("runs-on");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Relation(Word);
 
@@ -15347,13 +11724,13 @@ public closed record Relation : IWord<Relation>
         "configures" => new Configures(),
         "serves" => new Serves(),
         "uses" => new Uses(),
+        "reads" => new Reads(),
         "calls" => new Calls(),
         "references" => new References(),
         "follows" => new Follows(),
         "runs-on" => new RunsOn(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -15364,7 +11741,7 @@ public sealed record ReleaseAbortInput
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     /// <summary>The app that returns to its former version, such as <c>app:shop</c></summary>
     [JsonPropertyName("app")] public required string App { get; init; }
-    /// <summary>Why, as the record of the release will say it</summary>
+    /// <summary>Why, as the record of the release will say it (default: "a person took it back")</summary>
     [JsonPropertyName("reason")] public string? Reason { get; init; }
 }
 
@@ -15427,69 +11804,17 @@ public sealed record ReleaseStatusInput
 }
 
 /// <summary>How a program takes up a changed file while it runs.</summary>
-[JsonUnion(TypeClassifier = typeof(ReloadClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Reload(ReloadSignal, ReloadCommand, JsonElement);
 
-public sealed class ReloadClassifier : Operations.AlternativeClassifier<Reload>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("signal") => typeof(ReloadSignal),
-        _ when value.Has("command") => typeof(ReloadCommand),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Command that reloads it and fails when it cannot.</summary>
-public sealed record ReloadCommand
-{
-    [JsonPropertyName("command")] public required IReadOnlyList<string> Command { get; init; }
-}
+public sealed record ReloadCommand { [JsonPropertyName("command")] public required IReadOnlyList<string> Command { get; init; } }
 
 /// <summary>Signal for its main process. Nothing reports when the program has handled it, so a readiness check right after it can still see the old state.</summary>
-public sealed record ReloadSignal
-{
-    [JsonPropertyName("signal")] public required StopSignal Signal { get; init; }
-}
+public sealed record ReloadSignal { [JsonPropertyName("signal")] public required StopSignal Signal { get; init; } }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Remains>))]
-[JsonDerivedType(typeof(RemainsHosted), "hosted")]
-[JsonDerivedType(typeof(RemainsData), "data")]
-[JsonDerivedType(typeof(RemainsUnrecognized))]
-public closed record Remains;
-
-public sealed record RemainsUnrecognized : Remains
-{
-    [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
-}
-
-public sealed record RemainsData : Remains
-{
-    [JsonPropertyName("outcomes")] public required IReadOnlyList<WithdrawnData> Outcomes { get; init; }
-}
-
-public sealed record RemainsHosted : Remains
-{
-    [JsonPropertyName("instance")] public required string Instance { get; init; }
-    [JsonPropertyName("point")] public required Point Point { get; init; }
-    [JsonPropertyName("source")] public required string Source { get; init; }
-    [JsonPropertyName("replacements")] public required IReadOnlyList<string> Replacements { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(RemedyClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Remedy(RemedyMembership, RemedyAgreement, RemedyRelocation, RemedyDeclaration, JsonElement);
-
-public sealed class RemedyClassifier : Operations.AlternativeClassifier<Remedy>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("membership") => typeof(RemedyMembership),
-        _ when value.Has("agreement") => typeof(RemedyAgreement),
-        _ when value.Has("relocation") => typeof(RemedyRelocation),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RemedyDeclaration),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RemedyDeclaration>))]
 public enum RemedyDeclaration
@@ -15497,49 +11822,20 @@ public enum RemedyDeclaration
     [JsonStringEnumMemberName("declaration")] Declaration,
 }
 
-public sealed record RemedyAgreement
-{
-    [JsonPropertyName("agreement")] public required RemedyAgreementFields Agreement { get; init; }
-}
+public sealed record RemedyAgreement { [JsonPropertyName("agreement")] public required RemedyAgreementFields Agreement { get; init; } }
 
-public sealed record RemedyAgreementFields
-{
-    [JsonPropertyName("producer")] public required string Producer { get; init; }
-}
+public sealed record RemedyAgreementFields { [JsonPropertyName("producer")] public required string Producer { get; init; } }
 
-public sealed record RemedyMembership
-{
-    [JsonPropertyName("membership")] public required RemedyMembershipFields Membership { get; init; }
-}
+public sealed record RemedyMembership { [JsonPropertyName("membership")] public required RemedyMembershipFields Membership { get; init; } }
 
-public sealed record RemedyMembershipFields
-{
-    [JsonPropertyName("mesh")] public required string Mesh { get; init; }
-}
+public sealed record RemedyMembershipFields { [JsonPropertyName("mesh")] public required string Mesh { get; init; } }
 
-public sealed record RemedyRelocation
-{
-    [JsonPropertyName("relocation")] public required RemedyRelocationFields Relocation { get; init; }
-}
+public sealed record RemedyRelocation { [JsonPropertyName("relocation")] public required RemedyRelocationFields Relocation { get; init; } }
 
-public sealed record RemedyRelocationFields
-{
-    [JsonPropertyName("cluster")] public required string Cluster { get; init; }
-}
+public sealed record RemedyRelocationFields { [JsonPropertyName("cluster")] public required string Cluster { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(RemovalForgottenClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RemovalForgotten(RemovalForgottenMachine, RemovalForgottenCluster, RemovalForgottenNamespace, JsonElement);
-
-public sealed class RemovalForgottenClassifier : Operations.AlternativeClassifier<RemovalForgotten>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("machine") => typeof(RemovalForgottenMachine),
-        _ when value.Has("cluster") => typeof(RemovalForgottenCluster),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RemovalForgottenNamespace),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RemovalForgottenNamespace>))]
 public enum RemovalForgottenNamespace
@@ -15547,28 +11843,12 @@ public enum RemovalForgottenNamespace
     [JsonStringEnumMemberName("namespace")] Namespace,
 }
 
-public sealed record RemovalForgottenCluster
-{
-    [JsonPropertyName("cluster")] public required IReadOnlyList<string> Cluster { get; init; }
-}
+public sealed record RemovalForgottenCluster { [JsonPropertyName("cluster")] public required IReadOnlyList<string> Cluster { get; init; } }
 
-public sealed record RemovalForgottenMachine
-{
-    [JsonPropertyName("machine")] public required string Machine { get; init; }
-}
+public sealed record RemovalForgottenMachine { [JsonPropertyName("machine")] public required string Machine { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(RemovalSelectionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RemovalSelection(RemovalSelectionObsolete, RemovalSelectionWorkloads, JsonElement);
-
-public sealed class RemovalSelectionClassifier : Operations.AlternativeClassifier<RemovalSelection>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("obsolete") => typeof(RemovalSelectionObsolete),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RemovalSelectionWorkloads),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RemovalSelectionWorkloads>))]
 public enum RemovalSelectionWorkloads
@@ -15576,14 +11856,14 @@ public enum RemovalSelectionWorkloads
     [JsonStringEnumMemberName("workloads")] Workloads,
 }
 
-public sealed record RemovalSelectionObsolete
-{
-    [JsonPropertyName("obsolete")] public required RemovalSelectionObsoleteFields Obsolete { get; init; }
-}
+public sealed record RemovalSelectionObsolete { [JsonPropertyName("obsolete")] public required RemovalSelectionObsoleteFields Obsolete { get; init; } }
 
-public sealed record RemovalSelectionObsoleteFields
+public sealed record RemovalSelectionObsoleteFields { [JsonPropertyName("delete")] public required IReadOnlyList<string> Delete { get; init; } }
+
+public sealed record RemovedApplied
 {
-    [JsonPropertyName("delete")] public required IReadOnlyList<string> Delete { get; init; }
+    [JsonPropertyName("outcomes")] public required IReadOnlyList<Outcome> Outcomes { get; init; }
+    [JsonPropertyName("failures")] public required IReadOnlyList<OperationResultFailure<JsonElement?>> Failures { get; init; }
 }
 
 public sealed record RemovedCopy
@@ -15592,21 +11872,11 @@ public sealed record RemovedCopy
     [JsonPropertyName("source")] public required string Source { get; init; }
     [JsonPropertyName("copy")] public required string Copy { get; init; }
     [JsonPropertyName("copying")] public required Copying Copying { get; init; }
-    [JsonPropertyName("data")] public required Cutoff Data { get; init; }
+    [JsonPropertyName("data")] public required RangeOfString Data { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RenamedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Renamed(RenamedConverted, string, JsonElement);
-
-public sealed class RenamedClassifier : Operations.AlternativeClassifier<Renamed>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("to") && value.Has("up") && value.Has("down") => typeof(RenamedConverted),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record RenamedConverted
 {
@@ -15634,7 +11904,6 @@ public sealed record RepeatInput
 
 public sealed record Repetition
 {
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("task")] public required string Task { get; init; }
     [JsonPropertyName("request")] public required Guid Request { get; init; }
@@ -15643,10 +11912,11 @@ public sealed record Repetition
     [JsonPropertyName("output")] public string? Output { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<Replacement>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ReplacementCordoned), "cordoned")]
 [JsonDerivedType(typeof(ReplacementLost), "lost")]
 [JsonDerivedType(typeof(ReplacementOrdered), "ordered")]
+[JsonDerivedType(typeof(ReplacementReturning), "returning")]
 [JsonDerivedType(typeof(ReplacementOff), "off")]
 [JsonDerivedType(typeof(ReplacementAbsent), "absent")]
 [JsonDerivedType(typeof(ReplacementActive), "active")]
@@ -15662,7 +11932,6 @@ public sealed record ReplacementAbsent : Replacement
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
     [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
@@ -15684,7 +11953,6 @@ public sealed record ReplacementActive : Replacement
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
     [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
@@ -15706,12 +11974,11 @@ public sealed record ReplacementCordoned : Replacement
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
     [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
     [JsonPropertyName("applied")] public required bool Applied { get; init; }
-    [JsonPropertyName("cause")] public required MachineStatusCause Cause { get; init; }
+    [JsonPropertyName("cause")] public required ChangeKind Cause { get; init; }
     [JsonPropertyName("since")] public required string Since { get; init; }
     [JsonPropertyName("abandoned")] public IReadOnlyList<string>? Abandoned { get; init; }
     [JsonPropertyName("archives")] public IReadOnlyList<SelectedArchive>? Archives { get; init; }
@@ -15730,7 +11997,6 @@ public sealed record ReplacementLost : Replacement
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
     [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
@@ -15754,7 +12020,6 @@ public sealed record ReplacementOff : Replacement
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
     [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
@@ -15777,7 +12042,28 @@ public sealed record ReplacementOrdered : Replacement
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    [JsonPropertyName("requiresAction")] public required bool RequiresAction { get; init; }
+    [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
+    [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
+    [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
+    [JsonPropertyName("applied")] public required bool Applied { get; init; }
+    [JsonPropertyName("since")] public required string Since { get; init; }
+    [JsonPropertyName("abandoned")] public IReadOnlyList<string>? Abandoned { get; init; }
+    [JsonPropertyName("archives")] public IReadOnlyList<SelectedArchive>? Archives { get; init; }
+    [JsonPropertyName("awaiting")] public IReadOnlyList<Data>? Awaiting { get; init; }
+    [JsonPropertyName("contact")] public Contact? Contact { get; init; }
+    [JsonPropertyName("entrance")] public ClosedEntrance? Entrance { get; init; }
+    [JsonPropertyName("fences")] public IReadOnlyDictionary<string, Fenced>? Fences { get; init; }
+    [JsonPropertyName("mounts")] public IReadOnlyList<MountStatus>? Mounts { get; init; }
+    [JsonPropertyName("stage")] public string? Stage { get; init; }
+    [JsonPropertyName("successor")] public NextServer? Successor { get; init; }
+    [JsonPropertyName("updated")] public HostUpdate? Updated { get; init; }
+    [JsonPropertyName("waiting")] public Waiting? Waiting { get; init; }
+}
+
+public sealed record ReplacementReturning : Replacement
+{
+    [JsonPropertyName("environment")] public required string Environment { get; init; }
+    [JsonPropertyName("machine")] public required string Machine { get; init; }
     [JsonPropertyName("missesController")] public required bool MissesController { get; init; }
     [JsonPropertyName("isOnlyEntrance")] public required bool IsOnlyEntrance { get; init; }
     [JsonPropertyName("isPlanned")] public required bool IsPlanned { get; init; }
@@ -15800,15 +12086,11 @@ public sealed record ReplacementOrdered : Replacement
 public closed record Replay : IWord<Replay>
 {
     private Replay(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Queued() : Replay("queued");
-
     public sealed record Unavailable() : Replay("unavailable");
-
     public sealed record KeyInUse() : Replay("key_in_use");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Replay(Word);
 
@@ -15819,7 +12101,6 @@ public closed record Replay : IWord<Replay>
         "key_in_use" => new KeyInUse(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -15865,15 +12146,6 @@ public sealed record ReplicationFailover
     [JsonPropertyName("at")] public required string At { get; init; }
 }
 
-public sealed record ReplicationSlot
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-    [JsonPropertyName("state")] public required SlotState State { get; init; }
-    [JsonPropertyName("inactive_duration"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? InactiveDuration { get; init; }
-    [JsonPropertyName("retained_wal_bytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? RetainedWalBytes { get; init; }
-    [JsonPropertyName("safe_wal_bytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? SafeWalBytes { get; init; }
-}
-
 public sealed record ReportBilling
 {
     [JsonPropertyName("dates")] public required RangeOfString Dates { get; init; }
@@ -15911,25 +12183,10 @@ public sealed record RequestPeriod
     [JsonPropertyName("latencies")] public required Histogram Latencies { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RequestSettlementClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RequestSettlement(RequestSettlementSettled, RequestSettlementClosed, RequestSettlementWaiting, RequestSettlementOpen, JsonElement);
 
-public sealed class RequestSettlementClassifier : Operations.AlternativeClassifier<RequestSettlement>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("settled") => typeof(RequestSettlementSettled),
-        _ when value.Has("closed") => typeof(RequestSettlementClosed),
-        _ when value.Has("waiting") => typeof(RequestSettlementWaiting),
-        _ when value.Has("open") => typeof(RequestSettlementOpen),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record RequestSettlementClosed
-{
-    [JsonPropertyName("closed")] public required RequestSettlementClosedFields Closed { get; init; }
-}
+public sealed record RequestSettlementClosed { [JsonPropertyName("closed")] public required RequestSettlementClosedFields Closed { get; init; } }
 
 public sealed record RequestSettlementClosedFields
 {
@@ -15938,30 +12195,15 @@ public sealed record RequestSettlementClosedFields
     [JsonPropertyName("risk"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Risk { get; init; }
 }
 
-public sealed record RequestSettlementOpen
-{
-    [JsonPropertyName("open")] public required RequestSettlementOpenFields Open { get; init; }
-}
+public sealed record RequestSettlementOpen { [JsonPropertyName("open")] public required RequestSettlementOpenFields Open { get; init; } }
 
-public sealed record RequestSettlementOpenFields
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record RequestSettlementOpenFields { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
-public sealed record RequestSettlementSettled
-{
-    [JsonPropertyName("settled")] public required RequestSettlementSettledFields Settled { get; init; }
-}
+public sealed record RequestSettlementSettled { [JsonPropertyName("settled")] public required RequestSettlementSettledFields Settled { get; init; } }
 
-public sealed record RequestSettlementSettledFields
-{
-    [JsonPropertyName("object"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Object { get; init; }
-}
+public sealed record RequestSettlementSettledFields { [JsonPropertyName("object"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Object { get; init; } }
 
-public sealed record RequestSettlementWaiting
-{
-    [JsonPropertyName("waiting")] public required RequestSettlementWaitingFields Waiting { get; init; }
-}
+public sealed record RequestSettlementWaiting { [JsonPropertyName("waiting")] public required RequestSettlementWaitingFields Waiting { get; init; } }
 
 public sealed record RequestSettlementWaitingFields
 {
@@ -15973,15 +12215,11 @@ public sealed record RequestSettlementWaitingFields
 public closed record RequestSource : IWord<RequestSource>
 {
     private RequestSource(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Proxy() : RequestSource("proxy");
-
     public sealed record App() : RequestSource("app");
-
     public sealed record Spans() : RequestSource("spans");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RequestSource(Word);
 
@@ -15992,28 +12230,13 @@ public closed record RequestSource : IWord<RequestSource>
         "spans" => new Spans(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(RequestStateClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RequestState(RequestStateOpen, RequestStateCompleted, RequestStateRejected, JsonElement);
 
-public sealed class RequestStateClassifier : Operations.AlternativeClassifier<RequestState>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("open") => typeof(RequestStateOpen),
-        _ when value.Has("completed") => typeof(RequestStateCompleted),
-        _ when value.Has("rejected") => typeof(RequestStateRejected),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record RequestStateCompleted
-{
-    [JsonPropertyName("completed")] public required RequestStateCompletedFields Completed { get; init; }
-}
+public sealed record RequestStateCompleted { [JsonPropertyName("completed")] public required RequestStateCompletedFields Completed { get; init; } }
 
 public sealed record RequestStateCompletedFields
 {
@@ -16021,15 +12244,9 @@ public sealed record RequestStateCompletedFields
     [JsonPropertyName("outputs")] public required Outputs Outputs { get; init; }
 }
 
-public sealed record RequestStateOpen
-{
-    [JsonPropertyName("open")] public required OpenRequest Open { get; init; }
-}
+public sealed record RequestStateOpen { [JsonPropertyName("open")] public required OpenRequest Open { get; init; } }
 
-public sealed record RequestStateRejected
-{
-    [JsonPropertyName("rejected")] public required RequestStateRejectedFields Rejected { get; init; }
-}
+public sealed record RequestStateRejected { [JsonPropertyName("rejected")] public required RequestStateRejectedFields Rejected { get; init; } }
 
 public sealed record RequestStateRejectedFields
 {
@@ -16084,13 +12301,10 @@ public sealed record ReservedAddress
 public closed record ResourceIpv6Access : IWord<ResourceIpv6Access>
 {
     private ResourceIpv6Access(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Internal() : ResourceIpv6Access("internal");
-
     public sealed record External() : ResourceIpv6Access("external");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ResourceIpv6Access(Word);
 
@@ -16100,7 +12314,6 @@ public closed record ResourceIpv6Access : IWord<ResourceIpv6Access>
         "external" => new External(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -16110,41 +12323,20 @@ public sealed record ResourceKey
     [JsonPropertyName("network")] public required string Network { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ResourceKeyPartClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ResourceKeyPart(ResourceKeyPartSubnet, ResourceKeyPartNatGateway, ResourceKeyPartPeering, ResourceKeyPartIpForwarding, ResourceKeyPartRouteTable, ResourceKeyPartName, JsonElement);
 
-public sealed class ResourceKeyPartClassifier : Operations.AlternativeClassifier<ResourceKeyPart>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("subnet") => typeof(ResourceKeyPartSubnet),
-        _ when value.Has("natGateway") => typeof(ResourceKeyPartNatGateway),
-        _ when value.Has("peering") => typeof(ResourceKeyPartPeering),
-        _ when value.Has("ipForwarding") => typeof(ResourceKeyPartIpForwarding),
-        _ when value.Has("routeTable") => typeof(ResourceKeyPartRouteTable),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ResourceKeyPartName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record ResourceKeyPartIpForwarding
-{
-    [JsonPropertyName("ipForwarding")] public required string IpForwarding { get; init; }
-}
+public sealed record ResourceKeyPartIpForwarding { [JsonPropertyName("ipForwarding")] public required string IpForwarding { get; init; } }
 
 [JsonConverter(typeof(WordConverter<ResourceKeyPartName>))]
 public closed record ResourceKeyPartName : IWord<ResourceKeyPartName>
 {
     private ResourceKeyPartName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Network() : ResourceKeyPartName("network");
-
     public sealed record Firewall() : ResourceKeyPartName("firewall");
-
     public sealed record Ingress() : ResourceKeyPartName("ingress");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ResourceKeyPartName(Word);
 
@@ -16155,56 +12347,36 @@ public closed record ResourceKeyPartName : IWord<ResourceKeyPartName>
         "ingress" => new Ingress(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record ResourceKeyPartNatGateway
-{
-    [JsonPropertyName("natGateway")] public required string NatGateway { get; init; }
-}
+public sealed record ResourceKeyPartNatGateway { [JsonPropertyName("natGateway")] public required string NatGateway { get; init; } }
 
-public sealed record ResourceKeyPartPeering
-{
-    [JsonPropertyName("peering")] public required string Peering { get; init; }
-}
+public sealed record ResourceKeyPartPeering { [JsonPropertyName("peering")] public required string Peering { get; init; } }
 
-public sealed record ResourceKeyPartRouteTable
-{
-    [JsonPropertyName("routeTable")] public required string RouteTable { get; init; }
-}
+public sealed record ResourceKeyPartRouteTable { [JsonPropertyName("routeTable")] public required string RouteTable { get; init; } }
 
-public sealed record ResourceKeyPartSubnet
-{
-    [JsonPropertyName("subnet")] public required string Subnet { get; init; }
-}
+public sealed record ResourceKeyPartSubnet { [JsonPropertyName("subnet")] public required string Subnet { get; init; } }
 
 /// <summary>Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category.</summary>
 [JsonConverter(typeof(WordConverter<ResourceKind>))]
 public closed record ResourceKind : IWord<ResourceKind>
 {
     private ResourceKind(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>PostgreSQL.</summary>
     public sealed record Postgres() : ResourceKind("postgres");
-
     /// <summary>Object storage.</summary>
     public sealed record Bucket() : ResourceKind("bucket");
-
     /// <summary>A cache.</summary>
     public sealed record Cache() : ResourceKind("cache");
-
     /// <summary>Durable key-value storage. Entries remain until deleted or expired.</summary>
     public sealed record Kv() : ResourceKind("kv");
-
     /// <summary>An append-only event stream backed by PostgreSQL.</summary>
     public sealed record Stream() : ResourceKind("stream");
-
     /// <summary>Identity provider for application sign-in.</summary>
     public sealed record Identity() : ResourceKind("identity");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ResourceKind(Word);
 
@@ -16218,17 +12390,24 @@ public closed record ResourceKind : IWord<ResourceKind>
         "identity" => new Identity(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 public sealed record ResourceOffer
 {
-    [JsonPropertyName("database")] public Offer? Database { get; init; }
     [JsonPropertyName("limits")] public PartialOfQuota? Limits { get; init; }
-    [JsonPropertyName("price")] public PartialOfPrice? Price { get; init; }
+    [JsonPropertyName("listing")] public ResourceOfferListing? Listing { get; init; }
     [JsonPropertyName("unread")] public string? Unread { get; init; }
 }
+
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union ResourceOfferListing(ResourceOfferListingMachine, ResourceOfferListingAsset, ResourceOfferListingDatabase, JsonElement);
+
+public sealed record ResourceOfferListingAsset { [JsonPropertyName("asset")] public required PartialOfPrice Asset { get; init; } }
+
+public sealed record ResourceOfferListingDatabase { [JsonPropertyName("database")] public required Offer Database { get; init; } }
+
+public sealed record ResourceOfferListingMachine { [JsonPropertyName("machine")] public required Offering Machine { get; init; } }
 
 public sealed record ResourceOptions
 {
@@ -16243,18 +12422,14 @@ public sealed record ResourceOptions
 public closed record Restart : IWord<Restart>
 {
     private Restart(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Leave it stopped after exit.</summary>
     public sealed record Never() : Restart("never");
-
     /// <summary>Restart after a failed exit.</summary>
     public sealed record OnFailure() : Restart("on-failure");
-
     /// <summary>Restart after every exit.</summary>
     public sealed record Always() : Restart("always");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Restart(Word);
 
@@ -16265,7 +12440,6 @@ public closed record Restart : IWord<Restart>
         "always" => new Always(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -16277,26 +12451,6 @@ public sealed record Restorable
     [JsonPropertyName("backups")] public required IReadOnlyList<Backup> Backups { get; init; }
 }
 
-public sealed record Restoration
-{
-    [JsonPropertyName("id")] public required Guid Id { get; init; }
-    [JsonPropertyName("system")] public required ulong System { get; init; }
-    [JsonPropertyName("database")] public required string Database { get; init; }
-    [JsonPropertyName("former")] public required uint Former { get; init; }
-    [JsonPropertyName("limit")] public required int Limit { get; init; }
-}
-
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Restore>))]
-[JsonDerivedType(typeof(RestoreData), "data")]
-[JsonDerivedType(typeof(RestoreHosted), "hosted")]
-[JsonDerivedType(typeof(RestoreUnrecognized))]
-public closed record Restore;
-
-public sealed record RestoreUnrecognized : Restore
-{
-    [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
-}
-
 public sealed record RestoreConditions
 {
     [JsonPropertyName("provider")] public required Provider Provider { get; init; }
@@ -16306,45 +12460,17 @@ public sealed record RestoreConditions
     [JsonPropertyName("etagOmissions")] public required IReadOnlyList<ObjectProperty> EtagOmissions { get; init; }
 }
 
-public sealed record RestoreData : Restore
-{
-    [JsonPropertyName("id")] public required Guid Id { get; init; }
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
-    [JsonPropertyName("environment")] public required string Environment { get; init; }
-    [JsonPropertyName("store")] public required Store Store { get; init; }
-    [JsonPropertyName("scope")] public required RestoreScope Scope { get; init; }
-    [JsonPropertyName("keepUntil")] public required string KeepUntil { get; init; }
-    [JsonPropertyName("entries")] public required IReadOnlyList<Entry> Entries { get; init; }
-    [JsonPropertyName("unsent")] public IReadOnlyList<string>? Unsent { get; init; }
-}
-
-public sealed record RestoreHosted : Restore
-{
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
-    [JsonPropertyName("environment")] public required string Environment { get; init; }
-    [JsonPropertyName("instance")] public required string Instance { get; init; }
-    [JsonPropertyName("order")] public required RestoredServerOrder Order { get; init; }
-    [JsonPropertyName("databases")] public required IReadOnlyList<string> Databases { get; init; }
-    [JsonPropertyName("borrowers")] public IReadOnlyList<string>? Borrowers { get; init; }
-}
-
 [JsonConverter(typeof(WordConverter<RestoreOutcome>))]
 public closed record RestoreOutcome : IWord<RestoreOutcome>
 {
     private RestoreOutcome(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Restored() : RestoreOutcome("restored");
-
     public sealed record Undone() : RestoreOutcome("undone");
-
     public sealed record Lost() : RestoreOutcome("lost");
-
     public sealed record Undecided() : RestoreOutcome("undecided");
-
     public sealed record Unreached() : RestoreOutcome("unreached");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RestoreOutcome(Word);
 
@@ -16357,13 +12483,14 @@ public closed record RestoreOutcome : IWord<RestoreOutcome>
         "unreached" => new Unreached(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<RestoreReport>))]
-[JsonDerivedType(typeof(RestoreReportPlan), "plan")]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
+[JsonDerivedType(typeof(RestoreReportData), "data")]
+[JsonDerivedType(typeof(RestoreReportHosted), "hosted")]
 [JsonDerivedType(typeof(RestoreReportWithdrawal), "withdrawal")]
+[JsonDerivedType(typeof(RestoreReportHostedWithdrawal), "hostedWithdrawal")]
 [JsonDerivedType(typeof(RestoreReportHostedBackups), "hostedBackups")]
 [JsonDerivedType(typeof(RestoreReportUnrecognized))]
 public closed record RestoreReport;
@@ -16373,46 +12500,38 @@ public sealed record RestoreReportUnrecognized : RestoreReport
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record RestoreReportHostedBackups : RestoreReport
+public sealed record RestoreReportData : RestoreReport { [JsonPropertyName("value")] public required RestoreReportRestoration Value { get; init; } }
+
+public sealed record RestoreReportHosted : RestoreReport { [JsonPropertyName("value")] public required HostedRestoration Value { get; init; } }
+
+public sealed record RestoreReportHostedBackups : RestoreReport { [JsonPropertyName("value")] public required Restorable Value { get; init; } }
+
+public sealed record RestoreReportHostedWithdrawal : RestoreReport { [JsonPropertyName("value")] public required HostedWithdrawal Value { get; init; } }
+
+public sealed record RestoreReportRestoration
 {
-    [JsonPropertyName("value")] public required Restorable Value { get; init; }
+    [JsonPropertyName("id")] public required Guid Id { get; init; }
+    [JsonPropertyName("environment")] public required string Environment { get; init; }
+    [JsonPropertyName("store")] public required Store Store { get; init; }
+    [JsonPropertyName("scope")] public required RestoreScope Scope { get; init; }
+    [JsonPropertyName("keepUntil")] public required string KeepUntil { get; init; }
+    [JsonPropertyName("entries")] public required IReadOnlyList<Entry> Entries { get; init; }
+    [JsonPropertyName("unsent")] public IReadOnlyList<string>? Unsent { get; init; }
 }
 
-public sealed record RestoreReportPlan : RestoreReport
-{
-    [JsonPropertyName("value")] public required Restore Value { get; init; }
-}
+public sealed record RestoreReportWithdrawal : RestoreReport { [JsonPropertyName("value")] public required RestoreWithdrawal Value { get; init; } }
 
-public sealed record RestoreReportWithdrawal : RestoreReport
-{
-    [JsonPropertyName("value")] public required RestoreWithdrawal Value { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(RestoreScopeClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RestoreScope(RestoreScopeSelected, RestoreScopeServer, RestoreScopeName, JsonElement);
-
-public sealed class RestoreScopeClassifier : Operations.AlternativeClassifier<RestoreScope>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("selected") => typeof(RestoreScopeSelected),
-        _ when value.Has("server") => typeof(RestoreScopeServer),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RestoreScopeName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<RestoreScopeName>))]
 public closed record RestoreScopeName : IWord<RestoreScopeName>
 {
     private RestoreScopeName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Databases() : RestoreScopeName("databases");
-
     public sealed record MachineRecovery() : RestoreScopeName("machineRecovery");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RestoreScopeName(Word);
 
@@ -16422,113 +12541,46 @@ public closed record RestoreScopeName : IWord<RestoreScopeName>
         "machineRecovery" => new MachineRecovery(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record RestoreScopeSelected
-{
-    [JsonPropertyName("selected")] public required Selector Selected { get; init; }
-}
+public sealed record RestoreScopeSelected { [JsonPropertyName("selected")] public required string Selected { get; init; } }
 
-public sealed record RestoreScopeServer
-{
-    [JsonPropertyName("server")] public required string Server { get; init; }
-}
+public sealed record RestoreScopeServer { [JsonPropertyName("server")] public required string Server { get; init; } }
 
 public sealed record RestoreWithdrawal
 {
     [JsonPropertyName("id")] public required Guid Id { get; init; }
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
     [JsonPropertyName("environment")] public required string Environment { get; init; }
-    [JsonPropertyName("remains")] public required Remains Remains { get; init; }
+    [JsonPropertyName("outcomes")] public required IReadOnlyList<DataOutcome> Outcomes { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Restored>))]
-[JsonDerivedType(typeof(RestoredData), "data")]
-[JsonDerivedType(typeof(RestoredHosted), "hosted")]
-[JsonDerivedType(typeof(RestoredWithdrawn), "withdrawn")]
-[JsonDerivedType(typeof(RestoredUnrecognized))]
-public closed record Restored;
-
-public sealed record RestoredUnrecognized : Restored
-{
-    [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
-}
-
-public sealed record RestoredApplied
-{
-    [JsonPropertyName("plan")] public required PromotePlan Plan { get; init; }
-    [JsonPropertyName("release"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required DeploymentIdentity? Release { get; init; }
-    [JsonPropertyName("released")] public required IReadOnlyList<string> Released { get; init; }
-    [JsonPropertyName("removed")] public required IReadOnlyList<string> Removed { get; init; }
-    [JsonPropertyName("machines")] public required IReadOnlyDictionary<string, MachineApplied> Machines { get; init; }
-    [JsonPropertyName("notes")] public required IReadOnlyList<Note> Notes { get; init; }
-    [JsonPropertyName("unfinished")] public required IReadOnlyDictionary<string, Unfinished> Unfinished { get; init; }
-    [JsonPropertyName("failures")] public required IReadOnlyList<OperationResultFailure<JsonElement?>> Failures { get; init; }
-}
-
-public sealed record RestoredData : Restored
+public sealed record RestoredData
 {
     [JsonPropertyName("id")] public required Guid Id { get; init; }
-    [JsonPropertyName("backend")] public required string Backend { get; init; }
     [JsonPropertyName("environment")] public required string Environment { get; init; }
     [JsonPropertyName("store")] public required Store Store { get; init; }
     [JsonPropertyName("scope")] public required RestoreScope Scope { get; init; }
     [JsonPropertyName("keepUntil")] public required string KeepUntil { get; init; }
     [JsonPropertyName("entries")] public required IReadOnlyList<Entry> Entries { get; init; }
-    [JsonPropertyName("outcomes")] public required IReadOnlyList<WithdrawnData> Outcomes { get; init; }
+    [JsonPropertyName("outcomes")] public required IReadOnlyList<DataOutcome> Outcomes { get; init; }
     [JsonPropertyName("retained")] public required IReadOnlyList<FormerDatabase> Retained { get; init; }
-    [JsonPropertyName("applied")] public RestoredApplied? Applied { get; init; }
-    [JsonPropertyName("logins")] public RecoveredLogins? Logins { get; init; }
-    [JsonPropertyName("reached")] public IReadOnlyDictionary<string, RecoveryEnd>? Reached { get; init; }
+    [JsonPropertyName("applied")] public HostedRestoredApplied? Applied { get; init; }
     [JsonPropertyName("unrelayed")] public IReadOnlyList<Database>? Unrelayed { get; init; }
     [JsonPropertyName("unsent")] public IReadOnlyList<string>? Unsent { get; init; }
     [JsonPropertyName("unstarted")] public IReadOnlyList<OperationResultFailure<JsonElement?>>? Unstarted { get; init; }
-    [JsonPropertyName("verified")] public IReadOnlyDictionary<string, VerifiedRestore>? Verified { get; init; }
     [JsonPropertyName("withdrawn")] public string? Withdrawn { get; init; }
-}
-
-public sealed record RestoredHosted : Restored
-{
-    [JsonPropertyName("instance")] public required string Instance { get; init; }
-    [JsonPropertyName("server")] public required ObjectReference Server { get; init; }
-    [JsonPropertyName("former")] public required ObjectReference Former { get; init; }
-    [JsonPropertyName("applied")] public RestoredApplied? Applied { get; init; }
-    [JsonPropertyName("returnedDatabases")] public IReadOnlyList<string>? ReturnedDatabases { get; init; }
-    [JsonPropertyName("unstarted")] public IReadOnlyList<OperationResultFailure<JsonElement?>>? Unstarted { get; init; }
 }
 
 public sealed record RestoredServerOrder
 {
     [JsonPropertyName("offering")] public required HostedService Offering { get; init; }
     [JsonPropertyName("copy")] public required CopyOrder Copy { get; init; }
-    [JsonPropertyName("region")] public string? Region { get; init; }
     [JsonPropertyName("unsent")] public IReadOnlyList<string>? Unsent { get; init; }
 }
 
-public sealed record RestoredWithdrawn : Restored
-{
-    [JsonPropertyName("instance")] public required string Instance { get; init; }
-    [JsonPropertyName("server")] public required string Server { get; init; }
-    [JsonPropertyName("applied")] public RestoredApplied? Applied { get; init; }
-    [JsonPropertyName("unstarted")] public IReadOnlyList<OperationResultFailure<JsonElement?>>? Unstarted { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(RestrictionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Restriction(RestrictionUnlisted, RestrictionOutdated, RestrictionRestricted, RestrictionUnversioned, JsonElement);
-
-public sealed class RestrictionClassifier : Operations.AlternativeClassifier<Restriction>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("unlisted") => typeof(RestrictionUnlisted),
-        _ when value.Has("outdated") => typeof(RestrictionOutdated),
-        _ when value.Has("restricted") => typeof(RestrictionRestricted),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RestrictionUnversioned),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RestrictionUnversioned>))]
 public enum RestrictionUnversioned
@@ -16536,10 +12588,7 @@ public enum RestrictionUnversioned
     [JsonStringEnumMemberName("unversioned")] Unversioned,
 }
 
-public sealed record RestrictionOutdated
-{
-    [JsonPropertyName("outdated")] public required RestrictionOutdatedFields Outdated { get; init; }
-}
+public sealed record RestrictionOutdated { [JsonPropertyName("outdated")] public required RestrictionOutdatedFields Outdated { get; init; } }
 
 public sealed record RestrictionOutdatedFields
 {
@@ -16547,25 +12596,13 @@ public sealed record RestrictionOutdatedFields
     [JsonPropertyName("oldest")] public required int Oldest { get; init; }
 }
 
-public sealed record RestrictionRestricted
-{
-    [JsonPropertyName("restricted")] public required RestrictionRestrictedFields Restricted { get; init; }
-}
+public sealed record RestrictionRestricted { [JsonPropertyName("restricted")] public required RestrictionRestrictedFields Restricted { get; init; } }
 
-public sealed record RestrictionRestrictedFields
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record RestrictionRestrictedFields { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
-public sealed record RestrictionUnlisted
-{
-    [JsonPropertyName("unlisted")] public required RestrictionUnlistedFields Unlisted { get; init; }
-}
+public sealed record RestrictionUnlisted { [JsonPropertyName("unlisted")] public required RestrictionUnlistedFields Unlisted { get; init; } }
 
-public sealed record RestrictionUnlistedFields
-{
-    [JsonPropertyName("major")] public required int Major { get; init; }
-}
+public sealed record RestrictionUnlistedFields { [JsonPropertyName("major")] public required int Major { get; init; } }
 
 public sealed record Resumed
 {
@@ -16573,18 +12610,8 @@ public sealed record Resumed
     [JsonPropertyName("rollback"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Guid? Rollback { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RetainedCopyClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RetainedCopy(RetainedCopyBaseBackup, RetainedCopyArchive, JsonElement);
-
-public sealed class RetainedCopyClassifier : Operations.AlternativeClassifier<RetainedCopy>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("need") && value.Has("label") && value.Has("kind") && value.Has("position") && value.Has("first") && value.Has("last") && value.Has("started") && value.Has("completed") && value.Has("bytes") && value.Has("storedBytes") && value.Has("image") && value.Has("settings") && value.Has("isDamaged") => typeof(RetainedCopyBaseBackup),
-        _ when value.Has("need") && value.Has("subject") && value.Has("id") && value.Has("captured") && value.Has("expiry") && value.Has("bytes") && value.Has("sha256") && value.Has("hold") && value.Has("description") => typeof(RetainedCopyArchive),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record RetainedCopyArchive
 {
@@ -16616,37 +12643,20 @@ public sealed record RetainedCopyBaseBackup
     [JsonPropertyName("isDamaged")] public required bool IsDamaged { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RetentionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Retention(RetentionFormer, RetentionName, JsonElement);
 
-public sealed class RetentionClassifier : Operations.AlternativeClassifier<Retention>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("former") => typeof(RetentionFormer),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RetentionName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record RetentionFormer
-{
-    [JsonPropertyName("former")] public required string Former { get; init; }
-}
+public sealed record RetentionFormer { [JsonPropertyName("former")] public required string Former { get; init; } }
 
 [JsonConverter(typeof(WordConverter<RetentionName>))]
 public closed record RetentionName : IWord<RetentionName>
 {
     private RetentionName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Source() : RetentionName("source");
-
     public sealed record Restoring() : RetentionName("restoring");
-
     public sealed record Lost() : RetentionName("lost");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RetentionName(Word);
 
@@ -16657,18 +12667,14 @@ public closed record RetentionName : IWord<RetentionName>
         "lost" => new Lost(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-/// <summary>Server to remove from its provider account, declared where its machine was.</summary>
+/// <summary>Server to remove from its provider account, declared where its machine was. The environment has to manage it.</summary>
 public sealed record RetireMachine
 {
+    /// <summary>Address of the former machine, such as <c>machine:web</c>. At Hostinger, the renewal of its server ends, and it runs until its paid term is over.</summary>
     [JsonPropertyName("machine")] public required string Machine { get; init; }
-    /// <summary>Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.</summary>
-    [JsonPropertyName("capacity")] public required MachineCapacity Capacity { get; init; }
-    /// <summary>Provider-assigned ID of the server to retire. The environment must already manage it.</summary>
-    [JsonPropertyName("providerId")] public required string ProviderId { get; init; }
     /// <summary>What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state <c>delete</c> there. (default: "retain")</summary>
     [JsonPropertyName("storage")] public required StorageDisposition Storage { get; init; }
 }
@@ -16720,19 +12726,13 @@ public sealed record ReviewedRelease
 public closed record Revocation : IWord<Revocation>
 {
     private Revocation(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Planned() : Revocation("planned");
-
     public sealed record Ended() : Revocation("ended");
-
     public sealed record Ending() : Revocation("ending");
-
     public sealed record Withdrawing() : Revocation("withdrawing");
-
     public sealed record Withdrawn() : Revocation("withdrawn");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Revocation(Word);
 
@@ -16745,7 +12745,6 @@ public closed record Revocation : IWord<Revocation>
         "withdrawn" => new Withdrawn(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -16760,18 +12759,8 @@ public sealed record RevocationReport
     [JsonPropertyName("isStopped")] public required bool IsStopped { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RewrittenClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Rewritten(RewrittenMoved, RewrittenShared, JsonElement);
-
-public sealed class RewrittenClassifier : Operations.AlternativeClassifier<Rewritten>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("backend") && value.Has("completed") && value.Has("remaining") && value.Has("from") && value.Has("to") => typeof(RewrittenMoved),
-        _ when value.Has("backend") && value.Has("completed") && value.Has("remaining") && value.Has("readers") => typeof(RewrittenShared),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record RewrittenMoved
 {
@@ -16790,31 +12779,6 @@ public sealed record RewrittenShared
     [JsonPropertyName("readers")] public required string Readers { get; init; }
 }
 
-/// <summary>Whether the former version can serve again, and what prevents it.</summary>
-[JsonUnion(TypeClassifier = typeof(RollbackClassifier))]
-public union Rollback(RollbackBlocked, RollbackPossible, JsonElement);
-
-public sealed class RollbackClassifier : Operations.AlternativeClassifier<Rollback>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("blocked") => typeof(RollbackBlocked),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RollbackPossible),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<RollbackPossible>))]
-public enum RollbackPossible
-{
-    [JsonStringEnumMemberName("possible")] Possible,
-}
-
-public sealed record RollbackBlocked
-{
-    [JsonPropertyName("blocked")] public required IReadOnlyList<string> Blocked { get; init; }
-}
-
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record RollbackInput
 {
@@ -16826,54 +12790,11 @@ public sealed record RollbackInput
     [JsonPropertyName("to")] public Guid? To { get; init; }
 }
 
-/// <summary>Why the former version returns.</summary>
-[JsonUnion(TypeClassifier = typeof(RolloutCauseClassifier))]
-public union RolloutCause(RolloutCauseExceeded, RolloutCauseFailed, RolloutCauseRequested, JsonElement);
-
-public sealed class RolloutCauseClassifier : Operations.AlternativeClassifier<RolloutCause>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("exceeded") => typeof(RolloutCauseExceeded),
-        _ when value.Has("failed") => typeof(RolloutCauseFailed),
-        _ when value.Has("requested") => typeof(RolloutCauseRequested),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record RolloutCauseExceeded
-{
-    [JsonPropertyName("exceeded")] public required IReadOnlyList<CauseMeasure> Exceeded { get; init; }
-}
-
-public sealed record RolloutCauseFailed
-{
-    [JsonPropertyName("failed")] public required string Failed { get; init; }
-}
-
-public sealed record RolloutCauseRequested
-{
-    [JsonPropertyName("requested")] public required string Requested { get; init; }
-}
-
 /// <summary>What a step does at its weight: its copies change, both versions are compared, or it passes on request.</summary>
-[JsonUnion(TypeClassifier = typeof(RolloutProgressClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RolloutProgress(RolloutProgressComparing, RolloutProgressName, JsonElement);
 
-public sealed class RolloutProgressClassifier : Operations.AlternativeClassifier<RolloutProgress>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("comparing") => typeof(RolloutProgressComparing),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RolloutProgressName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record RolloutProgressComparing
-{
-    [JsonPropertyName("comparing")] public required RolloutProgressComparingFields Comparing { get; init; }
-}
+public sealed record RolloutProgressComparing { [JsonPropertyName("comparing")] public required RolloutProgressComparingFields Comparing { get; init; } }
 
 public sealed record RolloutProgressComparingFields
 {
@@ -16885,13 +12806,10 @@ public sealed record RolloutProgressComparingFields
 public closed record RolloutProgressName : IWord<RolloutProgressName>
 {
     private RolloutProgressName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Shifting() : RolloutProgressName("shifting");
-
     public sealed record Promoted() : RolloutProgressName("promoted");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : RolloutProgressName(Word);
 
@@ -16901,7 +12819,6 @@ public closed record RolloutProgressName : IWord<RolloutProgressName>
         "promoted" => new Promoted(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -16926,15 +12843,15 @@ public sealed record RotatePlan
     [JsonPropertyName("id"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Guid? Id { get; init; }
     [JsonPropertyName("phase")] public required PlanPhase Phase { get; init; }
     [JsonPropertyName("addresses")] public required IReadOnlyList<string> Addresses { get; init; }
-    [JsonPropertyName("programs")] public required IReadOnlyDictionary<string, ChangeInterruption> Programs { get; init; }
-    [JsonPropertyName("machines")] public required IReadOnlyList<string> Machines { get; init; }
-    [JsonPropertyName("pending")] public required IReadOnlyList<PendingWork> Pending { get; init; }
     [JsonPropertyName("unsupported")] public required IReadOnlyDictionary<string, string> Unsupported { get; init; }
     [JsonPropertyName("retained")] public required IReadOnlyList<string> Retained { get; init; }
-    [JsonPropertyName("refusals")] public required IReadOnlyDictionary<string, string> Refusals { get; init; }
+    [JsonPropertyName("machines")] public IReadOnlyList<string>? Machines { get; init; }
+    [JsonPropertyName("pending")] public IReadOnlyList<PendingWork>? Pending { get; init; }
+    [JsonPropertyName("programs")] public IReadOnlyDictionary<string, ChangeInterruption>? Programs { get; init; }
+    [JsonPropertyName("refusals")] public IReadOnlyDictionary<string, string>? Refusals { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<RotateReport>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(RotateReportPlan), "plan")]
 [JsonDerivedType(typeof(RotateReportRotated), "rotated")]
 [JsonDerivedType(typeof(RotateReportUnrecognized))]
@@ -16945,15 +12862,9 @@ public sealed record RotateReportUnrecognized : RotateReport
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record RotateReportPlan : RotateReport
-{
-    [JsonPropertyName("value")] public required RotatePlan Value { get; init; }
-}
+public sealed record RotateReportPlan : RotateReport { [JsonPropertyName("value")] public required RotatePlan Value { get; init; } }
 
-public sealed record RotateReportRotated : RotateReport
-{
-    [JsonPropertyName("value")] public required Rotated Value { get; init; }
-}
+public sealed record RotateReportRotated : RotateReport { [JsonPropertyName("value")] public required Rotated Value { get; init; } }
 
 public sealed record Rotated
 {
@@ -16973,18 +12884,8 @@ public sealed record Rotation
     [JsonPropertyName("applied")] public required bool Applied { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(RotationCourseClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union RotationCourse(RotationCourseRenew, RotationCourseWithdraw);
-
-public sealed class RotationCourseClassifier : Operations.AlternativeClassifier<RotationCourse>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("renew") => typeof(RotationCourseRenew),
-        _ when value.ValueKind is JsonValueKind.String => typeof(RotationCourseWithdraw),
-        _ => null,
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<RotationCourseWithdraw>))]
 public enum RotationCourseWithdraw
@@ -16993,15 +12894,38 @@ public enum RotationCourseWithdraw
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record RotationCourseRenew
-{
-    [JsonPropertyName("renew")] public required IReadOnlyList<string> Renew { get; init; }
-}
+public sealed record RotationCourseRenew { [JsonPropertyName("renew")] public required IReadOnlyList<string> Renew { get; init; } }
 
 public sealed record RouteAttachment
 {
     [JsonPropertyName("range")] public required string Range { get; init; }
     [JsonPropertyName("address")] public string? Address { get; init; }
+}
+
+/// <summary>Who a route answers, and how.</summary>
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union RouteExposure(RouteExposureCloudflareTunnel, RouteExposureName, JsonElement);
+
+public sealed record RouteExposureCloudflareTunnel { [JsonPropertyName("cloudflare.tunnel")] public required CloudflareTunnel CloudflareTunnel { get; init; } }
+
+[JsonConverter(typeof(WordConverter<RouteExposureName>))]
+public closed record RouteExposureName : IWord<RouteExposureName>
+{
+    private RouteExposureName(string word) => Word = word;
+    public string Word { get; }
+
+    public sealed record Public() : RouteExposureName("public");
+    public sealed record Private() : RouteExposureName("private");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : RouteExposureName(Word);
+
+    public static RouteExposureName Parse(string word) => word switch
+    {
+        "public" => new Public(),
+        "private" => new Private(),
+        _ => new Unrecognized(word),
+    };
+    public sealed override string ToString() => Word;
 }
 
 public sealed record RouteStatistics
@@ -17041,36 +12965,12 @@ public sealed record RouteTableRoute
     [JsonPropertyName("ready")] public required bool Ready { get; init; }
 }
 
-[JsonConverter(typeof(WordConverter<RouteVisibility>))]
-public closed record RouteVisibility : IWord<RouteVisibility>
-{
-    private RouteVisibility(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Public() : RouteVisibility("public");
-
-    public sealed record Private() : RouteVisibility("private");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : RouteVisibility(Word);
-
-    public static RouteVisibility Parse(string word) => word switch
-    {
-        "public" => new Public(),
-        "private" => new Private(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record RunCancelInput
 {
     /// <summary>The run identity</summary>
     [JsonPropertyName("id")] public required Guid Id { get; init; }
-    /// <summary>Include the changes after this event number</summary>
+    /// <summary>Show the changes after this event number. Starts at the beginning by default</summary>
     [JsonPropertyName("after")] public ulong? After { get; init; }
     /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
@@ -17119,13 +13019,13 @@ public sealed record RunResumeInput
 {
     /// <summary>The run identity</summary>
     [JsonPropertyName("id")] public required Guid Id { get; init; }
-    /// <summary>Include the changes after this event number</summary>
+    /// <summary>Show the changes after this event number. Starts at the beginning by default</summary>
     [JsonPropertyName("after")] public ulong? After { get; init; }
     /// <summary>The environment, such as production (default: "local")</summary>
     [JsonPropertyName("environment")] public string? Environment { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<RunState>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(RunStateRunning), "running")]
 [JsonDerivedType(typeof(RunStateSucceeded), "succeeded")]
 [JsonDerivedType(typeof(RunStateFailed), "failed")]
@@ -17140,17 +13040,11 @@ public sealed record RunStateUnrecognized : RunState
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record RunStateCancelled : RunState
-{
-    [JsonPropertyName("failure"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OperationResultFailure<ApplyReport>? Failure { get; init; }
-}
+public sealed record RunStateCancelled : RunState { [JsonPropertyName("failure")] public required OperationResultFailure<ApplyReport> Failure { get; init; } }
 
 public sealed record RunStateCancelling : RunState;
 
-public sealed record RunStateFailed : RunState
-{
-    [JsonPropertyName("failure")] public required OperationResultFailure<ApplyReport> Failure { get; init; }
-}
+public sealed record RunStateFailed : RunState { [JsonPropertyName("failure")] public required OperationResultFailure<ApplyReport> Failure { get; init; } }
 
 public sealed record RunStateQueued : RunState;
 
@@ -17160,10 +13054,7 @@ public sealed record RunStateRunning : RunState
     [JsonPropertyName("attempt")] public required ulong Attempt { get; init; }
 }
 
-public sealed record RunStateSucceeded : RunState
-{
-    [JsonPropertyName("result")] public required ApplyReport Result { get; init; }
-}
+public sealed record RunStateSucceeded : RunState { [JsonPropertyName("result")] public required ApplyReport Result { get; init; } }
 
 public sealed record RunningEngine
 {
@@ -17194,22 +13085,16 @@ public sealed record SampleServerSample
 {
     [JsonPropertyName("time")] public required string Time { get; init; }
     [JsonPropertyName("version")] public required uint Version { get; init; }
-    [JsonPropertyName("max_connections")] public required ulong MaxConnections { get; init; }
-    [JsonPropertyName("reserved_connections")] public required ulong ReservedConnections { get; init; }
+    [JsonPropertyName("available_connections")] public required ulong AvailableConnections { get; init; }
     [JsonPropertyName("backends")] public required IReadOnlyList<BackendCount> Backends { get; init; }
-    [JsonPropertyName("exhausted_roles")] public required IReadOnlyDictionary<string, ulong> ExhaustedRoles { get; init; }
     [JsonPropertyName("oldest"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Oldest? Oldest { get; init; }
-    [JsonPropertyName("oldest_lock_wait"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required LockWait? OldestLockWait { get; init; }
     [JsonPropertyName("prepared_transactions")] public required IReadOnlyList<PreparedTransaction> PreparedTransactions { get; init; }
     [JsonPropertyName("wal_senders")] public required IReadOnlyList<WalSender> WalSenders { get; init; }
     [JsonPropertyName("standby"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Standby? Standby { get; init; }
-    [JsonPropertyName("replication_slots")] public required IReadOnlyList<ReplicationSlot> ReplicationSlots { get; init; }
-    [JsonPropertyName("maintenance")] public required IReadOnlyList<string> Maintenance { get; init; }
+    [JsonPropertyName("maintenance")] public required IReadOnlyDictionary<string, ulong> Maintenance { get; init; }
     [JsonPropertyName("pending_restart")] public required IReadOnlyList<string> PendingRestart { get; init; }
-    [JsonPropertyName("databases")] public required IReadOnlyDictionary<string, DatabaseAge> Databases { get; init; }
-    [JsonPropertyName("checksums"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Checksums? Checksums { get; init; }
-    [JsonPropertyName("archiver"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ArchiverActivity? Archiver { get; init; }
-    [JsonPropertyName("readings")] public required IReadOnlyList<ServerSampleReading> Readings { get; init; }
+    [JsonPropertyName("problems")] public required IReadOnlyList<Problem> Problems { get; init; }
+    [JsonPropertyName("readings")] public required IReadOnlyList<Measurement> Readings { get; init; }
 }
 
 public sealed record SavedPlan
@@ -17222,18 +13107,8 @@ public sealed record SavedPlan
     [JsonPropertyName("releases")] public IReadOnlyList<string>? Releases { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ScalingCauseClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ScalingCause(ScalingCauseTarget, ScalingCauseDeclared, JsonElement);
-
-public sealed class ScalingCauseClassifier : Operations.AlternativeClassifier<ScalingCause>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("target") => typeof(ScalingCauseTarget),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ScalingCauseDeclared),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<ScalingCauseDeclared>))]
 public enum ScalingCauseDeclared
@@ -17242,49 +13117,22 @@ public enum ScalingCauseDeclared
 }
 
 /// <summary>Use of the copies of a program, and the value to keep it at.</summary>
-[JsonUnion(TypeClassifier = typeof(ScalingCauseScalingTargetClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ScalingCauseScalingTarget(ScalingCauseScalingTargetCpu, ScalingCauseScalingTargetMemory, ScalingCauseScalingTargetRequests, ScalingCauseScalingTargetQueueAge, JsonElement);
 
-public sealed class ScalingCauseScalingTargetClassifier : Operations.AlternativeClassifier<ScalingCauseScalingTarget>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("cpu") => typeof(ScalingCauseScalingTargetCpu),
-        _ when value.Has("memory") => typeof(ScalingCauseScalingTargetMemory),
-        _ when value.Has("requests") => typeof(ScalingCauseScalingTargetRequests),
-        _ when value.Has("queueAge") => typeof(ScalingCauseScalingTargetQueueAge),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Part of its CPU limit that a copy uses, at most 0.9.</summary>
-public sealed record ScalingCauseScalingTargetCpu
-{
-    [JsonPropertyName("cpu")] public required double Cpu { get; init; }
-}
+public sealed record ScalingCauseScalingTargetCpu { [JsonPropertyName("cpu")] public required double Cpu { get; init; } }
 
 /// <summary>Part of its memory limit that a copy uses, at most 0.9.</summary>
-public sealed record ScalingCauseScalingTargetMemory
-{
-    [JsonPropertyName("memory")] public required double Memory { get; init; }
-}
+public sealed record ScalingCauseScalingTargetMemory { [JsonPropertyName("memory")] public required double Memory { get; init; } }
 
 /// <summary>Age that the oldest job ready for the program may reach.</summary>
-public sealed record ScalingCauseScalingTargetQueueAge
-{
-    [JsonPropertyName("queueAge")] public required Duration QueueAge { get; init; }
-}
+public sealed record ScalingCauseScalingTargetQueueAge { [JsonPropertyName("queueAge")] public required Duration QueueAge { get; init; } }
 
 /// <summary>Requests per second that a copy gets.</summary>
-public sealed record ScalingCauseScalingTargetRequests
-{
-    [JsonPropertyName("requests")] public required double Requests { get; init; }
-}
+public sealed record ScalingCauseScalingTargetRequests { [JsonPropertyName("requests")] public required double Requests { get; init; } }
 
-public sealed record ScalingCauseTarget
-{
-    [JsonPropertyName("target")] public required ScalingCauseScalingTarget Target { get; init; }
-}
+public sealed record ScalingCauseTarget { [JsonPropertyName("target")] public required ScalingCauseScalingTarget Target { get; init; } }
 
 /// <summary>A calendar command, with rules for runs missed during downtime and runs due while another is still active.</summary>
 public sealed record Schedule
@@ -17301,15 +13149,12 @@ public sealed record Schedule
 public closed record SchemaAuthority : IWord<SchemaAuthority>
 {
     private SchemaAuthority(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Leave the database as it is. Neither the app's declared structure nor its release and seed tasks run against it.</summary>
     public sealed record Read() : SchemaAuthority("read");
-
     /// <summary>Apply the app's declared structure, extensions and settings with the login of the endpoint, and run its release tasks. Seeds do not run, and what nobody declared stays.</summary>
     public sealed record Reconcile() : SchemaAuthority("reconcile");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SchemaAuthority(Word);
 
@@ -17319,22 +13164,11 @@ public closed record SchemaAuthority : IWord<SchemaAuthority>
         "reconcile" => new Reconcile(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(SchemaConflictClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SchemaConflict(SchemaConflictIncompatible, SchemaConflictUnrecorded, JsonElement);
-
-public sealed class SchemaConflictClassifier : Operations.AlternativeClassifier<SchemaConflict>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("incompatible") => typeof(SchemaConflictIncompatible),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SchemaConflictUnrecorded),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<SchemaConflictUnrecorded>))]
 public enum SchemaConflictUnrecorded
@@ -17342,10 +13176,7 @@ public enum SchemaConflictUnrecorded
     [JsonStringEnumMemberName("unrecorded")] Unrecorded,
 }
 
-public sealed record SchemaConflictIncompatible
-{
-    [JsonPropertyName("incompatible")] public required IReadOnlyList<string> Incompatible { get; init; }
-}
+public sealed record SchemaConflictIncompatible { [JsonPropertyName("incompatible")] public required IReadOnlyList<string> Incompatible { get; init; } }
 
 /// <summary>An application or service endpoint that publishes Prometheus metrics in this environment.</summary>
 public sealed record Scrape
@@ -17363,18 +13194,8 @@ public sealed record Scrape
 }
 
 /// <summary>Location of the age post-quantum identity that opens the sealed file.</summary>
-[JsonUnion(TypeClassifier = typeof(SealedFileIdentityClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SealedFileIdentity(SealedFileIdentityFile, string, JsonElement);
-
-public sealed class SealedFileIdentityClassifier : Operations.AlternativeClassifier<SealedFileIdentity>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("file") => typeof(SealedFileIdentityFile),
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record SealedFileIdentityFile
 {
@@ -17386,13 +13207,10 @@ public sealed record SealedFileIdentityFile
 public closed record SearchInterruption : IWord<SearchInterruption>
 {
     private SearchInterruption(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Time() : SearchInterruption("time");
-
     public sealed record Nodes() : SearchInterruption("nodes");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SearchInterruption(Word);
 
@@ -17402,7 +13220,6 @@ public closed record SearchInterruption : IWord<SearchInterruption>
         "nodes" => new Nodes(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17413,29 +13230,11 @@ public sealed record Secret
 }
 
 /// <summary>Existing source of named secret values. The definition holds locations and credential variable names.</summary>
-[JsonUnion(TypeClassifier = typeof(SecretSourceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SecretSource(SecretSourceEnvironmentSecrets, SecretSourceSealedFile, SecretSourceDopplerProject, SecretSourceAwsSecretsManager, SecretSourceGoogleSecretManager, SecretSourceAzureKeyVault, SecretSourceOpenBao, JsonElement);
 
-public sealed class SecretSourceClassifier : Operations.AlternativeClassifier<SecretSource>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("environmentSecrets") => typeof(SecretSourceEnvironmentSecrets),
-        _ when value.Has("sealedFile") => typeof(SecretSourceSealedFile),
-        _ when value.Has("doppler.project") => typeof(SecretSourceDopplerProject),
-        _ when value.Has("aws.secretsManager") => typeof(SecretSourceAwsSecretsManager),
-        _ when value.Has("google.secretManager") => typeof(SecretSourceGoogleSecretManager),
-        _ when value.Has("azure.keyVault") => typeof(SecretSourceAzureKeyVault),
-        _ when value.Has("openBao") => typeof(SecretSourceOpenBao),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>An AWS Secrets Manager secret holding a JSON object of string values.</summary>
-public sealed record SecretSourceAwsSecretsManager
-{
-    [JsonPropertyName("aws.secretsManager")] public required SecretSourceAwsSecretsManagerFields AwsSecretsManager { get; init; }
-}
+public sealed record SecretSourceAwsSecretsManager { [JsonPropertyName("aws.secretsManager")] public required SecretSourceAwsSecretsManagerFields AwsSecretsManager { get; init; } }
 
 public sealed record SecretSourceAwsSecretsManagerFields
 {
@@ -17450,10 +13249,7 @@ public sealed record SecretSourceAwsSecretsManagerFields
 }
 
 /// <summary>An Azure Key Vault secret holding a JSON object of string values.</summary>
-public sealed record SecretSourceAzureKeyVault
-{
-    [JsonPropertyName("azure.keyVault")] public required SecretSourceAzureKeyVaultFields AzureKeyVault { get; init; }
-}
+public sealed record SecretSourceAzureKeyVault { [JsonPropertyName("azure.keyVault")] public required SecretSourceAzureKeyVaultFields AzureKeyVault { get; init; } }
 
 public sealed record SecretSourceAzureKeyVaultFields
 {
@@ -17466,10 +13262,7 @@ public sealed record SecretSourceAzureKeyVaultFields
 }
 
 /// <summary>Secret values of an existing Doppler project and config.</summary>
-public sealed record SecretSourceDopplerProject
-{
-    [JsonPropertyName("doppler.project")] public required SecretSourceDopplerProjectFields DopplerProject { get; init; }
-}
+public sealed record SecretSourceDopplerProject { [JsonPropertyName("doppler.project")] public required SecretSourceDopplerProjectFields DopplerProject { get; init; } }
 
 public sealed record SecretSourceDopplerProjectFields
 {
@@ -17480,18 +13273,12 @@ public sealed record SecretSourceDopplerProjectFields
 }
 
 /// <summary>Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity.</summary>
-public sealed record SecretSourceEnvironmentSecrets
-{
-    [JsonPropertyName("environmentSecrets")] public required SecretSourceEnvironmentSecretsFields EnvironmentSecrets { get; init; }
-}
+public sealed record SecretSourceEnvironmentSecrets { [JsonPropertyName("environmentSecrets")] public required SecretSourceEnvironmentSecretsFields EnvironmentSecrets { get; init; } }
 
 public sealed record SecretSourceEnvironmentSecretsFields;
 
 /// <summary>A Google Secret Manager version holding a JSON object of string values.</summary>
-public sealed record SecretSourceGoogleSecretManager
-{
-    [JsonPropertyName("google.secretManager")] public required SecretSourceGoogleSecretManagerFields GoogleSecretManager { get; init; }
-}
+public sealed record SecretSourceGoogleSecretManager { [JsonPropertyName("google.secretManager")] public required SecretSourceGoogleSecretManagerFields GoogleSecretManager { get; init; } }
 
 public sealed record SecretSourceGoogleSecretManagerFields
 {
@@ -17506,10 +13293,7 @@ public sealed record SecretSourceGoogleSecretManagerFields
 }
 
 /// <summary>An OpenBao KV v2 entry holding string values.</summary>
-public sealed record SecretSourceOpenBao
-{
-    [JsonPropertyName("openBao")] public required SecretSourceOpenBaoFields OpenBao { get; init; }
-}
+public sealed record SecretSourceOpenBao { [JsonPropertyName("openBao")] public required SecretSourceOpenBaoFields OpenBao { get; init; } }
 
 public sealed record SecretSourceOpenBaoFields
 {
@@ -17525,10 +13309,7 @@ public sealed record SecretSourceOpenBaoFields
 }
 
 /// <summary>An age file relative to the project folder, holding a JSON object of string values.</summary>
-public sealed record SecretSourceSealedFile
-{
-    [JsonPropertyName("sealedFile")] public required SecretSourceSealedFileFields SealedFile { get; init; }
-}
+public sealed record SecretSourceSealedFile { [JsonPropertyName("sealedFile")] public required SecretSourceSealedFileFields SealedFile { get; init; } }
 
 public sealed record SecretSourceSealedFileFields
 {
@@ -17549,7 +13330,7 @@ public sealed record SecretSources
     [JsonPropertyName("suppliers")] public SecretSource? Suppliers { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<SelectedArchive>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(SelectedArchiveContinuous), "continuous")]
 [JsonDerivedType(typeof(SelectedArchiveArchive), "archive")]
 [JsonDerivedType(typeof(SelectedArchiveUnrecognized))]
@@ -17575,43 +13356,17 @@ public sealed record SelectedArchiveContinuous : SelectedArchive
     [JsonPropertyName("baseBackup")] public required string BaseBackup { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(SelectorClassifier))]
-public union Selector(SelectorDatabase, SelectorResource, JsonElement);
-
-public sealed class SelectorClassifier : Operations.AlternativeClassifier<Selector>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("database") => typeof(SelectorDatabase),
-        _ when value.Has("resource") => typeof(SelectorResource),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record SelectorDatabase
-{
-    [JsonPropertyName("database")] public required Database Database { get; init; }
-}
-
-public sealed record SelectorResource
-{
-    [JsonPropertyName("resource")] public required string Resource { get; init; }
-}
-
 /// <summary>Self-hosted service implementation that replaces the default for its category.</summary>
 [JsonConverter(typeof(WordConverter<SelfHostedService>))]
 public closed record SelfHostedService : IWord<SelfHostedService>
 {
     private SelfHostedService(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Use Redis for cache and durable key-value storage.</summary>
     public sealed record Redis() : SelfHostedService("redis");
-
     /// <summary>Use RustFS for buckets.</summary>
     public sealed record Rustfs() : SelfHostedService("rustfs");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SelfHostedService(Word);
 
@@ -17621,7 +13376,6 @@ public closed record SelfHostedService : IWord<SelfHostedService>
         "rustfs" => new Rustfs(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17643,23 +13397,10 @@ public sealed record Server
     [JsonPropertyName("zone")] public string? Zone { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ServerAdmissionClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ServerAdmission(ServerAdmissionListed, ServerAdmissionName, JsonElement);
 
-public sealed class ServerAdmissionClassifier : Operations.AlternativeClassifier<ServerAdmission>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("listed") => typeof(ServerAdmissionListed),
-        _ when value.ValueKind is JsonValueKind.String => typeof(ServerAdmissionName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record ServerAdmissionListed
-{
-    [JsonPropertyName("listed")] public required ServerAdmissionListedFields Listed { get; init; }
-}
+public sealed record ServerAdmissionListed { [JsonPropertyName("listed")] public required ServerAdmissionListedFields Listed { get; init; } }
 
 public sealed record ServerAdmissionListedFields
 {
@@ -17673,13 +13414,10 @@ public sealed record ServerAdmissionListedFields
 public closed record ServerAdmissionName : IWord<ServerAdmissionName>
 {
     private ServerAdmissionName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Everyone() : ServerAdmissionName("everyone");
-
     public sealed record DefaultSecurityGroup() : ServerAdmissionName("defaultSecurityGroup");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ServerAdmissionName(Word);
 
@@ -17689,7 +13427,6 @@ public closed record ServerAdmissionName : IWord<ServerAdmissionName>
         "defaultSecurityGroup" => new DefaultSecurityGroup(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17708,22 +13445,17 @@ public sealed record ServerBranch
     [JsonPropertyName("archive")] public required ObjectReference Archive { get; init; }
     [JsonPropertyName("archives")] public required IReadOnlyDictionary<string, BranchedArchive> Archives { get; init; }
     [JsonPropertyName("expires")] public required string Expires { get; init; }
-    [JsonPropertyName("longest")] public string? Longest { get; init; }
 }
 
 [JsonConverter(typeof(WordConverter<ServerEvidence>))]
 public closed record ServerEvidence : IWord<ServerEvidence>
 {
     private ServerEvidence(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Off() : ServerEvidence("off");
-
     public sealed record Suspended() : ServerEvidence("suspended");
-
     public sealed record Gone() : ServerEvidence("gone");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ServerEvidence(Word);
 
@@ -17734,7 +13466,6 @@ public closed record ServerEvidence : IWord<ServerEvidence>
         "gone" => new Gone(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17743,6 +13474,7 @@ public sealed record ServerRecovery
     [JsonPropertyName("target")] public required RecoveryTarget Target { get; init; }
     [JsonPropertyName("timeline")] public required uint Timeline { get; init; }
     [JsonPropertyName("reaches")] public required string Reaches { get; init; }
+    [JsonPropertyName("until")] public required string Until { get; init; }
     [JsonPropertyName("backup")] public required BaseBackup Backup { get; init; }
 }
 
@@ -17750,69 +13482,41 @@ public sealed record ServerRemoval
 {
     [JsonPropertyName("provider")] public required Provider Provider { get; init; }
     [JsonPropertyName("id")] public required string Id { get; init; }
-    [JsonPropertyName("immutable_id")] public required string ImmutableId { get; init; }
+    [JsonPropertyName("immutableId")] public required string ImmutableId { get; init; }
     [JsonPropertyName("storage")] public required StorageDisposition Storage { get; init; }
     [JsonPropertyName("volumes")] public required IReadOnlyList<string> Volumes { get; init; }
-    [JsonPropertyName("allocation"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Allocation? Allocation { get; init; }
-}
-
-public sealed record ServerSampleReading
-{
-    [JsonPropertyName("name")] public required string Name { get; init; }
-    [JsonPropertyName("unit")] public required string Unit { get; init; }
-    [JsonPropertyName("instrument")] public required ReadingInstrument Instrument { get; init; }
-    [JsonPropertyName("value")] public required double Value { get; init; }
-    [JsonPropertyName("attributes")] public required IReadOnlyDictionary<string, string> Attributes { get; init; }
-    [JsonPropertyName("start"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Start { get; init; }
-}
-
-public sealed record ServerSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedServer> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
+    [JsonPropertyName("power")] public required PowerState Power { get; init; }
+    [JsonPropertyName("lifecycle")] public required MachineLifecycle Lifecycle { get; init; }
+    [JsonPropertyName("disks")] public required IReadOnlyList<MachineDisk> Disks { get; init; }
 }
 
 [JsonConverter(typeof(WordConverter<ServiceEngine>))]
 public closed record ServiceEngine : IWord<ServiceEngine>
 {
     private ServiceEngine(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Postgres() : ServiceEngine("postgres");
-
-    public sealed record Valkey() : ServiceEngine("valkey");
-
-    public sealed record Redis() : ServiceEngine("redis");
-
-    public sealed record Seaweedfs() : ServiceEngine("seaweedfs");
-
-    public sealed record Rustfs() : ServiceEngine("rustfs");
-
     public sealed record Traefik() : ServiceEngine("traefik");
-
     public sealed record Zitadel() : ServiceEngine("zitadel");
-
-    public sealed record Cloudflared() : ServiceEngine("cloudflared");
-
+    public sealed record Valkey() : ServiceEngine("valkey");
+    public sealed record Redis() : ServiceEngine("redis");
+    public sealed record Seaweedfs() : ServiceEngine("seaweedfs");
+    public sealed record Rustfs() : ServiceEngine("rustfs");
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : ServiceEngine(Word);
 
     public static ServiceEngine Parse(string word) => word switch
     {
         "postgres" => new Postgres(),
+        "traefik" => new Traefik(),
+        "zitadel" => new Zitadel(),
         "valkey" => new Valkey(),
         "redis" => new Redis(),
         "seaweedfs" => new Seaweedfs(),
         "rustfs" => new Rustfs(),
-        "traefik" => new Traefik(),
-        "zitadel" => new Zitadel(),
-        "cloudflared" => new Cloudflared(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17822,41 +13526,43 @@ public sealed record ServiceId
     [JsonPropertyName("scope")] public required DaemonScope Scope { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ServiceKindClassifier))]
-public union ServiceKind(ServiceKindName, ResourceKind, JsonElement);
-
-public sealed class ServiceKindClassifier : Operations.AlternativeClassifier<ServiceKind>
+[JsonConverter(typeof(WordConverter<ServiceKind>))]
+public closed record ServiceKind : IWord<ServiceKind>
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ => typeof(ServiceKindName),
-    };
-}
-
-[JsonConverter(typeof(WordConverter<ServiceKindName>))]
-public closed record ServiceKindName : IWord<ServiceKindName>
-{
-    private ServiceKindName(string word) => Word = word;
-
+    private ServiceKind(string word) => Word = word;
     public string Word { get; }
 
-    public sealed record Queue() : ServiceKindName("queue");
-
-    public sealed record Process() : ServiceKindName("process");
-
-    public sealed record ReverseProxy() : ServiceKindName("reverse-proxy");
-
+    public sealed record Queue() : ServiceKind("queue");
+    public sealed record Process() : ServiceKind("process");
+    public sealed record ReverseProxy() : ServiceKind("reverse-proxy");
+    /// <summary>PostgreSQL.</summary>
+    public sealed record Postgres() : ServiceKind("postgres");
+    /// <summary>Object storage.</summary>
+    public sealed record Bucket() : ServiceKind("bucket");
+    /// <summary>A cache.</summary>
+    public sealed record Cache() : ServiceKind("cache");
+    /// <summary>Durable key-value storage. Entries remain until deleted or expired.</summary>
+    public sealed record Kv() : ServiceKind("kv");
+    /// <summary>An append-only event stream backed by PostgreSQL.</summary>
+    public sealed record Stream() : ServiceKind("stream");
+    /// <summary>Identity provider for application sign-in.</summary>
+    public sealed record Identity() : ServiceKind("identity");
     /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : ServiceKindName(Word);
+    public sealed record Unrecognized(string Word) : ServiceKind(Word);
 
-    public static ServiceKindName Parse(string word) => word switch
+    public static ServiceKind Parse(string word) => word switch
     {
         "queue" => new Queue(),
         "process" => new Process(),
         "reverse-proxy" => new ReverseProxy(),
+        "postgres" => new Postgres(),
+        "bucket" => new Bucket(),
+        "cache" => new Cache(),
+        "kv" => new Kv(),
+        "stream" => new Stream(),
+        "identity" => new Identity(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17868,41 +13574,21 @@ public sealed record ServiceLevelObjective
     [JsonPropertyName("interval")] public required Duration Interval { get; init; }
 }
 
-/// <summary>How a daemon takes up a changed file while it runs.</summary>
-[JsonUnion(TypeClassifier = typeof(ServiceReloadClassifier))]
-public union ServiceReload(ServiceReloadNotify, Reload, JsonElement);
-
-public sealed class ServiceReloadClassifier : Operations.AlternativeClassifier<ServiceReload>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(ServiceReloadNotify),
-        _ when value.ValueKind is JsonValueKind.Object => typeof(Reload),
-        _ => typeof(JsonElement),
-    };
-}
-
-[JsonConverter(typeof(JsonStringEnumConverter<ServiceReloadNotify>))]
-public enum ServiceReloadNotify
-{
-    [JsonStringEnumMemberName("notify")] Notify,
-}
-
 public sealed record ServiceStatus
 {
     [JsonPropertyName("process")] public required ProcessState Process { get; init; }
-    [JsonPropertyName("active"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ActiveState? Active { get; init; }
-    [JsonPropertyName("enabled"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required bool? Enabled { get; init; }
-    [JsonPropertyName("restarts"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required uint? Restarts { get; init; }
     [JsonPropertyName("finished")] public required bool Finished { get; init; }
     [JsonPropertyName("needs_reload")] public required bool NeedsReload { get; init; }
     [JsonPropertyName("masked")] public required bool Masked { get; init; }
-    [JsonPropertyName("fragment"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Fragment { get; init; }
     [JsonPropertyName("drop_ins")] public required IReadOnlyList<string> DropIns { get; init; }
+    [JsonPropertyName("active")] public ActiveState? Active { get; init; }
+    [JsonPropertyName("enabled")] public bool? Enabled { get; init; }
     [JsonPropertyName("exited_at")] public string? ExitedAt { get; init; }
+    [JsonPropertyName("fragment")] public string? Fragment { get; init; }
     [JsonPropertyName("last")] public string? Last { get; init; }
     [JsonPropertyName("memory_bytes")] public ulong? MemoryBytes { get; init; }
     [JsonPropertyName("next")] public string? Next { get; init; }
+    [JsonPropertyName("restarts")] public uint? Restarts { get; init; }
     [JsonPropertyName("result")] public UnitResult? Result { get; init; }
     [JsonPropertyName("since")] public string? Since { get; init; }
 }
@@ -17918,25 +13604,16 @@ public sealed record ServingPublished
 public closed record SessionState : IWord<SessionState>
 {
     private SessionState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Starting() : SessionState("starting");
-
     public sealed record Active() : SessionState("active");
-
     public sealed record Idle() : SessionState("idle");
-
     public sealed record IdleInTransaction() : SessionState("idle in transaction");
-
     public sealed record IdleInTransactionAborted() : SessionState("idle in transaction (aborted)");
-
     public sealed record FastpathFunctionCall() : SessionState("fastpath function call");
-
     public sealed record Disabled() : SessionState("disabled");
-
     public sealed record Unknown() : SessionState("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SessionState(Word);
 
@@ -17952,7 +13629,6 @@ public closed record SessionState : IWord<SessionState>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -17966,42 +13642,22 @@ public sealed record SettingChanges
     [JsonPropertyName("afterReplay")] public IReadOnlyList<string>? AfterReplay { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(SettlementClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Settlement(SettlementKept, SettlementUnavailable, SettlementName, JsonElement);
 
-public sealed class SettlementClassifier : Operations.AlternativeClassifier<Settlement>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("kept") => typeof(SettlementKept),
-        _ when value.Has("unavailable") => typeof(SettlementUnavailable),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SettlementName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record SettlementKept
-{
-    [JsonPropertyName("kept")] public required SettlementReason Kept { get; init; }
-}
+public sealed record SettlementKept { [JsonPropertyName("kept")] public required SettlementReason Kept { get; init; } }
 
 [JsonConverter(typeof(WordConverter<SettlementName>))]
 public closed record SettlementName : IWord<SettlementName>
 {
     private SettlementName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Removed() : SettlementName("removed");
-
     public sealed record Absent() : SettlementName("absent");
-
     public sealed record Forgotten() : SettlementName("forgotten");
-
     public sealed record Released() : SettlementName("released");
-
     public sealed record Emptied() : SettlementName("emptied");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SettlementName(Word);
 
@@ -18014,36 +13670,13 @@ public closed record SettlementName : IWord<SettlementName>
         "emptied" => new Emptied(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(SettlementReasonClassifier))]
-public union SettlementReason(SettlementReasonData, SettlementReasonAttached, SettlementReasonArchived, SettlementReasonProtected, SettlementReasonGranted, SettlementReasonRestoring, SettlementReasonMoving, SettlementReasonBlocked, SettlementReasonUnnamed, SettlementReasonStated, SettlementReasonName, JsonElement);
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union SettlementReason(SettlementReasonNeededBy, SettlementReasonWrites, SettlementReasonUnretained, SettlementReasonData, SettlementReasonAttached, SettlementReasonArchived, SettlementReasonProtected, SettlementReasonGranted, SettlementReasonRestoring, SettlementReasonMoving, SettlementReasonBlocked, SettlementReasonUnnamed, SettlementReasonStated, SettlementReasonName, JsonElement);
 
-public sealed class SettlementReasonClassifier : Operations.AlternativeClassifier<SettlementReason>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("data") => typeof(SettlementReasonData),
-        _ when value.Has("attached") => typeof(SettlementReasonAttached),
-        _ when value.Has("archived") => typeof(SettlementReasonArchived),
-        _ when value.Has("protected") => typeof(SettlementReasonProtected),
-        _ when value.Has("granted") => typeof(SettlementReasonGranted),
-        _ when value.Has("restoring") => typeof(SettlementReasonRestoring),
-        _ when value.Has("moving") => typeof(SettlementReasonMoving),
-        _ when value.Has("blocked") => typeof(SettlementReasonBlocked),
-        _ when value.Has("unnamed") => typeof(SettlementReasonUnnamed),
-        _ when value.Has("stated") => typeof(SettlementReasonStated),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SettlementReasonName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record SettlementReasonArchived
-{
-    [JsonPropertyName("archived")] public required SettlementReasonArchivedFields Archived { get; init; }
-}
+public sealed record SettlementReasonArchived { [JsonPropertyName("archived")] public required SettlementReasonArchivedFields Archived { get; init; } }
 
 public sealed record SettlementReasonArchivedFields
 {
@@ -18051,25 +13684,13 @@ public sealed record SettlementReasonArchivedFields
     [JsonPropertyName("prefix")] public required string Prefix { get; init; }
 }
 
-public sealed record SettlementReasonAttached
-{
-    [JsonPropertyName("attached")] public required IReadOnlyList<string> Attached { get; init; }
-}
+public sealed record SettlementReasonAttached { [JsonPropertyName("attached")] public required IReadOnlyList<string> Attached { get; init; } }
 
-public sealed record SettlementReasonBlocked
-{
-    [JsonPropertyName("blocked")] public required string Blocked { get; init; }
-}
+public sealed record SettlementReasonBlocked { [JsonPropertyName("blocked")] public required string Blocked { get; init; } }
 
-public sealed record SettlementReasonData
-{
-    [JsonPropertyName("data")] public required IReadOnlyList<string> Data { get; init; }
-}
+public sealed record SettlementReasonData { [JsonPropertyName("data")] public required IReadOnlyList<string> Data { get; init; } }
 
-public sealed record SettlementReasonGranted
-{
-    [JsonPropertyName("granted")] public required SettlementReasonGrantedFields Granted { get; init; }
-}
+public sealed record SettlementReasonGranted { [JsonPropertyName("granted")] public required SettlementReasonGrantedFields Granted { get; init; } }
 
 public sealed record SettlementReasonGrantedFields
 {
@@ -18077,26 +13698,18 @@ public sealed record SettlementReasonGrantedFields
     [JsonPropertyName("users")] public required IReadOnlyList<string> Users { get; init; }
 }
 
-public sealed record SettlementReasonMoving
-{
-    [JsonPropertyName("moving")] public required IReadOnlyList<string> Moving { get; init; }
-}
+public sealed record SettlementReasonMoving { [JsonPropertyName("moving")] public required IReadOnlyList<string> Moving { get; init; } }
 
 [JsonConverter(typeof(WordConverter<SettlementReasonName>))]
 public closed record SettlementReasonName : IWord<SettlementReasonName>
 {
     private SettlementReasonName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Declared() : SettlementReasonName("declared");
-
     public sealed record Session() : SettlementReasonName("session");
-
     public sealed record Recovery() : SettlementReasonName("recovery");
-
     public sealed record Vanished() : SettlementReasonName("vanished");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SettlementReasonName(Word);
 
@@ -18108,50 +13721,35 @@ public closed record SettlementReasonName : IWord<SettlementReasonName>
         "vanished" => new Vanished(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record SettlementReasonProtected
-{
-    [JsonPropertyName("protected")] public required string Protected { get; init; }
-}
+public sealed record SettlementReasonNeededBy { [JsonPropertyName("needed-by")] public required string NeededBy { get; init; } }
 
-public sealed record SettlementReasonRestoring
-{
-    [JsonPropertyName("restoring")] public required SettlementReasonRestoringRestoring Restoring { get; init; }
-}
+public sealed record SettlementReasonProtected { [JsonPropertyName("protected")] public required string Protected { get; init; } }
 
-public sealed record SettlementReasonStated
-{
-    [JsonPropertyName("stated")] public required string Stated { get; init; }
-}
+public sealed record SettlementReasonRestoring { [JsonPropertyName("restoring")] public required SettlementReasonRestoringRestoring Restoring { get; init; } }
 
-public sealed record SettlementReasonUnnamed
-{
-    [JsonPropertyName("unnamed")] public required string Unnamed { get; init; }
-}
+public sealed record SettlementReasonStated { [JsonPropertyName("stated")] public required string Stated { get; init; } }
 
-public sealed record SettlementUnavailable
-{
-    [JsonPropertyName("unavailable")] public required string Unavailable { get; init; }
-}
+public sealed record SettlementReasonUnnamed { [JsonPropertyName("unnamed")] public required string Unnamed { get; init; } }
+
+public sealed record SettlementReasonUnretained { [JsonPropertyName("unretained")] public required IReadOnlyList<string> Unretained { get; init; } }
+
+public sealed record SettlementReasonWrites { [JsonPropertyName("writes")] public required string Writes { get; init; } }
+
+public sealed record SettlementUnavailable { [JsonPropertyName("unavailable")] public required string Unavailable { get; init; } }
 
 [JsonConverter(typeof(WordConverter<Severity>))]
 public closed record Severity : IWord<Severity>
 {
     private Severity(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Info() : Severity("info");
-
     public sealed record Warning() : Severity("warning");
-
     public sealed record Error() : Severity("error");
-
     public sealed record Critical() : Severity("critical");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Severity(Word);
 
@@ -18163,11 +13761,10 @@ public closed record Severity : IWord<Severity>
         "critical" => new Critical(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<Share>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(ShareDatabase), "database")]
 [JsonDerivedType(typeof(ShareBucket), "bucket")]
 [JsonDerivedType(typeof(SharePrefix), "prefix")]
@@ -18216,19 +13813,8 @@ public sealed record ShareDatabase : Share
     [JsonPropertyName("mark")] public Guid? Mark { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(ShareDatabaseSettingsValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union ShareDatabaseSettingsValue(string, long, bool, JsonElement);
-
-public sealed class ShareDatabaseSettingsValueClassifier : Operations.AlternativeClassifier<ShareDatabaseSettingsValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.ValueKind is JsonValueKind.String => typeof(string),
-        _ when value.IsInteger() => typeof(long),
-        _ when value.ValueKind is JsonValueKind.True or JsonValueKind.False => typeof(bool),
-        _ => typeof(JsonElement),
-    };
-}
 
 /// <summary>Identity provider registration for an app.</summary>
 public sealed record ShareIdentity : Share
@@ -18275,13 +13861,10 @@ public sealed record SharedFilesystem
 public closed record Side : IWord<Side>
 {
     private Side(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Above() : Side("above");
-
     public sealed record Below() : Side("below");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Side(Word);
 
@@ -18291,7 +13874,6 @@ public closed record Side : IWord<Side>
         "below" => new Below(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -18325,96 +13907,44 @@ public sealed record Silence
     [JsonPropertyName("reason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Reason { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(SkipClassifier))]
-public union Skip(SkipName, SkipWithdrawal, JsonElement);
-
-public sealed class SkipClassifier : Operations.AlternativeClassifier<Skip>
+[JsonConverter(typeof(WordConverter<Skip>))]
+public closed record Skip : IWord<Skip>
 {
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ => typeof(SkipName),
-    };
-}
-
-[JsonConverter(typeof(WordConverter<SkipName>))]
-public closed record SkipName : IWord<SkipName>
-{
-    private SkipName(string word) => Word = word;
-
+    private Skip(string word) => Word = word;
     public string Word { get; }
 
-    public sealed record Missed() : SkipName("missed");
-
-    public sealed record Overlap() : SkipName("overlap");
-
+    public sealed record Missed() : Skip("missed");
+    public sealed record Overlap() : Skip("overlap");
+    public sealed record Removed() : Skip("removed");
+    public sealed record Recovery() : Skip("recovery");
     /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : SkipName(Word);
+    public sealed record Unrecognized(string Word) : Skip(Word);
 
-    public static SkipName Parse(string word) => word switch
+    public static Skip Parse(string word) => word switch
     {
         "missed" => new Missed(),
         "overlap" => new Overlap(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
-[JsonConverter(typeof(WordConverter<SkipWithdrawal>))]
-public closed record SkipWithdrawal : IWord<SkipWithdrawal>
-{
-    private SkipWithdrawal(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Removed() : SkipWithdrawal("removed");
-
-    public sealed record Recovery() : SkipWithdrawal("recovery");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : SkipWithdrawal(Word);
-
-    public static SkipWithdrawal Parse(string word) => word switch
-    {
         "removed" => new Removed(),
         "recovery" => new Recovery(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(SlotStateClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SlotState(SlotStateInvalid, SlotStateName, JsonElement);
 
-public sealed class SlotStateClassifier : Operations.AlternativeClassifier<SlotState>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("invalid") => typeof(SlotStateInvalid),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SlotStateName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record SlotStateInvalid
-{
-    [JsonPropertyName("invalid")] public required string Invalid { get; init; }
-}
+public sealed record SlotStateInvalid { [JsonPropertyName("invalid")] public required string Invalid { get; init; } }
 
 [JsonConverter(typeof(WordConverter<SlotStateName>))]
 public closed record SlotStateName : IWord<SlotStateName>
 {
     private SlotStateName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Active() : SlotStateName("active");
-
     public sealed record Synced() : SlotStateName("synced");
-
     public sealed record Inactive() : SlotStateName("inactive");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SlotStateName(Word);
 
@@ -18425,7 +13955,6 @@ public closed record SlotStateName : IWord<SlotStateName>
         "inactive" => new Inactive(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -18439,7 +13968,7 @@ public sealed record SnapshotCondition
 
 public sealed record SnapshotEntrance
 {
-    [JsonPropertyName("exposure")] public required Exposure Exposure { get; init; }
+    [JsonPropertyName("exposure")] public required EntranceExposure Exposure { get; init; }
     [JsonPropertyName("hostnames")] public required IReadOnlyList<string> Hostnames { get; init; }
     [JsonPropertyName("connections")] public OpenConnections? Connections { get; init; }
     [JsonPropertyName("unconnected")] public IReadOnlyList<string>? Unconnected { get; init; }
@@ -18453,10 +13982,7 @@ public sealed record SnapshotMaintenance
     [JsonPropertyName("unresolved")] public IReadOnlyList<string>? Unresolved { get; init; }
 }
 
-public sealed record SnapshotRecord
-{
-    [JsonPropertyName("instances")] public required IReadOnlyDictionary<string, RecordInstance> Instances { get; init; }
-}
+public sealed record SnapshotRecord { [JsonPropertyName("instances")] public required IReadOnlyDictionary<string, RecordInstance> Instances { get; init; } }
 
 public sealed record SnapshotReplicas
 {
@@ -18466,36 +13992,34 @@ public sealed record SnapshotReplicas
     [JsonPropertyName("places")] public IReadOnlyDictionary<string, ulong>? Places { get; init; }
 }
 
-public sealed record SnapshotSurvey
+[JsonConverter(typeof(WordConverter<Software>))]
+public closed record Software : IWord<Software>
 {
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedSnapshot> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
-}
+    private Software(string word) => Word = word;
+    public string Word { get; }
 
-[JsonUnion(TypeClassifier = typeof(SoftwareClassifier))]
-public union Software(OfferEngine, string, JsonElement);
+    public sealed record Postgres() : Software("postgres");
+    public sealed record Valkey() : Software("valkey");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : Software(Word);
 
-public sealed class SoftwareClassifier : Operations.AlternativeClassifier<Software>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
+    public static Software Parse(string word) => word switch
     {
-        _ => typeof(OfferEngine),
+        "postgres" => new Postgres(),
+        "valkey" => new Valkey(),
+        _ => new Unrecognized(word),
     };
+    public sealed override string ToString() => Word;
 }
 
 [JsonConverter(typeof(WordConverter<Spacing>))]
 public closed record Spacing : IWord<Spacing>
 {
     private Spacing(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Linear() : Spacing("linear");
-
     public sealed record Logarithmic() : Spacing("logarithmic");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Spacing(Word);
 
@@ -18505,7 +14029,6 @@ public closed record Spacing : IWord<Spacing>
         "logarithmic" => new Logarithmic(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -18536,24 +14059,11 @@ public sealed record SshAlgorithms
 }
 
 /// <summary>Alternative SSH credentials for signing in to the machine.</summary>
-[JsonUnion(TypeClassifier = typeof(SshIdentityClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SshIdentity(SshIdentitySshAgent, SshIdentitySshCertificate, JsonElement);
 
-public sealed class SshIdentityClassifier : Operations.AlternativeClassifier<SshIdentity>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("sshAgent") => typeof(SshIdentitySshAgent),
-        _ when value.Has("sshCertificate") => typeof(SshIdentitySshCertificate),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Authenticate through a local SSH agent.</summary>
-public sealed record SshIdentitySshAgent
-{
-    [JsonPropertyName("sshAgent")] public required SshIdentitySshAgentFields SshAgent { get; init; }
-}
+public sealed record SshIdentitySshAgent { [JsonPropertyName("sshAgent")] public required SshIdentitySshAgentFields SshAgent { get; init; } }
 
 public sealed record SshIdentitySshAgentFields
 {
@@ -18564,10 +14074,7 @@ public sealed record SshIdentitySshAgentFields
 }
 
 /// <summary>OpenSSH user certificate for the private key stored under the machine name.</summary>
-public sealed record SshIdentitySshCertificate
-{
-    [JsonPropertyName("sshCertificate")] public required SshIdentitySshCertificateFields SshCertificate { get; init; }
-}
+public sealed record SshIdentitySshCertificate { [JsonPropertyName("sshCertificate")] public required SshIdentitySshCertificateFields SshCertificate { get; init; } }
 
 public sealed record SshIdentitySshCertificateFields
 {
@@ -18578,7 +14085,6 @@ public sealed record SshIdentitySshCertificateFields
 public sealed record Standby
 {
     [JsonPropertyName("receiver"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required WalReceiverStatus? Receiver { get; init; }
-    [JsonPropertyName("is_disconnected")] public required bool IsDisconnected { get; init; }
     [JsonPropertyName("is_paused")] public required bool IsPaused { get; init; }
     [JsonPropertyName("replay_backlog_bytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? ReplayBacklogBytes { get; init; }
     [JsonPropertyName("replay_delay"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? ReplayDelay { get; init; }
@@ -18596,38 +14102,22 @@ public sealed record Standbys
 }
 
 /// <summary>How a standby takes the place of a lost writer. None does before the former writer is certain to write no more.</summary>
-[JsonUnion(TypeClassifier = typeof(StandbysFailoverClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union StandbysFailover(StandbysFailoverMaxLag, StandbysFailoverName, JsonElement);
 
-public sealed class StandbysFailoverClassifier : Operations.AlternativeClassifier<StandbysFailover>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("maxLag") => typeof(StandbysFailoverMaxLag),
-        _ when value.ValueKind is JsonValueKind.String => typeof(StandbysFailoverName),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>Let the controller promote the standby that has the most, unless it lacks more of the write-ahead log (WAL) than this, such as <c>16 MB</c>. The commits it lacks are lost. What the writer wrote after its last known position is lost too, and this size does not count it.</summary>
-public sealed record StandbysFailoverMaxLag
-{
-    [JsonPropertyName("maxLag")] public required string MaxLag { get; init; }
-}
+public sealed record StandbysFailoverMaxLag { [JsonPropertyName("maxLag")] public required string MaxLag { get; init; } }
 
 [JsonConverter(typeof(WordConverter<StandbysFailoverName>))]
 public closed record StandbysFailoverName : IWord<StandbysFailoverName>
 {
     private StandbysFailoverName(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Wait for a person to choose. The database takes no writes until then.</summary>
     public sealed record Manual() : StandbysFailoverName("manual");
-
     /// <summary>Let the controller promote a standby that has every commit an app was told of. It takes <c>synchronous</c>. While too few standbys answer to prove that, a person chooses.</summary>
     public sealed record Lossless() : StandbysFailoverName("lossless");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : StandbysFailoverName(Word);
 
@@ -18637,7 +14127,6 @@ public closed record StandbysFailoverName : IWord<StandbysFailoverName>
         "lossless" => new Lossless(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -18646,15 +14135,12 @@ public closed record StandbysFailoverName : IWord<StandbysFailoverName>
 public closed record Start : IWord<Start>
 {
     private Start(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Start by itself, at boot in system scope and at login in user scope.</summary>
     public sealed record Automatic() : Start("automatic");
-
     /// <summary>Start on request.</summary>
     public sealed record Manual() : Start("manual");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Start(Word);
 
@@ -18664,7 +14150,6 @@ public closed record Start : IWord<Start>
         "manual" => new Manual(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -18684,6 +14169,7 @@ public sealed record StateAuthorityInput
     [JsonPropertyName("environment")] public required string Environment { get; init; }
 }
 
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union StateDestination(StateDestinationLocal, Store);
 
 [JsonConverter(typeof(JsonStringEnumConverter<StateDestinationLocal>))]
@@ -18745,10 +14231,10 @@ public sealed record StateRepairInput
 public sealed record StateRepairRecovery
 {
     [JsonPropertyName("environment")] public required string Environment { get; init; }
-    [JsonPropertyName("machine"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Machine { get; init; }
-    [JsonPropertyName("pending"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required DeploymentIdentity? Pending { get; init; }
-    [JsonPropertyName("unrecorded")] public required IReadOnlyList<string> Unrecorded { get; init; }
     [JsonPropertyName("resources")] public required IReadOnlyDictionary<string, RequestSettlement> Resources { get; init; }
+    [JsonPropertyName("machine")] public string? Machine { get; init; }
+    [JsonPropertyName("pending")] public DeploymentIdentity? Pending { get; init; }
+    [JsonPropertyName("unrecorded")] public IReadOnlyList<string>? Unrecorded { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -18808,41 +14294,32 @@ public sealed record Statistics
     [JsonPropertyName("workers")] public required IReadOnlyList<WorkerStatistics> Workers { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(StatusStopClassifier))]
-public union StatusStop(StatusStopTimeout, SkipWithdrawal, JsonElement);
-
-public sealed class StatusStopClassifier : Operations.AlternativeClassifier<StatusStop>
+[JsonConverter(typeof(WordConverter<StatusStop>))]
+public closed record StatusStop : IWord<StatusStop>
 {
-    protected override System.Type? Select(JsonElement value) => value switch
+    private StatusStop(string word) => Word = word;
+    public string Word { get; }
+
+    public sealed record Timeout() : StatusStop("timeout");
+    public sealed record Removed() : StatusStop("removed");
+    public sealed record Recovery() : StatusStop("recovery");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : StatusStop(Word);
+
+    public static StatusStop Parse(string word) => word switch
     {
-        _ => typeof(StatusStopTimeout),
+        "timeout" => new Timeout(),
+        "removed" => new Removed(),
+        "recovery" => new Recovery(),
+        _ => new Unrecognized(word),
     };
+    public sealed override string ToString() => Word;
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<StatusStopTimeout>))]
-public enum StatusStopTimeout
-{
-    [JsonStringEnumMemberName("timeout")] Timeout,
-}
-
-[JsonUnion(TypeClassifier = typeof(StaysClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Stays(StaysProtected, StaysLent, StaysName, JsonElement);
 
-public sealed class StaysClassifier : Operations.AlternativeClassifier<Stays>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("protected") => typeof(StaysProtected),
-        _ when value.Has("lent") => typeof(StaysLent),
-        _ when value.ValueKind is JsonValueKind.String => typeof(StaysName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record StaysLent
-{
-    [JsonPropertyName("lent")] public required StaysLentFields Lent { get; init; }
-}
+public sealed record StaysLent { [JsonPropertyName("lent")] public required StaysLentFields Lent { get; init; } }
 
 public sealed record StaysLentFields
 {
@@ -18854,19 +14331,13 @@ public sealed record StaysLentFields
 public closed record StaysName : IWord<StaysName>
 {
     private StaysName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Undeclared() : StaysName("undeclared");
-
     public sealed record Data() : StaysName("data");
-
     public sealed record Awaited() : StaysName("awaited");
-
     public sealed record Read() : StaysName("read");
-
     public sealed record Former() : StaysName("former");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : StaysName(Word);
 
@@ -18879,14 +14350,10 @@ public closed record StaysName : IWord<StaysName>
         "former" => new Former(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record StaysProtected
-{
-    [JsonPropertyName("protected")] public required string Protected { get; init; }
-}
+public sealed record StaysProtected { [JsonPropertyName("protected")] public required string Protected { get; init; } }
 
 public sealed record Step
 {
@@ -18900,25 +14367,16 @@ public sealed record Step
 public closed record StopSignal : IWord<StopSignal>
 {
     private StopSignal(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Hup() : StopSignal("HUP");
-
     public sealed record Int() : StopSignal("INT");
-
     public sealed record Quit() : StopSignal("QUIT");
-
     public sealed record Kill() : StopSignal("KILL");
-
     public sealed record Usr1() : StopSignal("USR1");
-
     public sealed record Usr2() : StopSignal("USR2");
-
     public sealed record Term() : StopSignal("TERM");
-
     public sealed record Winch() : StopSignal("WINCH");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : StopSignal(Word);
 
@@ -18934,28 +14392,13 @@ public closed record StopSignal : IWord<StopSignal>
         "WINCH" => new Winch(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(StorageClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Storage(StorageIncluded, StorageLocal, StorageAttachmentLimit, JsonElement);
 
-public sealed class StorageClassifier : Operations.AlternativeClassifier<Storage>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("included") => typeof(StorageIncluded),
-        _ when value.Has("local") => typeof(StorageLocal),
-        _ when value.Has("attachment-limit") => typeof(StorageAttachmentLimit),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record StorageAttachmentLimit
-{
-    [JsonPropertyName("attachment-limit")] public required StorageAttachmentLimitFields AttachmentLimit { get; init; }
-}
+public sealed record StorageAttachmentLimit { [JsonPropertyName("attachment-limit")] public required StorageAttachmentLimitFields AttachmentLimit { get; init; } }
 
 public sealed record StorageAttachmentLimitFields
 {
@@ -18967,13 +14410,10 @@ public sealed record StorageAttachmentLimitFields
 public closed record StorageDisposition : IWord<StorageDisposition>
 {
     private StorageDisposition(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Retain() : StorageDisposition("retain");
-
     public sealed record Delete() : StorageDisposition("delete");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : StorageDisposition(Word);
 
@@ -18983,80 +14423,37 @@ public closed record StorageDisposition : IWord<StorageDisposition>
         "delete" => new Delete(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record StorageIncluded
-{
-    [JsonPropertyName("included")] public required ulong Included { get; init; }
-}
+public sealed record StorageIncluded { [JsonPropertyName("included")] public required ulong Included { get; init; } }
 
-public sealed record StorageLocal
-{
-    [JsonPropertyName("local")] public required ulong Local { get; init; }
-}
+public sealed record StorageLocal { [JsonPropertyName("local")] public required ulong Local { get; init; } }
 
 /// <summary>Existing store for remote state or backups.</summary>
-[JsonUnion(TypeClassifier = typeof(StoreClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Store(StoreAwsS3, StoreCloudflareR2, StoreBackblazeB2, StoreGoogleStorage, StoreAzureBlob, StoreS3Compatible, StorePostgresStore, JsonElement);
 
-public sealed class StoreClassifier : Operations.AlternativeClassifier<Store>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("aws.s3") => typeof(StoreAwsS3),
-        _ when value.Has("cloudflare.r2") => typeof(StoreCloudflareR2),
-        _ when value.Has("backblaze.b2") => typeof(StoreBackblazeB2),
-        _ when value.Has("google.storage") => typeof(StoreGoogleStorage),
-        _ when value.Has("azure.blob") => typeof(StoreAzureBlob),
-        _ when value.Has("s3Compatible") => typeof(StoreS3Compatible),
-        _ when value.Has("postgresStore") => typeof(StorePostgresStore),
-        _ => typeof(JsonElement),
-    };
-}
-
 /// <summary>An existing Amazon S3 bucket.</summary>
-public sealed record StoreAwsS3
-{
-    [JsonPropertyName("aws.s3")] public required AwsS3 AwsS3 { get; init; }
-}
+public sealed record StoreAwsS3 { [JsonPropertyName("aws.s3")] public required AwsS3 AwsS3 { get; init; } }
 
 /// <summary>Existing Azure Blob Storage container.</summary>
-public sealed record StoreAzureBlob
-{
-    [JsonPropertyName("azure.blob")] public required AzureBlob AzureBlob { get; init; }
-}
+public sealed record StoreAzureBlob { [JsonPropertyName("azure.blob")] public required AzureBlob AzureBlob { get; init; } }
 
 /// <summary>Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials.</summary>
-public sealed record StoreBackblazeB2
-{
-    [JsonPropertyName("backblaze.b2")] public required AccountBucket BackblazeB2 { get; init; }
-}
+public sealed record StoreBackblazeB2 { [JsonPropertyName("backblaze.b2")] public required AccountBucket BackblazeB2 { get; init; } }
 
 /// <summary>Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.</summary>
-public sealed record StoreCloudflareR2
-{
-    [JsonPropertyName("cloudflare.r2")] public required AccountBucket CloudflareR2 { get; init; }
-}
+public sealed record StoreCloudflareR2 { [JsonPropertyName("cloudflare.r2")] public required AccountBucket CloudflareR2 { get; init; } }
 
 /// <summary>Existing Google Cloud Storage bucket.</summary>
-public sealed record StoreGoogleStorage
-{
-    [JsonPropertyName("google.storage")] public required AccountBucket GoogleStorage { get; init; }
-}
+public sealed record StoreGoogleStorage { [JsonPropertyName("google.storage")] public required AccountBucket GoogleStorage { get; init; } }
 
 /// <summary>Existing PostgreSQL database for remote state. The engine keeps it in the table <c>state_records</c>.</summary>
-public sealed record StorePostgresStore
-{
-    [JsonPropertyName("postgresStore")] public required PostgresStore PostgresStore { get; init; }
-}
+public sealed record StorePostgresStore { [JsonPropertyName("postgresStore")] public required PostgresStore PostgresStore { get; init; } }
 
 /// <summary>Existing S3-compatible bucket. Remote state requires conditional <c>PutObject</c> with <c>If-Match</c> and <c>If-None-Match</c>.</summary>
-public sealed record StoreS3Compatible
-{
-    [JsonPropertyName("s3Compatible")] public required S3Compatible S3Compatible { get; init; }
-}
+public sealed record StoreS3Compatible { [JsonPropertyName("s3Compatible")] public required S3Compatible S3Compatible { get; init; } }
 
 public sealed record StoredArchives
 {
@@ -19087,60 +14484,17 @@ public sealed record StoredBatch
     [JsonPropertyName("traces")] public required IReadOnlyList<string> Traces { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(StoredCopyClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union StoredCopy(BaseBackup, Archive, JsonElement);
-
-public sealed class StoredCopyClassifier : Operations.AlternativeClassifier<StoredCopy>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("label") && value.Has("kind") && value.Has("position") && value.Has("first") && value.Has("last") && value.Has("started") && value.Has("completed") && value.Has("bytes") && value.Has("storedBytes") && value.Has("image") && value.Has("settings") && value.Has("isDamaged") => typeof(BaseBackup),
-        _ when value.Has("subject") && value.Has("id") && value.Has("captured") && value.Has("expiry") && value.Has("bytes") && value.Has("sha256") && value.Has("hold") && value.Has("description") => typeof(Archive),
-        _ => typeof(JsonElement),
-    };
-}
 
 public sealed record StoredSeries
 {
     [JsonPropertyName("name")] public required string Name { get; init; }
     [JsonPropertyName("unit")] public required string Unit { get; init; }
-    [JsonPropertyName("instrument")] public required StoredSeriesInstrument Instrument { get; init; }
+    [JsonPropertyName("instrument")] public required Instrument Instrument { get; init; }
     [JsonPropertyName("resource")] public required IReadOnlyDictionary<string, JsonElement> Resource { get; init; }
     [JsonPropertyName("attributes")] public required IReadOnlyDictionary<string, JsonElement> Attributes { get; init; }
     [JsonPropertyName("samples")] public required IReadOnlyList<CopyUsageSample> Samples { get; init; }
-}
-
-[JsonConverter(typeof(WordConverter<StoredSeriesInstrument>))]
-public closed record StoredSeriesInstrument : IWord<StoredSeriesInstrument>
-{
-    private StoredSeriesInstrument(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Counter() : StoredSeriesInstrument("counter");
-
-    public sealed record UpDownCounter() : StoredSeriesInstrument("up_down_counter");
-
-    public sealed record Gauge() : StoredSeriesInstrument("gauge");
-
-    public sealed record Delta() : StoredSeriesInstrument("delta");
-
-    public sealed record UpDownDelta() : StoredSeriesInstrument("up_down_delta");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : StoredSeriesInstrument(Word);
-
-    public static StoredSeriesInstrument Parse(string word) => word switch
-    {
-        "counter" => new Counter(),
-        "up_down_counter" => new UpDownCounter(),
-        "gauge" => new Gauge(),
-        "delta" => new Delta(),
-        "up_down_delta" => new UpDownDelta(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
 }
 
 public sealed record StoredVolume
@@ -19233,15 +14587,12 @@ public enum Submission
 public closed record SubnetIpv6Access : IWord<SubnetIpv6Access>
 {
     private SubnetIpv6Access(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>The network and its peers. Google Cloud takes the range from the one of the network, which needs <c>ipv6</c> too.</summary>
     public sealed record Internal() : SubnetIpv6Access("internal");
-
     /// <summary>Everybody on the internet. AWS takes the range from the one of the network, which needs <c>ipv6</c> too.</summary>
     public sealed record External() : SubnetIpv6Access("external");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SubnetIpv6Access(Word);
 
@@ -19251,16 +14602,7 @@ public closed record SubnetIpv6Access : IWord<SubnetIpv6Access>
         "external" => new External(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
-}
-
-public sealed record SubnetSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedSubnet> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
 }
 
 public sealed record Subscription
@@ -19285,7 +14627,7 @@ public sealed record SuggestedArguments
     [JsonPropertyName("in")] public SuggestedPlace? In { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "name", TypeClassifier = typeof(Operations.CaseClassifier<SuggestedCall>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "name", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(SuggestedCallPlan), "plan")]
 [JsonDerivedType(typeof(SuggestedCallDestroy), "destroy")]
 [JsonDerivedType(typeof(SuggestedCallStateInspect), "state-inspect")]
@@ -19303,55 +14645,25 @@ public sealed record SuggestedCallUnrecognized : SuggestedCall
     [JsonExtensionData] public IDictionary<string, JsonElement> Fields { get; set; } = new Dictionary<string, JsonElement>();
 }
 
-public sealed record SuggestedCallBackupList : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; }
-}
+public sealed record SuggestedCallBackupList : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; } }
 
-public sealed record SuggestedCallDestroy : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedRemoval Arguments { get; init; }
-}
+public sealed record SuggestedCallDestroy : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedRemoval Arguments { get; init; } }
 
-public sealed record SuggestedCallPlan : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; }
-}
+public sealed record SuggestedCallPlan : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; } }
 
-public sealed record SuggestedCallReleaseStatus : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; }
-}
+public sealed record SuggestedCallReleaseStatus : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; } }
 
-public sealed record SuggestedCallRunCancel : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedRun Arguments { get; init; }
-}
+public sealed record SuggestedCallRunCancel : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedRun Arguments { get; init; } }
 
-public sealed record SuggestedCallRunResume : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedRun Arguments { get; init; }
-}
+public sealed record SuggestedCallRunResume : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedRun Arguments { get; init; } }
 
-public sealed record SuggestedCallStateHistory : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; }
-}
+public sealed record SuggestedCallStateHistory : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; } }
 
-public sealed record SuggestedCallStateInspect : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; }
-}
+public sealed record SuggestedCallStateInspect : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; } }
 
-public sealed record SuggestedCallStateRepair : SuggestedCall
-{
-    [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; }
-}
+public sealed record SuggestedCallStateRepair : SuggestedCall { [JsonPropertyName("arguments")] public required SuggestedArguments Arguments { get; init; } }
 
-public sealed record SuggestedPlace
-{
-    [JsonPropertyName("directory")] public required string Directory { get; init; }
-}
+public sealed record SuggestedPlace { [JsonPropertyName("directory")] public required string Directory { get; init; } }
 
 public sealed record SuggestedRemoval
 {
@@ -19383,15 +14695,11 @@ public sealed record Summary
 public closed record SummaryPhase : IWord<SummaryPhase>
 {
     private SummaryPhase(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Preparing() : SummaryPhase("preparing");
-
     public sealed record Ready() : SummaryPhase("ready");
-
     public sealed record Removing() : SummaryPhase("removing");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SummaryPhase(Word);
 
@@ -19402,218 +14710,11 @@ public closed record SummaryPhase : IWord<SummaryPhase>
         "removing" => new Removing(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-/// <summary>Startup, restart, readiness, liveness and shutdown settings for a daemon.</summary>
-public sealed record Supervision
-{
-    /// <summary>When it starts. Defaults to <c>automatic</c>, which is at login for user daemons and at boot for system daemons. (default: "automatic")</summary>
-    [JsonPropertyName("start")] public required Start Start { get; init; }
-    /// <summary>Maximum number of start attempts. Unlimited by default. (default: "unlimited")</summary>
-    [JsonPropertyName("attempts")] public required Attempts Attempts { get; init; }
-    /// <summary>Shutdown signal and grace period. (default: {"within":"10s"})</summary>
-    [JsonPropertyName("stop")] public required LifecycleStop Stop { get; init; }
-    /// <summary>How its machine tells that the daemon hangs, and restarts it: a probe that has passed before, or the time after which systemd misses its notification. Ask the program alone, as a probe that asks a database restarts the daemon when the database is down. Local runs do not probe.</summary>
-    [JsonPropertyName("live")] public Liveness? Live { get; init; }
-    /// <summary>Readiness probe. A daemon is ready at startup by default.</summary>
-    [JsonPropertyName("ready")] public Readiness? Ready { get; init; }
-    /// <summary>How the daemon takes up a file whose <c>change</c> is <c>reload</c>. By default it gets the signal <c>HUP</c>. <c>notify</c> needs <c>ready</c> to be <c>notify</c> as well.</summary>
-    [JsonPropertyName("reload")] public ServiceReload? Reload { get; init; }
-    /// <summary>Restart policy after exit. Daemons restart after failure by default.</summary>
-    [JsonPropertyName("restart")] public Restart? Restart { get; init; }
-}
-
-public sealed record SurveyedAddress
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required ObservedAssetDetailsAddress Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(SurveyedAddressHolderClassifier))]
-public union SurveyedAddressHolder(SurveyedAddressHolderAnother, SurveyedAddressHolderOther, SurveyedAddressHolderName, JsonElement);
-
-public sealed class SurveyedAddressHolderClassifier : Operations.AlternativeClassifier<SurveyedAddressHolder>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("another") => typeof(SurveyedAddressHolderAnother),
-        _ when value.Has("other") => typeof(SurveyedAddressHolderOther),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SurveyedAddressHolderName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record SurveyedAddressHolderAnother
-{
-    [JsonPropertyName("another")] public required Guid Another { get; init; }
-}
-
-[JsonConverter(typeof(WordConverter<SurveyedAddressHolderName>))]
-public closed record SurveyedAddressHolderName : IWord<SurveyedAddressHolderName>
-{
-    private SurveyedAddressHolderName(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Project() : SurveyedAddressHolderName("project");
-
-    public sealed record Nobody() : SurveyedAddressHolderName("nobody");
-
-    public sealed record Unrecorded() : SurveyedAddressHolderName("unrecorded");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : SurveyedAddressHolderName(Word);
-
-    public static SurveyedAddressHolderName Parse(string word) => word switch
-    {
-        "project" => new Project(),
-        "nobody" => new Nobody(),
-        "unrecorded" => new Unrecorded(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
-}
-
-public sealed record SurveyedAddressHolderOther
-{
-    [JsonPropertyName("other")] public required string Other { get; init; }
-}
-
-public sealed record SurveyedDisk
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required ObservedAssetDetailsDisk Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedImage
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required ObservedAssetDetailsImage Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedMachine
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required MachineSurveyMachine Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedNetwork
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required ObservedResourceNetwork Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedServer
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required Server Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedSnapshot
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required ObservedAssetDetailsSnapshot Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedSubnet
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required ObservedResourceSubnet Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-public sealed record SurveyedZone
-{
-    [JsonPropertyName("identity")] public required InventoryObjectIdentity Identity { get; init; }
-    /// <summary>(default: {})</summary>
-    [JsonPropertyName("location")] public required Location Location { get; init; }
-    [JsonPropertyName("condition")] public required ObservedAssetDetailsCondition Condition { get; init; }
-    [JsonPropertyName("observed")] public required PlanZone Observed { get; init; }
-    [JsonPropertyName("holder")] public required SurveyedAddressHolder Holder { get; init; }
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("owner")] public string? Owner { get; init; }
-    [JsonPropertyName("requested")] public string? Requested { get; init; }
-    [JsonPropertyName("revision")] public string? Revision { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(SuspendTimeoutClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SuspendTimeout(SuspendTimeoutAfter, SuspendTimeoutNever, JsonElement);
-
-public sealed class SuspendTimeoutClassifier : Operations.AlternativeClassifier<SuspendTimeout>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("after") => typeof(SuspendTimeoutAfter),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SuspendTimeoutNever),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<SuspendTimeoutNever>))]
 public enum SuspendTimeoutNever
@@ -19621,10 +14722,7 @@ public enum SuspendTimeoutNever
     [JsonStringEnumMemberName("never")] Never,
 }
 
-public sealed record SuspendTimeoutAfter
-{
-    [JsonPropertyName("after")] public required string After { get; init; }
-}
+public sealed record SuspendTimeoutAfter { [JsonPropertyName("after")] public required string After { get; init; } }
 
 public sealed record Swap
 {
@@ -19636,19 +14734,13 @@ public sealed record Swap
 public closed record SyncState : IWord<SyncState>
 {
     private SyncState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Async() : SyncState("async");
-
     public sealed record Potential() : SyncState("potential");
-
     public sealed record Sync() : SyncState("sync");
-
     public sealed record Quorum() : SyncState("quorum");
-
     public sealed record Unknown() : SyncState("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SyncState(Word);
 
@@ -19661,36 +14753,21 @@ public closed record SyncState : IWord<SyncState>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(SyncStatusClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union SyncStatus(SyncStatusRefused, SyncStatusName, JsonElement);
-
-public sealed class SyncStatusClassifier : Operations.AlternativeClassifier<SyncStatus>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("refused") => typeof(SyncStatusRefused),
-        _ when value.ValueKind is JsonValueKind.String => typeof(SyncStatusName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<SyncStatusName>))]
 public closed record SyncStatusName : IWord<SyncStatusName>
 {
     private SyncStatusName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Synced() : SyncStatusName("synced");
-
     public sealed record Progressing() : SyncStatusName("progressing");
-
     public sealed record OutOfSync() : SyncStatusName("out-of-sync");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : SyncStatusName(Word);
 
@@ -19701,14 +14778,10 @@ public closed record SyncStatusName : IWord<SyncStatusName>
         "out-of-sync" => new OutOfSync(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record SyncStatusRefused
-{
-    [JsonPropertyName("refused")] public required Refusal Refused { get; init; }
-}
+public sealed record SyncStatusRefused { [JsonPropertyName("refused")] public required Refusal Refused { get; init; } }
 
 public sealed record SystemPackages
 {
@@ -19725,26 +14798,10 @@ public sealed record TakenSnapshot
     [JsonPropertyName("isComplete")] public required bool IsComplete { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(TargetClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Target(TargetResource, TargetContainer, TargetNetwork, TargetVolume, TargetProgram, JsonElement);
 
-public sealed class TargetClassifier : Operations.AlternativeClassifier<Target>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("resource") => typeof(TargetResource),
-        _ when value.Has("container") => typeof(TargetContainer),
-        _ when value.Has("network") => typeof(TargetNetwork),
-        _ when value.Has("volume") => typeof(TargetVolume),
-        _ when value.Has("program") => typeof(TargetProgram),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record TargetContainer
-{
-    [JsonPropertyName("container")] public required TargetContainerFields Container { get; init; }
-}
+public sealed record TargetContainer { [JsonPropertyName("container")] public required TargetContainerFields Container { get; init; } }
 
 public sealed record TargetContainerFields
 {
@@ -19753,10 +14810,7 @@ public sealed record TargetContainerFields
     [JsonPropertyName("id")] public required string Id { get; init; }
 }
 
-public sealed record TargetNetwork
-{
-    [JsonPropertyName("network")] public required TargetNetworkFields Network { get; init; }
-}
+public sealed record TargetNetwork { [JsonPropertyName("network")] public required TargetNetworkFields Network { get; init; } }
 
 public sealed record TargetNetworkFields
 {
@@ -19765,10 +14819,7 @@ public sealed record TargetNetworkFields
     [JsonPropertyName("id")] public required string Id { get; init; }
 }
 
-public sealed record TargetProgram
-{
-    [JsonPropertyName("program")] public required TargetProgramFields Program { get; init; }
-}
+public sealed record TargetProgram { [JsonPropertyName("program")] public required TargetProgramFields Program { get; init; } }
 
 public sealed record TargetProgramFields
 {
@@ -19776,15 +14827,9 @@ public sealed record TargetProgramFields
     [JsonPropertyName("name")] public required string Name { get; init; }
 }
 
-public sealed record TargetResource
-{
-    [JsonPropertyName("resource")] public required string Resource { get; init; }
-}
+public sealed record TargetResource { [JsonPropertyName("resource")] public required string Resource { get; init; } }
 
-public sealed record TargetVolume
-{
-    [JsonPropertyName("volume")] public required TargetVolumeFields Volume { get; init; }
-}
+public sealed record TargetVolume { [JsonPropertyName("volume")] public required TargetVolumeFields Volume { get; init; } }
 
 public sealed record TargetVolumeFields
 {
@@ -19862,6 +14907,8 @@ public sealed record TelemetryException
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record TelemetryProbeInput
 {
+    /// <summary>Address to probe, as http://, https://, tcp://host:port, tls://host:port, or grpc://host:port/service and grpcs:// for the gRPC health protocol</summary>
+    [JsonPropertyName("endpoint")] public required string Endpoint { get; init; }
     /// <summary>Name of the probe</summary>
     [JsonPropertyName("name")] public required string Name { get; init; }
     /// <summary>Place the probe runs from</summary>
@@ -19870,8 +14917,6 @@ public sealed record TelemetryProbeInput
     [JsonPropertyName("namespace")] public required string Namespace { get; init; }
     /// <summary>OpenTelemetry deployment environment of what is probed</summary>
     [JsonPropertyName("environment")] public required string Environment { get; init; }
-    /// <summary>Address to probe, as http://, https://, tcp://host:port, tls://host:port, or grpc://host:port/service and grpcs:// for the gRPC health protocol</summary>
-    [JsonPropertyName("endpoint")] public required string Endpoint { get; init; }
     /// <summary>Interval that holds one check (default: "1m")</summary>
     [JsonPropertyName("every")] public string? Every { get; init; }
     /// <summary>SQLite observation database. Defaults to <c>ZIRBANA_OBSERVATIONS</c>, then the engine's user store</summary>
@@ -19911,7 +14956,7 @@ public sealed record TelemetryQueryInput
     [JsonPropertyName("instance")] public string? Instance { get; init; }
     /// <summary>Kind of record. Defaults to batches, or to services with a baseline</summary>
     [JsonPropertyName("kind")] public QueryKind? Kind { get; init; }
-    /// <summary>Maximum records per report. Defaults to 100</summary>
+    /// <summary>Maximum records per report (default: 100)</summary>
     [JsonPropertyName("limit")] public uint? Limit { get; init; }
     /// <summary>Name of a metric</summary>
     [JsonPropertyName("metric")] public string? Metric { get; init; }
@@ -19943,24 +14988,8 @@ public sealed record TelemetryQueryInput
     [JsonPropertyName("until")] public string? Until { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(TelemetryRecordClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union TelemetryRecord(ErrorGroup, QueueStatus, RouteStatistics, ReleaseStatistics, StoredSeries, CopyUsage, Trace, StoredBatch, JsonElement);
-
-public sealed class TelemetryRecordClassifier : Operations.AlternativeClassifier<TelemetryRecord>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("namespace") && value.Has("environment") && value.Has("service") && value.Has("kind") && value.Has("function") && value.Has("file") && value.Has("frame") && value.Has("message") && value.Has("name") && value.Has("severity") && value.Has("first") && value.Has("last") && value.Has("span_events") && value.Has("log_records") && value.Has("baseline") && value.Has("latest_trace") && value.Has("latest_batch") && value.Has("first_deployment") && value.Has("resource") => typeof(ErrorGroup),
-        _ when value.Has("destination") && value.Has("signal") && value.Has("pending") && value.Has("history") && value.Has("bytes") && value.Has("dropped") && value.Has("refused") && value.Has("oldest") && value.Has("attempted") && value.Has("available") && value.Has("failure") => typeof(QueueStatus),
-        _ when value.Has("namespace") && value.Has("environment") && value.Has("service") && value.Has("kind") && value.Has("route") && value.Has("method") && value.Has("latency") && value.Has("baseline") => typeof(RouteStatistics),
-        _ when value.Has("deployment") && value.Has("latest") && value.Has("latest_batch") && value.Has("source") && value.Has("periods") && value.Has("restarts") => typeof(ReleaseStatistics),
-        _ when value.Has("name") && value.Has("unit") && value.Has("instrument") && value.Has("resource") && value.Has("attributes") && value.Has("samples") => typeof(StoredSeries),
-        _ when value.Has("namespace") && value.Has("environment") && value.Has("service") && value.Has("unit") && value.Has("reading") => typeof(CopyUsage),
-        _ when value.Has("id") && value.Has("start") && value.Has("duration_ns") && value.Has("spans") && value.Has("events") => typeof(Trace),
-        _ when value.Has("sequence") && value.Has("received") && value.Has("batch") && value.Has("traces") => typeof(StoredBatch),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record TelemetryReleasesInput
@@ -20005,15 +15034,11 @@ public sealed record TelemetryServeInput
 public closed record TelemetrySignal : IWord<TelemetrySignal>
 {
     private TelemetrySignal(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Metrics() : TelemetrySignal("metrics");
-
     public sealed record Logs() : TelemetrySignal("logs");
-
     public sealed record Traces() : TelemetrySignal("traces");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : TelemetrySignal(Word);
 
@@ -20024,13 +15049,16 @@ public closed record TelemetrySignal : IWord<TelemetrySignal>
         "traces" => new Traces(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record TelemetrySloInput
 {
+    /// <summary>Name of the objective, such as pages. It tells its alerts from those of other objectives for the same probe</summary>
+    [JsonPropertyName("objective")] public required string Objective { get; init; }
+    /// <summary>Target availability as a fraction between zero and one</summary>
+    [JsonPropertyName("target")] public required double Target { get; init; }
     /// <summary>Name of the probe</summary>
     [JsonPropertyName("name")] public required string Name { get; init; }
     /// <summary>Place the probe runs from</summary>
@@ -20039,10 +15067,6 @@ public sealed record TelemetrySloInput
     [JsonPropertyName("namespace")] public required string Namespace { get; init; }
     /// <summary>OpenTelemetry deployment environment of what is probed</summary>
     [JsonPropertyName("environment")] public required string Environment { get; init; }
-    /// <summary>Name of the objective, such as pages. It tells its alerts from those of other objectives for the same probe</summary>
-    [JsonPropertyName("objective")] public required string Objective { get; init; }
-    /// <summary>Target availability as a fraction between zero and one</summary>
-    [JsonPropertyName("target")] public required double Target { get; init; }
     /// <summary>Alert rule as name=budget:short-window:long-window. Both names identify the alert when its settings change (default: [])</summary>
     [JsonPropertyName("alerts")] public IReadOnlyList<string>? Alerts { get; init; }
     /// <summary>Interval that holds one check (default: "1m")</summary>
@@ -20075,71 +15099,17 @@ public sealed record Term
 public sealed record Terms
 {
     [JsonPropertyName("access")] public required GrantAccess Access { get; init; }
-    [JsonPropertyName("fields")] public required TermsFields Fields { get; init; }
+    [JsonPropertyName("fields")] public required IReadOnlyList<Property> Fields { get; init; }
 }
 
-public sealed record TermsFields
-{
-    [JsonPropertyName("accessKeyId")] public Encoding? AccessKeyId { get; init; }
-    [JsonPropertyName("app")] public Encoding? App { get; init; }
-    [JsonPropertyName("audience")] public Encoding? Audience { get; init; }
-    [JsonPropertyName("authority")] public Encoding? Authority { get; init; }
-    [JsonPropertyName("bucket")] public Encoding? Bucket { get; init; }
-    [JsonPropertyName("callback")] public Encoding? Callback { get; init; }
-    [JsonPropertyName("clientId")] public Encoding? ClientId { get; init; }
-    [JsonPropertyName("clientSecret")] public Encoding? ClientSecret { get; init; }
-    [JsonPropertyName("database")] public Encoding? Database { get; init; }
-    [JsonPropertyName("discoveryUrl")] public Encoding? DiscoveryUrl { get; init; }
-    [JsonPropertyName("endpoint")] public Encoding? Endpoint { get; init; }
-    [JsonPropertyName("forcePathStyle")] public Encoding? ForcePathStyle { get; init; }
-    [JsonPropertyName("host")] public Encoding? Host { get; init; }
-    [JsonPropertyName("issuer")] public Encoding? Issuer { get; init; }
-    [JsonPropertyName("jwksUrl")] public Encoding? JwksUrl { get; init; }
-    [JsonPropertyName("name")] public Encoding? Name { get; init; }
-    [JsonPropertyName("password")] public Encoding? Password { get; init; }
-    [JsonPropertyName("poolUrl")] public Encoding? PoolUrl { get; init; }
-    [JsonPropertyName("port")] public Encoding? Port { get; init; }
-    [JsonPropertyName("prefix")] public Encoding? Prefix { get; init; }
-    [JsonPropertyName("publicUrl")] public Encoding? PublicUrl { get; init; }
-    [JsonPropertyName("readUrl")] public Encoding? ReadUrl { get; init; }
-    [JsonPropertyName("region")] public Encoding? Region { get; init; }
-    [JsonPropertyName("requestChecksumCalculation")] public Encoding? RequestChecksumCalculation { get; init; }
-    [JsonPropertyName("scopes")] public Encoding? Scopes { get; init; }
-    [JsonPropertyName("secretAccessKey")] public Encoding? SecretAccessKey { get; init; }
-    [JsonPropertyName("store")] public Encoding? Store { get; init; }
-    [JsonPropertyName("tls")] public Encoding? Tls { get; init; }
-    [JsonPropertyName("url")] public Encoding? Url { get; init; }
-    [JsonPropertyName("user")] public Encoding? User { get; init; }
-    [JsonPropertyName("value")] public Encoding? Value { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(ThresholdClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Threshold(ThresholdLimit, ThresholdAbsent, JsonElement);
 
-public sealed class ThresholdClassifier : Operations.AlternativeClassifier<Threshold>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("limit") => typeof(ThresholdLimit),
-        _ when value.Has("absent") => typeof(ThresholdAbsent),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record ThresholdAbsent { [JsonPropertyName("absent")] public required ThresholdAbsentFields Absent { get; init; } }
 
-public sealed record ThresholdAbsent
-{
-    [JsonPropertyName("absent")] public required ThresholdAbsentFields Absent { get; init; }
-}
+public sealed record ThresholdAbsentFields { [JsonPropertyName("held")] public required Duration Held { get; init; } }
 
-public sealed record ThresholdAbsentFields
-{
-    [JsonPropertyName("held")] public required Duration Held { get; init; }
-}
-
-public sealed record ThresholdLimit
-{
-    [JsonPropertyName("limit")] public required Limit Limit { get; init; }
-}
+public sealed record ThresholdLimit { [JsonPropertyName("limit")] public required Limit Limit { get; init; } }
 
 public sealed record ThresholdState
 {
@@ -20222,31 +15192,14 @@ public sealed record TraceSpan
 }
 
 /// <summary>Structured data: an object, a list, a number, <c>null</c>, or a value that keeps its type.</summary>
-[JsonUnion(TypeClassifier = typeof(TreeValueClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union TreeValue(TreeValueObject, TreeValueArray, double, Expression, JsonElement);
 
-public sealed class TreeValueClassifier : Operations.AlternativeClassifier<TreeValue>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("object") => typeof(TreeValueObject),
-        _ when value.Has("array") => typeof(TreeValueArray),
-        _ when value.ValueKind is JsonValueKind.Number => typeof(double),
-        _ => typeof(Expression),
-    };
-}
-
 /// <summary>Data in order.</summary>
-public sealed record TreeValueArray
-{
-    [JsonPropertyName("array")] public required IReadOnlyList<TreeValue?> Array { get; init; }
-}
+public sealed record TreeValueArray { [JsonPropertyName("array")] public required IReadOnlyList<TreeValue?> Array { get; init; } }
 
 /// <summary>Data by key.</summary>
-public sealed record TreeValueObject
-{
-    [JsonPropertyName("object")] public required IReadOnlyDictionary<string, TreeValue?> Object { get; init; }
-}
+public sealed record TreeValueObject { [JsonPropertyName("object")] public required IReadOnlyDictionary<string, TreeValue?> Object { get; init; } }
 
 public sealed record Trial
 {
@@ -20260,23 +15213,15 @@ public sealed record Trial
 public closed record Unattended : IWord<Unattended>
 {
     private Unattended(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Workloads() : Unattended("workloads");
-
     public sealed record Rollouts() : Unattended("rollouts");
-
     public sealed record Autoscaling() : Unattended("autoscaling");
-
     public sealed record Pools() : Unattended("pools");
-
     public sealed record Recovery() : Unattended("recovery");
-
     public sealed record Failover() : Unattended("failover");
-
     public sealed record Alerts() : Unattended("alerts");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : Unattended(Word);
 
@@ -20291,27 +15236,13 @@ public closed record Unattended : IWord<Unattended>
         "alerts" => new Alerts(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record UnavailableReading
-{
-    [JsonPropertyName("error")] public required string Error { get; init; }
-}
+public sealed record UnavailableReading { [JsonPropertyName("error")] public required string Error { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(UndecidedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Undecided(UndecidedUntil, UndecidedForever, JsonElement);
-
-public sealed class UndecidedClassifier : Operations.AlternativeClassifier<Undecided>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("until") => typeof(UndecidedUntil),
-        _ when value.ValueKind is JsonValueKind.String => typeof(UndecidedForever),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(JsonStringEnumConverter<UndecidedForever>))]
 public enum UndecidedForever
@@ -20319,39 +15250,16 @@ public enum UndecidedForever
     [JsonStringEnumMemberName("forever")] Forever,
 }
 
-public sealed record UndecidedUntil
-{
-    [JsonPropertyName("until")] public required string Until { get; init; }
-}
+public sealed record UndecidedUntil { [JsonPropertyName("until")] public required string Until { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(UnfinishedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Unfinished(UnfinishedFailed, UnfinishedWithheld, UnfinishedRolling, JsonElement);
 
-public sealed class UnfinishedClassifier : Operations.AlternativeClassifier<Unfinished>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("failed") => typeof(UnfinishedFailed),
-        _ when value.Has("withheld") => typeof(UnfinishedWithheld),
-        _ when value.Has("rolling") => typeof(UnfinishedRolling),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record UnfinishedFailed { [JsonPropertyName("failed")] public required OperationResultFailure<JsonElement?> Failed { get; init; } }
 
-public sealed record UnfinishedFailed
-{
-    [JsonPropertyName("failed")] public required OperationResultFailure<JsonElement?> Failed { get; init; }
-}
+public sealed record UnfinishedRolling { [JsonPropertyName("rolling")] public required OpenRollout Rolling { get; init; } }
 
-public sealed record UnfinishedRolling
-{
-    [JsonPropertyName("rolling")] public required OpenRollout Rolling { get; init; }
-}
-
-public sealed record UnfinishedWithheld
-{
-    [JsonPropertyName("withheld")] public required IReadOnlyDictionary<string, Wait> Withheld { get; init; }
-}
+public sealed record UnfinishedWithheld { [JsonPropertyName("withheld")] public required IReadOnlyDictionary<string, Wait> Withheld { get; init; } }
 
 public sealed record Uninstall
 {
@@ -20364,31 +15272,19 @@ public sealed record Uninstall
 public closed record UnitResult : IWord<UnitResult>
 {
     private UnitResult(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Success() : UnitResult("success");
-
     public sealed record Resources() : UnitResult("resources");
-
     public sealed record Protocol() : UnitResult("protocol");
-
     public sealed record Timeout() : UnitResult("timeout");
-
     public sealed record ExitCode() : UnitResult("exit-code");
-
     public sealed record Signal() : UnitResult("signal");
-
     public sealed record CoreDump() : UnitResult("core-dump");
-
     public sealed record Watchdog() : UnitResult("watchdog");
-
     public sealed record ExecCondition() : UnitResult("exec-condition");
-
     public sealed record OomKill() : UnitResult("oom-kill");
-
     public sealed record StartLimitHit() : UnitResult("start-limit-hit");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : UnitResult(Word);
 
@@ -20407,7 +15303,6 @@ public closed record UnitResult : IWord<UnitResult>
         "start-limit-hit" => new StartLimitHit(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -20424,35 +15319,19 @@ public sealed record UnmetDemand
     [JsonPropertyName("copies")] public required UnmetCopies Copies { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(UnobservedClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Unobserved(UnobservedBehind, UnobservedName, JsonElement);
 
-public sealed class UnobservedClassifier : Operations.AlternativeClassifier<Unobserved>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("behind") => typeof(UnobservedBehind),
-        _ when value.ValueKind is JsonValueKind.String => typeof(UnobservedName),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record UnobservedBehind
-{
-    [JsonPropertyName("behind")] public required string Behind { get; init; }
-}
+public sealed record UnobservedBehind { [JsonPropertyName("behind")] public required string Behind { get; init; } }
 
 [JsonConverter(typeof(WordConverter<UnobservedName>))]
 public closed record UnobservedName : IWord<UnobservedName>
 {
     private UnobservedName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Unwatched() : UnobservedName("unwatched");
-
     public sealed record Isolated() : UnobservedName("isolated");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : UnobservedName(Word);
 
@@ -20462,53 +15341,27 @@ public closed record UnobservedName : IWord<UnobservedName>
         "isolated" => new Isolated(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-[JsonUnion(TypeClassifier = typeof(UnsuitableReasonClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union UnsuitableReason(UnsuitableReasonIncompatible, UnsuitableReasonShared, UnsuitableReasonStored, UnsuitableReasonAmbiguous, UnsuitableReasonName, JsonElement);
 
-public sealed class UnsuitableReasonClassifier : Operations.AlternativeClassifier<UnsuitableReason>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("incompatible") => typeof(UnsuitableReasonIncompatible),
-        _ when value.Has("shared") => typeof(UnsuitableReasonShared),
-        _ when value.Has("stored") => typeof(UnsuitableReasonStored),
-        _ when value.Has("ambiguous") => typeof(UnsuitableReasonAmbiguous),
-        _ when value.ValueKind is JsonValueKind.String => typeof(UnsuitableReasonName),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record UnsuitableReasonAmbiguous { [JsonPropertyName("ambiguous")] public required IReadOnlyList<string> Ambiguous { get; init; } }
 
-public sealed record UnsuitableReasonAmbiguous
-{
-    [JsonPropertyName("ambiguous")] public required IReadOnlyList<string> Ambiguous { get; init; }
-}
-
-public sealed record UnsuitableReasonIncompatible
-{
-    [JsonPropertyName("incompatible")] public required string Incompatible { get; init; }
-}
+public sealed record UnsuitableReasonIncompatible { [JsonPropertyName("incompatible")] public required string Incompatible { get; init; } }
 
 [JsonConverter(typeof(WordConverter<UnsuitableReasonName>))]
 public closed record UnsuitableReasonName : IWord<UnsuitableReasonName>
 {
     private UnsuitableReasonName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Unobserved() : UnsuitableReasonName("unobserved");
-
     public sealed record Unavailable() : UnsuitableReasonName("unavailable");
-
     public sealed record Cordoned() : UnsuitableReasonName("cordoned");
-
     public sealed record Recorded() : UnsuitableReasonName("recorded");
-
     public sealed record Outside() : UnsuitableReasonName("outside");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : UnsuitableReasonName(Word);
 
@@ -20521,24 +15374,14 @@ public closed record UnsuitableReasonName : IWord<UnsuitableReasonName>
         "outside" => new Outside(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record UnsuitableReasonShared
-{
-    [JsonPropertyName("shared")] public required UnsuitableReasonSharedFields Shared { get; init; }
-}
+public sealed record UnsuitableReasonShared { [JsonPropertyName("shared")] public required UnsuitableReasonSharedFields Shared { get; init; } }
 
-public sealed record UnsuitableReasonSharedFields
-{
-    [JsonPropertyName("copies")] public required ulong Copies { get; init; }
-}
+public sealed record UnsuitableReasonSharedFields { [JsonPropertyName("copies")] public required ulong Copies { get; init; } }
 
-public sealed record UnsuitableReasonStored
-{
-    [JsonPropertyName("stored")] public required IReadOnlyList<string> Stored { get; init; }
-}
+public sealed record UnsuitableReasonStored { [JsonPropertyName("stored")] public required IReadOnlyList<string> Stored { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpInput
@@ -20559,7 +15402,7 @@ public sealed record UpSession
     [JsonPropertyName("failure"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required OperationResultFailure<JsonElement?>? Failure { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<UpdateOutcome>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(UpdateOutcomeStopped), "stopped")]
 [JsonDerivedType(typeof(UpdateOutcomeDeferred), "deferred")]
 [JsonDerivedType(typeof(UpdateOutcomeCompleted), "completed")]
@@ -20575,10 +15418,7 @@ public sealed record UpdateOutcomeUnrecognized : UpdateOutcome
 
 public sealed record UpdateOutcomeCompleted : UpdateOutcome;
 
-public sealed record UpdateOutcomeDeferred : UpdateOutcome
-{
-    [JsonPropertyName("reason")] public required string Reason { get; init; }
-}
+public sealed record UpdateOutcomeDeferred : UpdateOutcome { [JsonPropertyName("reason")] public required string Reason { get; init; } }
 
 public sealed record UpdateOutcomeRestartDue : UpdateOutcome;
 
@@ -20625,34 +15465,14 @@ public sealed record Validity
     [JsonPropertyName("until")] public required string Until { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(VerdictClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Verdict(VerdictWithin, VerdictExceeded, VerdictInconclusive, JsonElement);
 
-public sealed class VerdictClassifier : Operations.AlternativeClassifier<Verdict>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("within") => typeof(VerdictWithin),
-        _ when value.Has("exceeded") => typeof(VerdictExceeded),
-        _ when value.Has("inconclusive") => typeof(VerdictInconclusive),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record VerdictExceeded { [JsonPropertyName("exceeded")] public required IReadOnlyList<CauseMeasure> Exceeded { get; init; } }
 
-public sealed record VerdictExceeded
-{
-    [JsonPropertyName("exceeded")] public required IReadOnlyList<CauseMeasure> Exceeded { get; init; }
-}
+public sealed record VerdictInconclusive { [JsonPropertyName("inconclusive")] public required IReadOnlyList<PauseGap> Inconclusive { get; init; } }
 
-public sealed record VerdictInconclusive
-{
-    [JsonPropertyName("inconclusive")] public required IReadOnlyList<PauseGap> Inconclusive { get; init; }
-}
-
-public sealed record VerdictWithin
-{
-    [JsonPropertyName("within")] public required IReadOnlyList<CauseMeasure> Within { get; init; }
-}
+public sealed record VerdictWithin { [JsonPropertyName("within")] public required IReadOnlyList<CauseMeasure> Within { get; init; } }
 
 public sealed record VerifiedRestore
 {
@@ -20685,33 +15505,60 @@ public sealed record VersionCopies
     [JsonPropertyName("stable")] public required ulong Stable { get; init; }
 }
 
-/// <summary>Machines that can mount a volume at one time.</summary>
-[JsonUnion(TypeClassifier = typeof(VolumeAccessClassifier))]
-public union VolumeAccess(VolumeAccessVersions, VolumeAccessName, JsonElement);
-
-public sealed class VolumeAccessClassifier : Operations.AlternativeClassifier<VolumeAccess>
+[JsonConverter(typeof(WordConverter<Visibility>))]
+public closed record Visibility : IWord<Visibility>
 {
-    protected override System.Type? Select(JsonElement value) => value switch
+    private Visibility(string word) => Word = word;
+    public string Word { get; }
+
+    public sealed record Public() : Visibility("public");
+    public sealed record Private() : Visibility("private");
+    /// <summary>Word that the schema of this version does not name.</summary>
+    public sealed record Unrecognized(string Word) : Visibility(Word);
+
+    public static Visibility Parse(string word) => word switch
     {
-        _ when value.Has("versions") => typeof(VolumeAccessVersions),
-        _ when value.ValueKind is JsonValueKind.String => typeof(VolumeAccessName),
-        _ => typeof(JsonElement),
+        "public" => new Public(),
+        "private" => new Private(),
+        _ => new Unrecognized(word),
     };
+    public sealed override string ToString() => Word;
 }
+
+/// <summary>Named storage that outlives the workloads mounting it.</summary>
+public sealed record Volume
+{
+    [JsonPropertyName("id")] public required string Id { get; init; }
+    /// <summary>Machines that can mount the volume at one time. Defaults to <c>single-machine</c>. On machines, the other choices need a shared filesystem as <c>storage</c>. (default: "single-machine")</summary>
+    [JsonPropertyName("access")] public required VolumeAccess Access { get; init; }
+    /// <summary>Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</summary>
+    [JsonPropertyName("aliases")] public IReadOnlyList<string>? Aliases { get; init; }
+    /// <summary>Permissions of the volume's root directory. They are set when the directory is created and when you change them. What programs change stays.</summary>
+    [JsonPropertyName("mode")] public string? Mode { get; init; }
+    /// <summary>Owner of the volume's root directory in numbers, as <c>user</c> or <c>user:group</c>. It is set when the directory is created and when you change it. What programs change stays.</summary>
+    [JsonPropertyName("owner")] public string? Owner { get; init; }
+    /// <summary>Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</summary>
+    [JsonPropertyName("protect")] public bool? Protect { get; init; }
+    /// <summary>Space for everything the volume holds: all versions it keeps, and a restore beside the present data. A cluster requests it for the volume's claim, and grows it when you raise it. Docker sets no limit on a machine. Leave it out beside <c>storage</c>.</summary>
+    [JsonPropertyName("size")] public string? Size { get; init; }
+    /// <summary>Disk or shared filesystem that holds the volume. Omit to keep it where its programs run: in Docker on their machine, or in the default storage of their cluster.</summary>
+    [JsonPropertyName("storage")] public string? Storage { get; init; }
+}
+
+/// <summary>Machines that can mount a volume at one time.</summary>
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
+public union VolumeAccess(VolumeAccessVersions, VolumeAccessName, JsonElement);
 
 [JsonConverter(typeof(WordConverter<VolumeAccessName>))]
 public closed record VolumeAccessName : IWord<VolumeAccessName>
 {
     private VolumeAccessName(string word) => Word = word;
-
     public string Word { get; }
 
     /// <summary>Keep the programs that mount the volume on one machine.</summary>
     public sealed record SingleMachine() : VolumeAccessName("single-machine");
-
     /// <summary>Let programs on several machines read and write.</summary>
     public sealed record Shared() : VolumeAccessName("shared");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : VolumeAccessName(Word);
 
@@ -20721,56 +15568,23 @@ public closed record VolumeAccessName : IWord<VolumeAccessName>
         "shared" => new Shared(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
 /// <summary>Let programs on several machines read one published version. Programs change to another version one copy after the other.</summary>
-public sealed record VolumeAccessVersions
-{
-    [JsonPropertyName("versions")] public required VolumeVersions Versions { get; init; }
-}
+public sealed record VolumeAccessVersions { [JsonPropertyName("versions")] public required VolumeVersions Versions { get; init; } }
 
-[JsonUnion(TypeClassifier = typeof(VolumeKeyClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union VolumeKey(VolumeKeyImage, VolumeKeyDeclared, JsonElement);
 
-public sealed class VolumeKeyClassifier : Operations.AlternativeClassifier<VolumeKey>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("image") => typeof(VolumeKeyImage),
-        _ when value.Has("declared") => typeof(VolumeKeyDeclared),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record VolumeKeyDeclared { [JsonPropertyName("declared")] public required string Declared { get; init; } }
 
-public sealed record VolumeKeyDeclared
-{
-    [JsonPropertyName("declared")] public required string Declared { get; init; }
-}
+public sealed record VolumeKeyImage { [JsonPropertyName("image")] public required MountPoint Image { get; init; } }
 
-public sealed record VolumeKeyImage
-{
-    [JsonPropertyName("image")] public required MountPoint Image { get; init; }
-}
-
-[JsonUnion(TypeClassifier = typeof(VolumeLayoutClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union VolumeLayout(VolumeLayoutFiles, VolumeLayoutVersions, JsonElement);
 
-public sealed class VolumeLayoutClassifier : Operations.AlternativeClassifier<VolumeLayout>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("files") => typeof(VolumeLayoutFiles),
-        _ when value.Has("versions") => typeof(VolumeLayoutVersions),
-        _ => typeof(JsonElement),
-    };
-}
-
-public sealed record VolumeLayoutFiles
-{
-    [JsonPropertyName("files")] public required VolumeLayoutFilesFields Files { get; init; }
-}
+public sealed record VolumeLayoutFiles { [JsonPropertyName("files")] public required VolumeLayoutFilesFields Files { get; init; } }
 
 public sealed record VolumeLayoutFilesFields
 {
@@ -20784,15 +15598,9 @@ public sealed record VolumeLayoutPublished
     [JsonPropertyName("folder")] public required Guid Folder { get; init; }
 }
 
-public sealed record VolumeLayoutVersions
-{
-    [JsonPropertyName("versions")] public required VolumeLayoutVersionsFields Versions { get; init; }
-}
+public sealed record VolumeLayoutVersions { [JsonPropertyName("versions")] public required VolumeLayoutVersionsFields Versions { get; init; } }
 
-public sealed record VolumeLayoutVersionsFields
-{
-    [JsonPropertyName("published"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required VolumeLayoutPublished? Published { get; init; }
-}
+public sealed record VolumeLayoutVersionsFields { [JsonPropertyName("published"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required VolumeLayoutPublished? Published { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record VolumeMoveInput
@@ -20807,40 +15615,21 @@ public sealed record VolumeMoveInput
     [JsonPropertyName("course")] public Course? Course { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(VolumeMoveStageClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union VolumeMoveStage(VolumeMoveStageMoved, VolumeMoveStageName, JsonElement);
 
-public sealed class VolumeMoveStageClassifier : Operations.AlternativeClassifier<VolumeMoveStage>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("moved") => typeof(VolumeMoveStageMoved),
-        _ when value.ValueKind is JsonValueKind.String => typeof(VolumeMoveStageName),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record VolumeMoveStageMoved { [JsonPropertyName("moved")] public required VolumeMoveStageMovedFields Moved { get; init; } }
 
-public sealed record VolumeMoveStageMoved
-{
-    [JsonPropertyName("moved")] public required VolumeMoveStageMovedFields Moved { get; init; }
-}
-
-public sealed record VolumeMoveStageMovedFields
-{
-    [JsonPropertyName("at")] public required string At { get; init; }
-}
+public sealed record VolumeMoveStageMovedFields { [JsonPropertyName("at")] public required string At { get; init; } }
 
 [JsonConverter(typeof(WordConverter<VolumeMoveStageName>))]
 public closed record VolumeMoveStageName : IWord<VolumeMoveStageName>
 {
     private VolumeMoveStageName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Copying() : VolumeMoveStageName("copying");
-
     public sealed record Following() : VolumeMoveStageName("following");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : VolumeMoveStageName(Word);
 
@@ -20850,7 +15639,6 @@ public closed record VolumeMoveStageName : IWord<VolumeMoveStageName>
         "following" => new Following(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -20865,34 +15653,14 @@ public sealed record VolumeMoveTransfer
     [JsonPropertyName("copy")] public Upload? Copy { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(VolumePlaceClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union VolumePlace(VolumePlaceDocker, VolumePlaceClaim, VolumePlaceDirectory, JsonElement);
 
-public sealed class VolumePlaceClassifier : Operations.AlternativeClassifier<VolumePlace>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("docker") => typeof(VolumePlaceDocker),
-        _ when value.Has("claim") => typeof(VolumePlaceClaim),
-        _ when value.Has("directory") => typeof(VolumePlaceDirectory),
-        _ => typeof(JsonElement),
-    };
-}
+public sealed record VolumePlaceClaim { [JsonPropertyName("claim")] public required VolumePlaceClaimFields Claim { get; init; } }
 
-public sealed record VolumePlaceClaim
-{
-    [JsonPropertyName("claim")] public required VolumePlaceClaimFields Claim { get; init; }
-}
+public sealed record VolumePlaceClaimFields { [JsonPropertyName("uid")] public required string Uid { get; init; } }
 
-public sealed record VolumePlaceClaimFields
-{
-    [JsonPropertyName("uid")] public required string Uid { get; init; }
-}
-
-public sealed record VolumePlaceDirectory
-{
-    [JsonPropertyName("directory")] public required VolumePlaceDirectoryFields Directory { get; init; }
-}
+public sealed record VolumePlaceDirectory { [JsonPropertyName("directory")] public required VolumePlaceDirectoryFields Directory { get; init; } }
 
 public sealed record VolumePlaceDirectoryFields
 {
@@ -20901,15 +15669,9 @@ public sealed record VolumePlaceDirectoryFields
     [JsonPropertyName("layout")] public required VolumeLayout Layout { get; init; }
 }
 
-public sealed record VolumePlaceDocker
-{
-    [JsonPropertyName("docker")] public required VolumePlaceDockerFields Docker { get; init; }
-}
+public sealed record VolumePlaceDocker { [JsonPropertyName("docker")] public required VolumePlaceDockerFields Docker { get; init; } }
 
-public sealed record VolumePlaceDockerFields
-{
-    [JsonPropertyName("created"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Created { get; init; }
-}
+public sealed record VolumePlaceDockerFields { [JsonPropertyName("created"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Created { get; init; } }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record VolumePublishInput
@@ -21027,46 +15789,25 @@ public sealed record VpcSubnet
     [JsonPropertyName("protect")] public bool? Protect { get; init; }
 }
 
-[JsonUnion(TypeClassifier = typeof(WaitClassifier))]
+[JsonUnion(TypeClassifier = typeof(CaseClassifier))]
 public union Wait(WaitValues, WaitName, JsonElement);
-
-public sealed class WaitClassifier : Operations.AlternativeClassifier<Wait>
-{
-    protected override System.Type? Select(JsonElement value) => value switch
-    {
-        _ when value.Has("values") => typeof(WaitValues),
-        _ when value.ValueKind is JsonValueKind.String => typeof(WaitName),
-        _ => typeof(JsonElement),
-    };
-}
 
 [JsonConverter(typeof(WordConverter<WaitEventType>))]
 public closed record WaitEventType : IWord<WaitEventType>
 {
     private WaitEventType(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Activity() : WaitEventType("Activity");
-
     public sealed record Buffer() : WaitEventType("Buffer");
-
     public sealed record Client() : WaitEventType("Client");
-
     public sealed record Extension() : WaitEventType("Extension");
-
     public sealed record Io() : WaitEventType("IO");
-
     public sealed record Ipc() : WaitEventType("IPC");
-
     public sealed record Lock() : WaitEventType("Lock");
-
     public sealed record LwLock() : WaitEventType("LWLock");
-
     public sealed record Timeout() : WaitEventType("Timeout");
-
     public sealed record Unknown() : WaitEventType("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : WaitEventType(Word);
 
@@ -21084,7 +15825,6 @@ public closed record WaitEventType : IWord<WaitEventType>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -21092,17 +15832,12 @@ public closed record WaitEventType : IWord<WaitEventType>
 public closed record WaitName : IWord<WaitName>
 {
     private WaitName(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record End() : WaitName("end");
-
     public sealed record Success() : WaitName("success");
-
     public sealed record Release() : WaitName("release");
-
     public sealed record Restore() : WaitName("restore");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : WaitName(Word);
 
@@ -21114,14 +15849,10 @@ public closed record WaitName : IWord<WaitName>
         "restore" => new Restore(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
-public sealed record WaitValues
-{
-    [JsonPropertyName("values")] public required IReadOnlyList<string> Values { get; init; }
-}
+public sealed record WaitValues { [JsonPropertyName("values")] public required IReadOnlyList<string> Values { get; init; } }
 
 public sealed record Waiting
 {
@@ -21142,25 +15873,16 @@ public sealed record WaitingApp
 public closed record WalReceiverStatus : IWord<WalReceiverStatus>
 {
     private WalReceiverStatus(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Starting() : WalReceiverStatus("starting");
-
     public sealed record Connecting() : WalReceiverStatus("connecting");
-
     public sealed record Streaming() : WalReceiverStatus("streaming");
-
     public sealed record Waiting() : WalReceiverStatus("waiting");
-
     public sealed record Restarting() : WalReceiverStatus("restarting");
-
     public sealed record Stopping() : WalReceiverStatus("stopping");
-
     public sealed record Stopped() : WalReceiverStatus("stopped");
-
     public sealed record Unknown() : WalReceiverStatus("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : WalReceiverStatus(Word);
 
@@ -21176,7 +15898,6 @@ public closed record WalReceiverStatus : IWord<WalReceiverStatus>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -21191,21 +15912,14 @@ public sealed record WalSender
 public closed record WalSenderState : IWord<WalSenderState>
 {
     private WalSenderState(string word) => Word = word;
-
     public string Word { get; }
 
     public sealed record Startup() : WalSenderState("startup");
-
     public sealed record Backup() : WalSenderState("backup");
-
     public sealed record Catchup() : WalSenderState("catchup");
-
     public sealed record Streaming() : WalSenderState("streaming");
-
     public sealed record Stopping() : WalSenderState("stopping");
-
     public sealed record Unknown() : WalSenderState("unknown");
-
     /// <summary>Word that the schema of this version does not name.</summary>
     public sealed record Unrecognized(string Word) : WalSenderState(Word);
 
@@ -21219,7 +15933,6 @@ public closed record WalSenderState : IWord<WalSenderState>
         "unknown" => new Unknown(),
         _ => new Unrecognized(word),
     };
-
     public sealed override string ToString() => Word;
 }
 
@@ -21228,8 +15941,6 @@ public sealed record WalSenderStatus
     [JsonPropertyName("client")] public required string Client { get; init; }
     [JsonPropertyName("state")] public required WalSenderState State { get; init; }
     [JsonPropertyName("sync_state")] public required SyncState SyncState { get; init; }
-    [JsonPropertyName("write_lag"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? WriteLag { get; init; }
-    [JsonPropertyName("flush_lag"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? FlushLag { get; init; }
     [JsonPropertyName("replay_lag"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required double? ReplayLag { get; init; }
     [JsonPropertyName("replay_lag_bytes"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required ulong? ReplayLagBytes { get; init; }
 }
@@ -21240,7 +15951,7 @@ public sealed record Window
     [JsonPropertyName("closes")] public required string Closes { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(Operations.CaseClassifier<WithdrawalCause>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "kind", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(WithdrawalCauseUnserving), "unserving")]
 [JsonDerivedType(typeof(WithdrawalCauseUnreached), "unreached")]
 [JsonDerivedType(typeof(WithdrawalCauseRequested), "requested")]
@@ -21259,30 +15970,13 @@ public sealed record WithdrawalCauseLeaving : WithdrawalCause;
 
 public sealed record WithdrawalCauseLost : WithdrawalCause;
 
-public sealed record WithdrawalCauseRequested : WithdrawalCause
-{
-    [JsonPropertyName("holder")] public required ClaimRemovalHolder Holder { get; init; }
-}
+public sealed record WithdrawalCauseRequested : WithdrawalCause { [JsonPropertyName("holder")] public required ClaimRemovalHolder Holder { get; init; } }
 
 public sealed record WithdrawalCauseUndeclared : WithdrawalCause;
 
-public sealed record WithdrawalCauseUnreached : WithdrawalCause
-{
-    [JsonPropertyName("evidence")] public required string Evidence { get; init; }
-}
+public sealed record WithdrawalCauseUnreached : WithdrawalCause { [JsonPropertyName("evidence")] public required string Evidence { get; init; } }
 
-public sealed record WithdrawalCauseUnserving : WithdrawalCause
-{
-    [JsonPropertyName("evidence")] public required string Evidence { get; init; }
-}
-
-public sealed record WithdrawnData
-{
-    [JsonPropertyName("data")] public required Data Data { get; init; }
-    [JsonPropertyName("on")] public required string On { get; init; }
-    [JsonPropertyName("owners")] public required IReadOnlyList<string> Owners { get; init; }
-    [JsonPropertyName("outcome")] public required RestoreOutcome Outcome { get; init; }
-}
+public sealed record WithdrawalCauseUnserving : WithdrawalCause { [JsonPropertyName("evidence")] public required string Evidence { get; init; } }
 
 public sealed record WithheldSnapshot
 {
@@ -21367,7 +16061,7 @@ public sealed record WorkloadRunInput
     [JsonPropertyName("id")] public Guid? Id { get; init; }
 }
 
-[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(Operations.CaseClassifier<WorkloadRunStatus>))]
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "state", TypeClassifier = typeof(CaseClassifier))]
 [JsonDerivedType(typeof(WorkloadRunStatusExited), "exited")]
 [JsonDerivedType(typeof(WorkloadRunStatusStopping), "stopping")]
 [JsonDerivedType(typeof(WorkloadRunStatusUnknown), "unknown")]
@@ -21386,29 +16080,18 @@ public sealed record WorkloadRunStatusUnrecognized : WorkloadRunStatus
 public sealed record WorkloadRunStatusExited : WorkloadRunStatus
 {
     [JsonPropertyName("ended")] public required string Ended { get; init; }
-    [JsonPropertyName("code"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required uint? Code { get; init; }
-    [JsonPropertyName("signal"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required int? Signal { get; init; }
-    [JsonPropertyName("timedOut")] public required bool TimedOut { get; init; }
+    [JsonPropertyName("exit"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Exit? Exit { get; init; }
     [JsonPropertyName("output"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Output { get; init; }
     [JsonPropertyName("reason"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Reason { get; init; }
 }
 
 public sealed record WorkloadRunStatusQueued : WorkloadRunStatus;
 
-public sealed record WorkloadRunStatusRunning : WorkloadRunStatus
-{
-    [JsonPropertyName("began")] public required string Began { get; init; }
-}
+public sealed record WorkloadRunStatusRunning : WorkloadRunStatus { [JsonPropertyName("began")] public required string Began { get; init; } }
 
-public sealed record WorkloadRunStatusSkipped : WorkloadRunStatus
-{
-    [JsonPropertyName("reason")] public required Skip Reason { get; init; }
-}
+public sealed record WorkloadRunStatusSkipped : WorkloadRunStatus { [JsonPropertyName("reason")] public required Skip Reason { get; init; } }
 
-public sealed record WorkloadRunStatusStarting : WorkloadRunStatus
-{
-    [JsonPropertyName("sent")] public required string Sent { get; init; }
-}
+public sealed record WorkloadRunStatusStarting : WorkloadRunStatus { [JsonPropertyName("sent")] public required string Sent { get; init; } }
 
 public sealed record WorkloadRunStatusStopping : WorkloadRunStatus
 {
@@ -21445,38 +16128,6 @@ public sealed record Written
     [JsonPropertyName("removed")] public required IReadOnlyList<string> Removed { get; init; }
     [JsonPropertyName("kept")] public required IReadOnlyList<string> Kept { get; init; }
     [JsonPropertyName("refreshed")] public required IReadOnlyList<string> Refreshed { get; init; }
-}
-
-public sealed record ZoneSurvey
-{
-    [JsonPropertyName("managed")] public required IReadOnlyList<string> Managed { get; init; }
-    [JsonPropertyName("resources")] public required IReadOnlyList<SurveyedZone> Resources { get; init; }
-    [JsonPropertyName("absent")] public IReadOnlyList<string>? Absent { get; init; }
-    [JsonPropertyName("failures")] public IReadOnlyList<string>? Failures { get; init; }
-}
-
-[JsonConverter(typeof(WordConverter<ZoneVisibility>))]
-public closed record ZoneVisibility : IWord<ZoneVisibility>
-{
-    private ZoneVisibility(string word) => Word = word;
-
-    public string Word { get; }
-
-    public sealed record Public() : ZoneVisibility("public");
-
-    public sealed record Private() : ZoneVisibility("private");
-
-    /// <summary>Word that the schema of this version does not name.</summary>
-    public sealed record Unrecognized(string Word) : ZoneVisibility(Word);
-
-    public static ZoneVisibility Parse(string word) => word switch
-    {
-        "public" => new Public(),
-        "private" => new Private(),
-        _ => new Unrecognized(word),
-    };
-
-    public sealed override string ToString() => Word;
 }
 
 [JsonConverter(typeof(EffectStorageFieldsIdentitiesItem.Converter))]

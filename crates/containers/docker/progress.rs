@@ -3,13 +3,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Report;
 use std::sync::{Arc, nonpoison::Mutex};
 
+use bytesize::ByteSize;
+use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana_terminal::console::OutputStream;
 
-use crate::output::LineBuffer;
+use crate::containers::logs::LineBuffer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [EVENTS]
 
 pub type Observer = Arc<dyn Fn(Progress) + Send + Sync>;
 
@@ -66,6 +70,87 @@ impl<T, E: core::error::Error> From<&Result<T, E>> for Event {
         }
     }
 }
+
+// --- [ACTIVITIES]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display("{step}{}", transfer.map_or_default(|transfer| format!(" {transfer}")))]
+pub struct Activity {
+    pub step: String,
+    pub transfer: Option<Transfer>,
+    #[schemars(with = "String")]
+    pub since: Timestamp,
+}
+
+impl Activity {
+    pub fn position(&self, parts: u64) -> (String, Option<u64>) {
+        (self.step.clone(), self.transfer.and_then(|transfer| transfer.done_bytes.checked_mul(parts)?.checked_div(transfer.total_bytes?.get())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display("{}{}", ByteSize(*done_bytes), total_bytes.map_or_default(|total| format!(" of {}", ByteSize(total.get()))))]
+#[expect(clippy::struct_field_names, reason = "Programs read both numbers from JSON, where only the name can hold the unit")]
+pub struct Transfer {
+    pub done_bytes: u64,
+    pub total_bytes: Option<NonZero<u64>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Steps {
+    running: Vec<RunningStep>,
+    reported: Option<(Activity, Timestamp)>,
+}
+
+impl Steps {
+    pub fn activity(&self) -> Option<&Activity> { self.reported.as_ref().map(|(activity, _)| activity) }
+
+    pub fn advance(&mut self, Progress { step, event }: Progress, at: Timestamp) -> bool {
+        const INTERVAL: SignedDuration = SignedDuration::from_millis(100);
+        let whole = step.parent.as_ref().filter(|parent| step.id == format!("{parent}/{}", step.name));
+        let transfers = self.running.iter_mut().find(|running| running.step.id == *whole.unwrap_or(&step.id)).map(|running| &mut running.transfers);
+        match event {
+            Event::Started if whole.is_none() => self.running.push(RunningStep { step, since: at, transfers: BTreeMap::new() }),
+            Event::Completed { .. } | Event::Failed { .. } if whole.is_none() => self.running.retain(|running| running.step.id != step.id && running.step.parent.as_ref() != Some(&step.id)),
+            Event::Advanced { done, total } => transfers.into_iter().for_each(|parts| _ = parts.insert(step.id.clone(), Transfer { done_bytes: done, total_bytes: total })),
+            Event::Completed { .. } => {
+                let part = transfers.and_then(|parts| parts.get_mut(&step.id));
+                part.into_iter().for_each(|part| part.done_bytes = part.total_bytes.map_or(part.done_bytes, NonZero::get));
+            }
+            Event::Started | Event::Failed { .. } | Event::Output { .. } | Event::Warning { .. } => (),
+        }
+        let part = |whole: &RunningStep| self.running.iter().find(|running| running.step.parent.as_ref() == Some(&whole.step.id));
+        let next = self.running.first().map(|whole| part(whole).unwrap_or(whole).activity());
+        let is_due = match (&self.reported, &next) {
+            (Some((reported, last)), Some(next)) => reported.step != next.step || reported != next && at.duration_since(*last) >= INTERVAL,
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+        };
+        if is_due {
+            self.reported = next.map(|activity| (activity, at));
+        }
+        is_due
+    }
+}
+
+#[derive(Debug)]
+struct RunningStep {
+    step: Step,
+    since: Timestamp,
+    transfers: BTreeMap<String, Transfer>,
+}
+
+impl RunningStep {
+    fn activity(&self) -> Activity {
+        let done_bytes = self.transfers.values().map(|transfer| transfer.done_bytes).sum();
+        let total_bytes = self.transfers.values().map(|transfer| transfer.total_bytes.map(NonZero::get)).sum::<Option<u64>>().and_then(NonZero::new);
+        Activity { step: self.step.name.clone(), transfer: (!self.transfers.is_empty()).then_some(Transfer { done_bytes, total_bytes }), since: self.since }
+    }
+}
+
+// --- [REPORTERS]
 
 #[derive(derive_more::Debug)]
 pub struct Reporter {

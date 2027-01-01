@@ -8,7 +8,7 @@ use crate::declaration::Body;
 
 crate::declaration::types! {
     /// Smallest and largest compute of a Neon server.
-    Autoscaling from serde_json::Value;
+    Autoscaling;
     /// Time such as `5m`, or `never` for compute that always runs.
     SuspendTimeout from &str, String;
     Postgres by postgres;

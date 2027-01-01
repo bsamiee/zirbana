@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
 use crate::job::{CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, JobKey, JobStatus, Lease, NewJob, Occurrence, PendingEffect, Replay};
-use crate::operation::{Answer, Operation, SignalResult, truncate_interval};
+use crate::operation::{Answer, Operation, Reservation, SignalResult, truncate_interval};
 use crate::schedule::PositiveDuration;
 use crate::store::{DeliveryChange, LeaseGrant, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, Store, WorkerRecord};
 use crate::worker::Worker;
@@ -50,7 +50,7 @@ impl MemoryQueue {
 
     pub fn cancel(&self, id: Uuid) -> bool {
         self.locked(|state, now| {
-            let open = state.jobs.get(&id).is_some_and(Job::is_open).then(|| state.remove(id)).flatten();
+            let open = state.take(id, Job::is_open);
             open.map(|job| state.end(job, Some(DeadLetterCause::Cancelled), now)).is_some()
         })
     }
@@ -67,11 +67,9 @@ impl MemoryQueue {
 
     pub fn route_to_version(&self, version: &str) -> usize {
         self.locked(|state, _| {
-            let started = state.jobs.values_mut().filter(|job| job.is_open()).filter(|job| job.attempt > 0 || !job.steps.is_empty() || !matches!(job.run_version, RunVersion::Preferred(None)));
-            let routed = started.filter(|job| !matches!(&job.run_version, RunVersion::Required(required) if required == version)).fold(0, |count, job| {
-                job.run_version = RunVersion::Required(version.to_owned());
-                count + 1
-            });
+            let required = Some(RunVersion { name: version.to_owned(), is_required: true });
+            let started = state.jobs.values_mut().filter(|job| job.is_open() && (job.attempt > 0 || !job.steps.is_empty() || job.run_version.is_some()));
+            let routed = started.filter_map(|job| (job.run_version != required).then(|| job.run_version.clone_from(&required))).count();
             state.changed.send_if_modified(|()| routed > 0);
             routed
         })
@@ -138,26 +136,19 @@ struct Job {
     attempt: u32 = 0,
     failure: Option<String> = None,
     released_at: Option<Timestamp> = None,
-    run_version: RunVersion = RunVersion::Preferred(None),
-    steps: BTreeMap<(Option<Uuid>, Uuid), Record> = BTreeMap::new(),
+    run_version: Option<RunVersion> = None,
+    steps: BTreeMap<Uuid, Record> = BTreeMap::new(),
 }
 
 impl Job {
     const fn is_open(&self) -> bool { !matches!(self.stage, Stage::Ended { .. }) }
 
-    const fn visible(&self) -> Option<Instant> {
+    fn visibility_and_expiry(&self, retention: Duration) -> (Option<Instant>, Option<Instant>) {
         match self.stage {
-            Stage::Waiting(at) | Stage::Leased { until: at, .. } => Some(at),
-            Stage::Ended { .. } => None,
-        }
-    }
-
-    fn expiry(&self, retention: Duration) -> Option<Instant> {
-        match self.stage {
-            Stage::Waiting(visible) | Stage::Leased { until: visible, .. } => self.deadline.map(|deadline| deadline.at.max(visible)),
+            Stage::Waiting(visible) | Stage::Leased { until: visible, .. } => (Some(visible), self.deadline.map(|deadline| deadline.at.max(visible))),
             Stage::Ended { at, cause } => {
                 let is_released = self.released_at.is_some() || matches!(cause, None | Some(DeadLetterCause::Cancelled));
-                (is_released && !self.steps.values().any(Record::is_pending)).then(|| at.at + retention)
+                (None, (is_released && !self.steps.values().any(Record::is_pending)).then(|| at.at + retention))
             }
         }
     }
@@ -174,8 +165,8 @@ impl Job {
 
     fn letter(&self) -> Option<DeadLetter> {
         let Stage::Ended { at, cause: Some(cause) } = self.stage else { return None };
-        let pending = self.steps.iter().filter(|(_, record)| record.is_pending());
-        let pending_effects = pending.map(|(&(parent, key), record)| PendingEffect { key, name: record.operation.name().to_owned(), parent, receipt: record.receipt.clone() }).collect::<Vec<_>>();
+        let pending = self.steps.values().filter(|record| record.is_pending()).map(|record| &record.step);
+        let pending_effects = pending.map(|step| PendingEffect { key: step.id, name: step.operation.name().to_owned(), parent: step.parent, receipt: step.receipt.clone() }).collect::<Vec<_>>();
         (cause != DeadLetterCause::Cancelled || !pending_effects.is_empty()).then(|| DeadLetter {
             id: self.id,
             attempt: self.attempt,
@@ -193,31 +184,33 @@ impl Job {
     }
 
     fn has_unread(&self, delivery: Uuid, parent: Option<Uuid>) -> bool {
-        self.steps.range((parent, Uuid::nil())..=(parent, Uuid::max())).any(|(_, record)| record.delivery != delivery || record.result.is_none())
+        self.steps.values().any(|Record { step, .. }| step.parent == parent && (step.lease.delivery != delivery || step.result.is_none()))
     }
 
-    fn admits(&self, StepRequest { lease, id, operation, parent, result, .. }: &StepRequest) -> bool {
-        match self.steps.get(&(*parent, *id)) {
-            Some(record) => discriminant(&record.operation) == discriminant(operation) && (record.result.is_some() || result.is_none() || !self.has_unread(lease.delivery, Some(*id))),
-            None => operation.suspends() || !self.steps.values().any(|record| record.is_pending() && record.delivery != lease.delivery && record.operation.name() == operation.name()),
+    fn admits(&self, StepRequest { lease, id, operation, result, .. }: &StepRequest) -> bool {
+        match self.steps.get(id) {
+            Some(Record { step, .. }) => discriminant(&step.operation) == discriminant(operation) && (step.result.is_some() || result.is_none() || !self.has_unread(lease.delivery, Some(*id))),
+            None => operation.suspends() || !self.steps.values().any(|record| record.is_pending() && record.step.lease.delivery != lease.delivery && record.step.operation.name() == operation.name()),
         }
     }
 
     fn record(&mut self, step: &StepRequest, signals: &BTreeMap<String, (Instant, Box<RawValue>)>, now: Instant) -> Result<Answer, JobsError> {
-        let StepRequest { lease, id, operation, parent, result, receipt } = step;
-        self.admits(step).ok_or_else(|| JobsError::Diverged { id: lease.id, step: Some(operation.name().to_owned()) })?;
-        let place = (*parent, *id);
-        let is_known = self.steps.contains_key(&place);
-        if let (false, RunVersion::Preferred(preferred), Stage::Leased { version, .. }) = (is_known, &mut self.run_version, &self.stage) {
-            preferred.clone_from(version);
+        self.admits(step).ok_or_else(|| JobsError::Diverged { id: self.id, step: Some(step.operation.name().to_owned()) })?;
+        let (is_known, is_required) = (self.steps.contains_key(&step.id), self.run_version.as_ref().is_some_and(|run| run.is_required));
+        if let (false, false, Stage::Leased { version, .. }) = (is_known, is_required, &self.stage) {
+            self.run_version = version.clone().map(|name| RunVersion { name, is_required });
         }
-        let record = self.steps.entry(place).or_insert_with(|| Record { delivery: lease.delivery, operation: operation.clone(), deadline: operation.delay().map(|delay| now + delay), .. });
-        record.delivery = lease.delivery;
-        if record.result.is_none() {
-            record.result = record.resolve(result.as_deref(), signals, now)?;
-            record.receipt = receipt.clone().or_else(|| record.receipt.take());
+        let record = self.steps.entry(step.id).or_insert_with(|| Record { step: step.clone(), deadline: step.operation.delay().map(|delay| now + delay) });
+        record.step.lease = step.lease;
+        if record.step.result.is_none() {
+            record.step.result = record.resolve(step.result.as_deref(), signals, now)?;
+            record.step.receipt = step.receipt.clone().or_else(|| record.step.receipt.take());
         }
-        step.answer(record.result.clone(), is_known, record.receipt.clone().filter(|_| record.is_pending()))
+        match &record.step.result {
+            Some(result) => Ok(Answer::Recorded(result.clone())),
+            None if step.operation.suspends() => Err(step.lease.revoked(CancellationReason::Suspended)),
+            None => Ok(Answer::Opened(Reservation { key: step.id, unknown: is_known, receipt: record.step.receipt.clone() })),
+        }
     }
 }
 
@@ -232,28 +225,28 @@ impl Stage {
     fn leased(delivery: Uuid, config: &WorkerConfig, now: Moment) -> Self { Self::Leased { until: now.at + config.lease.get(), delivery, version: config.version.clone() } }
 }
 
-#[derive(Debug)]
-enum RunVersion {
-    Preferred(Option<String>),
-    Required(String),
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunVersion {
+    name: String,
+    is_required: bool,
 }
 
 #[derive(Debug)]
 struct Record {
-    delivery: Uuid,
-    operation: Operation,
+    step: StepRequest,
     deadline: Option<Instant>,
-    result: Option<Box<RawValue>> = None,
-    receipt: Option<String> = None,
 }
 
 impl Record {
-    const fn is_pending(&self) -> bool { matches!(self.operation, Operation::Effect { .. }) && self.result.is_none() }
-    fn is_answered_by(&self, signal: &str, now: Instant) -> bool { self.result.is_none() && matches!(&self.operation, Operation::Wait { name, .. } if name == signal) && self.deadline >= Some(now) }
+    const fn is_pending(&self) -> bool { matches!(self.step.operation, Operation::Effect { .. }) && self.step.result.is_none() }
+
+    fn is_answered_by(&self, signal: &str, now: Instant) -> bool {
+        self.step.result.is_none() && matches!(&self.step.operation, Operation::Wait { name, .. } if name == signal) && self.deadline >= Some(now)
+    }
 
     fn resolve(&self, result: Option<&RawValue>, signals: &BTreeMap<String, (Instant, Box<RawValue>)>, now: Instant) -> Result<Option<Box<RawValue>>, JobsError> {
         let is_due = self.deadline.is_some_and(|due| due <= now);
-        Ok(match &self.operation {
+        Ok(match &self.step.operation {
             Operation::Step { .. } | Operation::Effect { .. } | Operation::Completion => result.map(ToOwned::to_owned),
             Operation::Sleep { .. } => is_due.then(|| RawValue::TRUE.to_owned()),
             Operation::Wait { name, .. } => {
@@ -314,15 +307,17 @@ impl State {
     }
 
     fn insert(&mut self, job: Job) {
-        self.visible.extend(job.visible().map(|at| (at, job.id)));
-        self.expiries.extend(job.expiry(self.retention).map(|at| (at, job.id)));
+        let (visible, expiry) = job.visibility_and_expiry(self.retention);
+        self.visible.extend(visible.map(|at| (at, job.id)));
+        self.expiries.extend(expiry.map(|at| (at, job.id)));
         self.jobs.insert(job.id, job);
     }
 
-    fn remove(&mut self, id: Uuid) -> Option<Job> {
-        let job = self.jobs.remove(&id)?;
-        job.visible().into_iter().for_each(|at| _ = self.visible.remove(&(at, id)));
-        job.expiry(self.retention).into_iter().for_each(|at| _ = self.expiries.remove(&(at, id)));
+    fn take(&mut self, id: Uuid, is_taken: impl Fn(&Job) -> bool) -> Option<Job> {
+        let (_, job) = self.jobs.extract_if(id..=id, |_, job| is_taken(job)).next()?;
+        let (visible, expiry) = job.visibility_and_expiry(self.retention);
+        visible.into_iter().for_each(|at| _ = self.visible.remove(&(at, id)));
+        expiry.into_iter().for_each(|at| _ = self.expiries.remove(&(at, id)));
         Some(job)
     }
 
@@ -333,17 +328,13 @@ impl State {
     }
 
     fn end(&mut self, job: Job, cause: Option<DeadLetterCause>, at: Moment) {
-        match &job.sent.key {
-            Some(JobKey { name, retention: Some(length) }) => _ = self.keys.insert(name.clone(), KeyClaim { job: job.id, until: Some(at.at + length.get()) }),
-            Some(JobKey { name, retention: None }) => _ = self.keys.remove(name),
-            None => {}
-        }
+        let claim = job.sent.key.iter().map(|JobKey { name, retention }| (name.clone(), KeyClaim { job: job.id, until: Some(at.at + retention.map_or(Duration::ZERO, PositiveDuration::get)) }));
+        self.keys.extend(claim);
         self.insert(Job { stage: Stage::Ended { at, cause }, ..job });
     }
 
-    fn take_letter(&mut self, occurrence: Occurrence, is_taken: impl FnOnce(&DeadLetter) -> bool) -> Option<Job> {
-        let letter = self.jobs.get(&occurrence.id)?.letter().filter(|letter| letter.occurrence() == occurrence)?;
-        is_taken(&letter).then(|| self.remove(occurrence.id)).flatten()
+    fn take_letter(&mut self, occurrence: Occurrence, is_taken: impl Fn(&DeadLetter) -> bool) -> Option<Job> {
+        self.take(occurrence.id, |job| job.letter().is_some_and(|letter| letter.occurrence() == occurrence && is_taken(&letter)))
     }
 
     fn replay(&mut self, occurrence: Occurrence, now: Moment) -> Replay {
@@ -361,7 +352,7 @@ impl State {
     fn expire(&mut self, now: Moment) {
         let due = self.expiries.range(..=(now.at, Uuid::max())).map(|&(_, id)| id).collect::<Vec<_>>();
         for id in due {
-            match self.remove(id) {
+            match self.take(id, |_| true) {
                 Some(job) if job.is_open() => self.end(job, Some(DeadLetterCause::Expired), now),
                 Some(_) | None => self.keys.retain(|_, claim| claim.until.is_none_or(|until| until > now.at)),
             }
@@ -377,7 +368,7 @@ impl State {
     fn lease_one(&mut self, delivery: Uuid, config: &WorkerConfig, now: Moment) -> Option<LeaseGrant> {
         let job = loop {
             let (_, id) = self.first_visible(config.version.as_deref()).filter(|&(at, _)| at <= now.at)?;
-            let job = self.remove(id)?;
+            let job = self.take(id, |_| true)?;
             if job.attempt < config.retry.attempts.get() {
                 break job;
             }
@@ -387,43 +378,29 @@ impl State {
         let envelope =
             Envelope { lease, enqueued: job.enqueued.wall, deadline: job.deadline.map(|deadline| deadline.wall), position: None, headers: job.sent.headers.clone(), payload: job.sent.payload.clone() };
         let grant = LeaseGrant { envelope, remaining: job.deadline.map(|deadline| deadline.at.saturating_duration_since(now.at)) };
-        let run_version = match job.run_version {
-            RunVersion::Required(version) => RunVersion::Preferred(Some(version)),
-            preferred @ RunVersion::Preferred(_) => preferred,
-        };
+        let run_version = job.run_version.map(|run| RunVersion { is_required: false, ..run });
         self.insert(Job { stage: Stage::leased(delivery, config, now), attempt: lease.attempt.get(), run_version, ..job });
         Some(grant)
     }
 
     fn first_visible(&self, version: Option<&str>) -> Option<(Instant, Uuid)> {
-        let can_take = |(_, id): &&(Instant, Uuid)| self.jobs.get(id).is_some_and(|job| self.can_take(job, version));
-        self.visible.iter().filter(|_| !self.paused).find(can_take).copied()
+        let admits = |run: &RunVersion| Some(run.name.as_str()) == version || !run.is_required && !self.present.values().any(|living| *living == run.name);
+        let is_free = |(_, id): &&(Instant, Uuid)| self.jobs.get(id).is_some_and(|job| job.run_version.as_ref().is_none_or(admits));
+        self.visible.iter().filter(|_| !self.paused).find(is_free).copied()
     }
 
-    fn can_take(&self, job: &Job, version: Option<&str>) -> bool {
-        match &job.run_version {
-            RunVersion::Required(required) => Some(required.as_str()) == version,
-            RunVersion::Preferred(Some(preferred)) => Some(preferred.as_str()) == version || !self.present.values().any(|living| living == preferred),
-            RunVersion::Preferred(None) => true,
-        }
-    }
-
-    fn held(&mut self, lease: &Lease) -> Option<Job> {
-        let is_held = |job: &Job| matches!(job.stage, Stage::Leased { delivery, .. } if delivery == lease.delivery);
-        self.jobs.get(&lease.id).is_some_and(is_held).then(|| self.remove(lease.id)).flatten()
-    }
+    fn take_leased(&mut self, lease: &Lease) -> Option<Job> { self.take(lease.id, |job| matches!(job.stage, Stage::Leased { delivery, .. } if delivery == lease.delivery)) }
 
     fn update(&mut self, lease: &Lease, change: &DeliveryChange, config: &WorkerConfig, now: Moment) -> LeaseStatus {
-        let Some(job) = self.held(lease) else { return LeaseStatus::Lost };
+        let Some(job) = self.take_leased(lease) else { return LeaseStatus::Lost };
         match change {
             DeliveryChange::Renew => self.insert(Job { stage: Stage::leased(lease.delivery, config, now), ..job }),
             DeliveryChange::Release => self.enqueue(Job { attempt: job.attempt - 1, ..job }, now.at),
             DeliveryChange::Expire => self.end(Job { attempt: job.attempt - 1, ..job }, Some(DeadLetterCause::Expired), now),
+            DeliveryChange::Retry { reason, .. } | DeliveryChange::Dead { cause: DeadLetterCause::Attempts, reason } if job.deadline.is_some_and(|deadline| deadline.at <= now.at) =>
+                self.end(Job { failure: reason.clone(), ..job }, Some(DeadLetterCause::Expired), now),
             DeliveryChange::Retry { delay, reason } => self.enqueue(Job { failure: reason.clone(), ..job }, now.at + *delay),
-            DeliveryChange::Dead { cause, reason } => {
-                let is_overdue = *cause == DeadLetterCause::Attempts && job.deadline.is_some_and(|deadline| deadline.at <= now.at);
-                self.end(Job { failure: reason.clone(), ..job }, Some(if is_overdue { DeadLetterCause::Expired } else { *cause }), now);
-            }
+            DeliveryChange::Dead { cause, reason } => self.end(Job { failure: reason.clone(), ..job }, Some(*cause), now),
             DeliveryChange::Done if job.has_unread(lease.delivery, None) => {
                 self.end(Job { failure: None, ..job }, Some(DeadLetterCause::Diverged), now);
                 return LeaseStatus::Diverged;
@@ -435,14 +412,14 @@ impl State {
 
     fn record_step(&mut self, step: &StepRequest, now: Instant) -> Result<Answer, JobsError> {
         if step.operation == Operation::Completion {
-            return step.answer(None, false, None);
+            return Ok(Answer::Opened(Reservation { key: step.id, .. }));
         }
         self.delete_expired_signals(now);
-        let mut job = self.held(&step.lease).ok_or_else(|| step.lease.revoked(CancellationReason::Lost))?;
+        let mut job = self.take_leased(&step.lease).ok_or_else(|| step.lease.revoked(CancellationReason::Lost))?;
         let recorded = job.record(step, &self.signals, now);
         match &recorded {
             Err(JobsError::Revoked { reason: CancellationReason::Suspended, .. }) => {
-                let due = job.steps.get(&(step.parent, step.id)).and_then(|record| record.deadline);
+                let due = job.steps.get(&step.id).and_then(|record| record.deadline);
                 self.enqueue(Job { attempt: job.attempt - 1, ..job }, due.unwrap_or(now));
             }
             Ok(_) | Err(_) => self.insert(job),
@@ -457,7 +434,7 @@ impl State {
         let later = self.visible.range((now, Uuid::max())..).filter_map(|(_, id)| self.jobs.get(id));
         let woken = later.filter(is_woken).map(|job| job.id).collect::<Vec<_>>();
         signal.insert((now, payload));
-        woken.iter().for_each(|&id| self.remove(id).into_iter().for_each(|job| self.enqueue(job, now)));
+        woken.iter().for_each(|&id| self.take(id, |_| true).into_iter().for_each(|job| self.enqueue(job, now)));
         woken.len()
     }
 

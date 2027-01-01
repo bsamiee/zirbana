@@ -40,9 +40,8 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
         let mut checks = pin!(probe.checks());
         while let Some(check) = checks.next().await {
             store.record_checks(identity, [&check]).await?;
-            let now = Timestamp::now();
-            let report = store.evaluate(identity, &objective, now, now).await?;
-            store.observe(&report.definition(), &report.evaluation(), now, &receivers).await?;
+            let report = store.evaluate(identity, &objective, Timestamp::now()).await?;
+            store.observe(&report.evaluation(), &receivers).await?;
         }
         Ok::<_, Box<dyn Error>>(())
     };
@@ -61,13 +60,12 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
 - `0.999` over 30 days with a check each minute allows 43 failed minutes, the error budget
 - Rule `page=0.02:5m:1h` fires when the last hour spent over 2% of the error budget and the last 5 minutes fail at that rate too
 
-| [INDEX] | [FEATURE] | [ADDS]                                                                           |
-| :-----: | :-------- | :------------------------------------------------------------------------------- |
-|  [01]   | `probes`  | Network probes and objectives, enabled by default                                |
-|  [02]   | `storage` | SQLite observations, limits on metrics, alert history and notification delivery  |
-|  [03]   | `schema`  | JSON schemas for alerts, objectives, comparisons, contact, probes and deliveries |
+| [INDEX] | [FEATURE] | [ADDS]                                                                          |
+| :-----: | :-------- | :------------------------------------------------------------------------------ |
+|  [01]   | `probes`  | Network probes and objectives, enabled by default                               |
+|  [02]   | `storage` | SQLite observations, limits on metrics, alert history and notification delivery |
 
-`alerts`, `thresholds`, `schedules`, `comparison` and `contact` calculate from what you give them and need no feature.
+`alerts`, `thresholds`, `schedules`, `comparison` and `contact` calculate from what you give them and need no feature. Settings and reports implement `JsonSchema` of `schemars`.
 
 ## [01]-[PROBES]
 
@@ -118,13 +116,13 @@ pub async fn record_minute(store: &MonitoringStore, started: Timestamp, traffic:
 - Unread intervals count at worst as failed, with the requests of an average interval, or with one request while none was seen
 - `outages` begin with an interval that fails more often than the target allows, and end with one that does not
 
-Pass all results you have for a probe to `record_checks` in one call, as when a store begins with days of history. When results share a start, the one that counted more requests stays, then the one with more failures. `MonitoringStore` deletes checks after 90 days, and `retain` changes that. `retention` reads the ages in force. `evaluate` refuses a longer window. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#05-store).
+Pass all results you have for a probe to `record_checks` in one call, as when a store begins with days of history. When results share a start, the one that counted more requests stays, then the one with more failures. `latest_check` gives the newest start, where a program that counts requests goes on after a restart. `MonitoringStore` deletes checks after 90 days, and `retain` changes that. `retention` reads the ages in force. `evaluate` refuses a longer window, and one that ends ahead. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#05-store).
 
 ## [03]-[ALERTS]
 
 Each rule judges a subject and gives an `AlertState`. The states are ordered `Clear`, `Undetermined`, `Firing`, so `min` combines conditions that must all hold and `max` those of which one is enough.
 
-Call `observe` with an `Evaluation`: the rules of a definition, their alerts and how much of the subjects it covered. Each firing alert starts one `Occurrence`, which keeps its ID until it recovers.
+Call `observe` with an `Evaluation`: a definition, the time it was judged at, its rules, their alerts and how much of the subjects it covered. Each firing alert starts one `Occurrence`, which keeps its ID until it recovers.
 
 | [INDEX] | [COVERAGE]  | [ALERTS]                                                                                                 |
 | :-----: | :---------- | :------------------------------------------------------------------------------------------------------- |
@@ -159,6 +157,7 @@ zirbana-telemetry = { git = "https://github.com/bsamiee/zirbana", rev = "<revisi
 ```rust
 #![feature(default_field_values)]
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
 
@@ -171,13 +170,13 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
     let now = Timestamp::now();
     let (telemetry, store) = (TelemetryStore::new(file), MonitoringStore::new(file));
     let depth = MetricRule { rule: "queue-depth=above:1000:10m:3m".parse()?, metric: "queue.depth".to_owned(), origin: ServiceIdentity::default(), .. };
-    let (evaluation, failures) = store.evaluate_metrics("queue", &[depth], &telemetry, now).await?;
-    store.observe("queue", &evaluation, now, &[]).await?;
+    let (evaluation, failures) = store.evaluate_metrics("queue", &[depth], &telemetry, BTreeSet::new(), now).await?;
+    store.observe(&evaluation, &[]).await?;
     failures.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
 }
 ```
 
-When a metric cannot be read, its failure stands beside the evaluation. The others are judged, and open alerts turn undetermined unless they fire. `MetricRule::origin` selects the services whose series are judged. `MetricRule::reading` judges a counter by its `Rate` per second in place of its value, or by its `Increase` within the time the rule holds. `restarts=above:2:10m:3m` then fires after more than 2 restarts in 10 minutes. `except` leaves out series with a label.
+When a metric cannot be read, its failure stands beside the evaluation. The others are judged, and open alerts turn undetermined unless they fire. Pass the sources that gave no samples in place of the empty set, by the labels their series share, such as `host.name=web`. Their open alerts turn undetermined as well, and `absent` rules say nothing about them. `MetricRule::origin` selects the services whose series are judged. `MetricRule::reading` judges a counter by its `Rate` per second in place of its value, or by its `Increase` within the time the rule holds. `restarts=above:2:10m:3m` then fires after more than 2 restarts in 10 minutes. `except` leaves out series with a label.
 
 Rules have a text form, which `Display` writes and `FromStr` reads. It has no severity and reads as a warning.
 
@@ -195,8 +194,8 @@ Rules have a text form, which `Display` writes and `FromStr` reads. It has no se
 ### [03.2]-[DELIVERY]
 
 `observe` queues a notification for every receiver whose minimum severity the alert meets. `recipients` of the occurrence has one entry for each, with the delivery of the `firing` and, once the alert ended, of its `recovery`. Only a receiver that heard of the alert, or still will, gets the second one. Both ways to send take a definition and include its slash-delimited descendants:
-- `deliver_when_due` sends to one receiver while you read its stream, a new notification within a second and a repeated one after its delay
-- `deliver_to` sends once what is due by now, and stops when it has sent for as long as the receiver's timeout
+- `deliver_when_due` sends to one receiver what becomes due while you read its stream, within a second. It reports when it has sent something
+- `deliver_to` sends to one receiver what is due by now, and stops when it has sent for as long as the receiver's timeout
 
 `Delivery::state` says what became of a notification, `at` since or until when, and `outcome` what the last attempt brought, a receipt or a failure:
 
@@ -220,7 +219,7 @@ Rules have a text form, which `Display` writes and `FromStr` reads. It has no se
 - Peers share what a receiver asked for with `Retry-After`, also when the alert it refused is acknowledged
 - Refused notifications are offered again while the alert fires, and also after it ended if no receiver took it
 - `Receiver::with_delay` holds each notification back for that long. Use it on [monitors behind another](#034-peers)
-- `accepted` returns alert identities with a firing receipt in retained history
+- `accepted` returns which alerts of an evaluation have a firing receipt in retained history
 - `DeliveryReport::failures` names each failure with its cause, and `retry_at` the time of the next attempt
 
 When every receiver fails, no alert can say so. `unaccepted` lists the alerts that nobody took within a stated time, except those acknowledged. The time begins once a silence and the `with_delay` of the receiver have ended and the [monitors ahead](#034-peers) had their turn. Send a heartbeat to an outside service only while that list is empty.
@@ -243,7 +242,8 @@ Senders record each attempt before they make it. `in_doubt` of a delivery says t
 At the next due attempt, the sender repeats the notification. Webhooks, PagerDuty and mail get a key by which the receiver can recognize the repeat. Slack takes none, so `DeliveryReport::resent` names each notification that was sent to it again. A receiver that may have seen the firing still gets its recovery.
 
 - Refusal of a repeat leaves the earlier outcome unknown. Confirmation clears it
-- When the outcome was not recorded, `DeliveryError::Unrecorded` holds the receipt or refusal. Without a `source`, another sender took over meanwhile
+- Receipts count whenever they arrive, also after another sender has repeated the notification. Nobody sends it again then
+- When the store fails after an answer, `DeliveryError::Unrecorded` holds the receipt or refusal beside the failure of the store
 - Read `history` for what the current sender knows
 - `DeliveryError::kind` says in the words of `std::io::ErrorKind` whether to repeat, and `is_refusal` whether the receiver refused for good
 - Redirects are refusals, as HTTP 4xx are except 408, 409, 425 and 429
@@ -263,7 +263,8 @@ use zirbana_telemetry::{ServiceIdentity, TelemetryStore};
 
 pub async fn exchange(store: &MonitoringStore, telemetry: &TelemetryStore) -> Result<(), StoreError> {
     let origin = ServiceIdentity::new("shop", "production", "monitor");
-    let peers = Peers { telemetry, origin, destinations: &["other"], definitions: &["shop"], probes: &[], receivers: &[], wait: Duration::ZERO };
+    let telemetry = &telemetry.with_destinations(["other"]);
+    let peers = Peers { telemetry, origin, definitions: &["shop"], probes: &[], receivers: &[], wait: Duration::ZERO };
     store.exchange(&peers, Timestamp::now()).await
 }
 ```

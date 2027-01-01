@@ -3,8 +3,7 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build } from "#values";
-import type * as values from "#values";
+import * as values from "#values";
 
 export type Endpoint = { readonly unix: string } | { readonly https: string };
 
@@ -34,12 +33,9 @@ export type MachineOptions = {
 };
 
 /** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
-export interface Machine extends values.Declared<"incus.machine"> {}
-
-/** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
-function machine(options: MachineOptions): Machine;
+function machine(options: MachineOptions): definition.Capacity;
 function machine(...stated: unknown[]): unknown {
-    return build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, stated);
+    return values.build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, stated);
 }
 
 export const incus = { machine };

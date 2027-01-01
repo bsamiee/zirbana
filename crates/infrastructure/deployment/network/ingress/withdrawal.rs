@@ -2,7 +2,7 @@ use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use strum::VariantArray;
@@ -10,9 +10,10 @@ use zirbana::machine::Machine;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_certificates::Domain;
 use zirbana_docker::ProjectClient;
-use zirbana_monitoring::contact::Contact;
+use zirbana_monitoring::contact::{Contact, Silence};
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::{LoadedConfiguration, Proxy};
+use zirbana_state::Scope;
 
 use super::publications::{PublishError, Unserved};
 use super::{Entrances, Entry, LOADS_WITHIN, edge, running_proxy};
@@ -30,9 +31,8 @@ use crate::state::work::routes::{Carrier, ConnectorStage, Entrance, Occupancy, O
 
 impl Claimed<'_> {
     pub(crate) async fn vacate_entrance(&self, machine: &Machine) -> Result<(), DeploymentError> {
-        let cause = departing(&self.state(), &machine.id);
-        self.run.bounded(async || self.claim.current().await.map_err(DeploymentError::from)).await?;
-        Box::pin(Entrances::new(self).leave(&machine.id, cause)).await
+        let state = self.run.bounded(async || self.claim.current().await.map_err(DeploymentError::from)).await?;
+        Box::pin(Entrances::new(self).leave(&machine.id, departing(&state, &machine.id))).await
     }
 
     pub(crate) async fn entrance_readiness(&self, machine: &Machine) -> Result<(), DeploymentError> { self.run.bounded(async || Entrances::new(self).readiness(&machine.id).await).await }
@@ -51,7 +51,7 @@ impl Operator<'_> {
 // --- [DEPARTURE]
 
 impl Entrances<'_> {
-    pub(crate) async fn leave(&self, machine: &Id<{ Kind::Machine }>, cause: WithdrawalCause) -> Result<(), DeploymentError> {
+    pub(super) async fn leave(&self, machine: &Id<{ Kind::Machine }>, cause: WithdrawalCause) -> Result<(), DeploymentError> {
         let state = self.state();
         if state.entrance(machine).is_some_and(|entrance| entrance.withdrawal.is_none()) && !state.is_only_entrance(machine) {
             self.take_out(&state, machine, cause).await?;
@@ -59,7 +59,7 @@ impl Entrances<'_> {
         self.depart(machine).await
     }
 
-    pub(super) async fn depart(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+    pub(crate) async fn depart(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let state = self.state();
         let occupancy = |state: &Snapshot| state.entrance(machine).and_then(|entrance| entrance.occupancy(Timestamp::now()));
         let Some(occupied) = occupancy(&state) else { return Ok(()) };
@@ -81,25 +81,23 @@ impl Entrances<'_> {
 
     async fn unpublish(&self, machine: &Id<{ Kind::Machine }>, host: Option<&Result<ProjectClient, DeploymentError>>) -> Result<Vec<DeploymentError>, DeploymentError> {
         let state = self.state();
-        let Some(Withdrawal { drain, connectors, .. }) = state.entrance(machine).and_then(|entrance| entrance.withdrawal.as_ref()) else { return Ok(Vec::new()) };
+        let Some(Withdrawal { drain, connectors, .. }) = state.withdrawal(machine) else { return Ok(Vec::new()) };
         let addresses = state.own_addresses(machine);
-        let named = stream::iter(state.names_at(&addresses)).then(async |host| self.publish_addresses(host).await.err()).collect::<Vec<_>>().await;
+        let naming = stream::iter(state.names_at(&addresses)).then(async |host| self.publish_addresses(host).await);
         let connected = self.recorded_tunnels(&state).into_iter().filter(|tunnel| connectors.get(tunnel) != Some(&ConnectorStage::Ended)).collect_vec();
         let is_blocked = matches!(host, Some(Err(_))) && !connected.is_empty();
         let docker = host.and_then(|host| host.as_ref().ok());
         let disconnecting = stream::iter(connected.iter().filter(|_| !is_blocked));
-        let disconnected = disconnecting.then(async |tunnel| self.disconnect(machine, docker, drain.map_or_default(Duration::from), tunnel, connectors.get(tunnel).copied()).await.err());
-        let disconnected = disconnected.collect::<Vec<_>>().await;
-        let unrouted = stream::iter(state.carried(machine)).then(async |(workload, _)| {
+        let disconnecting = disconnecting.then(async |tunnel| self.disconnect(machine, docker, drain.map_or_default(Duration::from), tunnel, connectors.get(tunnel).copied()).await);
+        let unrouting = stream::iter(state.carried(machine)).then(async |(workload, _)| {
             let address = workload.child(Segment::Ingress).operation();
             let unrouting = self.briefly([&address], async |claimed| {
                 self.take_out(&claimed.state(), machine, WithdrawalCause::Leaving).await?;
                 Ok(claimed.claim.leave_out([&workload], &Carrier::Entrance(machine.clone())).await?)
             });
-            unrouting.await.err().map(|error| error.at(workload.clone()))
+            unrouting.await.map_err(|error| error.at(workload.clone()))
         });
-        let unrouted = unrouted.collect::<Vec<_>>().await;
-        let awaited = awaited([named, disconnected, unrouted].into_iter().flatten().flatten())?;
+        let awaited = Box::pin(awaited(naming.chain(disconnecting).chain(unrouting))).await?;
         if awaited.is_empty() && !is_blocked {
             let (state, now) = (self.claim.current().await?, Timestamp::now());
             let cached_until = Some(state.cached_until(&addresses).map_or(now, |until| until.max(now)));
@@ -140,11 +138,11 @@ impl Entrances<'_> {
 // --- [SERVICE]
 
 impl Entrances<'_> {
-    pub(super) async fn in_service<'subjects, T>(
+    pub(super) async fn in_service<'subjects>(
         &self,
         workloads: impl Iterator<Item = &'subjects Address> + Clone,
-        mut work: impl AsyncFnMut(&Snapshot) -> Result<T, PublishError>,
-    ) -> Result<T, PublishError> {
+        mut work: impl AsyncFnMut(&Snapshot) -> Result<(), PublishError>,
+    ) -> Result<(), PublishError> {
         let state = self.claim.current().await.map_err(DeploymentError::from)?;
         let is_attended = state.serving().next().is_some();
         let absent = state.entered().filter(|(machine, entrance)| is_attended && entrance.withdrawal.is_none() && !state.target(machine.name()).retains_work());
@@ -159,25 +157,22 @@ impl Entrances<'_> {
                 Ok(()) => work(&self.state()).await,
                 Err(error) => Err(error),
             };
-            match worked {
-                Err(PublishError::Unserved { carriers, outcome }) => match unserving(&state, &carriers) {
-                    Some(unserving) => leaving = unserving,
-                    None => break Err(PublishError::Unserved { carriers, outcome }),
-                },
-                worked => break worked,
+            match &worked {
+                Err(PublishError::Unserved { carriers, .. }) if let Some(unserving) = unserving(&state, carriers) => leaving = unserving,
+                Ok(()) | Err(_) => break worked,
             }
         };
         stream::iter(&left).for_each(async |machine| self.follow_departure(machine).await).await;
         worked
     }
 
-    pub(super) async fn relieve(&self, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+    pub(crate) async fn relieve(&self, machine: &Id<{ Kind::Machine }>, silence: Option<&Silence>) -> Result<bool, DeploymentError> {
         let state = self.claim.current().await?;
         let serving = state.serving_machines().collect::<BTreeSet<_>>();
         if serving.len() < 2 || !serving.contains(machine) || state.is_only_entrance(machine) {
             return Ok(false);
         }
-        let Some(cause) = self.unserved(&state, machine, None).await else { return Ok(false) };
+        let Some(cause) = self.unserved(&state, machine, silence).await else { return Ok(false) };
         self.take_out(&state, machine, cause).await?;
         self.follow_departure(machine).await;
         Ok(true)
@@ -208,23 +203,14 @@ impl Entrances<'_> {
 
     async fn take_out(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>, cause: WithdrawalCause) -> Result<(), DeploymentError> {
         let withdrawal = Withdrawal::new(state, machine, cause, Timestamp::now());
-        match self.state().entrance(machine).and_then(|entrance| entrance.withdrawal.as_ref()) {
+        match self.state().withdrawal(machine) {
             Some(known) if known.covers(&withdrawal) => return Ok(()),
             Some(_) => (),
             None => tracing::warn!(%machine, cause = %withdrawal.cause, "its entrance is taken out, and the others go on"),
         }
-        let recording = self.beside([Address::from(machine).child(Segment::Ingress).operation()], async |claimed| {
-            let recording = claimed.claim.record_entrance(machine, |known| {
-                let known = known?;
-                let withdrawal = match known.withdrawal {
-                    Some(earlier) => earlier.joined(&withdrawal),
-                    None => withdrawal,
-                };
-                Some(Entrance { withdrawal: Some(withdrawal), ..known })
-            });
-            Ok(recording.await?)
-        });
-        recording.await
+        let withdrawn = |known: Entrance| Entrance { withdrawal: Some(known.withdrawal.into_iter().fold(withdrawal, |later, earlier| earlier.joined(&later))), ..known };
+        let recording = async |claimed: &Claimed<'_>| Ok(claimed.claim.record_entrance(machine, |known| known.map(withdrawn)).await?);
+        self.beside([Address::from(machine).child(Segment::Ingress).operation()], recording).await
     }
 
     async fn revise(&self, machine: &Id<{ Kind::Machine }>, revision: impl FnOnce(Entrance) -> Entrance) -> Result<(), DeploymentError> {
@@ -236,9 +222,9 @@ impl Entrances<'_> {
 // --- [RETURN]
 
 impl Entrances<'_> {
-    pub(super) async fn resume(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+    pub(crate) async fn resume(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let state = self.claim.current().await?;
-        if let Some(entrance) = state.entrance(machine).filter(|_| self.is_declared(machine) && state.may_return(machine)) {
+        if let Some(entrance) = state.entrance(machine).filter(|_| self.is_entrance(machine) && state.may_return(machine)) {
             match look(self.proxy(&Carrier::Entrance(machine.clone()), &state).await).await {
                 Ok((proxy, loaded)) => return self.enter(&proxy, &loaded, machine, entrance.exposure.clone(), true).await,
                 Err(unserved) => tracing::debug!(%machine, %unserved, "its entrance stays out of service"),
@@ -247,9 +233,9 @@ impl Entrances<'_> {
         self.depart(machine).await
     }
 
-    pub(super) async fn readmit(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+    pub(crate) async fn readmit(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let (unready, state) = (DeploymentError::waited(self.readiness(machine).await)?, self.state());
-        let Some(entrance) = state.entrance(machine).filter(|entrance| self.is_declared(machine) && entrance.withdrawal.is_none()) else { return unready.map_or(Ok(()), Err) };
+        let Some(entrance) = state.entrance(machine).filter(|entrance| self.is_entrance(machine) && entrance.withdrawal.is_none()) else { return unready.map_or(Ok(()), Err) };
         let tunnels = self.recorded_tunnels(&state);
         let connecting = stream::iter(&tunnels).then(async |tunnel| {
             let address = tunnel.child(Segment::Ingress).operation();
@@ -261,8 +247,8 @@ impl Entrances<'_> {
         if unconnected != entrance.unconnected {
             self.revise(machine, |entrance| Entrance { unconnected, ..entrance }).await?;
         }
-        let named = stream::iter(state.outdated_names()?).then(async |host| self.publish_addresses(host).await.err()).collect::<Vec<_>>().await;
-        let awaited = awaited(iter::chain(disconnected, named.into_iter().flatten()))?;
+        let naming = stream::iter(state.outdated_names()?).then(async |host| self.publish_addresses(host).await);
+        let awaited = awaited(stream::iter(disconnected.into_iter().map(Err)).chain(naming)).await?;
         if awaited.is_empty()
             && let Err(error) = self.certify_again(machine).await
         {
@@ -273,7 +259,7 @@ impl Entrances<'_> {
 
     async fn readiness(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let state = self.claim.current().await?;
-        let Some(entrance) = state.entrance(machine).filter(|_| self.is_declared(machine)) else { return Ok(()) };
+        let Some(entrance) = state.entrance(machine).filter(|_| self.is_entrance(machine)) else { return Ok(()) };
         let (lacking, returnable) = (state.lacking(machine), self.returnable_entrances(&state).await?);
         let closed = entrance.withdrawal.as_ref().filter(|_| returnable.contains(machine));
         let closed = closed.map(|withdrawal| format!("the entrance of {machine} has not opened again yet. It was taken out as {}", withdrawal.cause));
@@ -295,6 +281,37 @@ impl Entrances<'_> {
 
 // --- [EVIDENCE]
 
+impl Operator<'_> {
+    pub(crate) async fn attended(&self, machine: &Id<{ Kind::Machine }>, work: impl AsyncFnOnce(&Entrances<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let scope = Scope::write([Address::from(machine).child(Segment::Ingress).operation()]);
+        let attending = self.claimed(scope, format!("look after the entrance of {machine}"), async |claimed| {
+            let waiting = DeploymentError::waited(work(&Entrances::new(claimed)).await)?;
+            waiting.into_iter().for_each(|reason| tracing::info!(%machine, %reason, "its entrance waits"));
+            Ok(())
+        });
+        Box::pin(attending).await.map_err(|error| error.at(machine))
+    }
+
+    pub(crate) async fn unserved(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>, silence: Option<&Silence>) -> Option<WithdrawalCause> {
+        let declared = self.declared_machine(machine, state)?;
+        let locating = async { running_proxy(&self.docker(declared, state).await?, &self.entrance()).await };
+        match (look(locating.await).await, silence) {
+            (Err(unserved @ (Unserved::Absent | Unserved::Unserving(_))), _) => Some(WithdrawalCause::Unserving { evidence: unserved.to_string() }),
+            (Ok(_) | Err(Unserved::Unreached(_)), Some(Silence { since, observers, of })) =>
+                Some(WithdrawalCause::Unreached { evidence: format!("{observers} of {of} controllers get no answer there since {since}") }),
+            (Err(Unserved::Unreached(error)), None) => {
+                tracing::debug!(%machine, %error, "nobody knows whether its entrance serves");
+                let confirmed = self.confirmed_loss(state, declared).await.unwrap_or_else(|error| {
+                    tracing::debug!(%machine, %error, "its supplier did not say how it is");
+                    None
+                });
+                confirmed.map(|evidence| WithdrawalCause::Unserving { evidence })
+            }
+            (Ok(_), None) => None,
+        }
+    }
+}
+
 pub(super) async fn look(located: Result<Option<Proxy<Container>>, DeploymentError>) -> Result<(Proxy<Container>, LoadedConfiguration), Unserved> {
     let proxy = located.map_err(Unserved::Unreached)?.ok_or(Unserved::Absent)?;
     match proxy.answering(LOADS_WITHIN).await {
@@ -313,7 +330,8 @@ fn unserving(state: &Snapshot, carriers: &BTreeMap<Carrier, Unserved>) -> Option
     causes.collect::<Option<BTreeMap<_, _>>>().filter(|causes| state.serving_machines().any(|machine| !causes.contains_key(&machine)))
 }
 
-fn awaited(errors: impl IntoIterator<Item = DeploymentError>) -> Result<Vec<DeploymentError>, DeploymentError> {
-    let (awaited, failed): (Vec<_>, Vec<_>) = errors.into_iter().partition(|error| error.is_unfinished() || error.is_claimed());
+async fn awaited(outcomes: impl Stream<Item = Result<(), DeploymentError>>) -> Result<Vec<DeploymentError>, DeploymentError> {
+    let errors = outcomes.filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await;
+    let (awaited, failed): (Vec<_>, Vec<_>) = errors.into_iter().partition(|error| error.is_unfinished() || error.is_held());
     DeploymentError::all(failed).map(|()| awaited)
 }

@@ -9,7 +9,7 @@ use rstest::rstest;
 use sqlx::AssertSqlSafe;
 use url::Host;
 use zirbana_postgres::backup::{ExcludedExtension, Snapshot};
-use zirbana_postgres::docker::{Cleared, Instance, Preparation, ServerCopy, rehearse, sanitize};
+use zirbana_postgres::docker::{Cleared, Instance, Preparation, rehearse, sanitize};
 use zirbana_postgres::installation::{ADMINISTRATOR, Installation, PORT};
 use zirbana_postgres::{Connection, PostgresError};
 use zirbana_postgres_tests::{Database, OwnServer, PASSWORD, SharedServer, image, unique};
@@ -59,14 +59,14 @@ impl Shop {
         let role = format!("CREATE ROLE {name}_reader; ALTER ROLE {name}_reader SET shop.contact = 'ali.role'; ALTER DATABASE {name} SET shop.salt = 'ali.setting'");
         database.execute(format!("{role}; {CONTENTS} GRANT SELECT ON person TO {name}_reader")).await?;
         let mut archive = Vec::new();
-        let snapshot = Box::pin(server.server("tests").dump(name, &mut archive)).await?;
+        let snapshot = Box::pin(server.server("tests").dump(name, &mut archive, drop)).await?;
         Ok(Self { database, snapshot, archive })
     }
 
     async fn sanitized(&self, preparation: &Preparation) -> Result<(Snapshot, BTreeSet<String>, Vec<u8>), PostgresError> {
         let server = &self.database.server;
         let (docker, original, mut archive) = (server.server("tests").container().docker, Cursor::new(self.archive.clone()), Vec::new());
-        let (snapshot, prepared) = Box::pin(sanitize(docker, &self.snapshot.image, original, preparation, &mut archive)).await?;
+        let (snapshot, prepared) = Box::pin(sanitize(docker, None, original, preparation, &mut archive)).await?;
         Ok((snapshot, prepared.cleared.iter().map(ToString::to_string).collect(), archive))
     }
 }
@@ -107,10 +107,7 @@ impl Hosted {
 
     const fn direct(&self) -> Instance<'_> { self.database.server.server("tests") }
 
-    fn copy(&self) -> ServerCopy<'_> {
-        let connection = Connection { host: &self.host, port: PORT, user: &self.administrator, password: self.database.server.password, database: &self.database.name, .. };
-        ServerCopy { connection, captured: Timestamp::UNIX_EPOCH }
-    }
+    fn copy(&self) -> Connection<'_> { Connection { host: &self.host, port: PORT, user: &self.administrator, password: self.database.server.password, database: &self.database.name, .. } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -195,10 +192,10 @@ async fn labels_of_the_anonymizer_are_a_way_to_sanitize() -> Result<(), Box<dyn 
     let labelled = "CREATE EXTENSION anon; CREATE TABLE person AS SELECT id, 'ali.row' AS name FROM generate_series(1, 40) id;
         SECURITY LABEL FOR anon ON COLUMN person.name IS 'MASKED WITH VALUE ''somebody'''";
     own.execute("shop", &[labelled, "ALTER SYSTEM SET synchronous_standby_names = 'absent'", "SELECT pg_reload_conf()"]).await?;
-    let snapshot = Box::pin(server.dump("shop", &mut original)).await?;
+    Box::pin(server.dump("shop", &mut original, drop)).await?;
     own.execute(ADMINISTRATOR, &["ALTER SYSTEM RESET synchronous_standby_names", "SELECT pg_reload_conf()"]).await?;
     let masking = preparation(&[("mask.sql", "SELECT anon.anonymize_database();")], &[]);
-    Box::pin(sanitize(&own.docker, &snapshot.image, Cursor::new(original), &masking, &mut archive)).await?;
+    Box::pin(sanitize(&own.docker, None, Cursor::new(original), &masking, &mut archive)).await?;
     Box::pin(server.recover(Cursor::new(archive), "copy")).await?;
     let names = "SELECT string_agg(DISTINCT name, ' ') || ' ' || count(*) FROM person";
     assert_eq!(own.value::<String>("copy", names).await?, "somebody 40", "names in the sanitized copy, and its rows");
@@ -213,7 +210,7 @@ async fn an_administrator_who_is_no_superuser_can_have_a_hosted_database_sanitiz
     let hosted = Hosted::new(membership, "").await?;
     let (direct, Database { name, server, .. }, mut archive) = (hosted.direct(), &hosted.database, Vec::new());
     let changes = preparation(&[("people.sql", "SELECT lo_unlink(oid) FROM pg_largeobject_metadata; UPDATE people.person SET name = 'somebody';")], &[]);
-    let (snapshot, prepared) = Box::pin(hosted.copy().sanitize(direct.container().docker, &image("postgres")?, &changes, &mut archive)).await?;
+    let (snapshot, prepared) = Box::pin(hosted.copy().sanitize(direct.container().docker, &image("postgres")?, Timestamp::UNIX_EPOCH, &changes, &mut archive)).await?;
     assert_eq!((places(server, &archive).await?, prepared.cleared), (BTreeSet::new(), Vec::new()), "places that name Ali, and the report");
     let original = counted(server, name, "(SELECT count(*) FROM people.person WHERE name = 'ali.row')").await?;
     assert_eq!((original, snapshot.captured), (vec![0], Timestamp::UNIX_EPOCH), "original rows on the copy, and the time of its data");
@@ -240,13 +237,13 @@ async fn an_extension_the_image_lacks_stays_behind_with_its_rows_or_is_refused_b
     let hosted = Hosted::new("INHERIT TRUE", &format!("CREATE EXTENSION scheduler; {contents}")).await?;
     let (direct, copy, image, target) = (hosted.direct(), hosted.copy(), image("postgres")?, format!("{}_copy", hosted.database.name));
     let (docker, [mut whole, mut dumped, mut sanitized]) = (direct.container().docker, [const { Vec::new() }; 3]);
-    let captured = Box::pin(direct.dump(&hosted.database.name, &mut whole)).await?;
+    let captured = Box::pin(direct.dump(&hosted.database.name, &mut whole, drop)).await?;
     assert_eq!(captured.excluded, BTreeSet::new(), "what an archive of the server that has the extension leaves out");
     let outcomes = [
         Box::pin(direct.recover(Cursor::new(whole.clone()), &target)).await.map(|restored| restored.excluded),
-        Box::pin(rehearse(docker, &captured.image, Cursor::new(whole))).await.map(|restored| restored.excluded),
-        Box::pin(copy.connection.dump(docker, &image, &mut dumped)).await.map(|snapshot| snapshot.excluded),
-        Box::pin(copy.sanitize(docker, &image, &Preparation::default(), &mut sanitized)).await.map(|(snapshot, _)| snapshot.excluded),
+        Box::pin(rehearse(docker, None, Cursor::new(whole))).await.map(|restored| restored.excluded),
+        Box::pin(copy.dump(docker, &image, &mut dumped)).await.map(|snapshot| snapshot.excluded),
+        Box::pin(copy.sanitize(docker, &image, Timestamp::UNIX_EPOCH, &Preparation::default(), &mut sanitized)).await.map(|(snapshot, _)| snapshot.excluded),
     ];
     let left_out = outcomes.into_iter().map(|outcome| match outcome {
         Err(PostgresError::Extensions(needed)) => Ok(Err(needed.into_iter().flat_map(|needed| needed.objects).collect::<Vec<_>>())),

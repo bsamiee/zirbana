@@ -14,7 +14,8 @@ use zirbana_accounts::aws_sdk::policies::{Policy, Statement};
 use zirbana_backup::{Extent, Repository, Store};
 use zirbana_docker_tests::{Network, Service};
 use zirbana_faults::{Failpoint, wire};
-use zirbana_object_storage::servers::{Access, Desired, Engine, Grant, Server};
+use zirbana_object_storage::Engine;
+use zirbana_object_storage::servers::{Access, Desired, Grant, Server};
 use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -95,8 +96,8 @@ pub enum StoreCall {
     Read,
     Upload,
     Reservation(Extent),
-    Entry,
     Deletion,
+    Other,
 }
 
 impl StoreCall {
@@ -107,7 +108,7 @@ impl StoreCall {
             (&(Method::GET | Method::HEAD), _) => Self::Read,
             (&Method::DELETE, _) => Self::Deletion,
             (&Method::POST, _) if uri.query().is_some_and(|query| query.split('&').any(|field| matches!(field, "delete" | "delete="))) => Self::Deletion,
-            (_, Some(event)) => extent(event).map_or(Self::Entry, Self::Reservation),
+            (_, Some(event)) => extent(event).map_or(Self::Other, Self::Reservation),
             (_, None) => Self::Upload,
         }
     }

@@ -18,12 +18,8 @@ cfg_select! {
     _ => {}
 }
 
-cfg_select! {
-    feature = "storage" => {
-        pub mod storage;
-    }
-    _ => {}
-}
+#[cfg(feature = "storage")]
+pub mod storage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,9 +44,5 @@ cfg_select! {
     _ => {}
 }
 
-cfg_select! {
-    feature = "storage" => {
-        pub use storage::MonitoringStore;
-    }
-    _ => {}
-}
+#[cfg(feature = "storage")]
+pub use storage::MonitoringStore;

@@ -288,7 +288,6 @@ async fn observe_target(account: &Account, Regional { region, native, .. }: Regi
 
 #[async_trait]
 impl Supplier<Snapshot> for Account {
-    fn guarantees(&self) -> Guarantees { Guarantees { .. } }
     fn list(&self) -> Discovery<'_, Snapshot> { stream::empty().boxed() }
     fn check(&self, filesystem: &&Observation<SharedFilesystem>) -> Result<(), ProviderError> { Err(without_snapshots(filesystem)) }
 }

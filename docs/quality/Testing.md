@@ -43,12 +43,13 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 |  [08]   | Python and .NET SDKs           | `pytest`                                                                         |
 |  [09]   | Python lint and types          | `ruff check` and `ty check`                                                      |
 |  [10]   | TypeScript SDK                 | `node --test tests/sdks/typescript/zirbana/*.test.ts`                            |
-|  [11]   | TypeScript lint and types      | `oxlint` and `tsc -p sdks/typescript/zirbana --noEmit`                           |
+|  [11]   | TypeScript lint and types      | `oxlint`, `tsc -p sdks/typescript/zirbana --noEmit` and `tsc -p tests`           |
 
 - Cargo skips targets with unmet `required-features` in a bulk run. Select the features of the target when narrowing a run
 - Host suites of `hosts/ssh`, `infrastructure/state`, `messaging/jobs` and `storage/backup` belong to their test packages, such as `zirbana-ssh-tests`
 - [Nextest](../../.config/nextest.toml) sets the process limits and timeouts of the host profile
 - Mistakes a type rules out stand as programs in the documentation of the test package. ` ```compile_fail,E0521 ` states the expected error
+- Those of a definition stand in `misuse.ts` and `misuse.py` under [`tests/sdks/`](../../tests/sdks/), where `tsc` and `ty` fail once one is accepted
 - Fixtures prepare what a case needs at its first use. Nextest names no suite for that
 - [`prepare`](../../tests/crates/containers/docker/preparation.rs) runs a script once per run. Every case that asks gets its answer or its failure
 - Scripts of `prepare` outlast the case that began them. A case that waits for one spends its own time
@@ -67,7 +68,7 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 - `Service::zot` is a registry with the referrers API, and it deletes nothing that an index names. `Service::registry` lacks both
 - `ArchiveStore` of `zirbana-backup-tests` is an object store with a bucket for archives and the logins `WRITER` and `REMOVER`
 - `on(&network)` joins it to the machines of a case, and `proxy()` gives it a second address
-- `intercept(&point, StoreCall::is_deletion)` of that proxy puts a `Failpoint` before the requests a predicate selects
+- `intercept(&point, StoreCall::is_upload)` of that proxy puts a `Failpoint` before the requests a predicate selects
 - `Shelf` of `zirbana-accounts-tests` answers as one supplier, with the objects and prices of a case. `Suppliers` puts shelves behind their hosts
 - `stock` takes the kind and ID of an object from its path. State the other fields of the case alone
 - `counts` says how many objects of each kind a shelf holds, so that a case compares what a removal leaves with what stood before
@@ -86,7 +87,6 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 - `pytest` builds the [C# program](../../tests/sdks/dotnet/Zirbana.Engine/Program.cs) once and runs it for the cases of .NET
 - `app::examples` of the host suite runs `generate` and the tests of [`orders`](../../examples/orders) and [`receipts`](../../examples/receipts)
 - Both examples use the packages and crates of the checkout
-- `remote::examples` deploys `orders` to a machine, which builds its image from those packages and downloads the .NET SDK for it
 - Cases on what an app can do with a service lease it through [`zirbana-fixtures`](../../crates/definition/fixtures/README.md), as an app's tests do
 - [`Container::order`](../../tests/crates/hosts/ssh/container.rs) boots a server from the user data of an order, with its distribution's cloud-init
 - `launch_systems` beside it starts [machines](#03-machines) and signs in to each as `root`
@@ -97,8 +97,7 @@ For `-p`, select the package whose manifest declares the `[[test]]` target. The 
 - Start an `OwnServer` for a case that changes the server itself
 - `SharedCluster::of_this_run` starts one K3s server for the cases of a run, on a machine of its own
 - `SharedCluster::with_namespace` gives a case its place there. `join` takes a machine of the case into the cluster, whose node it can lose or drain
-- `before_first_change` lets a rival act between a read of the library and the change that follows
-- `cut_after` ends a connection after so many changes
+- `behind` puts a [`Failpoint`](../../tests/faults/README.md) before each change of a namespace, for a rival or a connection that is cut
 - [`Hosts`](../../tests/crates/containers/k3s/lib.rs) gives a case machines with K3s releases on their disks, and `replace` puts an empty one in
 - [`World`](../../tests/crates/containers/k3s/world.rs) simulates hosts, etcd and nodes, and refuses each step that would take the quorum
 - `--config 'env.PROPTEST_CASES="<count>"'` after `cargo nextest run` sets the sample count of property tests that state none
@@ -122,14 +121,19 @@ assert_eq!(web.served("example.org").await?, "page");
 outage.end().await?;
 ```
 
-- `backend()` has the name and state store of the case, and `production()` its machines
+- `backend()` has the name and state store of the case, and `production()` its machines. `hosting(machines)` takes others in their place
 - `deploy` declares a backend and applies it whole. `declare` writes it alone, before a command of the case, and `converge` applies it once more
 - Add everything else with the [builders](../../crates/definition/declarations/README.md)
 - `serving(&app, web)` is that environment with a private route to the app, which runs twice on `web`
 - Machines are handles too, as in `place(&app).on(edge)` and `ingress([web, edge])`. `edge.handle()` takes settings such as `upkeep`
 - [`programs`](../../tests/host/support/programs.rs) has a server for one page, as an app or a container, a file server and programs that only run
 - [`Checkout`](../../tests/host/support/checkout.rs) is a folder on this computer, with the local Docker Engine and an `up` that follows edits
-- Both have a `Workspace`: `backend`, `declare`, `write`, `engine`, `answer`, `state`, `store`, and `path` for a file in the home of their commands
+- Both have a `Workspace`: `backend`, `declare`, `converge`, `deploy`, `write`, `engine`, `answer`, `state` and `store`
+- `path` names a file in the home of their commands
+- `Login::issued(&state, "shop_db")` is the recorded login of a share, and `administrator` that of its server
+- `database()` and `keys()` connect with such a login
+- `Tenant::recorded(&state, "shop")` has the logins of a `tenant` to its database, keys and files
+- `through(web)` leads a `Login` or a `Tenant` to a machine, and `asked_by` asks for the data of one with the login of another
 - Add to `shop.author.credentials` what commands and controllers have to know. `shop.elsewhere(&[..])` runs a command in the folder of the runner
 - `page(&up.session, &site)`, `serving` and `container` take an app with one process, or `site.select("web")`
 - Pass `site.address()` or `api.select(&db).address()?` to a command and compare with it, so that a case names each thing once
@@ -148,6 +152,7 @@ outage.end().await?;
 - `trial.proxy()` passes the Docker of a checkout on. Commands reach it `through(&proxy.socket)`, and a session process by `session_through`
 - `trial.up()` is a session
 - `until(is_reached)` waits for a report of the session, `settled()` for the one after the next edit and `edited()` for one without a failure
+- `trial.fixtures()` is the engine from which a test leases, in the home and folder of that checkout
 - `Holder::start(&mut trial.engine(&[]))` is the process of a test that leases fixtures, and a case can kill it
 - `trial.objects()` lists what the home of a checkout has at Docker and on disk, by kind and name
 - `revise(&trial.store, &environment, change)` changes what is recorded of an environment, under a claim
@@ -160,10 +165,10 @@ outage.end().await?;
 - Frozen machines go on where they stopped, as a former leader does
 - `web.intercept(&point, Call::is_upload)` puts a [`Failpoint`](../../tests/faults/README.md) between the engine and the Docker of a machine
 - [`Call`](../../tests/crates/containers/docker/proxy.rs) is such a request, as a type
-- `web.record(Call::is_other)` lists the requests to that Docker which a predicate selects, until its interception is dropped
+- `web.record(Call::is_write)` lists the requests to that Docker which a predicate selects, until its interception is dropped
 - `web.kill_worker(&mut command, &point, is_moment)` kills the worker of a command there, and `web.killed` the command itself
 - Both fail when the command ends before that moment
-- `web.hold(&mut command, pause, is_moment)` starts a command and keeps it at that moment, such as `awaits_a_task`
+- `web.hold(&mut command, pause, is_moment)` starts a command and keeps it at that moment, such as `creates_a_component`
 - `ended` and `report` let the held command go on and wait for its end
 - `web.holds(database, condition)` asks PostgreSQL there whether something is so, and `web.until` waits for it
 - `web.inside(address, script)` runs a shell line in the newest copy of an app or process, or in the container at any other address
@@ -172,7 +177,8 @@ outage.end().await?;
 - `shop.unit(name)` is the systemd unit of a daemon or a `HostDuty`, and `web.state_of(&unit, property)` what systemd says about it
 - `with_credentials(login)` gives every command and controller a login, such as `WRITER` of an archive store
 - `with_archives()` starts an archive store that commands and machines reach, and gives every command its logins
-- It answers with the deployment and the `ArchiveStore`, for which a case declares `backups(bucket_of(&stored))`
+- It answers with the deployment, whose `production()` backs up to that store, and the `ArchiveStore`
+- Add `backups(bucket_of(&stored))` with settings of its own where a case needs a schedule or a deletion
 - `ARCHIVE_DELETE` is the credential that may delete in that store
 - No machine reaches the `proxy()` of that store. Declare it for the commands of a case alone
 - `shop.back_up(&[..])`, `restore(&[..])` and `archives()` in [`archives.rs`](../../tests/host/support/deployment/archives.rs) work on that store
@@ -183,6 +189,7 @@ outage.end().await?;
 - `with_registry` starts a registry beside the machines, which `backend()` reaches over HTTP. `registry.repository("apps")` names a repository there
 - `Incus::serve(&shop)` is a supplier whose servers are containers
 - `incus.adopted(&web)` declares a machine that stands as one of these servers, and `incus.ordered(name, Incus::IMAGE)` one to order
+- `DigitalOcean::new(&shop, limit)` sells servers of one size at a price by the hour, and `DigitalOcean::pool(name, members)` declares a pool of them
 - `web.supplied(capacity)` declares a machine that stands at any other supplier
 - `web.components()` and `trial.docker.components()` find containers by their address in the definition, and `addresses()` lists what runs
 - Names of containers belong to the engine and change with it

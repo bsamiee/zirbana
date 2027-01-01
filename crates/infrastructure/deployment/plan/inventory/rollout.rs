@@ -5,22 +5,21 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
-use zirbana::{names::Name, quantities::Size, reference::Address};
+use zirbana::reference::Address;
 use zirbana_object_storage::container::DiskSpace;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
 use zirbana_postgres::docker::{Configuration, Storage};
-use zirbana_postgres::{configuration::SettingChanges, extensions::ExtensionChange};
+use zirbana_postgres::{configuration::SettingChanges, extensions::ExtensionChange, maintenance::OutdatedIndexes};
 
-use super::Findings;
+use super::{Findings, Host};
 use crate::DeploymentError;
 use crate::host::each;
 use crate::machines::hosts::Engine;
 use crate::network::connectivity::Connectivity;
 use crate::plan::Draft;
 use crate::services::members::Attendance;
-use crate::services::postgres::indexes::OutdatedIndexes;
-use crate::services::postgres::queues::exchange::MessageExchange;
+use crate::services::postgres::queues::MessageExchange;
 use crate::services::postgres::{self, Review, invalid};
 use crate::services::{ServiceTarget, drafted, object_storage};
 
@@ -82,19 +81,13 @@ impl fmt::Display for Service {
     }
 }
 
-struct Host<'host> {
-    draft: &'host Draft<'host>,
-    connectivity: &'host Connectivity<'host>,
-    exchange: &'host MessageExchange,
-    on: &'host Name,
-    engine: &'host Engine,
-    memory: Option<Size>,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host<'_> {
-    async fn service(&self, instance: &Instance<Hosting>, engine: ServiceEngine) -> Result<Findings, DeploymentError> {
-        let Self { draft, connectivity: Connectivity { placement, state, .. }, on, engine: Engine { docker, observed, .. }, memory, .. } = *self;
-        let (project, target, address) = (&draft.project, instance.name(), instance.address());
+    async fn service(&self, instance: &Instance<Hosting>, engine: ServiceEngine, Engine { docker, observed, .. }: &Engine) -> Result<Findings, DeploymentError> {
+        let Self { draft, connectivity: Connectivity { placement, state, .. }, id, .. } = *self;
+        let (project, target, address, on) = (&draft.project, instance.name(), instance.address(), id.name());
+        let memory = placement.memory.get(id).and_then(|budgets| budgets.get(&address)).copied();
         let unit = project.container_name(target);
         let (stored, server) = (state.services.stored(target).ok(), state.services.member(target, Some(on)).ok());
         let is_writer = state.writer_of(instance).is_none_or(|writer| writer.name() == on);
@@ -109,14 +102,14 @@ impl Host<'_> {
         let unsupported = invalid(target);
         let (image, desired) = match instance.postgres_installation().map_err(&unsupported)? {
             Some(requested) => {
-                let installed = match (volume.as_ref(), stored.and_then(|record| record.instance.cluster()).map(|cluster| &cluster.installation)) {
+                let installed = match (volume.as_ref(), stored.and_then(|record| record.instance.cluster.as_ref()).map(|cluster| &cluster.installation)) {
                     (Some(_), recorded) | (None, recorded @ Some(_)) => requested.preserving(recorded).map_err(&unsupported)?,
                     (None, None) => requested,
                 };
                 let installed = postgres::configuration(&installed, &instance.settings, memory, Storage::Durable).map_err(&unsupported)?;
                 let follows = server.is_some_and(|server| server.member.slot.is_some());
                 let attended = OptionFuture::from(follows.then(async || Attendance::read(&docker.host().machine, project, target).await)).await.transpose()?.flatten();
-                let membership = attended.map(|attended| attended.server.membership);
+                let membership = attended.map(|attended| attended.membership);
                 (installed.image.clone(), Some(Configuration { archiving: draft.artifacts.archiving.get(target).cloned(), membership, ..installed }))
             }
             None => {
@@ -138,7 +131,7 @@ impl Host<'_> {
         let mut findings = Findings::default();
         let is_compatible = findings.settle(address.clone(), compatible).unwrap_or_default();
         let serving = server.filter(|_| running.is_some()).map(|stored| ServiceTarget { docker, stored });
-        let (service, store) = (serving.filter(|_| desired.is_some()), serving.filter(|_| matches!(engine, ServiceEngine::Seaweedfs | ServiceEngine::Rustfs)));
+        let (service, store) = (serving.filter(|_| desired.is_some()), serving.filter(|_| matches!(engine, ServiceEngine::ObjectStorage(_))));
         let reached = match service {
             Some(target) => postgres::Reached::Serving { target, is_compatible },
             None if volume.is_none() => postgres::Reached::New,
@@ -155,11 +148,10 @@ impl Host<'_> {
         let disk = findings.settle(address.clone(), disk.transpose()).flatten();
         let pull = findings.settle(address.clone(), cached).map(|cached| !cached);
         let parameters = findings.settle(address.clone(), parameters.transpose()).flatten();
-        let Review { observed, observations, outdated_indexes, failures } = findings.settle(address.clone(), reviewed.transpose()).flatten().unwrap_or_default();
+        let Review { observed, findings: reviewed, outdated_indexes } = findings.settle(address.clone(), reviewed.transpose()).flatten().unwrap_or_default();
         let stored = findings.settle(address, stored.transpose()).flatten();
         findings.extend(stored.into_iter().flatten());
-        findings.extend(observations);
-        findings.extend(failures);
+        findings.extend(reviewed);
         let extensions = service.filter(|_| is_compatible).map(|_| observed.extension_changes);
         let unresolved = instance.shares.iter().filter_map(|share| Some((share.object().to_owned(), state.maintenance.get(&share.owner)?.unresolved.clone())));
         let unresolved_maintenance = unresolved.filter(|(_, reasons)| !reasons.is_empty()).collect();
@@ -170,18 +162,13 @@ impl Host<'_> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Draft<'_> {
     pub(crate) async fn servers(&self, connectivity: &Connectivity<'_>, exchange: &MessageExchange) -> Findings {
         let Connectivity { placement, state, .. } = connectivity;
-        let members = placement.resources.instances.iter().flat_map(|instance| instance.hosting.machines().map(move |on| (instance, on)));
-        let managed = members.filter_map(|(instance, on)| {
-            let memory = placement.memory.get(on).and_then(|budgets| budgets.get(&instance.address())).copied();
-            let engine = self.connections.engine(on.name())?;
-            Some((instance, instance.hosting.engine()?, Host { draft: self, connectivity, exchange, on: on.name(), engine, memory }))
-        });
-        let served = each(managed, self.run.parallel, async |(instance, engine, host)| Box::pin(host.service(instance, engine)).await.map_err(|error| error.at(instance.address())));
+        let hosts = self.reached_hosts(connectivity, exchange).collect_vec();
+        let managed = placement.resources.instances.iter().cartesian_product(&hosts).filter(|(instance, host)| instance.hosting.runs_on(host.id.name()));
+        let managed = managed.filter_map(|(instance, host)| Some((instance, host, instance.hosting.engine()?, host.facts.engine()?)));
+        let served = each(managed, self.run.parallel, async |(instance, host, service, engine)| Box::pin(host.service(instance, service, engine)).await.map_err(|error| error.at(instance.address())));
         let mut findings = served.await.into_iter().collect::<Findings>();
         let observed = findings.observations().map(|(address, _)| address).chain(self.inventory.observations.keys()).collect::<BTreeSet<_>>();
         let is_new = |address: &Address| state.record(address).is_none_or(|record| record.current.is_none()) && !observed.contains(address);

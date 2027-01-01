@@ -1,5 +1,5 @@
 use core::net::{Ipv4Addr, SocketAddr};
-use core::{error::Error, fmt, iter, mem::DropGuard, num::NonZero, time::Duration};
+use core::{fmt, iter, mem::DropGuard, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 
@@ -18,9 +18,9 @@ use zirbana_docker::containers::published_ports;
 use zirbana_docker::{ContainerSpec, DockerError, Project, ProjectClient};
 use zirbana_registry::PinnedImage;
 
-use crate::endpoint::{Endpoint, PORT, REGION};
+use crate::endpoint::{Endpoint, Engine, PORT, REGION};
 use crate::s3::ObjectStorage;
-use crate::servers::{Engine, Server};
+use crate::servers::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -172,18 +172,15 @@ impl Container<'_> {
         let result = work(server).await;
         let (storage, forward) = DropGuard::dismiss(connected);
         let closed = close(storage, forward).await;
-        let value = result?;
-        closed?;
-        Ok(value)
+        result.and_then(|value| closed.map(|()| value).map_err(E::from))
     }
 
     pub async fn disk_space(&self) -> Result<DiskSpace, ContainerError> {
         let answer = self.docker.commands(self.name).exec(["stat", "-f", "-c", "%S %b %a", DATA]).await?;
-        let sizes = String::from_utf8_lossy(&answer).split_whitespace().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>();
-        let malformed = |source: Box<dyn Error + Send + Sync>| DockerError::Malformed { subject: format!("free space of {DATA} in container {}", self.name), source };
-        match sizes.map_err(|source| malformed(source.into()))?.as_slice() {
-            &[unit, blocks, available] => Ok(DiskSpace { capacity: blocks.saturating_mul(unit), available: available.saturating_mul(unit) }),
-            _ => Err(malformed(String::from_utf8_lossy(&answer).into()).into()),
+        let printed = String::from_utf8_lossy(&answer);
+        match printed.split_whitespace().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().as_deref() {
+            Ok(&[unit, blocks, available]) => Ok(DiskSpace { capacity: blocks.saturating_mul(unit), available: available.saturating_mul(unit) }),
+            _ => Err(DockerError::Malformed { subject: format!("free space of {DATA} in container {}", self.name), source: printed.into() }.into()),
         }
     }
 
@@ -195,10 +192,9 @@ impl Container<'_> {
 
     async fn entrance(&self) -> Result<(NonZero<u16>, String), DockerError> {
         let password = self.docker.read_file(self.name, ROOT_PASSWORD).await?.filter(|password| !password.is_empty()).ok_or_else(|| self.missing("root password"))?;
-        let password = String::from_utf8(password).map_err(|source| DockerError::Malformed { subject: format!("root password of container {}", self.name), source: source.into() })?;
         let container = if self.proxy.is_none() { self.docker.container(self.name).await? } else { None };
         let port = self.proxy.or_else(|| published_ports(container.as_slice()).into_iter().next()).ok_or_else(|| self.missing("published port"))?;
-        Ok((port, password))
+        Ok((port, String::from_utf8_lossy(&password).into_owned()))
     }
 
     fn missing(&self, subject: &str) -> DockerError { DockerError::Missing { subject: format!("{subject} of container {}", self.name) } }

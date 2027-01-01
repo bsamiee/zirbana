@@ -34,14 +34,14 @@ pub(super) fn instances(objects: &mut Objects) {
 #[case::zone(Redundancy::Zonal, None, "ZONAL", "us-west1-a", Some("us-west1-a"))]
 #[case::region(Redundancy::Regional, None, "REGIONAL", "us-west1", None)]
 #[case::named_tier(Redundancy::Regional, Some("ENTERPRISE"), "ENTERPRISE", "us-west1", None)]
-fn a_filestore_instance_stands_in_its_location(#[case] redundancy: Redundancy, #[case] tier: Option<&str>, #[case] expected: &str, #[case] location: &str, #[case] zone: Option<&str>) -> Outcome {
+fn a_filestore_instance_stands_in_its_location(#[case] redundancy: Redundancy, #[case] tier: Option<&str>, #[case] bought: &str, #[case] location: &str, #[case] zone: Option<&str>) -> Outcome {
     let shelf = Arc::new(Shelf::google(instances));
     online(Arc::clone(&shelf), async |_| {
         let project = &accounts::google("shop", Location { region: None, zone: Some("us-west1-a".to_owned()) })?;
         let connection = Connection { network: "projects/shop/global/networks/default", mode: ConnectMode::PrivateServiceAccess, range: Some("filestore") };
         let filesystem = ordered(project, Request { redundancy, tier, connection: Some(connection), capacity: Some(TEBIBYTE.saturating_add(1)), ..FILESTORE }).await?;
-        assert_eq!(filesystem.observed.tier.as_deref(), Some(expected));
         assert!(filesystem.identity.id.starts_with(&format!("projects/shop/locations/{location}/")), "{}", filesystem.identity.id);
+        assert_eq!(filesystem.observed.tier.as_deref(), Some(bought));
         let native = shelf.change(|objects| objects.get(&format!("v1/{}", filesystem.identity.id)).map(Instance::deserialize)).ok_or("the instance is missing")??;
         let networks = native.networks.iter().map(|network| (network.reserved_ip_range.as_str(), network.connect_mode.name())).collect::<Vec<_>>();
         let capacities = native.file_shares.iter().map(|share| share.capacity_gb).collect::<Vec<_>>();
@@ -59,12 +59,11 @@ fn a_change_of_capacity_and_iops_keeps_the_export_rules_and_labels_of_an_instanc
     online(Arc::clone(&shelf), async |internet| {
         let filesystems: &dyn Supplier<SharedFilesystem> = &accounts::google("shop", Location { region: None, zone: Some("us-west1-a".to_owned()) })?;
         let instance = filesystems.read(Lookup::Id("other")).await?.ok_or("the instance is missing")?;
-        let reference = filesystems.record(&instance, Some(Uuid::new_v4())).await?;
-        filesystems.adopt(&reference, None).await?;
+        let (reference, _) = filesystems.adopt(&instance, Uuid::new_v4(), None, Duration::from_mins(5)).await?;
         let capacity = const { NonZero::new(1_280 << 30).unwrap() };
         let desired = Request { capacity: Some(capacity), iops: NonZero::new(5_000), connection: None, ..FILESTORE };
         internet.written();
-        let changed = filesystems.settle(&reference, &desired, Uuid::new_v4(), Duration::from_mins(5)).await?;
+        let changed = filesystems.change(&reference, &desired, Uuid::new_v4(), Duration::from_mins(5)).await?;
         let native = shelf.change(|objects| objects.get(FOREIGN).cloned()).ok_or("the instance is missing")?;
         assert_eq!((native["labels"]["team"].as_str(), native["fileShares"][0]["nfsExportOptions"][0]["ipRanges"][0].as_str()), (Some("media"), Some("10.0.0.0/24")), "{native}");
         assert_eq!((changed.observed.capacity, changed.observed.iops, internet.written()), (Some(capacity), NonZero::new(5_000), 1));

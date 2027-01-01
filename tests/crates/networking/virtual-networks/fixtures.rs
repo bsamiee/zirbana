@@ -8,7 +8,7 @@ use itertools::Itertools;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Location, Provider, ProviderError, Scope, Supplier};
+use zirbana_accounts::{Identity, Location, Provider, Scope, Supplier};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Objects, Outcome, Reply, Request, Shelf, accounts, converges, online, reply};
 use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::resources::{ExplicitRoutes, Firewall, IngressRule, Ipv6Access, Machine, Network, NetworkCapabilities, NextHop, Protocol, Reach, Resource};
@@ -51,7 +51,7 @@ impl World<'_> {
     pub(crate) fn declare(&self, name: &str, shop: Option<NetworkSpec>) -> Outcome<Topology> {
         let warehouse = spec("10.30.0.0/16", &["10.30.1.0/24"])?;
         let networks = shop.map(|shop| [(name, shop), ("warehouse", warehouse)]).into_iter().flatten();
-        Ok(Topology::new(networks.map(|(name, spec)| (name.to_owned(), Arc::clone(&self.networks), spec)), self.machines.clone())?)
+        Ok(Topology::new(networks.map(|(name, spec)| (name.to_owned(), Arc::clone(&self.networks), spec)), self.machines.clone()))
     }
 
     pub(crate) async fn reaches(&self, [former, next]: [Option<NetworkSpec>; 2], by_hand: impl Fn(&mut Objects, &str)) -> Outcome {
@@ -225,7 +225,7 @@ pub(crate) fn routed(shop: &NetworkSpec) -> Outcome<NetworkSpec> {
 
 pub(crate) fn opening(network: &NetworkSpec, rules: &[IngressRule]) -> NetworkSpec { NetworkSpec { ingress: Some(rules.iter().copied().collect()), ..network.clone() } }
 
-pub(crate) fn topology<'name>(networks: &Arc<dyn Networks>, specs: impl IntoIterator<Item = (&'name str, NetworkSpec)>) -> Result<Topology, ProviderError> {
+pub(crate) fn topology<'name>(networks: &Arc<dyn Networks>, specs: impl IntoIterator<Item = (&'name str, NetworkSpec)>) -> Topology {
     Topology::new(specs.into_iter().map(|(name, spec)| (name.to_owned(), Arc::clone(networks), spec)), BTreeMap::new())
 }
 

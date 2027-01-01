@@ -56,7 +56,7 @@ impl<S: Sink> OtlpReceiver<S> {
 
     pub fn metrics(&self) -> String {
         let mut text = String::new();
-        prometheus_text::encode(&mut text, &self.registry()).map_or_default(|()| text)
+        prometheus_text::encode(&mut text, &self.meters.registry).map_or_default(|()| text)
     }
 
     pub fn router(self) -> Router {
@@ -68,17 +68,6 @@ impl<S: Sink> OtlpReceiver<S> {
     }
 
     pub async fn finish(&self) { drop(self.slots.acquire_many(NonZero::<u32>::from(self.limits.requests).get()).await); }
-
-    pub(crate) fn registry(&self) -> Registry {
-        let Meters { accepted, rejected, refused, waiting, duration } = &*self.meters;
-        let mut registry = Registry::with_prefix("otlp_receiver");
-        registry.register("accepted_records", "Metric points, log records or spans the sink accepted", accepted.clone());
-        registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
-        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
-        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
-        registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
-        registry
-    }
 
     async fn receive(self, signal: Signal, served: Protocol, request: Request) -> Response {
         let (started, (head, mut body)) = (Instant::now(), request.into_parts());
@@ -138,6 +127,7 @@ impl<S> Clone for OtlpReceiver<S> {
 
 #[derive(Debug)]
 struct Meters {
+    registry: Registry,
     accepted: Family<[(&'static str, &'static str); 1], Counter>,
     rejected: Family<[(&'static str, &'static str); 1], Counter>,
     refused: Family<[(&'static str, &'static str); 2], Counter>,
@@ -147,8 +137,15 @@ struct Meters {
 
 impl Default for Meters {
     fn default() -> Self {
+        let ([accepted, rejected], refused) = ([(); 2].map(|()| Family::default()), Family::default());
         let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
-        Self { accepted: Family::default(), rejected: Family::default(), refused: Family::default(), waiting, duration }
+        let mut registry = Registry::with_prefix("otlp_receiver");
+        registry.register("accepted_records", "Metric points, log records or spans the sink accepted", accepted.clone());
+        registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
+        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
+        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
+        registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
+        Self { registry, accepted, rejected, refused, waiting, duration }
     }
 }
 

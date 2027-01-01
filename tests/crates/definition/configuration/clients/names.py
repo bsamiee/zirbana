@@ -4,6 +4,7 @@ import io
 import tempfile
 from typing import assert_type
 import httpx2
+from pytest import raises
 from app_resources.clients import File, UndocumentedAnswerError, UnrecognizedEvent
 from app_resources.clients.orders import AsyncOrdersClient, ImportAccepted, ImportCreated, OrdersClient, ReplaceClientError, ReplaceConflictError, WatchEndEvent
 from gateway import Connected, Server
@@ -30,7 +31,7 @@ def a_form_repeats_what_its_description_repeats() -> None:
     with tempfile.TemporaryFile() as photo:
         photo.write(b"...")
         photo.seek(0)
-        match server.client.import_(body={"layout": [1, 2], "photo": File(photo), "tags": ["a", "b"]}):
+        match server.client.import_(layout=[1, 2], photo=File(photo), tags=["a", "b"]):
             case ImportAccepted(body=body):
                 assert_type(body, None)
             case ImportCreated():
@@ -60,13 +61,10 @@ def null_is_no_absent_body() -> None:
 
 def a_failure_is_told_by_its_code_before_its_class() -> None:
     server = Server(OrdersClient, httpx2.Response(409, text="taken"), httpx2.Response(422, json={}))
-    for expected in (ReplaceConflictError, ReplaceClientError):
-        try:
+    for failure, body in ((ReplaceConflictError, None), (ReplaceClientError, {})):
+        with raises(failure) as refused:
             server.client.replace(id="7")
-        except (ReplaceConflictError, ReplaceClientError) as failure:
-            assert (type(failure), failure.body) == (expected, None if expected is ReplaceConflictError else {})
-        else:
-            raise AssertionError
+        assert refused.value.body == body
 
 
 def events_arrive_whole() -> None:
@@ -80,12 +78,9 @@ def events_arrive_whole() -> None:
     zones = Server(OrdersClient, httpx2.Response(200, headers=stream, content=pieces('event: any\ndata: {"owner":{"name":"a"}}\n\ndata: {\n\n', 5))).client.clients_(body="x")
     zone = next(zones)
     assert (zone.name, zone.data["owner"]["name"]) == ("any", "a")
-    try:
+    with raises(UndocumentedAnswerError) as broken:
         next(zones)
-    except UndocumentedAnswerError as failure:
-        assert failure.body == b"{"
-    else:
-        raise AssertionError
+    assert broken.value.body == b"{"
 
 
 async def uploads_state_their_length_to_both_kinds_of_client() -> None:

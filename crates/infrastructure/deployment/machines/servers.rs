@@ -1,26 +1,24 @@
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use tokio::time::Instant;
+use zirbana::errors::Site;
 use zirbana::machine::{Capacity, Connection, Machine, Reach, Retirement, ServerConnection, Ssh, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Origin};
-use zirbana_accounts::{ObjectReference, Observation, ProviderError, Refusal, Supplier};
-use zirbana_compute::LoginKey;
+use zirbana_accounts::{Location, ObjectReference, Observation, Provider, ProviderError, Refusal, Supplier};
 use zirbana_compute::machines::{self, Change, Lifecycle, Power, PowerState};
+use zirbana_compute::{Compute, LoginKey};
 use zirbana_machine::cloud_init::{CloudInit, wait};
+use zirbana_placement::inventory::FailureDomain;
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::errors::{ChangeError, Fault};
 use zirbana_provisioning::execution::{Finding, Step};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_ssh::{Client, SshError, wait_for_login};
 
-use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::compute::{SubnetAttachment, launch, machine_order, retention, size};
-use crate::accounts::providers::Account;
-use crate::changes::comparison::Field;
-use crate::changes::objects::acquired;
-use crate::changes::observation::ResourceObservation;
+use crate::accounts::compute::{SubnetAttachment, launch, machine_order, provider, retention, size};
+use crate::changes::objects::{acquired, surviving};
+use crate::changes::observation::{Field, ResourceObservation};
 use crate::errors::refused;
 use crate::machines::aliases::Aliases;
 use crate::machines::hosts::Provision;
@@ -29,6 +27,7 @@ use crate::state::work::Infrastructure;
 use crate::state::work::machines::MachineOrder;
 use crate::state::work::steps::{StepKind, operation_timeout};
 use crate::state::{Identities, Snapshot};
+use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -72,6 +71,24 @@ impl ServerOrder {
 pub(crate) fn is_ordered(machine: &Machine) -> bool { matches!(machine.reach(), Reach::Created(_)) }
 pub(crate) fn unsupported(machine: &Machine, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::refused(machine.id.name(), reason) }
 
+// --- [LOCATION]
+
+pub(crate) fn failure_domain(machine: &Machine, location: Option<&Location>) -> Option<FailureDomain> {
+    let supplied = || {
+        let (provider, location) = provider(&machine.capacity).zip(location)?;
+        let is_exact = location.zone.is_some() || !matches!(provider, Provider::Aws | Provider::Azure | Provider::Google);
+        let place = [&location.region, &location.zone].into_iter().flatten().join("/");
+        (is_exact && !place.is_empty()).then(|| FailureDomain::Supplied { provider: provider.to_string(), location: place })
+    };
+    machine.site.clone().map(FailureDomain::Site).or_else(supplied)
+}
+
+impl Snapshot {
+    pub(crate) fn failure_domain(&self, machine: &Machine) -> Option<FailureDomain> {
+        failure_domain(machine, self.server(&machine.id).and_then(|object| object.scope.as_ref()).map(|scope| &scope.location))
+    }
+}
+
 // --- [OBSERVATION]
 
 impl Operator<'_> {
@@ -104,17 +121,23 @@ impl Operator<'_> {
         }
         let order = ServerOrder::new(self, machine, state.into())?;
         let Ok(account) = self.accounts.compute(&machine.capacity, None).await else { return Ok(()) };
-        account.machines().review(&order.request("")).map_err(|refusal| unsupported(machine, refusal))
+        account.machines().review(&order.request("")).map_err(|refusal| Site::from(&machine.id).refuse(refusal.to_string()).into())
     }
 
     async fn outstanding(&self, machine: &Machine, allocation: Option<&ObjectReference>, server: &Observation<machines::Machine>, state: &Snapshot) -> Result<Option<Provision>, DeploymentError> {
         let provision = provision(machine, allocation, server, state)?;
-        let is_stopping = provision == Some(Provision::Resize) && server.observed.power != PowerState::Stopped;
-        let sharing = is_stopping.then(async || {
+        if provision == Some(Provision::Resize) && server.observed.power != PowerState::Stopped {
             let object = allocation.cloned().unwrap_or_else(|| ObjectReference::new::<machines::Machine>(server.identity.clone(), None));
-            Aliases::read(self, state).await?.exclusive(machine.id.name(), &machine.capacity, &object)
-        });
-        OptionFuture::from(sharing).await.transpose().map(|_| provision)
+            let stopping = self.require_stoppable(machine, Some(server), &object, state).await;
+            stopping.map_err(during(format_args!("resize `{}` from {} to {}, as its `capacity` declares", machine.id.name(), server.observed, machine.capacity)))?;
+        }
+        Ok(provision)
+    }
+
+    pub(super) async fn require_stoppable(&self, machine: &Machine, server: Option<&Observation<machines::Machine>>, object: &ObjectReference, state: &Snapshot) -> Result<(), DeploymentError> {
+        let loses_data = server.is_some_and(|server| server.observed.lifecycle.loses_data_when_stopped());
+        (!loses_data).ok_or_else(|| unsupported(machine, format!("stopping server {} can discard its local storage. Stop it after preserving that data", object.identity.id)))?;
+        Aliases::read(self, state).await?.exclusive(machine.id.name(), &machine.capacity, object)
     }
 }
 
@@ -156,43 +179,39 @@ fn awaits_first_login(machine: &Machine, state: &Snapshot) -> bool { is_ordered(
 fn provision(machine: &Machine, allocation: Option<&ObjectReference>, server: &Observation<machines::Machine>, state: &Snapshot) -> Result<Option<Provision>, DeploymentError> {
     let Observation { identity, observed, .. } = server;
     let fit = size(&machine.capacity).map_or(Ok(false), |size| size.fits(observed));
-    let is_sized = fit == Ok(true);
     let mismatch = || format!("declared {}, found {observed}", machine.capacity);
-    match (&machine.origin, observed.power) {
-        (Origin::Existing(_), _) => is_sized.ok_or_else(|| unsupported(machine, mismatch())).map(|()| None),
-        (_, PowerState::Deleting | PowerState::Deleted | PowerState::Unknown) => Err(unsupported(machine, format!("server {} is {}", identity.id, observed.state))),
-        _ if let Err(refusal) = fit => Err(unsupported(machine, format!("{}, and {refusal}. Declare the present size to keep the server", mismatch()))),
-        (_, power) if !is_sized && power != PowerState::Stopped && observed.lifecycle.loses_data_when_stopped() => Err(unsupported(
-            machine,
-            format!("{}. Resizing stops server {}, which can discard its local storage. Stop it after preserving that data, or declare the present size", mismatch(), identity.id),
-        )),
-        _ if !is_sized => Ok(Some(Provision::Resize)),
-        _ if allocation.is_none() => Ok(Some(Provision::Adopt)),
-        (_, power) if power != PowerState::Running => Ok(Some(Provision::Start)),
-        _ => Ok(awaits_first_login(machine, state).then_some(Provision::Initialize)),
+    match (&machine.origin, observed.power, fit) {
+        (Origin::Existing(_), _, Ok(true)) => Ok(None),
+        (Origin::Existing(_), _, Ok(false) | Err(_)) => Err(unsupported(machine, mismatch())),
+        (_, PowerState::Deleting | PowerState::Deleted | PowerState::Unknown, _) => Err(unsupported(machine, format!("server {} is {}", identity.id, observed.state))),
+        (.., Err(refusal)) => Err(unsupported(machine, format!("{}, and {refusal}. Declare the present size to keep the server", mismatch()))),
+        (.., Ok(false)) => Ok(Some(Provision::Resize)),
+        (.., Ok(true)) if allocation.is_none() => Ok(Some(Provision::Adopt)),
+        (_, PowerState::Running, Ok(true)) => Ok(awaits_first_login(machine, state).then_some(Provision::Initialize)),
+        (_, PowerState::Starting | PowerState::Paused | PowerState::Stopping | PowerState::ShutDown | PowerState::Stopped | PowerState::Suspended, Ok(true)) => Ok(Some(Provision::Start)),
     }
 }
 
 // --- [ORDERS]
 
 impl Operator<'_> {
-    pub(crate) async fn converge_server(&self, declared: &Machine, step: &mut Step<'_, Infrastructure, DeploymentError>, state: &Snapshot) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn converge_server(&self, declared: &Machine, step: &mut Step<'_, Infrastructure>, state: &Snapshot) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let machine = &step.change.work_of::<MachineOrder>().map_or_else(|| declared.clone(), |order| order.machine(declared));
         allocation(machine, state).map(drop)?;
         let object = self.supply_server(machine, step, state).await?;
         Ok(acquired::<MachineOrder, _>(step, object, &machine.origin, ()))
     }
 
-    pub(crate) async fn supply_server(&self, machine: &Machine, step: &mut Step<'_, Infrastructure, DeploymentError>, state: &Snapshot) -> Result<ObjectReference, DeploymentError> {
+    pub(crate) async fn supply_server(&self, machine: &Machine, step: &mut Step<'_, Infrastructure>, state: &Snapshot) -> Result<ObjectReference, DeploymentError> {
         let account = self.accounts.compute(&machine.capacity, machine.origin.id()).await?;
         let machines = account.machines();
-        let create = async |step: &mut Step<'_, _, _>| self.order(machine, &account, step, state).await;
+        let create = async |step: &mut Step<'_, _>| self.order(machine, &*account, step, state).await;
         let (held, server) = state.obtain(machines, &machine.origin, step, create, |_| Ok(None)).await?;
         match self.outstanding(machine, Some(&held), &server, state).await? {
             Some(Provision::Resize) => {
                 let size = size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?;
                 switch(machines, &held, Power::Off, step).await?;
-                match step.change(machines, &held, Change::Resize(&size), None).await.map(drop).map_err(DeploymentError::from) {
+                match step.change(machines, &held, Change::Resize(&size), None).await.map(drop) {
                     Err(unanswered) if step.request.is_open() => return Err(unanswered),
                     resized => DeploymentError::cleaned(resized, switch(machines, &held, Power::On, step).await)?,
                 }
@@ -230,21 +249,21 @@ impl Operator<'_> {
     async fn order(
         &self,
         machine: &Machine,
-        account: &Account,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
+        account: &dyn Compute,
+        step: &mut Step<'_, Infrastructure>,
         state: &Snapshot,
     ) -> Result<(ObjectReference, Observation<machines::Machine>), DeploymentError> {
         let (order, public_key) = (ServerOrder::new(self, machine, Identities::of(state, step))?, self.public_key(machine, state).await?);
         let request = order.request(&public_key);
-        let (machines, orders) = (account.machines(), account.compute());
+        let machines = account.machines();
         if let Some(Finding::Object(id)) = step.finding() {
-            orders.set_up(id, &request, step.request.id).await?;
+            account.set_up(id, &request, step.request.id).await?;
         }
-        let unanswered = match step.create(machines, request).await.map_err(DeploymentError::from) {
+        let unanswered = match step.create(machines, request).await {
             Err(unanswered) if matches!(unanswered.only::<ChangeError<Address>>(), Some(ChangeError { fault: Fault::Unresolved(_), .. })) => unanswered,
             answered => return answered,
         };
-        let orphans = orders.orphans(&request).await?;
+        let orphans = account.orphans(&request).await?;
         let settle = format!("zirbana state settle {} {}", self.name(), step.request.id);
         let named = (!orphans.is_empty()).then(|| {
             let found = format!("has an order without an answer, and its account holds {}, which no order set up", orphans.iter().format(", "));
@@ -255,8 +274,8 @@ impl Operator<'_> {
     }
 }
 
-pub(crate) async fn switch(machines: &dyn Supplier<machines::Machine>, held: &ObjectReference, power: Power, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
-    Ok(step.change(machines, held, Change::Power(power), power.forced().map(Change::Power)).await.map(drop)?)
+pub(crate) async fn switch(machines: &dyn Supplier<machines::Machine>, held: &ObjectReference, power: Power, step: &mut Step<'_, Infrastructure>) -> Result<(), DeploymentError> {
+    step.change(machines, held, Change::Power(power), power.forced().map(Change::Power)).await.map(drop)
 }
 
 pub(crate) async fn retire(
@@ -264,23 +283,23 @@ pub(crate) async fn retire(
     capacity: &Capacity,
     storage: StorageDisposition,
     held: &ObjectReference,
-    step: &mut Step<'_, Infrastructure, DeploymentError>,
+    step: &mut Step<'_, Infrastructure>,
 ) -> Result<Outputs<Infrastructure>, DeploymentError> {
     let account = accounts.compute(capacity, Some(&held.identity.id)).await?;
     let machines = account.machines();
     let retired = |object: Option<&ObjectReference>| Outputs::of::<Retirement>(object.cloned());
-    let Some(server) = current(machines, held).await? else { return Ok(retired(Some(held))) };
+    let Some(server) = surviving(current(machines, held).await, Some(&*step.request))? else { return Ok(retired(Some(held))) };
     if let Lifecycle::Persistent { .. } = server.observed.lifecycle {
         switch(machines, held, Power::Off, step).await?;
     }
-    let retaining = step.change(machines, held, Change::Retain(retention(storage)), None).await.map(drop).map_err(DeploymentError::from);
+    let retaining = step.change(machines, held, Change::Retain(retention(storage)), None).await.map(drop);
     let is_kept = |failure: &DeploymentError| matches!(failure.find::<ProviderError>().and_then(ProviderError::refusal), Some(Refusal::Unsupported(_)));
     retaining.or_else(|failure| if is_kept(&failure) { Ok(()) } else { Err(failure) })?;
     step.remove(machines, held).await?;
-    Ok(retired((server.observed.lifecycle != Lifecycle::Prepaid).then_some(held)))
+    Ok(retired((!matches!(server.observed.lifecycle, Lifecycle::Prepaid { .. })).then_some(held)))
 }
 
-pub(crate) async fn dismiss(accounts: &Accounts, capacity: &Capacity, successor: Option<&ObjectReference>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+pub(crate) async fn dismiss(accounts: &Accounts, capacity: &Capacity, successor: Option<&ObjectReference>, step: &mut Step<'_, Infrastructure>) -> Result<(), DeploymentError> {
     let account = accounts.compute(capacity, None).await?;
     let machines = account.machines();
     let abandoned = step.abandoned(machines).await?;

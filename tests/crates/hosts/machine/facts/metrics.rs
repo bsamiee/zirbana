@@ -39,7 +39,7 @@ async fn host() -> Result<Host, Box<dyn Error>> {
 #[tokio::test]
 async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_metric() -> Result<(), Box<dyn Error>> {
     let (host, observed) = (host().await?, "2026-12-23T10:00:00Z".parse::<Timestamp>()?);
-    let metrics = host.metrics(observed).collect::<Vec<_>>();
+    let metrics = host.metrics(observed);
     let sums = |name: &str| {
         let values = metrics.iter().filter(|metric| metric.name == name).flat_map(points).map(|point| {
             let subject = point.attributes.iter().filter(|attribute| attribute.key.split('.').next_back() != Some("state")).map(|attribute| format!("{attribute:?}")).join(" ");
@@ -51,11 +51,12 @@ async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_m
     assert_eq!((sums("system.filesystem.usage").len(), sums("system.filesystem.usage")), (2, sums("system.filesystem.limit")));
     let read = ["system.memory.limit", "system.memory.usage", "system.memory.utilization", "system.paging.usage", "system.paging.utilization"].map(sums);
     assert_eq!(read, [8_192.0, 8_192.0, 1.0, 4_096.0, 1.0].map(whole));
+    assert!(sums("system.filesystem.utilization").into_values().eq([600.0 / 950.0, 0.65]), "what the alert on a full disk reads: {:?}", sums("system.filesystem.utilization"));
     let has_attribute = |name: &str, key: &str| metrics.iter().filter(|metric| metric.name == name).flat_map(points).all(|point| point.attributes.iter().any(|attribute| attribute.key == key));
     let attributes = ["system.disk.io", "system.disk.operations"].map(|name| (has_attribute(name, "system.device.name"), has_attribute(name, "system.device.number")));
     assert_eq!(attributes, [(true, true); 2], "a disk states its name and the number a container engine knows it by");
     let unread = Host { memory: Fact(Err(Arc::new(Machine::LOCAL.malformed("memory", None)))), ..host };
-    assert_eq!(unread.metrics(observed).map(|metric| metric.name).filter(|name| name.starts_with("system.memory.") && !name.contains("pressure")).collect::<Vec<_>>(), [""; 0]);
+    assert_eq!(unread.metrics(observed).into_iter().map(|metric| metric.name).filter(|name| name.starts_with("system.memory.") && !name.contains("pressure")).collect::<Vec<_>>(), [""; 0]);
     Ok(())
 }
 
@@ -63,7 +64,7 @@ async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_m
 async fn a_counter_states_the_boot_it_counts_from_and_a_level_has_no_start() -> Result<(), Box<dyn Error>> {
     let observed = "2026-12-23T10:00:00Z".parse::<Timestamp>()?;
     let host = host().await?;
-    let sums = host.metrics(observed).filter_map(|metric| match metric.data {
+    let sums = host.metrics(observed).into_iter().filter_map(|metric| match metric.data {
         Some(Data::Sum(sum)) => Some(sum),
         _ => None,
     });

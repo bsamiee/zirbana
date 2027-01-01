@@ -8,7 +8,7 @@ use zirbana::app::App;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::connection::Property;
-use zirbana_reachability::paths::{self, Socket, Transport, Trust};
+use zirbana_reachability::paths::{self, Login, Transport, unbracketed};
 
 use self::services::ServiceConnection;
 use crate::PlanError;
@@ -29,7 +29,7 @@ pub const CONTAINER_AUTHORITIES: &str = "/etc/ssl/authorities/";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'record> {
-    Login { user: &'record str, password: &'record SecretString },
+    Login(Login<'record>),
     Key { id: &'record SecretString, secret: &'record SecretString },
 }
 
@@ -60,7 +60,7 @@ pub struct Servers<'record> {
 impl Servers<'_> {
     pub fn certificates(&self) -> BTreeMap<String, String> {
         let services = self.services.iter().filter_map(|(server, serving)| Some((self.file(server), serving.endpoint.as_ref()?.authority()?.to_owned())));
-        let workloads = self.workloads.values().filter_map(|endpoint| Some((shared_authority(&self.authorities), certificate(&endpoint.transport)?.to_owned())));
+        let workloads = self.workloads.values().filter_map(|endpoint| Some((shared_authority(&self.authorities), endpoint.transport.authority()?.to_owned())));
         services.chain(workloads).collect()
     }
 
@@ -85,15 +85,15 @@ impl Servers<'_> {
     }
 
     pub fn workload(&self, workload: &Address, property: Property) -> Result<Option<String>, PlanError> {
-        let endpoint = self.workloads.get(workload).and_then(|endpoint| Some((endpoint.socket.as_ref()?, &endpoint.transport)));
-        let (Socket { host, port }, transport) = endpoint.ok_or_else(|| PlanError::unissued(workload.clone(), IssuedValue::Address))?;
+        let endpoint = self.workloads.get(workload).and_then(|endpoint| Some((endpoint.socket()?, &endpoint.transport)));
+        let ((host, port), transport) = endpoint.ok_or_else(|| PlanError::unissued(workload.clone(), IssuedValue::Address))?;
         match property {
             Property::Host => Ok(Some(unbracketed(host))),
             Property::Port => Ok(Some(port.to_string())),
-            Property::Url | Property::PublicUrl => Ok(Some(format!("{}/", origin(transport, host, *port)))),
+            Property::Url | Property::PublicUrl => Ok(Some(format!("{}/", origin(transport, host, port)))),
             Property::Tls => Ok(Some((*transport != Transport::Plain).to_string())),
-            Property::Authority => Ok(certificate(transport).map(|_| shared_authority(&self.authorities))),
-            _ => Err(PlanError::unconnected(workload.clone().into(), UnconnectedReason::Property(property))),
+            Property::Authority => Ok(transport.authority().map(|_| shared_authority(&self.authorities))),
+            _ => Err(PlanError::unconnected(workload.clone(), UnconnectedReason::Property(property))),
         }
     }
 
@@ -106,16 +106,8 @@ impl Servers<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn unbracketed(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
 pub fn authority(folder: &str, server: &Name) -> String { format!("{folder}{server}.pem") }
 pub fn shared_authority(folder: &str) -> String { format!("{folder}environment.crt") }
-
-fn certificate(transport: &Transport) -> Option<&str> {
-    match transport {
-        Transport::Tls(Trust::Authority(certificate) | Trust::Server(certificate)) => Some(certificate),
-        Transport::Tls(Trust::Public | Trust::Unverified) | Transport::Plain => None,
-    }
-}
 
 fn origin(transport: &Transport, host: &Host<String>, port: NonZero<u16>) -> String {
     let scheme = match transport {

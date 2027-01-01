@@ -120,12 +120,10 @@ fn installation_preserves_complete_executables_across_failures_and_cancellation(
     };
     crate::observe(|| runtime.block_on(installing()), reading)?;
     runtime.block_on(async {
+        let interrupted = (program != "tool").then(|| (root.join("tool.staged/bin/tool"), Content::file("new", 0o755)));
+        place(interrupted)?;
         install(root, program, &old, &[response(404, b"already installed")]).await?;
-        if program != "tool" {
-            fs_err::rename(root.join("tool"), root.join("tool.staged"))?;
-            install(root, program, &old, &[response(404, b"already staged")]).await?;
-            assert_eq!(entries(root)?, before, "recovering staged release");
-        }
+        assert_eq!(entries(root)?, before, "what an interrupted installation had unpacked leaves");
         for damaged in [Content::Absent, Content::file("old", 0o644), Content::Link("/bin/sh".into())] {
             place([(root.join(program), damaged.clone())])?;
             restore().await?;

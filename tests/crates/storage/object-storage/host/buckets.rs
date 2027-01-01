@@ -45,11 +45,7 @@ impl HttpConnector for ConcurrentBucketWriter {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<ObjectReference, Failure> {
-    buckets.create((name, spec), owner).await?;
-    let bucket = buckets.recover(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
-    let reference = ObjectReference::new::<Bucket>(bucket.identity, Some(owner));
-    buckets.change(&reference, spec, Uuid::new_v4()).await?;
-    Ok(reference)
+    Ok(buckets.order(&(name, spec), owner, None, buckets.limits().step).await?.0)
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -82,8 +78,9 @@ async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once_beside_ano
         let stranger = buckets.create((&name, &spec), other).await;
         assert!(stranger.is_err_and(|error| error.is_rejected()), "the bucket of another request is not made again");
         assert_eq!(buckets.read(Lookup::Owner(owner)).await?.map(|bucket| bucket.identity).as_ref(), Some(&reference.identity), "one bucket holds the mark");
-        buckets.remove(&reference, owner).await?;
-        buckets.remove(&reference, owner).await?;
+        for _ in 0..2 {
+            assert!(buckets.remove(&reference, owner, buckets.limits().step).await?.is_none());
+        }
         assert!(buckets.read(Lookup::Id(&name)).await?.is_none());
         Ok::<_, Failure>(())
     });

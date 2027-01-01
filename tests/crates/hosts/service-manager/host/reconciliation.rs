@@ -245,7 +245,8 @@ async fn a_change_dropped_anywhere_is_finished_by_the_next_run() -> Result<(), B
         assert_eq!(pending(group, &after).await?, NOTHING, "cut {turn} of {CUTS}");
         Ok::<_, Box<dyn Error>>(is_done)
     };
-    let cuts = timeout(DEADLINE, stream::iter(0..CUTS).map(cut).buffer_unordered(4).try_collect::<Vec<_>>()).await??;
+    let bounded = async |turn: usize| timeout(DEADLINE, Box::pin(cut(turn))).await.unwrap_or_else(|_| Err(format!("cut {turn} of {CUTS} or the run after it never ended").into()));
+    let cuts = stream::iter(0..CUTS).map(bounded).buffer_unordered(4).try_collect::<Vec<_>>().await?;
     assert!(cuts.iter().filter(|is_done| !**is_done).count() > CUTS / 2, "most cuts fell inside the change: {cuts:?}");
     Ok(())
 }

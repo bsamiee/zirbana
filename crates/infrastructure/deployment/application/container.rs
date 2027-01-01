@@ -7,44 +7,38 @@ use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummarySta
 use futures::future::LocalBoxFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::nev;
 use uuid::Uuid;
 use zirbana::app::App;
-use zirbana::app::process::{Ready, Trigger};
+use zirbana::app::process::{Lifecycle, Trigger};
 use zirbana::container::Container;
 use zirbana::declaration::Listed;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::health::{Probe, Returned};
+use zirbana_docker::containers::health::Probe;
 use zirbana_docker::containers::liveness::Question;
 use zirbana_docker::containers::{self, Provenance, names};
-use zirbana_docker::ports::{lasting, requested};
+use zirbana_docker::ports::requested;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Desired, at_once};
+use zirbana_docker::projects::plan::Desired;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Label, NotReady, ProjectClient};
-use zirbana_placement::resources::Run;
-use zirbana_reverse_proxy::traefik::Protocol;
 use zirbana_service_manager::runs::{Dispatch, Outcome};
 use zirbana_service_manager::supervision::{Logs, Stop};
 use zirbana_telemetry::ServiceIdentity;
 
-use super::configuration::Origin;
 use super::image::{ReleasedImage, Runnable};
-use super::{Attempts, Presence, Resumed, Runtime, Version};
+use super::{Attempts, Origin, Presence, Resumed, Runtime, Version};
 use crate::DeploymentError;
 use crate::containers::Program;
 use crate::host::ownership::{Component, NAMESPACE, WorkloadLabel, network_alias, process_name};
-use crate::host::paths::RESOURCE_PREFIX;
 use crate::host::{boxed, each};
-use crate::network::connectivity::{self, Connectivity};
-use crate::network::ingress::Backend;
+use crate::network::connectivity;
 use crate::observation::workload;
+use crate::state::Claim;
 use crate::state::release::{ReleaseVersion, Replica};
-use crate::state::replicas::{Copies, Member, Service};
+use crate::state::replicas::Member;
 use crate::state::work::registration::Registration;
 use crate::state::work::workloads::Process;
-use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,9 +76,10 @@ impl DockerRuntime<'_> {
             revision.update = revision.since(current).await?.map(|files| (current.clone(), files));
         }
 
-        let plan = docker.plan(&Desired { containers: vec![nev![spec.clone()]], ..launching(observed, BTreeSet::new()) }, observed)?;
+        let restarting = observed.containers.iter().filter(|held| held.has_ended() && !held.is_completed()).map(|held| held.id.clone()).collect();
+        let plan = docker.plan(&Desired { restarting, ..spec.clone().into() }, observed)?;
         let is_new = plan.installed().next().is_some();
-        let applied = Box::pin(docker.apply(plan, at_once)).await.into_result()?;
+        let applied = Box::pin(docker.apply(plan)).await?;
         let id = applied.get(&zirbana_docker::Resource::Container(spec.name.clone())).ok_or_else(|| DockerError::missing(&spec.name))?;
         match self.required(id).await {
             Err(failure) if is_new => DeploymentError::cleaned(Err(failure), docker.withdraw(id).await.map_err(DeploymentError::from)),
@@ -94,8 +89,7 @@ impl DockerRuntime<'_> {
 
     pub(crate) async fn clear(&self, is_leaving: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
         let leaving = self.undeclared(is_leaving).filter_map(|held| held.id.as_deref());
-        let removed = each(leaving, self.docker.concurrency, async |id| self.docker.stop_and_remove(id).await).await;
-        DeploymentError::all(removed.into_iter().filter_map(Result::err).map(DeploymentError::from))
+        DeploymentError::collected(each(leaving, self.docker.concurrency, async |id| self.docker.stop_and_remove(id).await.map_err(DeploymentError::from)).await)
     }
 
     fn specification(&self, version: &Version, copy: Option<(&str, &Member)>) -> Result<ContainerSpec, DeploymentError> {
@@ -173,7 +167,7 @@ impl DockerRuntime<'_> {
         let spec = program.spec(project, self.daemon.gateway, &container)?;
         let uploads = content.chain(spec.uploads).collect();
         let (drain, probe) = (if is_task { Duration::ZERO } else { spec.drain }, Probe { min_ready: copy.map_or(Duration::ZERO, |_| MIN_READY), ..spec.probe });
-        let revision = image.revision.as_ref().map(|locked| locked.revision.clone());
+        let revision = image.revision.as_ref().map(|locked| locked.0.revision.clone());
         Ok(ContainerSpec { identity, revision, keeps_predecessor: !is_task && copy.is_none(), drain, provenance, probe, uploads, ..spec })
     }
 
@@ -220,25 +214,6 @@ impl Runtime for DockerRuntime<'_> {
         Ok(boxed(|| self.docker.create(&spec)).await?)
     }
 
-    fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, occupied: &BTreeSet<NonZero<u16>>, state: &Snapshot) -> Vec<(String, Member)> {
-        let Some(on) = self.target() else { return Vec::new() };
-        let Run { process, port, published, .. } = run;
-        let is_here = |member: &&Member| member.on == on;
-        let own = state.replicas_of(Address::from(process)).members.values().filter(is_here);
-        let taken = own.filter(|member| member.service != Service::Stopped || member.release == release).filter_map(|member| member.copies.number).collect::<BTreeSet<_>>();
-        let recorded = state.copies().map(|(.., member)| member).filter(is_here).flat_map(|member| member.ports.values().copied());
-        let occupied = occupied.iter().copied().chain(recorded).chain(state.services.ports(self.machine.map(Id::name)).into_values());
-        let mut candidates = lasting(&occupied.collect());
-        let place = self.machine.map_or_default(|machine| format!("{}.", machine.name()));
-        let members = (1..).filter_map(NonZero::new).filter(|number| !taken.contains(number)).take(copies).map(|number| {
-            let fixed = published.filter(|_| number == NonZero::<usize>::MIN);
-            let ports = port.and_then(|port| Some((port, fixed.or_else(|| candidates.next())?))).into_iter().collect();
-            let name = format!("{RESOURCE_PREFIX}{}.app.{}.{}.{place}{}.{number}", self.docker.project, process.app.name(), process.process, release.simple());
-            (name, Member::starting(run, release, on.clone(), Copies { number: Some(number), wanted: 1, ready: 1, .. }, ports))
-        });
-        members.collect()
-    }
-
     async fn occupied_ports(&self) -> Result<BTreeSet<NonZero<u16>>, DeploymentError> { Ok(self.docker.occupied_ports().await?) }
 
     async fn reserve(&self, version: &Version, copies: usize) -> Result<(), DeploymentError> {
@@ -253,20 +228,18 @@ impl Runtime for DockerRuntime<'_> {
         Ok(reserving.await?)
     }
 
-    async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError> {
-        Ok(self.present(copy).await?.map(|held| Presence { is_active: held.is_active(), started: held.started, id: held.id }))
-    }
+    async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError> { Ok(self.present(copy).await?.map(|held| Presence { is_active: held.is_active(), started: held.started })) }
 
-    async fn is_ready(&self, copy: &str) -> Result<bool, DeploymentError> { Ok(matches!(self.docker.readiness(&self.required(copy).await?).await?, None | Some(NotReady::Paused))) }
+    async fn is_ready(&self, copy: &str) -> Result<bool, DeploymentError> { Ok(matches!(self.docker.readiness(&self.required(copy).await?, Duration::ZERO).await?.1, None | Some(NotReady::Paused))) }
 
     async fn resume(&self, copy: &str, _: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError> {
         const PATIENCE: Duration = Duration::from_secs(5);
         let held = self.required(copy).await?;
         if until.is_some() && held.started.is_some() && !held.is_active() {
-            self.docker.wait_ready_as_recorded(&held).await?;
+            self.docker.wait_ready(&held).await?;
         }
         let restarting = restarting(self.restart);
-        let Returned { container, refusal } = boxed(|| self.docker.start_again(&held.id, Some(&restarting), PATIENCE)).await?;
+        let (container, refusal) = boxed(|| self.docker.start_again(&held.id, Some(&restarting), PATIENCE)).await?;
         match refusal {
             Some(reason) if until.is_some_and(|until| Timestamp::now() >= until) => Err(DockerError::NotReady { name: held.name, reason }.into()),
             refusal => {
@@ -280,18 +253,12 @@ impl Runtime for DockerRuntime<'_> {
         let mut spec = self.specification(version, Some((name, member)))?;
         let running = self.observed.container(name).and_then(|held| held.probes(&NAMESPACE).ok()?);
         spec.liveness = spec.liveness.or_else(|| running.map(|probes| probes.liveness).filter(|liveness| matches!(liveness.question, Question::Response(_))));
-        let plan = self.docker.plan(&Desired { containers: vec![nev![spec]], keeps_undeclared: true, .. }, self.observed)?;
+        let plan = self.docker.plan(&spec.into(), self.observed)?;
         let fits = plan.installed().next().is_none();
         if fits && applies {
-            Box::pin(self.docker.apply(plan, at_once)).await.into_result()?;
+            Box::pin(self.docker.apply(plan)).await?;
         }
         Ok(fits)
-    }
-
-    async fn backend(&self, copy: &str, listener: (NonZero<u16>, Protocol), places: &BTreeSet<ComputeTarget>, connectivity: &Connectivity<'_>) -> Result<Backend, DeploymentError> {
-        let held = self.required(copy).await?;
-        let machine = self.machine.filter(|_| held.is_running()).ok_or_else(|| DockerError::missing(copy))?;
-        Backend::located(&held, machine, listener, places, connectivity)
     }
 
     async fn stop(&self, copy: &str) -> Result<(), DeploymentError> {
@@ -312,7 +279,7 @@ impl Runtime for DockerRuntime<'_> {
 #[async_trait(?Send)]
 impl Attempts for Docker {
     async fn supervise(&self, attempt: &str, limit: Option<Duration>, before_start: LocalBoxFuture<'_, Result<Dispatch, DeploymentError>>) -> Result<Outcome, DeploymentError> {
-        let docker = self.clone().with_request_timeout(Ready::within().into());
+        let docker = self.clone().with_request_timeout(Lifecycle::START_TIMEOUT.into());
         let outcome = docker.supervise(attempt, limit, NonZero::<usize>::MIN, async || before_start.await).await?;
         if let Outcome::Refused(_) = outcome {
             docker.remove_stopped(attempt).await?;
@@ -327,18 +294,13 @@ impl Attempts for Docker {
 
     async fn output(&self, attempt: &str, lines: usize) -> Result<Option<String>, DeploymentError> {
         let Some(held) = self.container(attempt).await? else { return Ok(None) };
-        Ok(Some(self.tail_logs(&held.id, lines, Duration::from(Ready::within()) / 16).await?))
+        Ok(Some(self.tail_logs(&held.id, lines, Duration::from(Lifecycle::START_TIMEOUT) / 16).await?))
     }
 
     async fn discard(&self, attempt: &str) -> Result<(), DeploymentError> { Ok(self.stop_and_remove(attempt).await?) }
 }
 
 // --- [POLICIES]
-
-pub(crate) fn launching(observed: &Observation, serving: BTreeSet<String>) -> Desired {
-    let restarting = observed.containers.iter().filter(|held| held.has_ended() && !held.is_completed()).map(|held| held.id.clone()).collect();
-    Desired { serving, restarting, keeps_undeclared: true, .. }
-}
 
 pub(crate) const fn is_over(held: &ContainerSummary) -> bool { matches!(held.state, Some(ContainerSummaryStateEnum::CREATED | ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD)) }
 

@@ -10,17 +10,12 @@ use crate::alerts::{Alert, AlertState, Rule, format_duration, parse_duration};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-cfg_select! {
-    feature = "storage" => {
-        pub(crate) mod metrics;
-    }
-    _ => {}
-}
+#[cfg(feature = "storage")]
+pub(crate) mod metrics;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Threshold {
     Limit(Limit),
@@ -54,8 +49,7 @@ impl fmt::Display for Threshold {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Limit {
     side: Side,
     value: f64,
@@ -87,8 +81,7 @@ impl Limit {
 
 impl Eq for Limit {}
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Side {
@@ -96,11 +89,10 @@ pub enum Side {
     Below,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThresholdState {
     pub threshold: Threshold,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<(String, f64)>"))]
+    #[schemars(with = "Option<(String, f64)>")]
     pub latest: Option<(Timestamp, f64)>,
 }
 
@@ -120,9 +112,5 @@ impl Rule<Threshold> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-cfg_select! {
-    feature = "storage" => {
-        pub use metrics::{MetricRule, Reading};
-    }
-    _ => {}
-}
+#[cfg(feature = "storage")]
+pub use metrics::{MetricRule, Reading};

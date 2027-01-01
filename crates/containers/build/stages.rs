@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use itertools::Either;
 use parse_dockerfile::{Flag, Instruction, Source};
 use regex::{Captures, Regex};
 
@@ -8,14 +9,6 @@ use crate::definition::{Definition, familiar_name};
 use crate::ecosystems::{EcosystemError, closure};
 use crate::errors::BuildError;
 use crate::variables::Variable;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-enum Read {
-    Image(String),
-    Stage(usize),
-    Unknown(String),
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -34,14 +27,16 @@ pub(crate) fn images(Definition { dockerfile: text, target, contexts, variables,
     let stages = dockerfile.stages().collect::<Vec<_>>();
     let is_context = |name: &str| familiar_name(name).is_ok_and(|name| contexts.contains_key(&name));
     let named = |name: &str, before: usize| stages.iter().take(before).rposition(|stage| stage.from.as_.as_ref().is_some_and(|(_, alias)| alias.value.eq_ignore_ascii_case(name)));
-    let origin = |name: &str, before: usize| named(name, before).map_or_else(|| Read::Image(name.to_owned()), Read::Stage);
+    let unresolved = |input: &str| BuildError::Unresolved { input: input.to_owned() };
+    let is_literal = |name: &str| !name.contains(|character: char| character.is_whitespace() || "$\\`\"'".contains(character));
+    let origin = |name: &str, before: usize| named(name, before).map_or_else(|| Either::Right(is_literal(name).then(|| name.to_owned()).ok_or_else(|| unresolved(name))), Either::Left);
     let read = |index: usize| {
         let stage = stages.get(index).filter(|stage| !stage.from.as_.as_ref().is_some_and(|(_, alias)| is_context(&alias.value)));
         let base = stage.map(|stage| origin(&expanded(&known, &stage.from.image.value), index));
         let steps = stage.into_iter().flat_map(|stage| stage.instructions).flat_map(|instruction| match instruction {
-            Instruction::Add(add) => paths(&add.src).filter(|path| path.contains(['$', ':'])).map(|path| Read::Unknown(path.to_owned())).collect(),
-            Instruction::Copy(copy) => flags(&copy.options, "from").map(|from| from.parse().map_or_else(|_| origin(from, stages.len()), Read::Stage)).collect(),
-            Instruction::Onbuild(_) => vec![Read::Unknown("ONBUILD".to_owned())],
+            Instruction::Add(add) => paths(&add.src).filter(|path| path.contains(['$', ':'])).map(|path| Either::Right(Err(unresolved(path)))).collect(),
+            Instruction::Copy(copy) => flags(&copy.options, "from").map(|from| from.parse().map_or_else(|_| origin(from, stages.len()), Either::Left)).collect(),
+            Instruction::Onbuild(_) => vec![Either::Right(Err(unresolved("ONBUILD")))],
             Instruction::Run(run) => {
                 let options = flags(&run.options, "mount").flat_map(|mount| mount.split(',')).filter_map(|option| option.trim_matches('"').split_once('='));
                 options.filter(|(name, _)| name.eq_ignore_ascii_case("from")).map(|(_, from)| origin(from, stages.len())).collect()
@@ -54,16 +49,8 @@ pub(crate) fn images(Definition { dockerfile: text, target, contexts, variables,
         Some(target) => Some(named(target, stages.len()).ok_or_else(|| format!("no stage has the name `{target}`")).map_err(EcosystemError::malformed("the Dockerfile"))?),
         None => stages.len().checked_sub(1),
     };
-    let stages_of = |reads: &Vec<Read>| reads.iter().filter_map(|read| if let Read::Stage(stage) = read { Some(*stage) } else { None }).collect::<Vec<_>>();
-    let Ok(needed) = closure(start, |&index| Ok::<_, !>(read(index)), stages_of);
-    let images = needed.into_values().flatten().filter_map(|read| match read {
-        Read::Stage(_) => None,
-        Read::Image(image) if image == "scratch" || is_context(&image) => None,
-        Read::Image(input) if input.contains(|character: char| character.is_whitespace() || "$\\`\"'".contains(character)) => Some(Err(BuildError::Unresolved { input })),
-        Read::Unknown(input) => Some(Err(BuildError::Unresolved { input })),
-        Read::Image(image) => Some(Ok(image)),
-    });
-    images.collect()
+    let needed = closure(start, |&index| read(index), |reads| reads.iter().filter_map(|read| read.as_ref().left().copied()).collect::<Vec<_>>());
+    needed.into_values().flatten().filter_map(Either::right).filter(|image| !image.as_ref().is_ok_and(|image| image == "scratch" || is_context(image))).collect()
 }
 
 fn expanded(known: &BTreeMap<String, String>, text: &str) -> String {

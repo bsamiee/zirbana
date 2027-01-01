@@ -13,10 +13,10 @@ use crate::errors::ServiceError;
 use crate::files::FileChange;
 use crate::manager::{ServiceGroup, ServiceManager};
 use crate::observation::Observation;
-use crate::schedule::{Schedule, Timing, duration};
-use crate::service::{Activation, FileKind, Readiness, Service, ServiceId, Trigger};
+use crate::schedule::{Timing, duration};
+use crate::service::{FileKind, Readiness, Service, ServiceId, Trigger};
 use crate::status::ServiceStatus;
-use crate::supervision::{Attempts, Field, Limits, Manager, OnChange, Scope, ServiceReload, Signal};
+use crate::supervision::{Attempts, Field, Limits, Manager, OnChange, Scope, ServiceReload, Signal, Start};
 use crate::supervisor::Ending;
 use crate::units::UnitType;
 
@@ -39,10 +39,6 @@ pub struct Transition {
     pub ending: Option<Ending> = None,
     pub process: Process,
     pub readiness: Option<Readiness> = None,
-}
-
-impl From<Process> for Transition {
-    fn from(process: Process) -> Self { Self { process, .. } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +90,7 @@ impl Plan {
         let names = group.selected(services.iter().map(|service| &service.id).chain(&installed).chain(&journals));
         let is_selected = |id: &ServiceId| names.contains(id.name.as_str());
 
-        let claims = manager.claims(iter::chain(&observation.records, &observation.files), &observation.program_files);
+        let claims = manager.claims(&observation.files, &observation.program_files);
         let compared = services.iter().filter(|service| is_selected(&service.id)).map(|service| {
             let (units, files) = (manager.render(service)?, claims.changes(&service.id, manager.program_files(service)?));
             let comparison = Comparison::new(manager, service, &units, &files, observation)?;
@@ -113,13 +109,8 @@ impl Plan {
         let overrides = |id: &ServiceId| manager.overrides(id, observation.services.get(id), &observation.files);
         let is_superseded = |id: &ServiceId| declared.get(id.name.as_str()).is_none_or(|successor| successor.id != *id && overrides(&successor.id).is_none());
         let converged = compared.into_iter().map(|(service, units, files, comparison)| {
-            let (comparison, action) = match overrides(&service.id) {
-                Some(paths) => (None, Action::Overridden(paths)),
-                None => {
-                    let action = manager.converge(service, units, files, &comparison, &observation.files);
-                    (Some(comparison), action)
-                }
-            };
+            let action = overrides(&service.id).map_or_else(|| manager.converge(service, units, files, &comparison, &observation.files), Action::Overridden);
+            let comparison = (!matches!(action, Action::Overridden(_))).then_some(comparison);
             Change { service: service.id.clone(), after: service.after.clone(), comparison, action }
         });
         let converged = converged.collect::<Vec<_>>();
@@ -168,7 +159,9 @@ impl ServiceManager {
         const NOTIFY_RELOAD: u32 = 253;
         let Service { id: ServiceId { name, scope }, environment, environment_file, files, working_directory, while_exists, user, logs, after, trigger, stop, .. } = service;
         let Limits { memory, cpus, files: open_files } = service.limits;
-        let notify = || "notify".to_owned();
+        let (limit, notify) = (observation.open_file_limit.filter(|_| *scope == Scope::User), || "notify".to_owned());
+        let missing = after.iter().filter(|before| self.manager.honors(*scope, Field::After) && is_missing(before)).join(", ");
+        let is_guarded = |path: &Path| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| path.starts_with(self.home.join(name)));
         let triggered = match trigger {
             Trigger::Continuous { attempts, readiness, watchdog, reload, .. } => vec![
                 (Field::Attempts, if let Attempts::Count(count) = attempts { Some(count.to_string()) } else { None }),
@@ -176,8 +169,8 @@ impl ServiceManager {
                 (Field::Watchdog, watchdog.map(duration)),
                 (Field::NotifyReload, (*reload == ServiceReload::Notify).then(notify)),
             ],
-            Trigger::Schedule { schedule: Schedule { timing: Timing::Calendar { zone, .. }, .. }, .. } => vec![(Field::TimeZone, zone.as_ref().map(|zone| format!("{zone:?}")))],
-            Trigger::Schedule { schedule: Schedule { timing: Timing::Interval(_), .. }, .. } => Vec::new(),
+            Trigger::Schedule { timing: Timing::Calendar { zone, .. }, .. } => vec![(Field::TimeZone, zone.as_ref().map(|zone| format!("{zone:?}")))],
+            Trigger::Schedule { timing: Timing::Interval(_), .. } => Vec::new(),
         };
         let settings = [
             (Field::User, user.clone()),
@@ -190,12 +183,7 @@ impl ServiceManager {
             (Field::StopSignal, stop.signal.filter(|signal| *signal != Signal::Term).map(|signal| format!("SIG{signal}"))),
         ];
         let unsupported = settings.into_iter().chain(triggered).filter(|(field, _)| !self.manager.honors(*scope, *field));
-
-        let limit = observation.open_file_limit.filter(|_| *scope == Scope::User);
         let release = observation.release.filter(|release| *release < NOTIFY_RELOAD && matches!(trigger, Trigger::Continuous { reload: ServiceReload::Notify, .. }));
-        let missing = after.iter().filter(|before| self.manager.honors(*scope, Field::After) && is_missing(before)).join(", ");
-        let is_guarded = |path: &Path| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| path.starts_with(self.home.join(name)));
-        let is_reloaded = files.values().any(|file| file.on_change == OnChange::Reload);
         let conflicting = [
             (Field::OpenFiles, open_files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| files.to_string())),
             (Field::NotifyReload, release.map(|release| format!("notify under systemd {release}, before {NOTIFY_RELOAD}"))),
@@ -203,7 +191,7 @@ impl ServiceManager {
             (Field::WorkingDirectory, working_directory.as_deref().filter(|folder| is_guarded(folder)).map(|folder| folder.display().to_string())),
             (Field::User, while_exists.as_ref().and(user.as_ref()).map(|user| format!("{user} beside a removal by the service itself"))),
             (Field::Files, while_exists.as_ref().filter(|_| !files.is_empty()).map(|_| "a removal by the service itself".to_owned())),
-            (Field::Files, trigger.schedule().filter(|_| is_reloaded).map(|_| "a reload beside a schedule".to_owned())),
+            (Field::Files, (trigger.is_scheduled() && files.values().any(|file| file.on_change == OnChange::Reload)).then(|| "a reload beside a schedule".to_owned())),
         ];
         let variables = environment.iter().map(|(variable, value)| {
             let refused = match variable.as_bytes() {
@@ -219,8 +207,7 @@ impl ServiceManager {
             let is_refused = is_guarded(&resolved) || !self.is_placeable(&resolved);
             [is_refused.then(|| path.display().to_string()), owner.map(|owner| format!("{} owned by {owner}", path.display()))].map(|refused| (Field::Files, refused))
         });
-        let refused = unsupported.chain(conflicting).chain(variables).chain(misplaced).filter_map(|(field, value)| Some(self.unsupported(name, field, value?)));
-        refused.collect()
+        unsupported.chain(conflicting).chain(variables).chain(misplaced).filter_map(|(field, value)| Some(self.unsupported(name, field, value?))).collect()
     }
 
     pub(crate) fn overrides(&self, id: &ServiceId, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Content>) -> Option<NEVec<PathBuf>> {
@@ -251,30 +238,30 @@ impl ServiceManager {
         let is_running = status.is_some_and(|status| status.process.pid().is_some());
         let is_disabled = self.manager == Manager::Launchd && status.is_some_and(|status| status.enabled == Some(false));
         let process = match (start, need) {
-            (Activation::Automatic, _) if differences.contains(&Difference::Process) => Process::Start,
-            (Activation::Automatic | Activation::OnRequest, Some(OnChange::Restart)) if is_loaded => Process::Restart,
-            (Activation::Automatic | Activation::OnRequest, Some(need @ (OnChange::Reload | OnChange::None))) if is_loaded && is_running =>
+            (Some(Start::Automatic), _) if differences.contains(&Difference::Process) => Process::Start,
+            (Some(_), Some(OnChange::Restart)) if is_loaded => Process::Restart,
+            (Some(_), Some(need @ (OnChange::Reload | OnChange::None))) if is_loaded && is_running =>
                 Process::Reload { by: reload.filter(|_| need == OnChange::Reload).cloned(), within: Readiness::start_limit(readiness) },
-            (Activation::Automatic, _) if is_loaded && is_disabled => Process::Start,
-            (Activation::Automatic | Activation::OnRequest | Activation::Stopped, _) => Process::Keep,
+            (Some(Start::Automatic), _) if is_loaded && is_disabled => Process::Start,
+            _ => Process::Keep,
         };
-        let is_awaited = |readiness: &Readiness| match (&process, readiness) {
+        let readiness = readiness.filter(|readiness| match (&process, readiness) {
             (Process::Keep, _) | (_, Readiness::Notify { .. }) => false,
             (Process::Reload { .. }, Readiness::Check { .. }) => true,
             (Process::Start | Process::Restart, Readiness::Check { runner, .. }) => self.manager == Manager::Launchd || runner.is_empty(),
-        };
-        let readiness = readiness.filter(|readiness| is_awaited(readiness)).cloned();
+        });
 
         let timer = self.unit_path(id, *start).with_extension(UnitType::Timer.to_string());
         let [was_scheduled, is_scheduled] = [installed, &units].map(|files| files.contains_key(&timer));
-        let is_ended = *start == Activation::Stopped || is_scheduled && !was_scheduled || self.manager == Manager::Launchd && process == Process::Restart;
+        let is_ended = start.is_none() || is_scheduled && !was_scheduled || self.manager == Manager::Launchd && process == Process::Restart;
         let stopped = (is_ended && status.is_some_and(ServiceStatus::needs_stop)).then_some(Ending::Stop);
         let ending = (was_scheduled && !is_scheduled).then_some(Ending::Retire).or(stopped);
         let interrupts = is_running && (ending.is_some() || process == Process::Restart && !was_scheduled);
         let is_current = *is_installed && differences.iter().all(|difference| matches!(difference, Difference::Process | Difference::Interrupted));
         match (ending, process) {
             (None, Process::Keep) if is_current => Action::Unchanged,
-            (ending, process) => Action::Update(Exchange { units: former.chain(units).chain(sent).collect(), files, transition: Transition { ending, process, readiness }, interrupts }),
+            (ending, process) =>
+                Action::Update(Exchange { units: former.chain(units).chain(sent).collect(), files, transition: Transition { ending, process, readiness: readiness.cloned() }, interrupts }),
         }
     }
 }
@@ -293,4 +280,4 @@ fn ranks(services: &[Service]) -> (BTreeMap<&str, usize>, Option<ServiceError>) 
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use comparison::{Comparison, Difference, ProgramDigests, Settings};
+pub use comparison::{Comparison, Difference, Settings};

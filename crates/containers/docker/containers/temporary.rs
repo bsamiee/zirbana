@@ -2,8 +2,9 @@ use core::{mem::DropGuard, pin::Pin, sync::SyncView};
 use std::error::Report;
 use std::{path::Path, sync::LazyLock};
 
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
-use bollard::query_parameters::CreateContainerOptions;
+use bollard::container::AttachContainerResults;
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig, Mount, MountType};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
 use futures::FutureExt;
 use oci_spec::image::Platform;
 use serde::Deserialize;
@@ -12,8 +13,11 @@ use tokio::io::AsyncWrite;
 use zirbana_registry::{PinnedImage, platforms};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-use super::{attachment::Attached, commands::Commands, specification::ContainerSpec};
-use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET};
+use super::commands::{Attached, Commands};
+use super::files::Upload;
+use super::health::unchecked;
+use super::specification::ContainerSpec;
+use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET, warn};
 use crate::errors::{DockerError, NotReady};
 use crate::ownership::Project;
 
@@ -55,9 +59,9 @@ impl Container {
     pub fn id(&self) -> &str { &self.id }
     pub fn commands(&self) -> Commands<'_> { self.client.commands(&self.id) }
 
-    pub async fn scoped<T>(self, work: impl AsyncFnOnce(&Self) -> Result<T, DockerError>) -> Result<T, DockerError> {
+    pub async fn scoped<T, E: From<DockerError>>(self, work: impl AsyncFnOnce(&Self) -> Result<T, E>) -> Result<T, E> {
         let done = work(&self).await;
-        DockerError::cleaned(done, self.close().await)
+        released(done, self.close().await)
     }
 
     pub async fn close(self) -> Result<(), DockerError> { self.client.unfenced().remove(self.id()).await }
@@ -89,13 +93,7 @@ impl ProjectClient {
         let worked = running.await;
         let removed = self.unfenced().stop_and_remove(&id).await;
         drop(DropGuard::dismiss(id));
-        match (worked, removed) {
-            (Err(failure), removed) => {
-                removed.unwrap_or_else(|error| tracing::warn!(name = spec.name, error = %Report::new(error), "could not remove an isolated container"));
-                Err(failure)
-            }
-            (Ok(value), removed) => Ok(removed.map(|()| value)?),
-        }
+        released(worked, removed)
     }
 }
 
@@ -108,29 +106,65 @@ impl Docker {
     ) -> Result<(String, T), DockerError> {
         let (host, standard) = (self.host().engine_socket(), Path::new(SYSTEM_SOCKET));
         let image = self.acquire(&IMAGES.curl, None).await?.id.to_string();
-        let program = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), stdin_once: Some(false), ..program };
-        match self.start_at_socket(host, options.clone(), program.clone(), &answered).await {
+        let start_at = async |socket: &Path| {
+            let mount = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
+            let unconfined = vec!["label=disable".to_owned()];
+            let host = HostConfig { network_mode: Some("none".to_owned()), mounts: Some(vec![mount]), security_opt: Some(unconfined), ..HostConfig::default() };
+            let program = ContainerCreateBody { image: Some(image.clone()), user: Some("0".to_owned()), stdin_once: Some(false), host_config: Some(host), ..program.clone() };
+            let attached = self.start_attached(options.clone(), program, Vec::new()).await?;
+            let id = attached.id.clone();
+            DockerError::undone(answered(attached).await, self.unfenced().remove(&id)).await.map(|answer| (id, answer))
+        };
+        match start_at(host).await {
             Err(refused) if host != standard => {
                 tracing::info!(socket = %host.display(), error = %Report::new(refused), "no container reaches the engine through this socket, so its standard one is tried");
-                self.start_at_socket(standard, options, program, &answered).await
+                start_at(standard).await
             }
             started => started,
         }
     }
 
-    async fn start_at_socket<T, Answer: Future<Output = Result<T, DockerError>>>(
-        &self,
-        socket: &Path,
-        options: CreateContainerOptions,
-        program: ContainerCreateBody,
-        answered: &impl Fn(Attached) -> Answer,
-    ) -> Result<(String, T), DockerError> {
-        let mount = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
-        let unconfined = vec!["label=disable".to_owned()];
-        let host = HostConfig { network_mode: Some("none".to_owned()), mounts: Some(vec![mount]), security_opt: Some(unconfined), ..HostConfig::default() };
-        let attached = self.start_attached(options, ContainerCreateBody { host_config: Some(host), ..program }, Vec::new()).await?;
-        let id = attached.id.clone();
-        DockerError::undone(answered(attached).await, self.unfenced().remove(&id)).await.map(|answer| (id, answer))
+    pub(crate) async fn attach(&self, id: &str, streams: AttachContainerOptions) -> Result<AttachContainerResults, DockerError> {
+        let options = AttachContainerOptions { stream: true, stdout: true, ..streams };
+        self.api().attach_container(id, Some(options)).await.map_err(DockerError::operation("attach to container", id))
+    }
+
+    pub(crate) async fn start_attached(&self, options: CreateContainerOptions, body: ContainerCreateBody, uploads: Vec<Upload>) -> Result<Attached, DockerError> {
+        let unlogged = HostConfigLogConfig { typ: Some("none".to_owned()), config: None };
+        let host = HostConfig { auto_remove: Some(true), log_config: Some(unlogged), ..body.host_config.unwrap_or_default() };
+        let body = ContainerCreateBody {
+            attach_stdin: Some(true),
+            open_stdin: Some(true),
+            stdin_once: body.stdin_once.or(Some(true)),
+            stop_timeout: Some(0),
+            healthcheck: Some(unchecked()),
+            host_config: Some(host),
+            ..body
+        };
+        let (docker, cleanup) = (self.clone(), self.unfenced());
+        let starting = async move {
+            let created = DockerError::operation("create a container from", body.image.clone().unwrap_or_default());
+            let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await.map_err(created)?;
+            warn(&id, warnings);
+            let started = async {
+                docker.upload(&id, &uploads).await?;
+                let attached = docker.attach(&id, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
+                docker.launch(&id).await.map(|_| attached)
+            };
+            let AttachContainerResults { input, output } = DockerError::undone(started.await, cleanup.remove(&id)).await?;
+            Ok(Attached { id, input, output })
+        };
+        self.finishing(Box::pin(starting)).await
+    }
+}
+
+fn released<T, E: From<DockerError>>(done: Result<T, E>, removed: Result<(), DockerError>) -> Result<T, E> {
+    match (done, removed) {
+        (Err(failure), Err(left)) => {
+            tracing::warn!(error = %Report::new(left), "could not remove a temporary container");
+            Err(failure)
+        }
+        (done, removed) => done.and_then(|value| Ok(removed.map(|()| value)?)),
     }
 }
 

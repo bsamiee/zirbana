@@ -1,7 +1,7 @@
 use core::fmt;
 use core::time::Duration;
-use std::io::ErrorKind;
 
+use futures::future::join;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::core::v1::{ContainerState, ContainerStateTerminated, ContainerStatus, Event, Pod, PodCondition};
@@ -10,13 +10,15 @@ use kube::ResourceExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::client::Namespace;
+use crate::errors::KubernetesError;
 use crate::program::{Program, seconds};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OBSTACLES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "PodObstacle")]
 pub enum Obstacle {
@@ -32,33 +34,24 @@ pub enum Obstacle {
     Unhealthy(String),
     #[display("no node fits: {_0}")]
     Unschedulable(String),
-    #[display("{_0} of its copies still end")]
+    #[display("copies that still end: {_0}")]
     Ending(u32),
     #[display("{_0}")]
+    #[from]
     Waiting(String),
     #[display("it is still starting")]
     Starting,
 }
 
 impl Obstacle {
-    pub(crate) const fn patience(&self) -> Option<Duration> {
+    pub(crate) fn is_final(&self, since: Option<Timestamp>, ready_within: Option<Duration>, at: Timestamp) -> bool {
         const RETRY: Duration = Duration::from_secs(15);
-        match self {
+        let limit = match self {
             Self::Refused(_) | Self::Container(_) | Self::Exited { .. } | Self::Interrupted => Some(RETRY),
-            Self::Unhealthy(_) | Self::Unschedulable(_) | Self::Ending(_) | Self::Waiting(_) | Self::Starting => None,
-        }
+            Self::Unhealthy(_) | Self::Unschedulable(_) | Self::Ending(_) | Self::Waiting(_) | Self::Starting => ready_within,
+        };
+        has_lasted(since, limit, at)
     }
-
-    pub(crate) const fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Refused(_) => ErrorKind::PermissionDenied,
-            Self::Container(_) | Self::Exited { .. } => ErrorKind::InvalidInput,
-            Self::Unschedulable(_) => ErrorKind::ResourceBusy,
-            Self::Interrupted | Self::Unhealthy(_) | Self::Ending(_) | Self::Waiting(_) | Self::Starting => ErrorKind::TimedOut,
-        }
-    }
-
-    pub(crate) fn severity(&self) -> (Duration, bool) { (self.patience().unwrap_or(Duration::MAX), *self == Self::Starting) }
 
     fn of(ContainerStatus { state, last_state, .. }: &ContainerStatus, probe: Option<&str>) -> Option<Self> {
         let exited = |ended: &ContainerStateTerminated| {
@@ -74,23 +67,6 @@ impl Obstacle {
             Some(reason) => Some(Self::Container(waiting.message.clone().unwrap_or_else(|| reason.to_owned()))),
         }
     }
-}
-
-impl From<String> for Obstacle {
-    fn from(words: String) -> Self { Self::Waiting(words) }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct Delay {
-    pub limit: Option<Duration>,
-    pub obstacle: Obstacle,
-    pub since: Option<Timestamp>,
-}
-
-impl Delay {
-    pub(crate) const fn new(obstacle: Obstacle, since: Option<Timestamp>) -> Self { Self { limit: obstacle.patience(), obstacle, since } }
-
-    pub(crate) fn is_over(&self, at: Timestamp) -> bool { has_lasted(self.since, self.limit, at) }
 }
 
 // --- [PODS]
@@ -117,7 +93,7 @@ impl<'pod> Reading<'pod> {
         (changed > self.object.status.as_ref()?.start_time.as_ref()?).then(|| runs.max().unwrap_or_default())
     }
 
-    pub(crate) fn delay(self, warnings: &[Event]) -> Option<Delay> {
+    pub(crate) fn obstacle(self, warnings: &[Event]) -> Option<(Obstacle, Option<Timestamp>)> {
         if self.is_ready() {
             return None;
         }
@@ -126,7 +102,7 @@ impl<'pod> Reading<'pod> {
         let probe = warned("Unhealthy").next_back().and_then(|event| event.message.as_deref());
         let unscheduled = self.condition("PodScheduled").filter(|condition| condition.status == "False");
         let unscheduled = unscheduled.map(|condition| Obstacle::Unschedulable(condition.message.clone().unwrap_or_default()));
-        let container = self.containers().filter(|container| !container.ready).filter_map(|container| Obstacle::of(container, probe)).min_by_key(Obstacle::severity);
+        let container = self.containers().filter(|container| !container.ready).filter_map(|container| Obstacle::of(container, probe)).min();
         let warning = || own.last().and_then(|event| event.message.clone()).map(Obstacle::Waiting);
         let obstacle = unscheduled.or(container).or_else(warning).unwrap_or(Obstacle::Starting);
 
@@ -137,7 +113,7 @@ impl<'pod> Reading<'pod> {
             Obstacle::Refused(_) | Obstacle::Interrupted | Obstacle::Unhealthy(_) | Obstacle::Unschedulable(_) | Obstacle::Ending(_) | Obstacle::Waiting(_) | Obstacle::Starting =>
                 self.unready_since(),
         };
-        Some(Delay::new(obstacle, since))
+        Some((obstacle, since))
     }
 
     pub(crate) fn expires(self) -> Option<Timestamp> { after(self.object.status.as_ref()?.start_time.as_ref()?, self.object.spec.as_ref()?.active_deadline_seconds?) }
@@ -200,11 +176,15 @@ impl<'pod> From<&'pod Pod> for Reading<'pod> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn observed(event: &Event) -> Option<k8s_openapi::jiff::Timestamp> {
-    let repeated = event.series.as_ref().and_then(|series| series.last_observed_time.as_ref());
-    [event.last_timestamp.as_ref().map(|time| time.0), event.event_time.as_ref().map(|time| time.0), repeated.map(|time| time.0)].into_iter().flatten().max()
+impl Namespace {
+    pub(crate) async fn pods(&self, labels: Option<&str>) -> Result<(Vec<Pod>, Vec<Event>, Timestamp), KubernetesError> {
+        let asked = Timestamp::now();
+        let (pods, warnings) = join(self.list(labels), self.events("type=Warning,involvedObject.kind=Pod")).await;
+        Ok((pods?, warnings?, self.cluster.server_time(asked)))
+    }
 }
 
+pub(crate) fn observed(event: &Event) -> Option<u128> { event.metadata.resource_version.as_ref()?.parse().ok() }
 pub(crate) fn instant(time: &Time) -> Timestamp { Timestamp::new(time.0.as_second(), time.0.subsec_nanosecond()).unwrap_or(Timestamp::UNIX_EPOCH) }
 
 fn following(words: &str, text: Option<&str>) -> impl fmt::Display { fmt::from_fn(move |out| text.iter().try_for_each(|text| write!(out, "{words}{text}"))) }

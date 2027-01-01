@@ -1,4 +1,4 @@
-use core::{cmp::Reverse, fmt};
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_costs::rates::{Cost, Period, Rate};
 
-use super::model::{Aim, Goal, Model, Seat, Solution, distinct, incomparable, unsuitable};
+use super::model::{Aim, Goal, Model, Seat, Solution, distinct, unsuitable};
 use super::program::{Domain, Range};
 use crate::errors::PlacementConflict;
 use crate::inventory::Availability;
@@ -64,13 +64,14 @@ pub struct Unmet {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Model<'_> {
-    pub(super) fn choices(&self, Solution { domain: solved, costs, .. }: &Solution<'_>) -> BTreeMap<Address, Choice> {
+    pub(super) fn choices(&self, solution: &Solution<'_>) -> BTreeMap<Address, Choice> {
+        let solved = &solution.domain;
         let later = self.next_members(solved);
         let copies = |seat: Seat| solved.range(seat.copies).least;
         let choices = self.occupancy.workloads.requested.keys().map(|workload| {
             let (on, without): (Vec<_>, Vec<_>) = self.seats(workload).partition(|(_, seat)| copies(*seat) > 0);
             let passed = without.into_iter().filter(|(target, _)| !on.is_empty() && !later.contains(*target));
-            let passed = passed.filter_map(|(target, to)| Some((target.try_as_machine_ref()?.clone(), self.passed(solved, costs, workload, &on, (target, to))?))).collect();
+            let passed = passed.filter_map(|(target, to)| Some((target.try_as_machine_ref()?.clone(), self.passed(solution, workload, &on, (target, to))?))).collect();
             (workload.clone(), Choice { on: on.iter().filter_map(|(target, seat)| Some((target.try_as_machine_ref()?.clone(), copies(*seat) as usize))).collect(), passed })
         });
         choices.filter(|(_, choice)| !choice.on.is_empty()).collect()
@@ -101,7 +102,11 @@ impl Model<'_> {
         unmet.collect()
     }
 
-    fn values(&self, domain: &Domain) -> Vec<i128> { self.objectives.iter().map(|objective| objective.value(domain)).collect() }
+    fn values(&self, Solution { domain: solved, cost, .. }: &Solution<'_>, domain: &Domain) -> Vec<i128> {
+        let changed = || self.opened.iter().filter(|(machine, is_opened)| solved.range(**is_opened).least != domain.range(**is_opened).least && self.occupancy.is_vacant(machine));
+        let spent = cost.as_ref().map_or_else(|_| -(changed().count() as i128), |cost| cost.value(domain));
+        self.objectives.iter().map(|objective| objective.value(domain)).chain([spent]).collect()
+    }
 
     fn next_members(&self, solved: &Domain) -> BTreeSet<ComputeTarget> {
         let (evidence, fleet) = (&self.occupancy.evidence, &self.occupancy.fleet);
@@ -109,44 +114,34 @@ impl Model<'_> {
         fleet.environment.machine_pools.iter().flat_map(|pool| fleet.members(pool).into_iter().filter(is_closed).skip(1)).collect()
     }
 
-    fn passed(&self, solved: &Domain, costs: &BTreeMap<&ComputeTarget, Option<Cost>>, workload: &Address, on: &[(&ComputeTarget, Seat)], (machine, to): (&ComputeTarget, Seat)) -> Option<Passed> {
+    fn passed(&self, solution: &Solution<'_>, workload: &Address, on: &[(&ComputeTarget, Seat)], (machine, to): (&ComputeTarget, Seat)) -> Option<Passed> {
         if self.program.domain().range(to.copies).most == 0 {
             let (demand, machine) = (self.occupancy.workloads.requested.get(workload)?, machine.try_as_machine_ref()?);
             return self.occupancy.unsuitable(workload, demand, machine).map(|reason| Passed::Refused(unsuitable(workload, machine, reason)));
         }
+        let Solution { domain: solved, cost, .. } = solution;
         let moves = on.iter().map(|(_, from)| {
             let left = solved.range(from.copies).least.saturating_sub(1);
             let (moved, refuted) = self.program.narrowed(solved, [(from.copies, Range::exactly(left)), (to.copies, Range::exactly(1))]);
             let refusal = refuted.map(|row| row.conflict(&moved));
-            refusal.map_or_else(|| Ok((self.values(&moved), self.added_cost(costs, solved, &moved).map(Reverse), moved)), Err)
+            refusal.map_or_else(|| Ok((self.values(solution, &moved), moved)), Err)
         });
         let (reachable, refused): (Vec<_>, Vec<_>) = moves.partition_result();
-        let Some((reached, added, domain)) = reachable.into_iter().max_by(|(left, less, _), (right, more, _)| (left, less).cmp(&(right, more))) else {
+        let Some((reached, domain)) = reachable.into_iter().max_by(|(left, _), (right, _)| left.cmp(right)) else {
             return refused.into_iter().next().map(Passed::Refused);
         };
-        let changed = self.objectives.iter().zip(self.values(solved)).zip(reached).find(|((_, held), kept)| held != kept);
-        Some(match (changed, added) {
-            (Some(((_, held), kept)), _) if kept > held => Passed::Better,
-            (Some(((objective, _), _)), _) => match objective.aim {
+        let aims = self.objectives.iter().map(Ok).chain([cost.as_ref()]);
+        let Some((aim, (held, kept))) = aims.zip(iter::zip(self.values(solution, solved), reached)).find(|(_, (held, kept))| held != kept) else { return Some(Passed::Equal) };
+        Some(match aim {
+            _ if kept > held => Passed::Better,
+            Err((machine, cost)) => Passed::Incomparable { machine: machine.try_as_machine_ref()?.clone(), cost: *cost },
+            Ok(objective) => match objective.aim {
                 Aim::Goal(goal) => Passed::Fewer { goal, held: objective.part(solved, workload), kept: objective.part(&domain, workload) },
                 Aim::Members if let Some(pool) = self.occupancy.fleet.pool(machine) => Passed::Member(pool.clone()),
+                Aim::Cost(Some(currency)) => Passed::Costs(Rate { amount: Decimal::try_from_i128_with_scale(held - kept, 9).ok()?.normalize(), currency, per: Period::Hour }.into()),
                 Aim::Drained => Passed::Cordoned,
-                Aim::Demand | Aim::Members => Passed::Equal,
+                Aim::Demand | Aim::Members | Aim::Cost(None) => Passed::Equal,
             },
-            (None, None) => incomparable(costs).and_then(|(machine, cost)| Some(Passed::Incomparable { machine: machine.try_as_machine_ref()?.clone(), cost })).unwrap_or(Passed::Equal),
-            (None, Some(Reverse(added))) if added < Decimal::ZERO => Passed::Better,
-            (None, Some(Reverse(added))) =>
-                costs.values().flatten().next().filter(|_| !added.is_zero()).map_or(Passed::Equal, |cost| Passed::Costs(Rate { amount: added, currency: cost.currency, per: Period::Hour }.into())),
         })
-    }
-
-    fn added_cost(&self, costs: &BTreeMap<&ComputeTarget, Option<Cost>>, before: &Domain, after: &Domain) -> Option<Decimal> {
-        let is_open = |domain: &Domain, machine: &ComputeTarget| self.opened.get(machine).is_some_and(|is_opened| domain.range(*is_opened).least > 0);
-        let changed = costs.iter().filter(|(machine, _)| is_open(before, machine) != is_open(after, machine)).collect_vec();
-        let added = |(machine, cost): (&&ComputeTarget, &Option<Cost>)| {
-            let hourly = cost.map_or(Decimal::ZERO, |cost| cost.hourly.round_dp(9));
-            if is_open(after, machine) { hourly } else { -hourly }
-        };
-        (changed.is_empty() || incomparable(costs).is_none()).then(|| changed.into_iter().map(added).sum())
     }
 }

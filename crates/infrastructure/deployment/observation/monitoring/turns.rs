@@ -79,10 +79,11 @@ impl Evaluator<'_> {
         let is_outside = |machine: &Name| !settings.is_store(machine);
         let follows_others = self.alerting.works.iter().flat_map(|work| turns.ahead(&work.performers)).any(is_outside);
         let standings = if follows_others { self.standings(Timestamp::now()).await } else { Ok(Vec::new()) };
-        let has_waited = turns.started < before(Timestamp::now(), freshness(settings.period), 1);
-        let absent = standings.iter().flatten().filter_map(|standing| standing.absentee(has_waited)).filter(|machine| is_outside(machine));
+        let has_waited = turns.started < before(Timestamp::now(), freshness(settings.period()), 1);
+        let absences = standings.iter().flatten().filter_map(|standing| standing.absence.as_ref()).filter(|absence| has_waited || absence.rule.is_none());
+        let absent = absences.map(|absence| absence.machine).filter(|machine| is_outside(machine));
         let is_heard = |store: &Name| peers.get(store).is_some_and(|peer| peer.heard.elapsed() < RENEWAL.saturating_mul(2));
-        let away = absent.chain(settings.stores.iter().map(|store| store.on.name()).filter(|store| !is_heard(store))).cloned().collect();
+        let away = absent.chain(settings.collection.stores.iter().map(|store| store.on.name()).filter(|store| !is_heard(store))).cloned().collect();
         let renewal = Renewal { peers, away };
         let receivers = self.measured().filter(|(work, _)| turns.is_due(work, &renewal)).map_or_default(|_| self.receivers.as_slice());
         let exchanged = self.exchange(receivers).await;
@@ -110,16 +111,15 @@ impl Evaluator<'_> {
     }
 
     async fn exchange(&self, receivers: &[Receiver]) -> Result<(), DeploymentError> {
-        let (settings, peers) = (self.settings, self.settings.peers().collect::<Vec<_>>());
-        if settings.stores.is_empty() {
+        let settings = self.settings;
+        if settings.collection.stores.is_empty() {
             return Ok(());
         }
-        let destinations = peers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
         let probes = self.objectives().filter(|declared| declared.of.pinned().is_none()).map(|declared| self.probe_identity(declared.name.as_ref())).collect::<Vec<_>>();
         let (scope, origin) = (self.scope(), ServiceIdentity { host: Some(settings.host.to_string()), ..self.reporting() });
-        let place = settings.stores.iter().take_while(|store| *store.on.name() != settings.host).count() + 1;
+        let place = settings.collection.stores.iter().take_while(|store| *store.on.name() != settings.host).count() + 1;
         let wait = Self::PEER_TIMEOUT.saturating_mul(u32::try_from(place).unwrap_or(u32::MAX));
-        let peers = Peers { telemetry: &self.observations, origin, destinations: &destinations, definitions: &[&scope], probes: &probes, receivers, wait };
+        let peers = Peers { telemetry: &self.observations, origin, definitions: &[&scope], probes: &probes, receivers, wait };
         Ok(self.alerts.exchange(&peers, Timestamp::now()).await?)
     }
 }

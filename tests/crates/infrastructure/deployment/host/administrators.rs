@@ -9,11 +9,11 @@ use serde_json::json;
 use sqlx::AssertSqlSafe;
 use zirbana::literal;
 use zirbana_accounts_tests::{Bytes, Cloud, Objects, Outcome, Request, Shelf, google_key, online, reply};
-use zirbana_declarations::{ResourceKind, backend, environment, google, instance};
+use zirbana_declarations::{ResourceKind, environment, google, instance};
 use zirbana_deployment::rotation::{Course, Requested};
 use zirbana_deployment::state::logins::Phase;
-use zirbana_deployment::state::record::Engine;
 use zirbana_docker_tests::docker;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::docker::{Configuration, ServerTls};
 use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres_tests::{OwnServer, image, login, sqlstate};
@@ -67,8 +67,8 @@ fn a_rotation_cut_at_the_administrator_of_a_hosted_server_goes_on_to_its_end_alo
     let refusing = |_: &Request<Bytes>| Some(reply(StatusCode::FORBIDDEN, json!({ "error": { "code": 403, "status": "PERMISSION_DENIED" } }).to_string()));
     let supplier = Shelf::google(stock).answering(refusals, refusing).in_real_time();
     let rotating = async || -> Outcome {
-        let checkout = Checkout::declaring(&backend("tools").environments(environment("production")))?;
-        checkout.update(|state| record_server(state, "main", None, Engine::Postgres(None), &[]).map(drop)).await??;
+        let checkout = Checkout::with(&environment("production"))?;
+        checkout.update(|state| record_server(state, "main", None, ServiceEngine::Postgres, &[]).map(drop)).await??;
         let hosted = instance(ResourceKind::Postgres, "main").major(18).hosted(google::cloud_sql(PROJECT, "europe-west1", "db-custom-2-7680"));
         checkout.place("instance:main/runtime", serving(hosted, PROJECT, &name)?).await?;
         let former = recorded_password(&checkout).await?;

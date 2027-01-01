@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero, str::FromStr};
+use core::{iter, num::NonZero};
 use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 use nonempty_collections::{NEVec, nev};
@@ -6,17 +6,16 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, DigestAlgorithm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::decoding::entries;
-use crate::errors::{InvalidValue, Refusal, Site};
+use crate::errors::{Refusal, Site};
 use crate::file::MountPath;
-use crate::names::{Folder, text};
+use crate::names::{Folder, VariableName, parsed, text};
 use crate::reference::{Id, Kind};
 use crate::registry::parse_image_reference;
-use crate::resource::connection::Client;
+use crate::resource::connection::Audience;
 use crate::schema::{Annotation, builder, group, record};
-use crate::values::ProgramEnvironment;
+use crate::values::Expression;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,10 +58,10 @@ impl Source {
         }
     }
 
-    pub(crate) const fn client(&self) -> Client {
+    pub const fn audience(&self) -> Audience {
         match self {
-            Self::Files(_) => Client::Public,
-            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => Client::Confidential,
+            Self::Files(_) => Audience::Browser,
+            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => Audience::Server,
         }
     }
 
@@ -73,7 +72,7 @@ impl Source {
         contexts.into_iter().flatten().filter_map(|(name, context)| Some((name, context.try_as_app_ref()?)))
     }
 
-    pub(crate) fn build_values(&self, at: &Site) -> Option<(Site, &ProgramEnvironment, &ProgramEnvironment)> {
+    pub(crate) fn build_values(&self, at: &Site) -> Option<(Site, &BTreeMap<VariableName, Expression>, &BTreeMap<VariableName, Expression>)> {
         match self {
             Self::Dockerfile(Dockerfile { env, secrets, .. }) => Some((at.key("dockerfile"), env, secrets)),
             source => source.project(at).map(|(at, base)| (at, &base.package().env, &base.package().secrets)),
@@ -214,11 +213,11 @@ package! {
     #[schemars(transform = Annotation::Public)]
     #[schemars(description = "Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose \
         arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.")]
-    env: ProgramEnvironment = BTreeMap::new() => "entries",
+    env: BTreeMap<VariableName, Expression> = BTreeMap::new() => "entries",
     #[schemars(transform = Annotation::Unnamed)]
     #[schemars(description = "Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the \
         entry with the name of the variable.")]
-    secrets: ProgramEnvironment = BTreeMap::new() => "entries",
+    secrets: BTreeMap<VariableName, Expression> = BTreeMap::new() => "entries",
     #[schemars(description = "Builder and runtime base images pinned by digest. The builder provides the project's tools.")]
     images: Option<BuildImages> = None,
     #[schemars(description = "Debian packages installed in the builder or runtime image.")]
@@ -272,18 +271,6 @@ pub struct Files {
     pub from: Option<Base> = None,
 }
 
-macro_rules! located {
-    ($($name:ident($field:ident)),+) => {$(
-        impl FromStr for $name {
-            type Err = InvalidValue;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> { Ok(Self { $field: text.parse()?, .. }) }
-        }
-    )+};
-}
-
-located!(Package(path), NodePackage(package), Crate(package), Files(folder));
-
 // --- [IMAGES]
 
 #[record]
@@ -301,11 +288,11 @@ pub struct Dockerfile {
     #[schemars(description = "Build arguments read by `ARG` instructions. They take what is known before anything starts, such as settings and public URLs. Everyone who can read the image can \
         read them, so mount a private value in `secrets`.")]
     #[serde(deserialize_with = "entries")]
-    pub env: ProgramEnvironment = BTreeMap::new(),
+    pub env: BTreeMap<VariableName, Expression> = BTreeMap::new(),
     #[schemars(transform = Annotation::Unnamed)]
     #[schemars(description = "Private values by the ID that `RUN --mount=type=secret` reads. The image keeps none of them. A `secret` without a name reads the entry with the name of the ID.")]
     #[serde(deserialize_with = "entries")]
-    pub secrets: ProgramEnvironment = BTreeMap::new(),
+    pub secrets: BTreeMap<VariableName, Expression> = BTreeMap::new(),
     #[schemars(description = "What `up` builds and which source it keeps outside the image. By default each edit builds the image.")]
     pub develop: Option<Development> = None,
 }
@@ -319,8 +306,6 @@ impl Dockerfile {
         outside.map(|(source, _)| at.keys(&["develop", "sync"]).key(&source.to_string()).refuse(format!("is outside the build context `{}`", context.display()))).collect()
     }
 }
-
-located!(Dockerfile(path));
 
 text! {
     ContextName(
@@ -359,25 +344,23 @@ pub struct Image {
     pub reference: ImageDigest,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display, crate::Rewrite)]
+#[parsed(withheld "an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits", derive_more::Display)]
 #[display("{reference}")]
 pub struct ImageDigest {
     pub reference: Reference,
     pub digest: Digest,
 }
 
-impl FromStr for ImageDigest {
-    type Err = InvalidValue;
-
-    fn from_str(image: &str) -> Result<Self, Self::Err> {
-        let pinned = parse_image_reference(image).ok().and_then(|(reference, digest)| Some(Self { reference, digest: digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)? }));
-        pinned.ok_or_else(|| InvalidValue::withheld("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits"))
+impl ImageDigest {
+    fn read(text: &str) -> Option<Self> {
+        let (reference, digest) = parse_image_reference(text)?;
+        Some(Self { reference, digest: digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)? })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn check_build_values(root: &Site, env: &ProgramEnvironment, secrets: &ProgramEnvironment) -> Vec<Refusal> {
+fn check_build_values(root: &Site, env: &BTreeMap<VariableName, Expression>, secrets: &BTreeMap<VariableName, Expression>) -> Vec<Refusal> {
     const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
     let names = iter::chain(env.keys().map(|name| ("env", name)), secrets.keys().map(|name| ("secrets", name)));
     let owned = names.filter(|(_, name)| ENGINE.contains(&name.as_ref())).map(|(field, name)| root.key(field).key(name).refuse(format!("the engine sets `{name}` in every build")));

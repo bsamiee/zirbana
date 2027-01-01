@@ -41,11 +41,12 @@ for (const orders of [ordersClient(), ordersClient(leased, { headers: { authoriz
     assert.equal(await orders.cancelOrder({ id: 7 }), undefined);
 
     const files = [new File(['one'], 'one.png', { type: 'image/png' }), new TextEncoder().encode('two')];
-    const arrived: string = await orders.addPhotos({ id: 'a/b', body: { files, caption: 'Désert', size: { width: 3 } } });
-    assert.deepEqual(arrived.split('\n'), ['a%2Fb', 'files:one.png:image/png:one', 'files:blob:image/png:two', 'caption:DÃ©sert', 'size:application/json:{"width":3}']);
+    const arrived: string = await orders.addPhotos({ id: 'a/b', files, caption: 'Désert', size: { width: 3 } });
+    assert.deepEqual(arrived.split('\n'), ['a%2Fb', 'caption:DÃ©sert', 'files:one.png:image/png:one', 'files:blob:image/png:two', 'size:application/json:{"width":3}']);
     assert.equal(await orders.writeNote({ id: 7, body: 'Désert' }), 'text/plain; charset=utf-8 DÃ©sert');
     assert.equal(await orders.changeNote({ id: 7, body: null }), 'application/json null');
-    for (const id of ['', '..']) await assert.rejects(orders.addPhotos({ id, body: { files: [] } }), RangeError);
+    assert.equal(await orders.labelOrder({ body: 7, body2: { text: 'fragile' } }), 'application/json {"text":"fragile"}');
+    for (const id of ['', '..']) await assert.rejects(orders.addPhotos({ id, files: [] }), RangeError);
 
     // --- [FAILURES]
 

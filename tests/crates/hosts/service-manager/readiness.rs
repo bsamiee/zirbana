@@ -22,9 +22,8 @@ use tonic::Code;
 #[cfg(target_os = "linux")]
 use zirbana_faults::child_process;
 use zirbana_machine::{Machine, MachineError};
-use zirbana_service_manager::readiness::wait;
 use zirbana_service_manager::supervision::{Check, Scope};
-use zirbana_service_manager::{CheckError, HealthError, Readiness, ServiceError};
+use zirbana_service_manager::{CheckError, HealthError, Readiness, ServiceError, ServiceId};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,7 +38,8 @@ const ENDLESS: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn checked(check: Check, within: Duration) -> Result<(), CheckError<MachineError>> {
-    wait(&Machine::LOCAL, Scope::User, "example.web", &Readiness::Check { check, within, .. }).await.map_err(|refused| match refused {
+    let id = ServiceId::new("example.web".to_owned(), Scope::User);
+    Readiness::Check { check, within, .. }.wait(&Machine::LOCAL, &id).await.map_err(|refused| match refused {
         ServiceError::NotReady { source, .. } => *source,
         other => CheckError::Reach(io::Error::other(other).into()),
     })

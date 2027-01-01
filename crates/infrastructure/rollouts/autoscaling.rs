@@ -148,7 +148,7 @@ impl Load {
             Target::Requests(RequestRate(rate)) => {
                 let Requests { per_second, is_complete } = self.requests?;
                 let least = per_second / rate;
-                Some(Estimate { least, most: if is_complete && self.serving > 0 { least } else { f64::INFINITY } }.settled(desired))
+                Some(Need::between(least, if is_complete && self.serving > 0 { least } else { f64::INFINITY }, desired))
             }
         }
     }
@@ -160,7 +160,7 @@ impl Load {
     fn utilized(&self, readings: &[f64], part: f64, duplication: f64, desired: usize) -> Option<Need> {
         let (used, read) = (readings.iter().sum::<f64>(), readings.len() as f64);
         let unread = self.serving.saturating_sub(readings.len()) as f64;
-        let need = Estimate { least: used / part / duplication, most: (used + unread) / part / duplication }.settled(desired);
+        let need = Need::between(used / part / duplication, (used + unread) / part / duplication, desired);
         let is_exhausted = used >= read * MOST_USED && used / part > read;
         let doubled = if is_exhausted { desired.max((2.0 * read / duplication).ceil() as usize) } else { 0 };
         (!readings.is_empty()).then_some(Need { copies: need.copies.max(doubled), ..need })
@@ -209,29 +209,23 @@ pub struct Worker {
 }
 
 #[derive(Clone, Copy)]
-struct Estimate {
-    least: f64,
-    most: f64,
-}
-
-impl Estimate {
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
-    fn settled(self, desired: usize) -> Need {
-        let [short, ample] = [1.0 + TOLERANCE, 1.0 - TOLERANCE].map(|factor| desired as f64 * factor);
-        let (copies, is_whole) = match self {
-            Self { least, .. } if least > short => (least.ceil() as usize, true),
-            Self { most, .. } if most < ample => (most.ceil() as usize, true),
-            Self { least, .. } if least >= ample => (desired, true),
-            Self { least, .. } => (least.ceil() as usize, false),
-        };
-        Need { copies, is_whole }
-    }
-}
-
-#[derive(Clone, Copy)]
 struct Need {
     copies: usize,
     is_whole: bool,
+}
+
+impl Need {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
+    fn between(least: f64, most: f64, desired: usize) -> Self {
+        let [short, ample] = [1.0 + TOLERANCE, 1.0 - TOLERANCE].map(|factor| desired as f64 * factor);
+        let (copies, is_whole) = match (least, most) {
+            (least, _) if least > short => (least.ceil() as usize, true),
+            (_, most) if most < ample => (most.ceil() as usize, true),
+            (least, _) if least >= ample => (desired, true),
+            (least, _) => (least.ceil() as usize, false),
+        };
+        Self { copies, is_whole }
+    }
 }
 
 // --- [COUNTS]

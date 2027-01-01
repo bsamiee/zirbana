@@ -9,8 +9,7 @@ use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::{DeserializeFromStr, skip_serializing_none};
+use serde_with::DeserializeFromStr;
 use tokio::fs::File;
 use zirbana::errors::{InvalidValue, grouped};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference};
@@ -25,6 +24,7 @@ use zirbana_volumes::{Dataset, StoredVersion, Summary, Tree, VersionId, subpath}
 use super::shared::SharedVolume;
 use crate::application::copies::{Awaited, Converged, Update, Waiting};
 use crate::continuity::shared::ArchivedVersion;
+use crate::errors::failure::report;
 use crate::errors::refused;
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
@@ -61,8 +61,7 @@ impl FromStr for Origin {
 
 // --- [REPORTS]
 
-#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Default)]
 pub struct Readers {
     pub processes: BTreeSet<ProcessReference>,
     pub containers: BTreeSet<Address>,
@@ -87,8 +86,7 @@ impl Readers {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Upload {
     pub on: String,
     pub versions: usize,
@@ -118,14 +116,12 @@ impl fmt::Display for Upload {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Publication {
     pub volume: Id<{ Kind::Volume }>,
     pub version: VersionId,
-    pub former: Option<VersionId>,
-    pub upload: Option<Upload>,
+    pub former: Option<VersionId> = None,
+    pub upload: Option<Upload> = None,
     pub readers: Readers,
     pub interrupted: BTreeSet<ProcessReference>,
     pub deleted: BTreeSet<VersionId>,
@@ -149,8 +145,7 @@ impl fmt::Display for Publication {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Listing {
     pub volume: Id<{ Kind::Volume }>,
     pub versions: BTreeMap<VersionId, Version>,
@@ -172,9 +167,7 @@ impl fmt::Display for Listing {
     }
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Version {
     pub files: usize,
     pub bytes: u64,
@@ -183,7 +176,7 @@ pub struct Version {
     pub selected: bool,
     pub readers: BTreeSet<Address>,
     #[schemars(with = "Option<String>")]
-    pub kept_until: Option<Timestamp>,
+    pub kept_until: Option<Timestamp> = None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

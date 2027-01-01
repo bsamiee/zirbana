@@ -193,7 +193,7 @@ Declare the remaining connections before a machine leaves. Tailscale can give th
 
 ## [05]-[PEERS]
 
-Both networks are also a `Supplier<Peer>` of [`zirbana-accounts`](../../cloud/accounts/README.md), with `discover`, `read`, `change`, `settle` and `remove`. `Mesh::peers` gives it. Discovery includes every device of the tailnet or account.
+Both networks are also a `Supplier<Peer>` of [`zirbana-accounts`](../../cloud/accounts/README.md), with `discover`, `read`, `change` and `remove`. `Mesh::peers` gives it. Discovery includes every device of the tailnet or account.
 
 Peers are ready for private paths when the control plane reports a connection, an address and approval without failures. Expired NetBird logins, expired Tailscale device keys, tailnet lock errors and blocked incoming connections rule out those paths. External Tailscale devices never count as ready, as shared machines can lack outbound access. [Tailscale sharing](https://tailscale.com/docs/features/sharing)
 
@@ -203,7 +203,7 @@ Peers are ready for private paths when the control plane reports a connection, a
 
 ### [05.1]-[ROUTES]
 
-`Peer::routes` holds the address ranges a peer offers (`advertised`) and those in use (`enabled`). `Change::Routes` takes a map of prefixes to `true` to enable or `false` to withdraw. Host bits are ignored. Conflicting changes for one prefix fail before writing. Other enabled ranges stay. Use `settle` to wait for the control plane to report the new selection.
+`Peer::routes` holds the address ranges a peer offers (`advertised`) and those in use (`enabled`). `Change::Routes` takes the ranges that shall be in use, so add to the `enabled` ones to keep them. Host bits are ignored. Use `settle` to wait for the control plane to report the new selection.
 
 - At Tailscale, a range carries traffic once the machine advertises it too
 - At NetBird, a peer routes the resources of each network it is a router of, and its older routes. Domains among them are left out
@@ -238,7 +238,7 @@ use zirbana_machine::Machine;
 use zirbana_mesh_networks::wireguard::{Member, Network, RangeFull, Settings};
 use zirbana_mesh_networks::{Enrollment, Membership, Mesh, MeshError};
 
-pub fn network(id: Uuid, range: Ipv4Net, members: Vec<Member>, reserved: &BTreeMap<String, NEBTreeSet<Ipv4Addr>>) -> Result<Network, RangeFull> {
+pub fn network(id: Uuid, range: Ipv4Net, members: Vec<Member>, reserved: &BTreeMap<Ipv4Addr, String>) -> Result<Network, RangeFull> {
     Network::new(Settings { id, ranges: NEBTreeSet::new(range), .. }, members, reserved)
 }
 
@@ -249,7 +249,7 @@ pub async fn join(network: &Network, machines: &BTreeMap<String, (Machine, Uuid)
 }
 ```
 
-1. `Network::new` gives each member an address and keeps what `reserved` holds
+1. `Network::new` gives each member an address and keeps what `reserved` holds, by address with the name of the member
 2. Store `Network::addresses` before the first machine joins, and pass it in every later run. `Settings::assign` gives the same from the names alone
 3. `join` gives a machine its key, address and interface, and leaves its connections alone. Store each `Membership`, also when another machine failed
 4. `connect` tells every member about the others and returns those that have not heard, or have not joined
@@ -259,15 +259,14 @@ Calling `connect` without a change interrupts nothing. It asks each machine for 
 
 | [INDEX] | [FIELD]            | [HOLDS]                                                                                                             |
 | :-----: | :----------------- | :------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `Member::host`     | Networks of the machine, as in [`zirbana-reachability`](../reachability/README.md)                                  |
-|  [02]   | `Member::public`   | Addresses at which the internet reaches it                                                                          |
-|  [03]   | `Member::machine`  | Connection to it, or `None` for one that nothing connects to now                                                    |
-|  [04]   | `Member::key`      | `PublicKey::try_from(&membership)` of its stored membership                                                         |
-|  [05]   | `Member::relays`   | Forwards between members that have no address for each other. It can read that traffic                              |
-|  [06]   | `Settings::ranges` | Private IPv4 ranges. A second one gives each member a second address, and the first one can go once nobody dials it |
-|  [07]   | `Settings::mtu`    | 1280 by default, which passes every usual path                                                                      |
+|  [01]   | `Member::host`     | Networks and public addresses of the machine, as in [`zirbana-reachability`](../reachability/README.md)             |
+|  [02]   | `Member::machine`  | Connection to it, or `None` for one that nothing connects to now                                                    |
+|  [03]   | `Member::identity` | `member.identity` of its stored membership, which is its public key                                                 |
+|  [04]   | `Member::relays`   | Forwards between members that have no address for each other. It can read that traffic                              |
+|  [05]   | `Settings::ranges` | Private IPv4 ranges. A second one gives each member a second address, and the first one can go once nobody dials it |
+|  [06]   | `Settings::mtu`    | 1280 by default, which passes every usual path                                                                      |
 
-- Members drop a machine that neither answers nor has a `Member::key`
+- Members drop a machine that neither answers nor has a `Member::identity`
 - State 1420 as `Settings::mtu` where all paths carry 1500 bytes, and up to 8921 inside a network with jumbo frames
 - Machines in one private network use its addresses. Others dial a public one
 - Each machine keeps the connections it dials open, with a packet every 25 seconds
@@ -275,9 +274,10 @@ Calling `connect` without a change interrupts nothing. It asks each machine for 
 - `prerequisites` names each pair where neither has an address for the other and no relay reaches both
 - `relayed` lists which relay reads whose traffic
 - `callers` names the members that a machine cannot dial itself
+- `member` returns what you passed for a name, with its `Machine`
 - Callers reach the machine only while its UDP port is open to them, so name them before anything joins
-- `wireguard::admissions` lists who may reach the UDP port of each machine, from its members alone
-- Open that port in the firewalls in front of the machine and on it
+- `Topology::underlay_sources` lists who calls the UDP port of a machine, from the hosts of its members alone
+- Open that port to them in the firewalls in front of the machine and on it
 - `firewalld` and `ufw` close that port to a machine without an address of its own. They also decide what passes on the interface
 - [`evidence`](#063-evidence) names the machines whose port is still closed
 - `free_range` finds a range that overlaps nothing you pass

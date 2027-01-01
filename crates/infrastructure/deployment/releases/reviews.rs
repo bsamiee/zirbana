@@ -1,25 +1,22 @@
 use core::fmt::Display;
 use core::marker::PhantomData;
-use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
-use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serde_with::base64::Base64;
-use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, EnvironmentAddress, Segment};
 use zirbana_object_storage::RestoreConditions;
-use zirbana_state::{KeyFault, StateFailure};
+use zirbana_state::{Scope, Sealed};
 
 use super::Applied;
 use crate::application::task::Repetition;
-use crate::continuity::recovery::{self, Forgotten, FormerContents, Restore, Withdrawal};
+use crate::continuity::recovery::hosted::{self, Restorable};
+use crate::continuity::recovery::{self, Forgotten, FormerContents, RestorePlan, Withdrawal};
 use crate::continuity::removal::{self, Removal};
 use crate::definition::disclosure::Printable;
 use crate::host::Host;
@@ -28,8 +25,7 @@ use crate::plan::report::{PartialPlan, Plan};
 use crate::plan::{Executable, Planned, Proposal, ReleaseRequest};
 use crate::retirement::{self, Retirement};
 use crate::state::Snapshot;
-use crate::state::plans::saving_scope;
-use crate::state::work::continuity::DataChange;
+use crate::state::work::continuity::{DataChange, Restoration};
 use crate::{DeploymentError, Regroup, RunHandle};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -56,8 +52,12 @@ pub enum ApplyReport {
     Removed(retirement::Applied),
     #[from(removal::Removed)]
     ArchiveRemoved(Box<removal::Removed>),
-    #[from(recovery::Restored)]
-    Restored(Box<recovery::Restored>),
+    #[from(recovery::data::Restored)]
+    Restored(Box<recovery::data::Restored>),
+    #[from(hosted::Restored)]
+    HostedRestored(Box<hosted::Restored>),
+    #[from]
+    HostedWithdrawn(hosted::Withdrawn),
     #[from]
     FormerDataRemoved(Forgotten),
 }
@@ -78,7 +78,8 @@ impl ApplyReport {
         match self {
             Self::Applied(applied) => Some(applied),
             Self::Restored(restored) => restored.applied.as_ref(),
-            Self::Receipt(_) | Self::PartialPlan(_) | Self::Removed(_) | Self::ArchiveRemoved(_) | Self::FormerDataRemoved(_) => None,
+            Self::HostedRestored(restored) => restored.applied.as_ref(),
+            Self::Receipt(_) | Self::PartialPlan(_) | Self::Removed(_) | Self::ArchiveRemoved(_) | Self::HostedWithdrawn(_) | Self::FormerDataRemoved(_) => None,
         }
     }
 
@@ -88,7 +89,8 @@ impl ApplyReport {
             Self::PartialPlan(plan) => vec![PartialPlan(plan).into()],
             Self::Removed(removed) => removed.into_parts().1,
             Self::Restored(restored) => restored.into_failures(),
-            Self::Receipt(_) | Self::ArchiveRemoved(_) | Self::FormerDataRemoved(_) => Vec::new(),
+            Self::HostedRestored(restored) => restored.applied.into_iter().flat_map(|applied| applied.outcome.into_errors()).collect(),
+            Self::Receipt(_) | Self::ArchiveRemoved(_) | Self::HostedWithdrawn(_) | Self::FormerDataRemoved(_) => Vec::new(),
         }
     }
 }
@@ -105,9 +107,13 @@ pub struct Rendered<Report> {
     report: PhantomData<fn() -> Report>,
 }
 
-impl<Report: Serialize + Display + Printable> Rendered<Report> {
+impl<Report> Rendered<Report> {
     pub(crate) const fn recorded(output: Value, text: String) -> Self { Self { output, text, report: PhantomData } }
-    pub(crate) fn new(report: &Report) -> Result<Self, DeploymentError> { Ok(Self::recorded(serde_json::to_value(report)?, report.to_string())) }
+
+    pub(crate) fn new(report: &Report) -> Result<Self, DeploymentError>
+    where Report: Serialize + Display + Printable {
+        Ok(Self::recorded(serde_json::to_value(report)?, report.to_string()))
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
@@ -127,8 +133,8 @@ pub(crate) enum Payload {
 }
 
 macro_rules! saved_plans {
-    ($($kind:ident($plan:ident: $type:ty) of $environment:expr;)+) => {
-        #[derive(Serialize, Deserialize)]
+    ($($kind:ident($type:ty);)+) => {
+        #[derive(Debug, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase")]
         pub(crate) enum Saved { $($kind(Box<$type>)),+ }
 
@@ -137,8 +143,6 @@ macro_rules! saved_plans {
         })+
 
         impl Saved {
-            pub(crate) const fn environment(&self) -> &Name { match self { $(Self::$kind($plan) => $environment),+ } }
-
             pub(crate) async fn apply(self, operator: &Operator<'_>) -> Result<ApplyReport, DeploymentError> {
                 match self { $(Self::$kind(plan) => ApplyReport::answered(Box::pin(plan.apply(operator)).await)),+ }
             }
@@ -147,89 +151,55 @@ macro_rules! saved_plans {
 }
 
 saved_plans! {
-    Deployment(executable: Executable) of &executable.environment;
-    Repetition(last: Repetition) of &last.environment;
-    Removal(retirement: Retirement) of &retirement.environment;
-    Archive(removal: Removal) of &removal.environment;
-    Restore(restore: Restore) of restore.environment();
-    Withdrawal(withdrawal: Withdrawal) of &withdrawal.environment;
-    FormerData(former: FormerContents) of &former.environment;
+    Deployment(Executable);
+    Repetition(Repetition);
+    Removal(Retirement);
+    Archive(Removal);
+    Restore(Restoration);
+    HostedRestore(hosted::Restoration);
+    Withdrawal(Withdrawal);
+    HostedWithdrawal(hosted::Withdrawal);
+    FormerData(FormerContents);
 }
 
 impl Saved {
     pub(crate) fn bucket_restores(&self) -> impl Iterator<Item = (&Address, &RestoreConditions)> {
-        let entries = if let Self::Restore(restore) = self
-            && let Restore::Data(restoration) = &**restore
-        {
-            restoration.entries.as_slice()
-        } else {
-            &[]
-        };
+        let entries = if let Self::Restore(restoration) = self { restoration.entries.as_slice() } else { &[] };
         entries.iter().filter_map(|entry| if let DataChange::Bucket { restore } = &entry.change { Some((entry.data.owner()?, restore.conditions())) } else { None })
     }
 
     pub(crate) fn release(&self) -> Option<Uuid> { if let Self::Deployment(executable) = self { Some(executable.revision.id) } else { None } }
-
-    async fn record(&self, operator: &Operator<'_>) -> Result<(), DeploymentError> {
-        match self {
-            Self::Deployment(executable) => Box::pin(executable.record(operator)).await,
-            Self::Repetition(_) | Self::Removal(_) | Self::Archive(_) | Self::Restore(_) | Self::Withdrawal(_) | Self::FormerData(_) => Ok(()),
-        }
-    }
 }
 
-#[serde_as]
-#[derive(Serialize, Deserialize, strum::EnumDiscriminants)]
-#[serde(rename_all = "lowercase")]
-#[strum_discriminants(name(FileKind), derive(PartialOrd, Ord, Deserialize), serde(rename_all = "lowercase"))]
-pub(crate) enum SavedFile {
-    Plan(Saved),
-    Sealed {
-        environment: Name,
-        #[serde_as(as = "Base64")]
-        contents: Vec<u8>,
-    },
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedFile {
+    pub(crate) environment: Name,
+    plan: Sealed<(EnvironmentAddress, Saved)>,
 }
 
 impl SavedFile {
-    pub(crate) const fn environment(&self) -> &Name {
-        match self {
-            Self::Plan(plan) => plan.environment(),
-            Self::Sealed { environment, .. } => environment,
-        }
-    }
-
     pub(crate) async fn require_vacant(host: &Host, path: &Path) -> Result<(), DeploymentError> {
         let present = zirbana_filesystem::existing(fs_err::tokio::read(host.root.join(path)).await)?.unwrap_or_default();
-        let is_free = present.is_empty() || zirbana::decoding::read::<BTreeMap<FileKind, Value>>(&present).is_ok_and(|kinds| kinds.len() == 1);
+        let is_free = present.is_empty() || zirbana::decoding::read::<Self>(&present).is_ok();
         is_free.ok_or_else(|| DeploymentError::refused(path.display(), "it holds something other than a saved plan. Name another file"))
     }
 
     pub(crate) async fn write(payload: Payload, operator: &Operator<'_>, path: &Path) -> Result<(), DeploymentError> {
         let Payload::Saved(plan) = payload else { return Err(unadmitted(operator.name())) };
-        plan.record(operator).await?;
+        if let Saved::Deployment(executable) = &plan {
+            Box::pin(executable.record(operator)).await?;
+        }
         let readers = operator.run.bounded(async || Ok::<_, DeploymentError>(operator.partition().await?.readers().await?)).await?;
-        let file = match readers {
-            Some(readers) => Self::Sealed { environment: operator.name().clone(), contents: readers.seal(&serde_json::to_vec(&plan)?)? },
-            None => Self::Plan(plan),
-        };
+        let file = Self { environment: operator.name().clone(), plan: Sealed::new(&(operator.own_address(), plan), readers)? };
         let (path, bytes) = (operator.host.root.join(path), serde_json::to_vec_pretty(&file)?);
         let replacing = tokio::task::spawn_blocking(move || zirbana_filesystem::replace(&path, Some(0o600), bytes.as_slice()));
         Ok(replacing.await.map_err(io::Error::from)??)
     }
 
     pub(crate) async fn open(self, context: &Context<'_>) -> Result<Saved, DeploymentError> {
-        match self {
-            Self::Plan(plan) => Ok(plan),
-            Self::Sealed { environment, contents } => {
-                let partition = context.partition().await?;
-                let key = partition.key.as_deref().ok_or(StateFailure::Key(KeyFault::Missing))?;
-                let plan = zirbana::decoding::read::<Saved>(key.open(&contents)?.expose_secret())?;
-                let refused = || DeploymentError::refused(&environment, "the plan names a different environment than its saved envelope");
-                (plan.environment() == &environment).ok_or_else(refused)?;
-                Ok(plan)
-            }
-        }
+        let ((planned, plan), own) = (self.plan.open(context.partition().await?.key.as_deref())?, context.own_address());
+        (planned == own).then_some(plan).ok_or_else(|| DeploymentError::refused(&self.environment, format_args!("the plan is for {planned}, and not for {own}")))
     }
 }
 
@@ -242,51 +212,51 @@ impl Reviewable for Proposal<'_> {
 
     fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) {
         let Self { plan, executable, state } = self;
-        let open = || DeploymentError::unresolved("observations of the environment");
+        let partial = plan.resolved().err();
         let payload = match (executable, state) {
+            _ if partial.is_some() => Err(DeploymentError::unresolved("observations of the environment")),
             (Some(executable), _) => Ok(Payload::Saved(Saved::Deployment(executable))),
             (None, Planned::Opening(opening)) => Ok(Payload::Deploy(Box::new(opening.planner.intended.request.clone()))),
-            (None, Planned::Ready(_) | Planned::Blocked) => Err(open()),
+            (None, Planned::Ready(_) | Planned::Blocked) => Err(DeploymentError::unresolved("observations of the environment")),
         };
-        match plan.resolved() {
-            Ok(_) => (None, payload),
-            Err(partial) => (Some(partial), Err(open())),
-        }
+        (partial, payload)
     }
 }
 
-impl Reviewable for Retirement {
-    type Report = Self;
+macro_rules! reviewed {
+    ($($type:ty: |$plan:ident| $payload:expr $(, unresolved $open:expr)?;)+) => {
+        $(impl Reviewable for $type {
+            type Report = Self;
 
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (self.is_partial().then_some(DeploymentError::unresolved("removal observations")), Ok(self.into())) }
+            fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
+
+            fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) {
+                let $plan = self;
+                (None $(.or($open))?, $payload)
+            }
+        })+
+    };
 }
 
-impl Reviewable for Repetition {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.without_output().into())) }
-}
-
-impl Reviewable for Removal {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.into())) }
-}
-
-impl Reviewable for FormerContents {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.into())) }
+reviewed! {
+    FormerContents: |former| Ok(former.into());
+    Removal: |removal| Ok(removal.into());
+    Repetition: |last| Ok(last.without_output().into());
+    RestorePlan: |plan| match plan {
+        Self::Data(restoration) => Ok((*restoration).into()),
+        Self::Hosted(restoration) => Ok((*restoration).into()),
+        Self::Withdrawal(withdrawal) => Ok(withdrawal.into()),
+        Self::HostedWithdrawal(withdrawal) => Ok(withdrawal.into()),
+        Self::HostedBackups(Restorable { instance, .. }) => Err(DeploymentError::refused(&instance, "state a supplier backup ID or a time with --at")),
+    };
+    Retirement: |retirement| Ok(retirement.into()), unresolved retirement.is_partial().then_some(DeploymentError::unresolved("removal observations"));
 }
 
 impl Operator<'_> {
     pub(crate) async fn keeping_images<T>(&self, saving: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let holder = self.host.claimant(format_args!("save a plan for {}", self.name()));
-        let claiming = self.run.bounded(async || Ok::<_, DeploymentError>(self.partition().await?.claim::<Address, Snapshot>(saving_scope(), &holder).until(self.run.interrupted()).await?));
+        let holder = self.run.claimant(format_args!("save a plan for {}", self.name()));
+        let scope = Scope::default().reading([Address::from(Segment::Artifacts).operation()]);
+        let claiming = self.run.bounded(async || Ok::<_, DeploymentError>(self.partition().await?.claim_until::<Address, Snapshot>(scope, &holder, self.run.interrupted()).await?));
         let claim = claiming.await?;
         claim.during(async |_| saving().await).await
     }

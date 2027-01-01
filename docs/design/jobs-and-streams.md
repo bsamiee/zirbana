@@ -158,7 +158,7 @@ zirbana queue replay queue:receipts production --letter "$LETTER"
 Use `queue:receipts` for a named queue, `app:shop/queue:receipts` for a private one. Omit the environment for local use. `status` and `conflicts` can return results for some databases and failures for others. For a single database, use `--database main/shop_db`. A change needs one destination.
 
 - `status` shows ready, delayed, leased, suspended and dead jobs, and each worker with its process, release and the work and time left while it drains
-- `open_work` in it counts unfinished runs by worker version, with the processes and releases that can take them
+- `openWork` in it counts unfinished runs by worker version, with the processes and releases that can take them
 - `outboxes` in it names each destination with waiting and conflicting messages, and whether a relay is connected for it
 - Conflicts stay in it after their queue moved into the database of the sender
 - `moving` in it shows an open move with both databases and its stage
@@ -238,7 +238,7 @@ Workers enqueue scheduled jobs using database time. Replicas sharing a queue and
 - `'all'` sends each occurrence since the last recorded one. A new name starts at its latest past occurrence
 - `'skip'` skips occurrences through worker startup. Stopping workers leaves already queued jobs in place
 
-After [`fork`](../../crates/messaging/jobs/README.md#042-copies) a copied database sends no scheduled jobs, so a nightly charge runs in the original alone. `start_schedules` turns them on in the copy, from their next time.
+After [`fork`](../../crates/messaging/jobs/README.md#042-copies) a copied database sends no scheduled jobs, so a nightly charge runs in the original alone. `run_schedules` turns them on in the copy, from their next time.
 
 Five cron fields use UTC unless a zone follows. A fixed hour and minute run once at a repeated time and at the first valid time after a gap. Lists, ranges, steps and wildcards in either field skip gaps and run on both passes. Append `no-wildcard` after the zone to treat lists and ranges as fixed, or `all` to treat every time as fixed.
 
@@ -311,7 +311,7 @@ Stream records expire from the oldest on, in batches, beside readers, senders an
 
 Pending outbox messages wait for delivery and [conflicts](#021-messages_set_aside) for resolution. Raising the retention of a queue also keeps messages acknowledged before. An open send transaction can delay pruning for its queue. Receipts suppress repeats with matching IDs and content. After pruning, a replay without a matching receipt at or below the reported position becomes a conflict.
 
-Before cutover, [recovery](backup-and-movement.md#05-recovery) compares each affected sender with its receiver and each queue with its present home. It refuses an archive when a sender deleted messages the archive lacks, when the archive would repeat messages whose receipts are gone, or when it would bring back a queue that moved. Matching positions cannot establish that app rows or supplier effects agree. Restoring a sender can lose app rows while jobs survive elsewhere. Restoring a receiver can rerun jobs completed after capture.
+Before cutover, [recovery](backup-and-movement.md#05-recovery) compares each affected sender with its receiver and each queue with its present home. It refuses an archive when a sender deleted messages the archive lacks, when the archive would repeat messages whose receipts are gone, or when it would bring back a queue that moved. It also refuses one from before a queue came home from another database, which took jobs of its own meanwhile. Matching positions cannot establish that app rows or supplier effects agree. Restoring a sender can lose app rows while jobs survive elsewhere. Restoring a receiver can rerun jobs completed after capture.
 
 Withdraw senders first. Keep receivers running until pending jobs finish. Retired queues refuse new sends and keep stored work. Declaring the same name resumes what remains. A retired schedule can advance without creating a job.
 

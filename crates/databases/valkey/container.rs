@@ -184,7 +184,7 @@ impl Container<'_> {
 
     async fn record_administrators(&self, login: Login<'_>, changes: &Changes<'_>) -> Result<(), ValkeyError> {
         let update = FileUpdate { uploads: vec![self.engine.administration(login, &changes.users)], .. };
-        Ok(self.docker.update_files(self.name, &update).await?)
+        Ok(self.docker.update_files(self.name, update).await?)
     }
 
     async fn wait_ready(&self) -> Result<(), DockerError> {

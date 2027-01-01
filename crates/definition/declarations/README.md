@@ -68,7 +68,7 @@ Functions take what a declaration cannot do without, as `container("search", "bu
 |  [02]   | List    | One item, an iterator of items, or a tuple of unlike ones | `.extensions(("pg_trgm", Extension::version("vector", "0.8.7")))` |
 |  [03]   | Map     | One key and its value. Each call adds an entry            | `.settings("retries", 3)`                                         |
 |  [04]   | Record  | Record, whose `new` takes its required fields             | `.sanitized(BackupSchedule::new("1d", "30d"))`                    |
-|  [05]   | Choice  | Function of its type per case, or a value that converts   | `.ready(Ready::http("/").within("10s"))`                          |
+|  [05]   | Choice  | Function of its type per case, or a value that converts   | `.ready(Ready::http("/"))`                                        |
 
 - Handles come back from functions. Pass them on by reference, or read their outputs, such as `db.pool_url()`
 - Outputs with the name of a method end in `_output`, as `port_output` of a container
@@ -79,7 +79,6 @@ Functions take what a declaration cannot do without, as `container("search", "bu
 - `join!` keeps outputs until the program runs. `format!` takes plain values alone
 - `api.select(&db)`, `api.select(&title)` and `api.select("web")` take a part of one app, which another place needs when more than one app holds it
 - `json` and `toml` write data as text: `json(tree!({ "hosts": [db.host(), "localhost"], "retries": 3 }))`
-- Records such as `Process` also take plain JSON, as in `.keep(json!({ "ready": { "http": "/" } }))`. The engine checks these, not the compiler
 - Suppliers have modules of their own, as in `cloudflare::r2("state")`
 - Functions of your own can take what ours do: `impl Into<Zone>` for a choice and `impl Into<Input>` for a value of a program
 - For a build argument, they take `impl Into<Input<Public>>`
@@ -97,7 +96,7 @@ engine(&["backup", "create", "production", &api.select(&db).address()?])?;
 engine(&["state", "move", "--to", &postgres_store(url).document()?.to_string()])?;
 ```
 
-Apps, machines, instances, containers and a process selected by its name always have an address. Requests have one within an app, so `db.address()` is an error while no app declares `db`. Asking an app for the address of its only process is an error too, once it has a second one.
+Apps, machines, instances, containers and a process selected by its name always have an address. Requests have one within an app, so `db.address()` is an error while no app declares `db`.
 
 ### [01.2]-[SECRETS]
 

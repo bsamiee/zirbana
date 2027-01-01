@@ -170,8 +170,7 @@ impl Replica {
     }
 
     pub(super) async fn create<'session>(&self, administrator: Session<'session>, target: &'session str, exists: impl Fn(&String) -> bool) -> Result<Session<'session>, PostgresError> {
-        let created = format!("{}SELECT format({}, :'target') \\gexec\n", self.create_roles(exists), literal(&self.create));
-        administrator.psql(created.as_bytes(), &["-v", &format!("target={target}")]).await?;
+        administrator.psql(format!("{}CREATE DATABASE {}{};\n", self.create_roles(exists), identifier(target), self.create).as_bytes(), &[]).await?;
         Ok(Session { database: target, ..administrator })
     }
 

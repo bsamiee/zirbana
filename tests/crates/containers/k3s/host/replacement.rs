@@ -8,7 +8,7 @@ use zirbana_k3s::configuration::NodeName;
 use zirbana_k3s::membership::{Action, Reason};
 use zirbana_k3s_tests::{Hosts, NEWER, converge, policy, tokens};
 
-use crate::host::{read_marks, stop_before, voters, write_mark};
+use crate::host::{MARKS, stop_before, voters};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -22,7 +22,7 @@ async fn a_cluster_keeps_its_data_through_another_token_the_loss_of_a_server_and
     let (topology, first, second) = (hosts.topology(&SERVERS, NEWER, None)?, tokens("first")?, tokens("second")?);
     let members = Members { topology: &topology, tokens: &first, machines: &hosts.machines, policy: &policy, .. };
     converge(members).await?;
-    write_mark(members, "kept").await?;
+    hosts.sh("a", "k3s kubectl create configmap kept")?;
 
     let members = Members { tokens: &second, ..members };
     converge(members).await?;
@@ -38,13 +38,13 @@ async fn a_cluster_keeps_its_data_through_another_token_the_loss_of_a_server_and
     let members = Members { topology: &topology, tokens: &second, machines: &hosts.machines, policy: &policy, .. };
     assert_eq!(members.converge(Duration::from_mins(2)).finish().await?, Err(Reason::Unfenced("c".into())), "the former `c` may still run");
     converge(Members { fenced: &lost, ..members }).await?;
-    assert_eq!((voters(members).await?, read_marks(members).await?), (SERVERS.map(NodeName::from).into(), BTreeSet::from(["kept".to_owned()])));
+    assert_eq!((voters(members).await?, hosts.sh("a", MARKS)?.as_str()), (SERVERS.map(NodeName::from).into(), "configmap/kept"));
 
     let without = hosts.topology(&["a", "c"], NEWER, None)?;
     let members = Members { topology: &without, ..members };
     stop_before(members, |action| matches!(action, Action::Remove(_))).await?;
     hosts.sh("b", RESTART)?;
     converge(members).await?;
-    assert_eq!((voters(members).await?, read_marks(members).await?), (["a", "c"].map(NodeName::from).into(), BTreeSet::from(["kept".to_owned()])), "K3s on `b` never joined again by itself");
+    assert_eq!((voters(members).await?, hosts.sh("a", MARKS)?.as_str()), (["a", "c"].map(NodeName::from).into(), "configmap/kept"), "K3s on `b` never joined again by itself");
     Ok(())
 }

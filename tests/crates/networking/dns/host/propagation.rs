@@ -6,7 +6,7 @@ use itertools::Itertools;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_accounts_tests::Outcome;
 use zirbana_dns::capabilities::Capabilities;
-use zirbana_dns::challenges::{Alias, ChallengeLocation};
+use zirbana_dns::challenges::ChallengeLocation;
 use zirbana_dns::delegation::{Delegation, Share};
 use zirbana_dns::propagation::{Expectation, Propagation};
 use zirbana_dns::records::{RecordSet, Ttl};
@@ -66,10 +66,10 @@ async fn every_server_the_parent_names_has_to_answer_for_a_record() -> Outcome {
 
     let split = ZoneClient::external("split.test", resolver.clone()).await?;
     let [www, mail, none] = ["www", "mail", "none"].try_map(|host| record(&format!("{host}.split.test"), "A", "203.0.113.9"))?;
-    let sets = split.record_sets(&[www.clone(), mail.clone(), none.clone()]).await?;
+    let held = split.values(&[www.clone(), mail.clone(), none.clone()]).await?;
     assert_matches!(
-        [&www, &mail, &none].map(|set| sets.get(set.key())),
-        [Some(Err(DnsError::Protocol { .. })), Some(Ok(served)), Some(Ok(absent))] if *served == [mail.clone()] && absent.is_empty(),
+        [&www, &mail, &none].map(|set| held.get(set.key())),
+        [Some(Err(DnsError::Protocol { .. })), Some(Ok(served)), Some(Ok(absent))] if *served == RecordSet::by_value([&mail]) && absent.is_empty(),
         "servers that disagree hide one record alone"
     );
 
@@ -138,8 +138,8 @@ async fn a_publication_ends_once_no_server_gives_a_former_answer() -> Outcome {
         (Vec::new(), "www A 104.16.0.1", ""),
     ] {
         serve(former)?;
-        let convergence = shop.zone.convergence(&shop.stored.clone().revised(desired.clone())).await?;
-        assert!(!convergence.propagation.iter().all(Propagation::is_proven) && !convergence.cached.is_empty(), "a former answer is still served:\n{convergence}");
+        let proofs = shop.zone.proofs(&shop.stored.clone().revised(desired.clone())).await?;
+        assert!(!proofs.iter().all(Propagation::is_proven), "a former answer is still served:\n{}", proofs.iter().format("\n"));
         let (published, served) = join(shop.publish(desired), async { serve(present) }).await;
         served?;
         published?;
@@ -166,7 +166,11 @@ async fn a_copy_answers_for_itself_while_the_parent_sends_visitors_to_another() 
         (delegation.share(&resolver, former).await, delegation.share(&resolver, next).await)
     };
     let before = Delegation::read(&resolver, "shop.test").await?;
-    assert_eq!((before.lifetime()?, &before.ds_ttl), (Duration::from_secs(10), &Ok(Some(9))), "a resolver can ask the zone for its NS records just before those of the parent expire:\n{before}");
+    assert_eq!(
+        (before.lifetime(&resolver).await?, before.ds_ttl(&resolver).await?),
+        (Duration::from_secs(10), Some(9)),
+        "a resolver can ask the zone for its NS records just before those of the parent expire:\n{before}"
+    );
     assert_matches!(shares(&before).await, (Ok(Share::Whole), Ok(Share::None)));
 
     let lag = second_parent.impair(Symptom::Lag)?;
@@ -176,12 +180,12 @@ async fn a_copy_answers_for_itself_while_the_parent_sends_visitors_to_another() 
 
     lag.end()?;
     let after = Delegation::read(&resolver, "shop.test").await?;
-    assert_eq!((after.lifetime()?, &after.ds_ttl), (Duration::from_secs(6), &Ok(None)));
+    assert_eq!((after.lifetime(&resolver).await?, after.ds_ttl(&resolver).await?), (Duration::from_secs(6), None));
     assert_matches!(shares(&after).await, (Ok(Share::None), Ok(Share::Whole)), "{after}");
 
     let silence = second_parent.impair(Symptom::Silence)?;
     let unheard = Delegation::read(&resolver, "shop.test").await?;
-    assert_matches!((shares(&unheard).await, unheard.lifetime()), ((Err(_), Ok(Share::Part)), Err(_)), "nobody can say what the silent server names:\n{unheard}");
+    assert_matches!((shares(&unheard).await, unheard.lifetime(&resolver).await), ((Err(_), Ok(Share::Part)), Err(_)), "nobody can say what the silent server names:\n{unheard}");
     Ok(silence.end()?)
 }
 
@@ -223,8 +227,7 @@ async fn a_proof_belongs_where_the_aliases_of_its_name_lead() -> Outcome {
 
     let location = ChallengeLocation::follow(&resolver, "_acme-challenge.customer.test").await?;
     let [first, last, zone] = ["_acme-challenge.customer.test.", "customer.proofs.team.test.", "team.test."].map(Name::from_ascii);
-    let last = last?;
-    assert_eq!(location, ChallengeLocation { name: last.clone(), zone: zone?, aliases: vec![Alias { name: first?, target: last, ttl: 300 }] });
+    assert_eq!(location, ChallengeLocation { name: last?, zone: zone?, aliases: vec![first?] });
     let direct = ChallengeLocation::follow(&resolver, "_acme-challenge.www.customer.test").await?;
     assert_eq!((direct.name.to_ascii(), direct.zone.to_ascii(), direct.aliases), ("_acme-challenge.www.customer.test.".to_owned(), "customer.test.".to_owned(), Vec::new()));
     let circular = ChallengeLocation::follow(&resolver, "_acme-challenge.loop.customer.test").await;
@@ -233,8 +236,8 @@ async fn a_proof_belongs_where_the_aliases_of_its_name_lead() -> Outcome {
     assert_matches!(broken, Err(DnsError::Protocol { operation, .. }) if operation.ends_with("at proofs.broken.test."));
 
     let zone = ZoneClient::external("team.test", resolver).await?;
-    let missing = zone.convergence(&zone.challenge(SHOP, &location, ["apex", "missing"])?).await?;
-    assert!(!missing.propagation.iter().all(Propagation::is_proven), "one of the proofs is not served:\n{missing}");
+    let missing = zone.proofs(&zone.challenge(SHOP, &location, ["apex", "missing"])?).await?;
+    assert!(!missing.iter().all(Propagation::is_proven), "one of the proofs is not served:\n{}", missing.iter().format("\n"));
     zone.publish(zone.challenge(SHOP, &location, ["apex", "wildcard"])?, WITHIN, async |_: &Publication| Ok::<_, DnsError>(())).await?;
     Ok(())
 }

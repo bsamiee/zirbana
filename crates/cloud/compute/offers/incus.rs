@@ -64,10 +64,6 @@ struct ProjectResource {
     usage: u64,
 }
 
-impl ProjectResource {
-    const fn is_limited(&self) -> bool { self.limit >= 0 }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
@@ -116,10 +112,9 @@ impl Catalog for Project {
 async fn limited(project: &Project, own: impl IntoIterator<Item = (&'static str, Option<u64>)>, disk_bytes: Option<u64>, observed: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let name = project.name();
     let limits = usage(project).await?.ok_or_else(|| PROVIDER.refuse(&name, Refusal::Absent))?;
-    let limits = limits.into_iter().filter(|(_, resource)| resource.is_limited());
-    let limits = limits.map(|(name, ProjectResource { limit, usage })| (name, ServiceLimit { value: limit.try_into().ok(), used: Some(usage) })).collect();
+    let limits = limits.into_iter().filter_map(|(name, ProjectResource { limit, usage })| Some((name, ServiceLimit { value: Some(limit.try_into().ok()?), used: Some(usage) })));
     let account = project.account().await?.ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
-    let limits = ServiceLimits { scope: QuotaScope { provider: PROVIDER, account, region: None }, limits: Arc::new(limits), observed };
+    let limits = ServiceLimits { scope: QuotaScope { provider: PROVIDER, account, region: None }, limits: Arc::new(limits.collect()), observed };
     let pool = project.pool.as_ref().map(|pool| format!("disk.{pool}"));
     let disks = iter::once("disk").chain(pool.as_deref()).map(|name| (name, disk_bytes));
     let counted = |(name, required): (&str, Option<u64>)| limits.find(name, required);

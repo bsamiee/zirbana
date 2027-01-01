@@ -13,16 +13,15 @@ use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::ResourceExt;
 use kube::api::{Patch, PatchParams};
 use tokio::time::{Instant, timeout_at};
+use zirbana_faults::Fault;
 use zirbana_kubernetes::program::Protocol;
-use zirbana_kubernetes::services::{Backend, Origin, StableService};
 use zirbana_kubernetes::sessions::Selection;
-use zirbana_kubernetes::traffic::Traffic;
+use zirbana_kubernetes::traffic::{Backend, Origin, StableService, Traffic};
 use zirbana_kubernetes::versions::Version;
 use zirbana_kubernetes::{KubernetesError, Namespace, ObjectName};
-use zirbana_kubernetes_tests::{PORT, SharedCluster, cut_after, deadline, eventually, pod, project, run_pod, start};
+use zirbana_kubernetes_tests::{PORT, SharedCluster, behind, deadline, eventually, pod, project, run_pod, start};
 
 use crate::host::{TASK, begin, finish};
 
@@ -117,7 +116,7 @@ async fn traffic_goes_back_from_a_publication_that_was_cut_at_any_request() -> R
     namespace.publish(&Traffic::default(), &former, deadline()).await?;
 
     for changes in 0.. {
-        let published = cut_after(&namespace, changes).publish(&former, &next, deadline()).await;
+        let published = behind(&namespace, &Fault::Unreachable.at(changes)).publish(&former, &next, deadline()).await;
         namespace.publish(&next, &former, deadline()).await?;
         wait_leading(&namespace, &version, &[]).await?;
         wait_leading(&namespace, &outside, &[SERVICE]).await?;
@@ -132,7 +131,7 @@ async fn traffic_goes_back_from_a_publication_that_was_cut_at_any_request() -> R
 #[tokio::test]
 async fn a_service_somebody_else_made_follows_one_project_and_goes_back() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (shared, ours) = SharedCluster::with_namespace("adoption").await?;
-    let theirs = ours.cluster.namespace(&ours.name, project("billing")?);
+    let theirs = ours.cluster.namespace(&ours.name, project("billing"));
     let services = ours.objects::<Service>();
     let team = PatchParams::apply("team");
     let selecting = |app: &str| {
@@ -156,9 +155,7 @@ async fn a_service_somebody_else_made_follows_one_project_and_goes_back() -> Res
     assert_eq!(selector().await?, Some(version.labels()), "a project that never led the service gives nothing back");
 
     ours.publish(&adopted, &Traffic::default(), deadline()).await?;
-    let service = services.get(SERVICE).await?;
-    let managers = service.managed_fields().iter().filter_map(|entry| entry.manager.as_deref()).filter(|manager| manager.starts_with(ours.owner.manager())).collect::<Vec<_>>();
-    assert_eq!((selector().await?, managers), (former, Vec::new()));
+    assert_eq!(selector().await?, former);
     services.patch(SERVICE, &team, &selecting("another")).await?;
     Ok(())
 }

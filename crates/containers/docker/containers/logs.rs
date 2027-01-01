@@ -1,15 +1,15 @@
-use core::{future::ready, num::NonZero, time::Duration};
+use core::{future::ready, mem, num::NonZero, time::Duration};
 
 use bollard::{container::LogOutput, errors::Error, query_parameters::LogsOptions};
 use bstr::ByteSlice;
-use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::{Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
 use jiff::Timestamp;
+use zirbana_terminal::capture::Capture;
 use zirbana_terminal::console::OutputStream;
 use zirbana_terminal::logs::{Log, Opening};
 
 use crate::client::{Docker, within};
 use crate::errors::DockerError;
-use crate::output::{LineBuffer, capture};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,10 +44,23 @@ impl Log for ContainerLog {
     fn is_lost(&self, failure: &DockerError) -> bool { self.is_reached && failure.is_disconnected() }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct LineBuffer(Vec<u8>);
+
+impl LineBuffer {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.0.extend_from_slice(bytes);
+        let rest = self.0.split_off(self.0.rfind_byte(b'\n').map_or(0, |end| end + 1));
+        mem::replace(&mut self.0, rest).split_inclusive(|&byte| byte == b'\n').map(<[u8]>::to_vec).collect()
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<Vec<u8>> { Some(mem::take(&mut self.0)).filter(|rest| !rest.is_empty()) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub fn logs(&self, container: &str, selection: Selection) -> impl futures::Stream<Item = Result<Line, DockerError>> + Send + use<> {
+    pub fn logs(&self, container: &str, selection: Selection) -> impl Stream<Item = Result<Line, DockerError>> + Send + use<> {
         selection.read(ContainerLog { docker: self.clone(), container: container.to_owned(), is_reached: false })
     }
 
@@ -60,7 +73,15 @@ impl Docker {
     }
 }
 
-fn records(frames: impl futures::Stream<Item = Result<LogOutput, Error>> + Send + 'static, container: String) -> BoxStream<'static, Result<Line, DockerError>> {
+pub(super) async fn capture(frames: impl Stream<Item = Result<LogOutput, Error>>, each_end: NonZero<usize>) -> Result<String, DockerError> {
+    let capturing = frames.try_fold(Capture::new(each_end), |mut captured, frame| {
+        captured.push(frame.as_ref());
+        ready(Ok(captured))
+    });
+    Ok(String::from_utf8_lossy_owned(capturing.await?.finish().into()))
+}
+
+fn records(frames: impl Stream<Item = Result<LogOutput, Error>> + Send + 'static, container: String) -> BoxStream<'static, Result<Line, DockerError>> {
     let mut terminal = LineBuffer::default();
     let subject = container.clone();
     let frames = frames.map_err(move |source| DockerError::operation("read the output of container", &subject)(source)).map_ok(Some).chain(stream::once(ready(Ok(None))));

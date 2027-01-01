@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import process from 'node:process';
-import { Engine, OperationError, type RunOptions } from 'zirbana/engine';
+import { Engine, EngineError, type RunOptions } from 'zirbana/engine';
 import type { Progress, RunFollowInput } from 'zirbana/operations';
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -16,7 +16,7 @@ const onProgress = (event: Progress): void => {
 
 const lose = async (answer: Promise<unknown>): Promise<RunFollowInput> => {
     const error = await answer.then(() => null, (cause: unknown) => cause);
-    if (error instanceof OperationError && error.follow !== undefined) return error.follow;
+    if (error instanceof EngineError && error.follow !== undefined) return error.follow;
     throw new Error('The run cannot be followed', { cause: error });
 };
 

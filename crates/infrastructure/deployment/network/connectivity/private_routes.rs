@@ -4,14 +4,13 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::NEBTreeMap;
 use url::Host;
 use zirbana::names::Hostname;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Segment};
 use zirbana::route::{Addressed, Issuance, Visibility};
 use zirbana_placement::connection::shared_authority;
 use zirbana_placement::dependencies::Relation;
-use zirbana_reachability::paths::{Binding, Path, Port, Server, Transport, Trust, Unreachable};
+use zirbana_reachability::paths::{Binding, Endpoint, Path, Server, Transport, Trust, Unreachable};
 
 use super::Connectivity;
 use crate::network::ingress::{Entry, entrances};
@@ -27,21 +26,10 @@ pub(crate) struct PrivateRoutes {
     pub paths: BTreeMap<Address, Path<Address>>,
 }
 
-impl PrivateRoutes {
-    fn trusting(self, authority: &zirbana_certificates::Trust, folder: &str) -> Result<Self, DeploymentError> {
-        const SYSTEM_AUTHORITIES: &str = "/etc/ssl/certs";
-        let (bundle, directory) = (shared_authority(folder), folder.trim_end_matches('/'));
-        let named = authority.directory().map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
-        let named = named.into_iter().map(|(name, certificate)| (format!("{directory}/{name}"), certificate.to_owned()));
-        let variables = [("NODE_EXTRA_CA_CERTS".to_owned(), bundle.clone()), ("SSL_CERT_DIR".to_owned(), format!("{SYSTEM_AUTHORITIES}:{directory}"))];
-        Ok(Self { certificates: named.chain([(bundle, authority.bundle())]).collect(), variables: variables.into(), ..self })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn private_only<'routes>(routes: impl Iterator<Item = &'routes Addressed> + Clone) -> impl Iterator<Item = &'routes Addressed> {
-    let public = routes.clone().filter(|routed| routed.route.visibility == Visibility::Public).map(|routed| &routed.hostname).collect::<BTreeSet<_>>();
+    let public = routes.clone().filter(|routed| routed.route.visibility() == Visibility::Public).map(|routed| &routed.hostname).collect::<BTreeSet<_>>();
     routes.filter(move |routed| !public.contains(&routed.hostname) && routed.hostname.wildcard_domain().is_none())
 }
 
@@ -58,6 +46,7 @@ impl<'run> Connectivity<'run> {
     }
 
     pub(crate) fn private_routes(&self, program: &Address, on: &ComputeTarget, authorities: &str) -> Result<PrivateRoutes, DeploymentError> {
+        const SYSTEM_AUTHORITIES: &str = "/etc/ssl/certs";
         let read = self.read_routes(program).collect_vec();
         let Some(first) = read.first() else { return Ok(PrivateRoutes::default()) };
         let authority = self.state.trust.as_ref().filter(|_| read.iter().any(|routed| self.issuance(&routed.hostname) == Some(Issuance::Private)));
@@ -73,22 +62,24 @@ impl<'run> Connectivity<'run> {
         let (paths, apart): (BTreeMap<_, _>, Vec<_>) = reached.partition_result();
         apart.into_iter().next().filter(|_| paths.is_empty()).map_or(Ok(()), Err)?;
 
-        let sockets = paths.values().flat_map(|path: &Path<Address>| path.endpoints.values()).filter_map(|endpoint| endpoint.socket.as_ref()?.address());
+        let sockets = paths.values().flat_map(|path: &Path<Address>| path.endpoints.values()).filter_map(Endpoint::address);
         let addresses = sockets.map(|socket| socket.ip()).collect::<BTreeSet<_>>();
         let unresolved = read.iter().filter(|routed| !routed.is_published()).cartesian_product(&addresses);
         let hosts = unresolved.map(|(routed, address)| (routed.hostname.clone(), *address)).collect();
-        let routes = PrivateRoutes { hosts, paths, ..PrivateRoutes::default() };
-        match authority {
-            Some(authority) => routes.trusting(authority, authorities),
-            None => Ok(routes),
-        }
+        let Some(authority) = authority else { return Ok(PrivateRoutes { hosts, paths, ..PrivateRoutes::default() }) };
+
+        let (bundle, directory) = (shared_authority(authorities), authorities.trim_end_matches('/'));
+        let named = authority.directory().map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
+        let named = named.into_iter().map(|(name, certificate)| (format!("{directory}/{name}"), certificate.to_owned()));
+        let variables = [("NODE_EXTRA_CA_CERTS".to_owned(), bundle.clone()), ("SSL_CERT_DIR".to_owned(), format!("{SYSTEM_AUTHORITIES}:{directory}"))];
+        Ok(PrivateRoutes { hosts, certificates: named.chain([(bundle, authority.bundle())]).collect(), variables: variables.into(), paths })
     }
 
     pub(super) fn private_entrance(&self, entrance: &Id<{ Kind::Machine }>, trust: Trust, hostname: Option<&Hostname>) -> Server<Address, EnvironmentAddress> {
-        let hostname = hostname.map(|hostname| Host::Domain(hostname.to_string()));
-        let port = Port { transport: Transport::Tls(trust), hostname, number: NonZero::new(Entry::PrivateTls.port()) };
+        let host = hostname.map(|hostname| Host::Domain(hostname.to_string()));
+        let port = Endpoint { transport: Transport::Tls(trust), host, port: NonZero::new(Entry::PrivateTls.port()), .. };
         let bindings = iter::once(Binding::Bridge { projects: [self.own.clone()].into() }).chain(self.interfaces(entrance).iter().map(Binding::from));
-        Server::listening(Some(entrance.into()), bindings, &NEBTreeMap::new(Entry::PrivateTls.into_str().to_owned(), port))
+        Server::listening(Some(entrance.into()), bindings, &BTreeMap::from([(Entry::PrivateTls.into_str().to_owned(), port)]))
     }
 
     fn serving_entrances(&self) -> BTreeSet<Id<{ Kind::Machine }>> {

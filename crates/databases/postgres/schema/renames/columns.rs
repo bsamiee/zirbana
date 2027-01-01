@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, EitherOrBoth, Itertools, chain};
 
-use super::{Entry, Transition, column_id, refusal};
+use super::{Entry, Transition, refusal};
 use crate::errors::PostgresError;
-use crate::schema::catalog::{Column, ColumnValue, Detail, Id, Key, Kind};
+use crate::schema::catalog::{Column, ColumnValue, Detail, Id, Key};
 use crate::schema::changes::reach;
 use crate::schema::versions::{ColumnRename, Conversion, RenamedColumns};
 
@@ -26,21 +26,13 @@ impl<'schema> Name<'schema> {
     fn is_used(&self) -> bool { self.is_declared() || !self.users.is_empty() }
 }
 
-#[derive(Clone)]
-pub(super) struct Link<'schema> {
-    pub(super) former: Name<'schema>,
-    pub(super) current: Name<'schema>,
-    pub(super) conversion: Option<Conversion>,
-    pub(super) is_filled: bool,
-}
-
-impl<'schema> Link<'schema> {
+impl<'schema> ColumnRename<Name<'schema>> {
     pub(super) const fn ends(&self) -> [&Name<'schema>; 2] { [&self.former, &self.current] }
     pub(super) fn up(&self) -> Option<&str> { self.conversion.as_ref().map(|conversion| conversion.up.as_str()) }
     pub(super) fn down(&self) -> Option<&str> { self.conversion.as_ref().map(|conversion| conversion.down.as_str()) }
     pub(super) fn is_computed(&self) -> bool { self.current.column().is_computed() }
 
-    pub(super) fn rename(&self) -> ColumnRename {
+    pub(super) fn recorded(&self) -> ColumnRename {
         let [former, current] = self.ends().map(|name| name.as_str().to_owned());
         ColumnRename { former, current, conversion: self.conversion.clone(), is_filled: self.is_filled }
     }
@@ -53,16 +45,17 @@ impl<'schema> Link<'schema> {
 
 pub(super) struct Table<'schema> {
     pub(super) id: &'schema Id,
-    pub(super) path: &'schema str,
+    pub(super) current: &'schema Id,
     pub(super) recorded: RenamedColumns,
-    pub(super) links: Vec<Link<'schema>>,
+    pub(super) links: Vec<ColumnRename<Name<'schema>>>,
     pub(super) in_place: BTreeMap<&'schema str, &'schema str>,
 }
 
 impl<'schema> Table<'schema> {
-    pub(super) fn names(&self) -> impl Iterator<Item = &Name<'schema>> { self.links.iter().flat_map(Link::ends).unique_by(|name| name.as_str()) }
+    pub(super) fn added(&self) -> impl Iterator<Item = &ColumnRename<Name<'schema>>> { self.links.iter().filter(|link| !link.current.columns.has_left() && !link.is_computed()) }
+    pub(super) fn names(&self) -> impl Iterator<Item = &Name<'schema>> { self.links.iter().flat_map(ColumnRename::ends).unique_by(|name| name.as_str()) }
 
-    pub(super) fn is_shared(&self, link: &Link<'schema>) -> bool {
+    pub(super) fn is_shared(&self, link: &ColumnRename<Name<'schema>>) -> bool {
         let [former, current] = link.ends();
         let on_both = |is: &dyn Fn(&Name<'schema>) -> bool| [(former, current), (current, former)].into_iter().all(|(name, other)| side(&self.links, name.as_str(), Some(other.as_str())).any(is));
         on_both(&Name::is_used) && (!on_both(&Name::is_declared) || link.ends().into_iter().any(|name| name.is_used() && !name.is_declared()))
@@ -82,17 +75,17 @@ impl<'schema> Table<'schema> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn depth<'name>(links: &'name [Link<'name>], name: &'name str) -> usize {
+pub(super) fn depth<'name>(links: &'name [ColumnRename<Name<'name>>], name: &'name str) -> usize {
     iter::successors(Some(name), |name| links.iter().find(|link| link.current.as_str() == *name).map(|link| link.former.as_str())).count()
 }
 
-pub(super) fn joined<'name>(links: &'name [Link<'name>], name: &'name str, beyond: Option<&'name str>) -> BTreeSet<&'name str> {
+pub(super) fn joined<'name>(links: &'name [ColumnRename<Name<'name>>], name: &'name str, beyond: Option<&'name str>) -> BTreeSet<&'name str> {
     reach([name], |name| links.iter().filter_map(move |link| link.opposite(name)).filter(move |other| Some(*other) != beyond))
 }
 
-pub(super) fn side<'name, 'schema>(links: &'name [Link<'schema>], name: &'name str, beyond: Option<&'name str>) -> impl Iterator<Item = &'name Name<'schema>> {
+pub(super) fn side<'name, 'schema>(links: &'name [ColumnRename<Name<'schema>>], name: &'name str, beyond: Option<&'name str>) -> impl Iterator<Item = &'name Name<'schema>> {
     let names = joined(links, name, beyond);
-    links.iter().flat_map(Link::ends).filter(move |name| names.contains(name.as_str()))
+    links.iter().flat_map(ColumnRename::ends).filter(move |name| names.contains(name.as_str()))
 }
 
 fn unless(entry: &Entry<'_>, reason: Option<String>) -> Result<(), PostgresError> { reason.map_or(Ok(()), |reason| Err(refusal(entry.path, reason))) }
@@ -102,53 +95,53 @@ impl Column {
 }
 
 impl<'schema> Transition<'schema> {
-    pub(super) fn table(&self, id: &'schema Id, path: &'schema str, led: &[(&'schema Id, &[Entry<'schema>])]) -> Result<Table<'schema>, PostgresError> {
+    pub(super) fn table(&self, id: &'schema Id, current: &'schema Id, led: &[(&'schema Id, &[Entry<'schema>])]) -> Result<Table<'schema>, PostgresError> {
         let recorded = self.records.renames.get(&id.path).cloned().unwrap_or_default();
         let links = recorded.columns.iter().filter_map(|rename| {
-            let [former, current] = [self.name(id, path, &rename.former)?, self.name(id, path, &rename.current)?];
+            let [former, current] = [self.name(id, current, &rename.former)?, self.name(id, current, &rename.current)?];
             let is_written = || self.records.versions.values().any(|version| self.ids(id, &rename.current).iter().any(|id| version.interface.names(id)));
             let is_filled = rename.is_filled && (recorded.body.is_some() || current.column().is_computed() || is_written());
-            Some(Link { former, current, conversion: rename.conversion.clone(), is_filled })
+            Some(ColumnRename { former, current, conversion: rename.conversion.clone(), is_filled })
         });
         let links = links.collect_vec();
-        let opened = led.iter().filter_map(|&(current, entries)| self.opened(id, path, &links, self.declared.get(current)?.column()?, entries).transpose());
+        let opened = led.iter().filter_map(|&(column, entries)| self.opened(id, current, &links, self.declared.get(column)?.column()?, entries).transpose());
         let (opened, refused): (Vec<_>, Vec<_>) = opened.partition_result();
         PostgresError::all(refused)?;
         let (in_place, opened): (BTreeMap<_, _>, Vec<_>) = opened.into_iter().partition_map(identity);
-        let standing = links.into_iter().filter(|link| !opened.iter().any(|other: &Link<'_>| other.current.as_str() == link.current.as_str())).collect_vec();
+        let standing = links.into_iter().filter(|link| !opened.iter().any(|other: &ColumnRename<Name<'_>>| other.current.as_str() == link.current.as_str())).collect_vec();
         let links = standing.into_iter().chain(opened).collect_vec();
-        let stays = self.declared.held(Kind::Table, path).is_some() || links.iter().flat_map(Link::ends).any(Name::is_used);
-        let table = Table { id, path, recorded, links: links.into_iter().filter(|_| stays).collect(), in_place };
-        PostgresError::all(table.links.iter().filter_map(|link| Some(refusal(&format!("{path}.{}", link.former.as_str()), table.differing(link)?))))?;
+        let stays = self.declared.get(current).is_some() || links.iter().flat_map(ColumnRename::ends).any(Name::is_used);
+        let table = Table { id, current, recorded, links: links.into_iter().filter(|_| stays).collect(), in_place };
+        PostgresError::all(table.links.iter().filter_map(|link| Some(refusal(&format!("{}.{}", current.path, link.former.as_str()), table.differing(link)?))))?;
         Ok(table)
     }
 
     fn ids(&self, table: &Id, name: &str) -> Vec<Id> {
         let views = self.undeclared_views().filter(|(.., view)| view.base.as_ref() == Some(table) && view.columns.iter().any(|column| column.base.as_deref() == Some(name)));
-        views.map(|(id, ..)| id.clone()).chain([column_id(&table.path, name)]).collect()
+        views.map(|(id, ..)| id.clone()).chain([table.column(name)]).collect()
     }
 
-    fn name(&self, table: &Id, path: &str, name: &str) -> Option<Name<'schema>> {
-        let (_, column) = self.live.held_column(&table.path, name)?;
-        let columns = self.declared.held_column(path, name).map_or(EitherOrBoth::Left(column), |(_, declared)| EitherOrBoth::Both(column, declared));
+    fn name(&self, table: &Id, current: &Id, name: &str) -> Option<Name<'schema>> {
+        let (_, column) = self.live.held_column(table, name)?;
+        let columns = self.declared.held_column(current, name).map_or(EitherOrBoth::Left(column), |(_, declared)| EitherOrBoth::Both(column, declared));
         Some(Name { columns, users: self.versions_naming(&self.ids(table, name)) })
     }
 
     fn opened(
         &self,
         id: &Id,
-        path: &str,
-        links: &[Link<'schema>],
+        table: &Id,
+        links: &[ColumnRename<Name<'schema>>],
         declared: &'schema Column,
         entries: &[Entry<'schema>],
-    ) -> Result<Option<Either<(&'schema str, &'schema str), Link<'schema>>>, PostgresError> {
+    ) -> Result<Option<Either<(&'schema str, &'schema str), ColumnRename<Name<'schema>>>>, PostgresError> {
         let target = declared.name.as_str();
-        let candidates = entries.iter().filter_map(|entry| Some((entry, self.name(id, path, &entry.object.column()?.name)?)));
+        let candidates = entries.iter().filter_map(|entry| Some((entry, self.name(id, table, &entry.object.column()?.name)?)));
         let candidates = candidates.filter(|(_, former)| former.as_str() != target).collect_vec();
         let is_filled = |name: &Name<'_>| !links.iter().any(|link| link.current.as_str() == name.as_str() && !link.is_filled);
         let leading = candidates.iter().max_by_key(|(_, former)| (is_filled(former), former.is_used(), depth(links, former.as_str())));
         let Some((leading, former)) = leading else { return Ok(None) };
-        let (held, names) = (self.name(id, path, target), joined(links, former.as_str(), None));
+        let (held, names) = (self.name(id, table, target), joined(links, former.as_str(), None));
 
         let is_lost = declared.is_computed() && (leading.conversion.is_some() || !former.column().is_computed());
         let lost = is_lost.then(|| format!("leads to `{target}`, which PostgreSQL computes, so it takes neither the values of `{}` nor `up` and `down`", former.as_str()));
@@ -157,7 +150,7 @@ impl<'schema> Transition<'schema> {
         let apart = chain!(candidates.iter().map(|(_, name)| name), &held).map(Name::as_str).find(|name| !names.contains(name));
         let apart = apart.map(|other| format!("leads to `{target}`, and the table holds `{other}` beside it, each with values of its own"));
         unless(leading, lost.or(differing).or(apart))?;
-        let is_beside = path == id.path && !self.versions_naming(&[column_id(path, former.as_str())]).is_empty();
+        let is_beside = table == id && !self.versions_naming(&[table.column(former.as_str())]).is_empty();
         if names.len() == 1 && leading.conversion.is_none() && !is_beside {
             return Ok(Some(Either::Left((former.as_str(), target))));
         }
@@ -172,7 +165,7 @@ impl<'schema> Transition<'schema> {
             (Some(_), None) => return Ok(None),
             (Some(held), Some((entry, former, link))) => {
                 let is_forward = link.current.as_str() == target;
-                let conversion = if is_forward { link.conversion.clone() } else { link.conversion.clone().map(Conversion::inverted) };
+                let conversion = if is_forward { link.conversion.clone() } else { link.conversion.clone().map(|Conversion { up, down }| Conversion { up: down, down: up }) };
                 let keeps_type = declared.is_computed() || held.column().data_type == declared.data_type;
                 if keeps_type && conversion == entry.conversion {
                     return Ok(None);
@@ -201,6 +194,6 @@ impl<'schema> Transition<'schema> {
         let retyped = || format!("changes the type from {} to {}, which takes `up` and `down`", column.data_type, declared.data_type);
         let refused = waiting.or_else(|| (entry.conversion.is_none() && column.data_type != declared.data_type).then(retyped));
         unless(entry, refused.filter(|_| !declared.is_computed()))?;
-        Ok(Some(Either::Right(Link { former: former.clone(), current, conversion: entry.conversion.clone(), is_filled: declared.is_computed() })))
+        Ok(Some(Either::Right(ColumnRename { former: former.clone(), current, conversion: entry.conversion.clone(), is_filled: declared.is_computed() })))
     }
 }

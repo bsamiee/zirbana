@@ -1,5 +1,6 @@
 use zirbana::reference::{Id, Kind};
 use zirbana_postgres::replication::{Election, LastPosition};
+use zirbana_provisioning::procedure::Stage;
 
 use super::{Infrastructure, stored};
 
@@ -27,6 +28,8 @@ pub enum TakeoverStage {
     Settling,
     Returning { reason: String },
 }
+
+impl Stage<Infrastructure> for TakeoverStage {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

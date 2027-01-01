@@ -25,21 +25,19 @@ use zirbana_deployment::host::ownership::{self, checkout_name};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::progress::{Component, Current, External, Session};
 use zirbana_deployment::requests::programs::{Status, WorkloadHistory, WorkloadRun};
-use zirbana_deployment::state::checkouts::BranchedDatabase;
 use zirbana_deployment::state::copies::{CopiedResource, CopySource, DataCopy};
 use zirbana_docker::containers::names;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_postgres::installation::{POOLER_PORT, PORT};
+use zirbana_service_manager::runs::Exit;
 use zirbana_telemetry::storage::{BatchFilter, Page, Query, Trace};
 use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryStore};
 use zirbana_valkey::container::{Certificate, Container, ServerConfig, Storage};
-use zirbana_valkey::{ADMINISTRATOR, Access, Engine, Login, Scope, TLS_PORT, key_prefix};
+use zirbana_valkey::{ADMINISTRATOR, Access, Engine, Scope, TLS_PORT, key_prefix};
 
 use crate::support::checkout::{Checkout, Up, component, module, page, revise, served, whole};
 use crate::support::fixtures::{eventually, settles};
 use crate::support::programs::{file_server, idle, kill_on_stop, site};
-use crate::support::services::{credential, database_server, recorded_port};
-use crate::support::stores::login;
+use crate::support::stores::Login;
 use crate::support::{BUSYBOX, Invocation, WITHIN};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -107,7 +105,6 @@ async fn two_terminals_share_what_both_start_with_the_settings_of_the_younger_an
 
 #[tokio::test]
 async fn a_process_gets_the_address_a_command_named_before_and_moves_when_another_program_takes_its_port() -> Outcome {
-    const CARTS: &str = "site_carts";
     let (trial, site) = (Checkout::new("taken").await?, site("site", "open").resources("carts", kv()));
     let notes = app("notes", image(BUSYBOX)).env("SITE_URL", site.select("web").url()).processes("web", idle());
     trial.declare(&trial.backend().apps([&site, &notes]))?;
@@ -115,11 +112,9 @@ async fn a_process_gets_the_address_a_command_named_before_and_moves_when_anothe
 
     let _session = trial.session_process().await?;
     let ports = async |session: &Session| -> Outcome<[u16; 2]> {
-        let state = trial.state().await?;
-        let server = state.services.instances.values().exactly_one().map_err(|held| format!("{} servers for one store", held.count()))?;
-        let port = recorded_port(server, zirbana_valkey::PORT)?;
-        login(port, CARTS, credential(server, CARTS)?).await?;
-        Ok([served(session, &site)?.port(), port.get()])
+        let carts = Login::issued(&trial.state().await?, "site_carts")?;
+        carts.keys().await?;
+        Ok([served(session, &site)?.port(), carts.port.get()])
     };
     let first = trial.up().await?;
     let former = ports(&first.session).await?;
@@ -155,14 +150,13 @@ async fn commands_beside_a_session_work_in_its_seeded_database_and_change_nothin
     let _session = trial.session_process().await?;
     let up = trial.up().await?;
     assert_eq!(fs_err::read_to_string(evaluations)?, ".", "evaluations of the definition");
-    let (running, state) = (trial.docker.components().await?, trial.state().await?);
-    let server = database_server(&state)?;
+    let (running, server) = (trial.docker.components().await?, Login::issued(&trial.state().await?, "notes_db")?);
 
     let printed = trial.engine(&["exec", &notes.address(), "--", "sh", "-c", PRINT]).current_dir(trial.root.path().join("schema")).text().await?;
     let [folder, direct, pooled] = printed.lines().collect_array().ok_or_else(|| format!("a working directory and two URLs, not {printed}"))?;
     assert_eq!(Path::new(folder), fs_err::canonicalize(trial.root.path())?, "an image runs from the definition's directory");
     let [direct, pooled] = [direct, pooled].try_map(str::parse::<PgConnectOptions>)?;
-    assert_eq!([direct.get_port(), pooled.get_port()], [recorded_port(server, PORT)?.get(), recorded_port(server, POOLER_PORT)?.get()], "the ports of the server and its pooler");
+    assert_eq!([&direct, &pooled].map(|login| login.get_port() == server.port.get()), [true, false], "whether each URL leads to the server itself, and not to its pooler");
     sqlx::query("INSERT INTO greeting VALUES ('nested')").execute(&mut PgConnection::connect_with(&direct).await?).await?;
     let words = sqlx::query_scalar::<_, String>("SELECT word FROM greeting ORDER BY word").fetch_all(&mut PgConnection::connect_with(&pooled).await?).await?;
     assert_eq!(words, ["indigo", "nested"], "the row of the seed, which ran once in the declared table, and the one the command wrote");
@@ -181,7 +175,7 @@ async fn commands_beside_a_session_work_in_its_seeded_database_and_change_nothin
     let WorkloadHistory { runs, .. } = trial.answer(&["workload", "runs", &export]).await?;
     assert_matches!(
         runs.as_slice(),
-        [WorkloadRun { id: requested, due: None, status: Status::Exited { code: Some(3), output: Some(output), .. }, .. }] if *requested == id && output.trim_end() == "exported",
+        [WorkloadRun { id: requested, due: None, status: Status::Exited { exit: Some(Exit { status: 3, .. }), output: Some(output), .. }, .. }] if *requested == id && output.trim_end() == "exported",
         "{runs:?}"
     );
     assert_eq!(trial.docker.components().await?, running, "the session after both commands");
@@ -257,16 +251,12 @@ httpd -f -p 8080 -h /srv & wait
 #[tokio::test]
 async fn a_checkout_uses_the_database_of_another_team_and_then_a_branch_and_changes_a_schema_once_it_may() -> Outcome {
     let (staging, trial, db) = (Checkout::new("staging").await?, Checkout::new("bound").await?, postgres().structure("./sql"));
-    staging.declare(&staging.backend().apps(app("ledger", node("./ledger")).resources("db", postgres())))?;
-    staging.converge().await?;
-    let state = staging.state().await?;
-    let server = database_server(&state)?;
-    let place = format!("127.0.0.1:{}/ledger_db", recorded_port(server, PORT)?);
-    let url = format!("postgresql://ledger_db:{}@{place}", credential(server, "ledger_db")?.expose_secret());
-    let tables = async || -> sqlx::Result<Vec<String>> {
-        let mut ledger = PgConnection::connect(&url).await?;
-        sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").fetch_all(&mut ledger).await
-    };
+    staging.deploy(&staging.backend().apps(app("ledger", node("./ledger")).resources("db", postgres()))).await?;
+    let ledger = Login::issued(&staging.state().await?, "ledger_db")?;
+    let place = format!("127.0.0.1:{}/ledger_db", ledger.port);
+    let url = format!("postgresql://ledger_db:{}@{place}", ledger.password.expose_secret());
+    let tables =
+        async || -> sqlx::Result<Vec<String>> { sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").fetch_all(&mut ledger.database().await?).await };
 
     let task = |program: &str, run: ProcessRun| Process::new().entry([program]).run(run);
     let api = site("api", "notes").resources("db", &db).processes("migrate", task("true", ProcessRun::release())).processes("fill", task("false", ProcessRun::seed(&db)));
@@ -289,13 +279,13 @@ async fn a_checkout_uses_the_database_of_another_team_and_then_a_branch_and_chan
     up.interrupted().await?;
 
     let (production, now) = (literal!(Name, "production"), Timestamp::now());
-    let branch = BranchedDatabase { url: url.clone(), environment: production.clone().into(), expires: Some(now + SignedDuration::from_hours(1)) };
-    let source = CopySource::Branch { name: production.into(), archive: Uuid::nil(), server: "old-sea-7/br-archive-2".to_owned() };
+    let (ends, server) = (now + SignedDuration::from_hours(1), "old-sea-7/br-archive-2".to_owned());
+    let source = CopySource::Branch { name: production.into(), archive: Uuid::nil(), server, expires: Some(ends) };
     trial.write("sql/orders.sql", "CREATE TABLE orders (id bigint PRIMARY KEY);")?;
     declare(None)?;
     let branching = revise(&trial.store, &literal!(Name, LOCAL), |state| {
         let database = address.parse::<Address>()?;
-        state.checkout.as_mut().ok_or("nothing is recorded of the checkout")?.databases = [(database.clone(), branch)].into();
+        state.checkout.as_mut().ok_or("nothing is recorded of the checkout")?.databases = [(database.clone(), url.clone())].into();
         state.copy = Some(DataCopy { resources: [(database, CopiedResource { source, captured: now, .. })].into(), schedules: None, expires: None });
         Ok(())
     })
@@ -321,14 +311,14 @@ async fn programs_find_the_stated_authority_of_a_server_elsewhere_and_up_names_a
     let issued = generate_simple_self_signed(["127.0.0.1".to_owned()])?;
     let (authority, key) = (issued.cert.pem(), SecretString::from(issued.signing_key.serialize_pem()));
     let [root, password] = ["root", "password"].map(SecretString::from);
-    let administrator = Login { user: ADMINISTRATOR, password: &root };
+    let administrator = zirbana_valkey::Login { user: ADMINISTRATOR, password: &root };
     let (docker, engine) = (&staging.docker, Engine::Valkey);
     let config = ServerConfig { engine, storage: Storage::Memory, administrator, certificate: Some(Certificate { chain: &authority, key: &key }), .. };
     let spec = config.container(&staging.project, "keys", zirbana_docker_tests::image(&engine.to_string())?.parse()?, None)?;
     Box::pin(docker.install(&spec)).await?;
     let server = Container { docker, name: &spec.name, engine };
     let scope = Scope::Namespace { name: "shop", access: Access::Write };
-    server.issue(administrator, Login { user: "shop", password: &password }, scope, WITHIN).await?;
+    server.issue(administrator, zirbana_valkey::Login { user: "shop", password: &password }, scope, WITHIN).await?;
     let port = docker.container(&spec.name).await?.and_then(|container| container.endpoint(TLS_PORT, |_| true)).ok_or("Docker published no port for TLS")?.port();
 
     let fields = ExternalEndpointFields::new().url(format!("rediss://shop:password@127.0.0.1:{port}")).authority(authority.as_str());

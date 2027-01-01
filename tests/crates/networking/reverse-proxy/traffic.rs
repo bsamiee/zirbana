@@ -1,6 +1,5 @@
 use core::assert_matches;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -81,7 +80,7 @@ fn a_route_counts_the_requests_no_backend_answered_and_the_failures_grpc_reports
 fn a_route_without_requests_counts_zero_and_measures_nothing() -> Result<(), jiff::Error> {
     let traffic = traffic(&[])?;
     assert_eq!(totals(&traffic.route("shop")), counted(PROXY_STARTED, [("route.requests", 0.0), ("route.errors", 0.0)]));
-    assert_eq!(traffic.revision("shop", "v1", None), None, "no request, no duration");
+    assert_eq!(traffic.revisions("shop", |_| None), BTreeMap::new(), "no request, no duration");
     Ok(())
 }
 
@@ -97,7 +96,7 @@ fn revisions_that_share_a_route_count_their_own_requests(#[case] revision: &str,
     ];
     let traffic = traffic(&[family("service", &answered)])?;
     let released = released.map(Timestamp::from_second).transpose()?;
-    let metric = traffic.revision("shop", revision, released);
+    let metric = traffic.revisions("shop", |_| released).remove(revision);
     let [requests, seconds] = sums;
     let want = counted(start, [("http.client.request.duration_count", requests), ("http.client.request.duration_sum", seconds)]);
     assert_eq!(totals(metric.as_slice()), want, "{revision} released at {released:?}");
@@ -119,7 +118,7 @@ fn revisions_that_share_a_route_count_their_own_requests(#[case] revision: &str,
 #[case::grpc_without_a_status(labels("2", "POST", "grpc"), &[("http.request.method", "POST"), ("network.protocol.name", "grpc"), ("rpc.system.name", "grpc")])]
 fn requests_carry_the_attributes_of_the_opentelemetry_conventions(#[case] labels: Labels<'_>, #[case] want: &[(&str, &str)]) -> Result<(), jiff::Error> {
     let traffic = traffic(&[family("service", &[("shop/0/v1@file", labels, 1, 0.5)])])?;
-    let metric = traffic.revision("shop", "v1", None);
+    let metric = traffic.revisions("shop", |_| None).remove("v1");
     let want = want.iter().copied().chain([("traefik.service", "shop/0/v1")]).map(|(name, value)| (name, value.to_owned())).collect::<BTreeMap<_, _>>();
     assert_eq!(metric.as_ref().map(attributes), Some(vec![want]), "{labels:?}");
     Ok(())
@@ -130,8 +129,8 @@ fn a_route_without_requests_has_no_count_while_part_of_the_metrics_is_unread() -
     let read = |exposition: &str| Ok::<_, jiff::Error>(Traffic::read(exposition.as_bytes(), Timestamp::from_second(READ)?));
     let received = family("router", &[("blog@file", labels("200", "GET", "http"), 1, 0.5)]);
     let (unstarted, broken) = (read(&received)?, read(&format!("{STARTED}{received}traefik_router_request_duration_seconds_count{{router=\"shop@file\" 3\n"))?);
-    assert_matches!(unstarted.failures.iter().map(Arc::as_ref).collect::<Vec<_>>()[..], [TrafficError::Start]);
-    assert_matches!(broken.failures.iter().map(Arc::as_ref).collect::<Vec<_>>()[..], [TrafficError::Family(_), ..]);
+    assert_matches!(unstarted.failures[..], [TrafficError::Start]);
+    assert_matches!(broken.failures[..], [TrafficError::Family(_), ..]);
     assert_eq!([unstarted, broken].map(|traffic| traffic.route("shop")), [Vec::new(), Vec::new()], "nobody knows whether shop had requests");
     Ok(())
 }

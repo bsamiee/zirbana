@@ -17,7 +17,7 @@ bench = false
 [dependencies]
 base64 = { workspace = true, features = ["std"] }
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["from"] }
+derive_more = { workspace = true, features = ["debug", "from"] }
 futures.workspace = true
 hex = { workspace = true, features = ["std"] }
 http.workspace = true

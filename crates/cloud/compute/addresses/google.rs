@@ -107,7 +107,9 @@ impl Kind<Project> for Address {
         native.observation(native.condition(), Self { ip, attached: attached.collect(), .. })
     }
 
-    fn check(_: &Project, request: &Request<'_>) -> Result<(), ProviderError> { (request.family != AddressFamily::Ipv6(None) || request.machine.is_some()).ok_or_else(unplaced) }
+    fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
+        project.region().and((request.family != AddressFamily::Ipv6(None) || request.machine.is_some()).ok_or_else(unplaced))
+    }
 
     async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let ranged = |subnet: &str, endpoint: Ipv6EndpointType| model::Address::new().set_ip_version(IpVersion::Ipv6).set_subnetwork(subnet).set_ipv_6_endpoint_type(endpoint);

@@ -12,5 +12,6 @@ mod service;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use client::{Administrator, ServerClient, public_address};
-pub use service::{DatabaseService, Trust};
+pub use client::{Access, ServerClient, public_address};
+pub use service::DatabaseService;
+pub use zirbana_reachability::paths::{Transport, Trust};

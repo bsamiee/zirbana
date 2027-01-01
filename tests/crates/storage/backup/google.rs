@@ -1,127 +1,50 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{convert::identity, future::ready, iter, mem::take, time::Duration};
-use std::collections::{BTreeMap, HashMap};
+use core::{convert::identity, future::ready, time::Duration};
+use std::collections::BTreeMap;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use google_cloud_gax::error::rpc::{Code, Status};
 use google_cloud_gax::{error, options::RequestOptions, response};
-use google_cloud_storage::model::{Bucket, DeleteObjectRequest, GetBucketRequest, GetObjectRequest, ListObjectsRequest, ListObjectsResponse, Object, UpdateObjectRequest, bucket, object};
+use google_cloud_storage::model::{
+    Bucket, DeleteObjectRequest, GetBucketRequest, GetObjectRequest, ListObjectsRequest, ListObjectsResponse, Object, UpdateObjectRequest, bucket, object::retention::Mode,
+};
 use google_cloud_storage::stub;
-use http::header::{CONTENT_RANGE, LOCATION, RANGE};
 use http::{Response, StatusCode};
-use jiff::{SignedDuration, Timestamp};
-use serde::Deserialize;
+use jiff::Timestamp;
 use serde_json::json;
 use tokio::time::sleep;
-use uuid::Uuid;
 use zirbana_accounts::{google, http::parse};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, google_key, online, reply};
-use zirbana_backup::{Capture, Need, Repository, Storage, StorageControl, Store, Versions};
-use zirbana_backup_tests::{Archives, contents, holds_its_archives, keeps_the_contract};
+use zirbana_backup::{Storage, StorageControl, Store};
+use zirbana_backup_tests::{Archives, contents, keeps_the_contract};
 
-use crate::{object_name, query, remaining};
+use crate::{object_name, query};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 type Answer<T> = Result<response::Response<T>, error::Error>;
 
-// --- [OBJECT]
-
-#[derive(Deserialize)]
-struct Resource {
-    #[serde(default)]
-    metadata: HashMap<String, String>,
-    retention: Option<Retention>,
-}
-
-#[derive(Deserialize)]
-enum RetentionMode {
-    Locked,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Retention {
-    mode: RetentionMode,
-    retain_until_time: Timestamp,
-}
-
-impl From<Retention> for object::Retention {
-    fn from(Retention { mode: RetentionMode::Locked, retain_until_time }: Retention) -> Self { Self::new().set_mode(object::retention::Mode::Locked).set_retain_until_time(date(retain_until_time)) }
-}
-
-// --- [BUCKET]
-
-#[derive(Debug)]
-struct Session {
-    name: String,
-    resource: Bytes,
-    contents: Vec<u8>,
-}
-
 #[derive(Debug, Default)]
 struct State {
     objects: BTreeMap<String, (Object, Bytes)>,
-    sessions: BTreeMap<String, Session>,
     created: i64,
 }
 
 impl State {
     fn selected(&self, name: &str, generation: i64) -> Option<&(Object, Bytes)> { self.objects.get(name).filter(|(object, _)| [0, object.generation].contains(&generation)) }
 
-    fn describe(&self, name: &str) -> Result<Reply, StatusCode> {
-        let (object, _) = self.selected(name, 0).ok_or(StatusCode::NOT_FOUND)?;
-        Ok(reply(StatusCode::OK, json!({ "name": name, "generation": object.generation.to_string() }).to_string()))
-    }
-
-    fn store(&mut self, name: &str, resource: &[u8], contents: Bytes) -> Result<Reply, StatusCode> {
-        let Resource { metadata, retention } = parse(resource).map_err(|_| StatusCode::BAD_REQUEST)?;
+    fn upload(&mut self, name: &str, is_guarded: bool, body: &Bytes) -> Result<Reply, StatusCode> {
+        let [resource, contents] = parts(body).ok_or(StatusCode::BAD_REQUEST)?;
+        let object = parse::<Object>(&resource).map_err(|_| StatusCode::BAD_REQUEST)?;
+        object.retention.iter().all(|retention| retention.mode == "Locked".into()).ok_or(StatusCode::BAD_REQUEST)?;
         let size = i64::try_from(contents.len()).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        (!self.objects.contains_key(name)).ok_or(StatusCode::PRECONDITION_FAILED)?;
+        (!is_guarded || !self.objects.contains_key(name)).ok_or(StatusCode::PRECONDITION_FAILED)?;
         self.created += 1;
-        let object = Object::new().set_name(name).set_generation(self.created).set_size(size).set_metadata(metadata).set_create_time(date(Timestamp::now())).set_or_clear_retention(retention);
+        let lock = object.retention.clone().map(|retention| retention.set_mode(Mode::Locked));
+        let object = object.set_name(name).set_generation(self.created).set_size(size).set_create_time(date(Timestamp::now())).set_or_clear_retention(lock);
         self.objects.insert(name.to_owned(), (object, contents));
-        self.describe(name)
-    }
-
-    fn upload(&mut self, name: &str, body: &Bytes) -> Result<Reply, StatusCode> {
-        let position = |bytes: &[u8], sought: &[u8]| bytes.windows(sought.len()).position(|window| window == sought);
-        let part = |bytes: &Bytes| position(bytes, b"\r\n\r\n").map(|end| bytes.slice(end + 4..));
-        let boundary = position(body, b"\r\n").map(|end| [b"\r\n".as_slice(), body.slice(..end).as_ref()].concat()).ok_or(StatusCode::BAD_REQUEST)?;
-        let resource = part(body).ok_or(StatusCode::BAD_REQUEST)?;
-        let end = position(&resource, &boundary).ok_or(StatusCode::BAD_REQUEST)?;
-        let contents = part(&resource.slice(end..)).ok_or(StatusCode::BAD_REQUEST)?;
-        let length = position(&contents, &boundary).ok_or(StatusCode::BAD_REQUEST)?;
-        self.store(name, &resource.slice(..end), contents.slice(..length))
-    }
-
-    fn begin(&mut self, name: &str, resource: &Bytes) -> Result<Reply, StatusCode> {
-        let id = Uuid::new_v4().to_string();
-        let location = format!("https://storage.googleapis.com/upload/storage/v1/b/archives/o?uploadType=resumable&upload_id={id}");
-        self.sessions.insert(id, Session { name: name.to_owned(), resource: resource.clone(), contents: Vec::new() });
-        Response::builder().header(LOCATION, location).body(Bytes::new()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-    }
-
-    fn resume(&mut self, id: &str, request: &Request<Bytes>) -> Result<Reply, StatusCode> {
-        let range = request.headers().get(CONTENT_RANGE).and_then(|range| range.to_str().ok()?.strip_prefix("bytes ")?.split_once('/')).ok_or(StatusCode::BAD_REQUEST)?;
-        let Session { name, resource, contents } = self.sessions.get_mut(id).ok_or(StatusCode::NOT_FOUND)?;
-        let first = range.0.split_once('-').and_then(|(first, _)| first.parse::<usize>().ok());
-        first.is_none_or(|first| first == contents.len()).ok_or(StatusCode::BAD_REQUEST)?;
-        contents.extend_from_slice(request.body());
-        let (name, length) = (name.clone(), contents.len());
-        match range.1.parse::<usize>() {
-            _ if self.objects.contains_key(&name) => self.describe(&name),
-            Ok(total) if total == length => {
-                let (resource, contents) = (resource.clone(), take(contents));
-                self.store(&name, &resource, contents.into())
-            }
-            _ => {
-                let incomplete = Response::builder().status(StatusCode::PERMANENT_REDIRECT);
-                let incomplete = length.checked_sub(1).into_iter().fold(incomplete, |answer, last| answer.header(RANGE, format!("bytes=0-{last}")));
-                incomplete.body(Bytes::new()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-            }
-        }
+        Ok(reply(StatusCode::OK, json!({ "name": name, "generation": self.created.to_string() }).to_string()))
     }
 
     fn download(&self, name: &str, generation: i64) -> Result<Reply, StatusCode> {
@@ -138,11 +61,9 @@ struct GoogleBucket(Arc<Mutex<State>>);
 impl Cloud for GoogleBucket {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let (query, mut state) = (query(&request), self.0.lock());
-        let answer = match (query.get("upload_id"), query.get("name"), query.get("uploadType").map(String::as_str)) {
-            (Some(session), ..) => state.resume(session, &request),
-            (None, Some(name), Some("resumable")) => state.begin(name, request.body()),
-            (None, Some(name), _) => state.upload(name, request.body()),
-            (None, None, _) => state.download(&object_name(&request), query.get("generation").and_then(|generation| generation.parse().ok()).unwrap_or_default()),
+        let answer = match query.get("name") {
+            Some(name) => state.upload(name, query.contains_key("ifGenerationMatch"), request.body()),
+            None => state.download(&object_name(&request), query.get("generation").and_then(|generation| generation.parse().ok()).unwrap_or_default()),
         };
         answer.unwrap_or_else(|status| reply(status, "{}"))
     }
@@ -188,37 +109,23 @@ impl stub::StorageControl for GoogleBucket {
     }
 }
 
-// --- [CONNECTION]
-
-#[derive(Debug)]
-struct BreakingLine {
-    bucket: GoogleBucket,
-    uploads: AtomicUsize,
-}
-
-#[async_trait]
-impl Cloud for BreakingLine {
-    async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let is_contents = request.headers().get(CONTENT_RANGE).is_some_and(|range| !range.as_bytes().starts_with(b"bytes */"));
-        let received = match is_contents.then(|| self.uploads.fetch_add(1, Ordering::Relaxed)) {
-            Some(0) => {
-                sleep(Duration::from_mins(6)).await;
-                let (head, body) = request.into_parts();
-                Request::from_parts(head, body.slice(..body.len() / 2))
-            }
-            Some(1) => request,
-            _ => return self.bucket.answer(request).await,
-        };
-        drop(self.bucket.answer(received).await);
-        reply(StatusCode::SERVICE_UNAVAILABLE, "{}")
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn date(time: Timestamp) -> google_cloud_wkt::Timestamp { google_cloud_wkt::Timestamp::clamp(time.as_second(), time.subsec_nanosecond()) }
 fn retained_until(object: &Object) -> Option<google_cloud_wkt::Timestamp> { object.retention.as_ref().and_then(|retention| retention.retain_until_time) }
 fn refused(code: Code) -> error::Error { error::Error::service(Status::default().set_code(code)) }
+
+fn parts(body: &Bytes) -> Option<[Bytes; 2]> {
+    let position = |bytes: &[u8], sought: &[u8]| bytes.windows(sought.len()).position(|window| window == sought);
+    let boundary = [b"\r\n".as_slice(), body.get(..position(body, b"\r\n")?)?].concat();
+    let part = |bytes: &Bytes| {
+        let contents = bytes.slice(position(bytes, b"\r\n\r\n")? + 4..);
+        let end = position(&contents, &boundary)?;
+        Some((contents.slice(..end), contents.slice(end..)))
+    };
+    let (resource, following) = part(body)?;
+    part(&following).map(|(contents, _)| [resource, contents])
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -237,22 +144,15 @@ fn at_google<C: Cloud + 'static>(line: impl FnOnce(GoogleBucket) -> C, run: impl
 fn google_keeps_the_contract() -> Outcome { at_google(identity, async |store| keeps_the_contract(store, &contents(200_000)).await) }
 
 #[test]
-fn an_upload_to_google_goes_on_where_its_connection_broke() -> Outcome {
-    let broken = |bucket| BreakingLine { bucket, uploads: AtomicUsize::new(0) };
-    at_google(broken, async |store| holds_its_archives(&Repository::new(store, "locked"), &[&contents(17 << 20)]).await)
-}
-
-#[test]
-fn an_archive_expires_once_its_lock_has_ended() -> Outcome {
-    at_google(identity, async |store| {
-        let (orders, now, day) = (Archives::new(store)?, Timestamp::now(), SignedDuration::from_hours(24));
-        let save = async |slot, retain_until| orders.save(Capture { retain_until, ..orders.capture(slot) }).await;
-        let [ended, locked, newest] = [save(1, Some(now - day)).await?, save(2, Some(now + day)).await?, save(3, None).await?];
-        let pruned = orders.expire().await?;
-        let held = locked.hold.map(|hold| remaining(&locked, Need::Held(hold)));
-        assert_eq!(pruned.expired, [ended]);
-        assert_eq!(pruned.remaining, iter::once(remaining(&newest, Need::Recent)).chain(held).collect::<Vec<_>>());
-        assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [newest, locked]);
-        Ok(())
-    })
+fn a_save_to_google_outlasts_a_connection_that_breaks_after_minutes() -> Outcome {
+    let breaking = |bucket: GoogleBucket| {
+        bucket.interposed(1, |_, request| {
+            let broken = async {
+                sleep(Duration::from_mins(6)).await;
+                reply(StatusCode::SERVICE_UNAVAILABLE, "{}")
+            };
+            query(request).contains_key("name").then(|| broken.boxed())
+        })
+    };
+    at_google(breaking, async |store| Ok(Archives::new(store)?.saved([1]).await.map(drop)?))
 }

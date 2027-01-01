@@ -15,11 +15,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use nonempty_collections::NEVec;
 use oci_spec::image::Arch;
-use secrecy::{ExposeSecret, SecretSlice, SecretString};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use serde_with::base64::Base64;
-use serde_with::{DeserializeAs, SerializeAs};
 use sha2::{Digest, Sha256};
 use zirbana_registry::{Credential, Host, PinnedImage};
 use zirbana_service_manager::supervision::{Check, Stop};
@@ -63,15 +61,12 @@ impl Program {
             let metadata = ObjectMeta { labels: Some(labels.clone()), name: Some(name), ..ObjectMeta::default() };
             (!data.is_empty()).then(|| Secret { data: Some(data), immutable: Some(true), metadata, type_: Some(kind.to_owned()), ..Secret::default() })
         };
-        let variables = secret("variables", "Opaque", self.variables.iter().map(|(variable, value)| (variable.clone(), bytes(value))).collect());
-        let files = secret("files", "Opaque", self.files.values().enumerate().map(|(index, file)| (index.to_string(), bytes(&file.contents))).collect());
+        let variables = secret("variables", "Opaque", self.variables.iter().map(|(variable, value)| (variable.clone(), value.0.clone())).collect());
+        let files = secret("files", "Opaque", self.files.values().enumerate().map(|(index, file)| (index.to_string(), file.contents.0.clone())).collect());
         let login = secret("login", "kubernetes.io/dockerconfigjson", self.login.iter().map(|login| (".dockerconfigjson".to_owned(), credentials(&self.image, login))).collect());
         let spec = self.pod([&variables, &files, &login].map(|secret| secret.as_ref().and_then(|secret| secret.metadata.name.clone())));
         let template = PodTemplateSpec { metadata: Some(ObjectMeta { labels: Some(labels.clone()), ..ObjectMeta::default() }), spec: Some(spec) };
-        let min_ready = match (&self.readiness, self.listener) {
-            (None, None) => self.min_ready,
-            _ => Duration::ZERO,
-        };
+        let min_ready = if self.readiness.is_none() && self.listener.is_none() { self.min_ready } else { Duration::ZERO };
         Workload { name: name.to_owned(), template, secrets: [variables, files, login].into_iter().flatten().collect(), listener: self.listener, ready_within: self.ready_within, min_ready }
     }
 
@@ -86,26 +81,26 @@ impl Program {
             sub_path: folder.clone(),
             ..VolumeMount::default()
         });
-        let written = self.files.keys().enumerate().map(|(index, path)| VolumeMount {
-            mount_path: path.clone(),
-            name: Self::FILES.to_owned(),
-            read_only: Some(true),
-            sub_path: Some(index.to_string()),
-            ..VolumeMount::default()
-        });
-        let items = self.files.values().enumerate().map(|(index, file)| KeyToPath { key: index.to_string(), mode: Some(file.mode.into()), path: index.to_string(), user: None });
-        let files = files.map(|name| Volume {
-            name: Self::FILES.to_owned(),
-            secret: Some(SecretVolumeSource { items: Some(items.collect()), secret_name: Some(name), ..SecretVolumeSource::default() }),
-            ..Volume::default()
-        });
+        let placed = |(index, (path, file)): (usize, (&String, &File))| {
+            let key = index.to_string();
+            let mount = VolumeMount { mount_path: path.clone(), name: Self::FILES.to_owned(), read_only: Some(true), sub_path: Some(key.clone()), ..VolumeMount::default() };
+            (mount, KeyToPath { key: key.clone(), mode: Some(file.mode.into()), path: key, user: None })
+        };
+        let (written, items): (Vec<_>, Vec<_>) = self.files.iter().enumerate().map(placed).unzip();
+        let files = files.map(|name| SecretVolumeSource { items: Some(items), secret_name: Some(name), ..SecretVolumeSource::default() });
+        let files = files.map(|source| Volume { name: Self::FILES.to_owned(), secret: Some(source), ..Volume::default() });
         let storage = claims.iter().map(|claim| Volume {
             name: volume(claim),
             persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource { claim_name: (*claim).to_owned(), read_only: None }),
             ..Volume::default()
         });
         let restricted = self.user.filter(|user| user.id != 0);
-        let architectures = Some(self.architectures.iter().map(ToString::to_string).collect::<Vec<_>>()).filter(|names| !names.is_empty());
+        let architectures = NEVec::try_from_vec(self.architectures.iter().map(ToString::to_string).collect());
+        let among = |names: NEVec<String>| required("kubernetes.io/arch", names.into(), |expressions| NodeSelectorTerm { match_expressions: Some(expressions), match_fields: None });
+        let limits =
+            [self.memory.map(|bytes| ("memory", bytes.to_string())), self.millicpus.map(|thousandths| ("cpu", format!("{thousandths}m"))), self.gpus.map(|count| (Self::GPU, count.to_string()))];
+        let limits = limits.into_iter().flatten().map(|(resource, amount)| (resource.to_owned(), Quantity(amount))).collect::<BTreeMap<_, _>>();
+        let limits = Some(limits).filter(|limits| !limits.is_empty());
         let container = Container {
             args: (!self.arguments.is_empty()).then(|| self.arguments.iter().map(|word| literal(word)).collect()),
             command: self.command.as_ref().map(|command| command.iter().map(|word| literal(word)).collect()),
@@ -120,7 +115,7 @@ impl Program {
             name: Self::CONTAINER.to_owned(),
             ports: self.listener.map(|listener| vec![ContainerPort { container_port: listener.port.get().into(), protocol: Some("TCP".to_owned()), ..ContainerPort::default() }]),
             readiness_probe: self.readiness.clone().or_else(|| self.listener.map(Probe::from)).as_ref().map(v1::Probe::from),
-            resources: Some(self.resources()),
+            resources: Some(ResourceRequirements { claims: None, limits: limits.clone(), requests: limits }),
             security_context: Some(SecurityContext {
                 allow_privilege_escalation: restricted.map(|_| false),
                 capabilities: restricted.map(|_| Capabilities { add: None, drop: Some(vec!["ALL".to_owned()]) }),
@@ -153,14 +148,6 @@ impl Program {
             ..PodSpec::default()
         }
     }
-
-    fn resources(&self) -> ResourceRequirements {
-        let limits =
-            [self.memory.map(|bytes| ("memory", bytes.to_string())), self.millicpus.map(|thousandths| ("cpu", format!("{thousandths}m"))), self.gpus.map(|count| (Self::GPU, count.to_string()))];
-        let limits = limits.into_iter().flatten().map(|(resource, amount)| (resource.to_owned(), Quantity(amount))).collect::<BTreeMap<_, _>>();
-        let limits = Some(limits).filter(|limits| !limits.is_empty());
-        ResourceRequirements { claims: None, limits: limits.clone(), requests: limits }
-    }
 }
 
 #[derive(Clone, derive_more::Debug)]
@@ -175,7 +162,7 @@ pub struct Workload {
 }
 
 impl Workload {
-    pub(crate) fn digest(&self) -> String { hex::encode(Sha256::digest(json!([self.template, self.listener]).to_string())) }
+    pub(crate) fn digest(&self) -> String { hex::encode(Sha256::digest(json!(self.template).to_string())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -201,33 +188,16 @@ pub struct User {
 
 // --- [CONTENTS]
 
-#[derive(Debug, Clone, derive_more::From)]
-pub struct Value(SecretSlice<u8>);
-
-impl Value {
-    pub const fn secret(&self) -> &SecretSlice<u8> { &self.0 }
-}
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Debug)]
+#[debug("[REDACTED]")]
+pub struct Value(pub(crate) ByteString);
 
 impl From<Vec<u8>> for Value {
-    fn from(value: Vec<u8>) -> Self { Self(value.into()) }
+    fn from(value: Vec<u8>) -> Self { Self(ByteString(value)) }
 }
 
 impl From<&SecretString> for Value {
     fn from(value: &SecretString) -> Self { value.expose_secret().as_bytes().to_vec().into() }
-}
-
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool { self.0.expose_secret() == other.0.expose_secret() }
-}
-
-impl Eq for Value {}
-
-impl Serialize for Value {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { <Base64>::serialize_as(&self.0.expose_secret(), serializer) }
-}
-
-impl<'de> Deserialize<'de> for Value {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { <Base64 as DeserializeAs<'de, Vec<u8>>>::deserialize_as(deserializer).map(Self::from) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -264,18 +234,15 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub(crate) fn stated(self) -> Option<String> {
-        match self {
-            Self::Http1 => None,
-            Self::Http2 => Some("kubernetes.io/h2c".to_owned()),
-        }
-    }
+    pub(crate) fn stated(self) -> Option<String> { (self == Self::Http2).then(|| "kubernetes.io/h2c".to_owned()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum Exposure {
+    #[display("ClusterIP")]
     Cluster,
+    #[display("NodePort")]
     Nodes,
 }
 
@@ -321,23 +288,17 @@ impl From<&Probe> for v1::Probe {
 
 pub(crate) fn seconds(duration: Duration) -> i32 { i32::try_from(duration.as_millis().div_ceil(1000)).unwrap_or(i32::MAX) }
 
-pub(crate) fn required(nodes: NodeSelectorTerm) -> Affinity {
-    let selector = NodeSelector { node_selector_terms: vec![nodes] };
+pub(crate) fn required(key: &str, values: Vec<String>, term: impl FnOnce(Vec<NodeSelectorRequirement>) -> NodeSelectorTerm) -> Affinity {
+    let requirement = NodeSelectorRequirement { key: key.to_owned(), operator: "In".to_owned(), values: Some(values) };
+    let selector = NodeSelector { node_selector_terms: vec![term(vec![requirement])] };
     Affinity { node_affinity: Some(NodeAffinity { required_during_scheduling_ignored_during_execution: Some(selector), ..NodeAffinity::default() }), ..Affinity::default() }
 }
 
-fn bytes(value: &Value) -> ByteString { ByteString(value.secret().expose_secret().to_vec()) }
 fn literal(word: &str) -> String { word.replace('$', "$$") }
 
 fn credentials(image: &PinnedImage, Login { username, password }: &Login) -> ByteString {
-    let host = Host::from(&image.reference).to_string();
-    let password = String::from_utf8_lossy(password.secret().expose_secret());
+    let (host, password) = (Host::from(&image.reference).to_string(), String::from_utf8_lossy(&password.0.0));
     ByteString(json!({ "auths": { host: { "username": username, "password": password } } }).to_string().into_bytes())
-}
-
-fn among(architectures: Vec<String>) -> Affinity {
-    let requirement = NodeSelectorRequirement { key: "kubernetes.io/arch".to_owned(), operator: "In".to_owned(), values: Some(architectures) };
-    required(NodeSelectorTerm { match_expressions: Some(vec![requirement]), match_fields: None })
 }
 
 // --- [REQUIREMENTS]

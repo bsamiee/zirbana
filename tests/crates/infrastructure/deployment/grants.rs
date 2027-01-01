@@ -27,8 +27,7 @@ use zirbana_provisioning::record::Request;
 use zirbana_state::exchange::{Permit, Receipt};
 use zirbana_state::records::Fingerprint;
 
-use crate::environments::{Checkout, contents, unserved};
-use crate::plan::certified;
+use crate::environments::{Checkout, certified, contents, unserved};
 use crate::retirement::settlements;
 use crate::{server, supplied};
 
@@ -102,8 +101,8 @@ impl Checkout {
 
     async fn given_hosts(&self) -> Outcome<Vec<(Name, Host<String>)>> {
         let published = self.published().await?.unwrap_or_default();
-        let consumers = published.get("contracts").and_then(Value::as_object).into_iter().flatten().filter_map(|(_, contract)| contract["consumers"].as_array()).flatten();
-        let hosts = consumers.filter_map(|consumer| consumer.pointer("/1/issued/supply/host")).map(Host::deserialize);
+        let contracts = published.get("contracts").and_then(Value::as_array).into_iter().flatten();
+        let hosts = contracts.filter_map(|contract| contract.pointer("/1/issued/supply/host")).map(Host::deserialize);
         Ok(hosts.map_ok(|host| (self.document.backend.clone(), host)).collect::<Result<_, _>>()?)
     }
 }
@@ -213,7 +212,7 @@ fn a_consumer_loses_its_access_until_the_revocation_is_taken_back_and_nothing_by
             let (answered, _) = tools.operator()?.revoke_grant(&page, &consumer, withdraw, apply).await?;
             tools.apply().await?;
             let (GrantList { lent, .. }, GrantList { borrowed, .. }) = (tools.operator()?.list_grants().await?, desk.operator()?.list_grants().await?);
-            let standing = lent.into_iter().zip(borrowed).map(|(lent, borrowed)| (lent.permit, lent.logins, borrowed.missing)).collect::<Vec<_>>();
+            let standing = lent.into_iter().zip(borrowed).map(|(lent, borrowed)| (lent.permit, lent.logins, borrowed.import.missing)).collect::<Vec<_>>();
             assert_eq!((answered.outcome, standing.as_slice()), (outcome, slice::from_ref(want)), "after the next apply of the same definition");
         }
         Ok(())

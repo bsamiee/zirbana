@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::replication::{Loss, Position, Promotion, Quorum};
@@ -52,13 +53,14 @@ impl Snapshot {
         instance.hosting.machines().nth(1).is_some() || self.services.members(instance.name()).any(|server| server.member.slot.is_some())
     }
 
+    pub(crate) fn quorum(&self, instance: &Name) -> Option<&Quorum> { self.replication(instance)?.quorum.as_ref() }
     pub(crate) fn is_written_on(&self, instance: &Instance<Hosting>, machine: &Id<{ Kind::Machine }>) -> bool { self.writer_of(instance) == Some(machine) }
 }
 
 impl Claim {
     pub(crate) async fn with_current_writers(&self) -> Result<Arc<Snapshot>, StateFailure> {
         let state = self.state();
-        if state.services.is_replicated() { self.current().await } else { Ok(state) }
+        if state.services.instances.values().any(|held| held.members.len() > 1) { self.current().await } else { Ok(state) }
     }
 
     pub(crate) async fn begin_replication(&self, instance: Address, writer: &Id<{ Kind::Machine }>, position: Position) -> Result<(), StateFailure> {

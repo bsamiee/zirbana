@@ -1,5 +1,6 @@
 use core::{fmt, future::ready};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt, TryStreamExt, future::join3, stream};
@@ -16,7 +17,7 @@ use crate::capabilities::{Capabilities, Capacity, TtlLimits, Unsupported};
 use crate::changes::{RecordChange, Write};
 use crate::delegation::{Delegation, Share};
 use crate::errors::DnsError;
-use crate::name_servers::{Servers, lookup, resolver};
+use crate::name_servers::{Servers, name_servers, resolver};
 use crate::records::{RecordKey, RecordSet, Ttl, presentation::PresentationFormat};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -44,7 +45,7 @@ const AUTHORITY: [RecordType; 2] = [RecordType::NS, RecordType::SOA];
 
 #[async_trait]
 pub trait ZoneProvider: Supplier<Zone> {
-    fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone>;
+    fn serving<'zones>(&'zones self, _: &'zones Name) -> Discovery<'zones, Zone> { self.list() }
 
     async fn current_capabilities(&self) -> Result<Capabilities, DnsError> { Ok(self.capabilities()) }
     async fn capacity(&self, zone: &Observation<Zone>) -> Result<Capacity, DnsError>;
@@ -53,18 +54,13 @@ pub trait ZoneProvider: Supplier<Zone> {
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError>;
     async fn send(&self, zone: &Observation<Zone>, writes: &[Write<'_>], owner: Option<Uuid>) -> Result<Operation, DnsError>;
 
-    async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, _: u32) -> Result<Operation, ProviderError> {
-        Err(self.provider().refuse(format_args!("{} of {}", row.observed.key, zone.observed.domain), Refusal::Unsupported("the provider changes no TTL by itself")))
+    async fn authority(&self, zone: &Observation<Zone>) -> Result<Vec<Observation<Record>>, DnsError> {
+        let name = zone.observed.apex()?;
+        let keys = AUTHORITY.into_iter().map(|kind| RecordKey { name: name.clone(), kind }).collect::<BTreeSet<_>>();
+        Ok(self.records(zone, Some(&keys)).await?.into_iter().filter(|row| keys.contains(&row.observed.key)).collect())
     }
 
-    async fn apex_ttls(&self, zone: &Observation<Zone>) -> Result<ApexTtls, DnsError> { ApexTtls::longest(&zone.observed.domain, &authority(self, zone).await?) }
-
-    async fn set_apex_ttls(&self, zone: &Observation<Zone>, ttls: ApexTtls) -> Result<Operation, DnsError> {
-        let rows = authority(self, zone).await?;
-        ApexTtls::longest(&zone.observed.domain, &rows)?;
-        let changes = rows.iter().filter_map(|row| Some((row, ttls.change(row.observed.key.kind, row.observed.ttl?)?)));
-        Ok(Mutations::new().then_each(changes.map(|(row, ttl)| self.set_ttl(zone, row, ttl))).await?)
-    }
+    async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, ttl: u32) -> Result<Operation, ProviderError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -134,26 +130,6 @@ impl fmt::Display for Zone {
             None => line.write_str(", no nameservers returned"),
             Some(_) => write!(line, ", nameservers {}", self.name_servers.iter().format(", ")),
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ApexTtls {
-    pub name_servers: u32,
-    pub start_of_authority: Option<u32>,
-}
-
-impl ApexTtls {
-    fn longest(domain: &str, rows: &[Observation<Record>]) -> Result<Self, DnsError> {
-        let ttls = rows.iter().filter_map(|row| Some((row.observed.key.kind, row.observed.ttl?))).into_grouping_map().max();
-        let name_servers = ttls.get(&RecordType::NS).copied().ok_or_else(|| DnsError::refused(domain, "its provider lists no NS records for its apex"))?;
-        Ok(Self { name_servers, start_of_authority: ttls.get(&RecordType::SOA).copied() })
-    }
-
-    fn change(self, kind: RecordType, current: u32) -> Option<u32> {
-        let desired = if kind == RecordType::NS { Some(self.name_servers) } else { self.start_of_authority };
-        desired.filter(|ttl| *ttl != current)
     }
 }
 
@@ -230,15 +206,14 @@ pub struct ZoneClient {
 impl ZoneClient {
     pub async fn open(provider: Arc<dyn ZoneProvider>, domain: &str, id: Option<&str>) -> Result<Self, DnsError> {
         let supplier = provider.provider();
-        let found = match id {
-            Some(id) => provider.find(Lookup::Id(id)).await?,
+        let zone = match id {
+            Some(id) => provider.find(Lookup::Id(id)).await?.ok_or_else(|| supplier.refuse(id, Refusal::Absent))?,
             None => {
                 let zones = public_zones(&*provider, &PresentationFormat::ZONE.absolute(domain)?).await?;
-                supplier.unique(zone_candidates(domain, &zones), zones)?
+                let absent = || supplier.refuse(domain, Refusal::State("the account has no public zone for it"));
+                supplier.unique(zone_candidates(domain, &zones), zones)?.ok_or_else(absent)?
             }
         };
-        let absent = id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent);
-        let zone = found.ok_or_else(|| supplier.refuse(id.unwrap_or(domain), absent))?;
         zone.observed.serves(domain).ok_or_else(|| DnsError::refused(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), "it does not serve the selected domain"))?;
         let account = match &zone.observed.account {
             Some(account) => Some(account.clone()),
@@ -249,7 +224,8 @@ impl ZoneClient {
 
     pub async fn external(domain: &str, resolver: TokioResolver) -> Result<Self, DnsError> {
         let apex = PresentationFormat::ZONE.absolute(domain)?;
-        let zone = Zone { visibility: None, ..Zone::new(&PresentationFormat::ZONE.name(&apex), None, lookup(&resolver, &apex).await?) };
+        let lookup = resolver.ns_lookup(apex.clone()).await.map_err(DnsError::protocol(format_args!("resolve the name servers of {apex}")))?;
+        let zone = Zone { visibility: None, ..Zone::new(&PresentationFormat::ZONE.name(&apex), None, name_servers(lookup.answers(), &apex).iter().map(Name::to_ascii)) };
         let id = zone.domain.clone();
         Ok(Self { zone: Observation::new(id.clone(), id, None, Condition::Ready, zone), provider: None, servers: Servers::Delegated, resolver, beside: None })
     }
@@ -311,8 +287,18 @@ impl ZoneClient {
 
     // --- [APEX]
 
-    pub async fn apex_ttls(&self) -> Result<ApexTtls, DnsError> { self.managed()?.apex_ttls(&self.zone).await }
-    pub async fn set_apex_ttls(&self, ttls: ApexTtls) -> Result<Operation, DnsError> { self.managed()?.set_apex_ttls(&self.zone, ttls).await }
+    pub async fn apex_ttls(&self) -> Result<BTreeMap<RecordType, u32>, DnsError> {
+        let rows = self.managed()?.authority(&self.zone).await?;
+        Ok(rows.iter().filter_map(|row| Some((row.observed.key.kind, row.observed.ttl?))).into_grouping_map().max().into_iter().collect())
+    }
+
+    pub async fn set_apex_ttls(&self, ttls: &BTreeMap<RecordType, u32>) -> Result<Operation, DnsError> {
+        let (provider, zone) = (self.managed()?, &self.zone);
+        let rows = provider.authority(zone).await?;
+        let desired = rows.iter().filter_map(|row| Some((row, *ttls.get(&row.observed.key.kind)?)));
+        let changes = desired.filter(|(row, ttl)| row.observed.ttl.is_some_and(|current| current != *ttl));
+        Ok(Mutations::new().then_each(changes.map(|(row, ttl)| provider.set_ttl(zone, row, ttl))).await?)
+    }
 
     // --- [REMOVAL]
 
@@ -344,20 +330,15 @@ async fn create_once(provider: &dyn ZoneProvider, domain: &str, owner: Uuid, cre
     }
 }
 
-async fn list_record_sets<T, Place, Rows>(
-    limits: Limits,
-    places: Option<BTreeSet<Place>>,
-    page: usize,
-    whole: impl Stream<Item = Result<T, ProviderError>>,
-    read: impl Fn(Place) -> Rows,
-) -> Result<Vec<T>, ProviderError>
-where
-    Rows: Future<Output = Result<Vec<T>, ProviderError>>,
-{
+async fn list_record_sets<T, Place, Rows>(limits: Limits, places: Option<BTreeSet<Place>>, page: usize, rows: impl Fn(Option<Place>) -> Rows) -> Result<Vec<T>, ProviderError>
+where Rows: Stream<Item = Result<T, ProviderError>> {
     let limit = places.as_ref().map_or(usize::MAX, |places| page * (places.len().saturating_sub(1) / limits.concurrency));
-    let records = whole.take(limit).try_collect::<Vec<_>>().await?;
+    let records = rows(None).take(limit).try_collect::<Vec<_>>().await?;
     match places {
-        Some(places) if records.len() == limit => stream::iter(places.into_iter().map(read).collect_vec()).buffered(limits.concurrency.get()).try_concat().await,
+        Some(places) if records.len() == limit => {
+            let reads = places.into_iter().map(|place| rows(Some(place)).try_collect::<Vec<_>>()).collect_vec();
+            stream::iter(reads).buffered(limits.concurrency.get()).try_concat().await
+        }
         _ => Ok(records),
     }
 }
@@ -395,12 +376,6 @@ async fn contents(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> Resu
 // --- [APEX]
 
 fn is_authority(apex: &Name, key: &RecordKey) -> bool { key.name == *apex && AUTHORITY.contains(&key.kind) }
-
-async fn authority<Account: ZoneProvider + ?Sized>(account: &Account, zone: &Observation<Zone>) -> Result<Vec<Observation<Record>>, DnsError> {
-    let name = zone.observed.apex()?;
-    let keys = AUTHORITY.into_iter().map(|kind| RecordKey { name: name.clone(), kind }).collect::<BTreeSet<_>>();
-    Ok(account.records(zone, Some(&keys)).await?.into_iter().filter(|row| keys.contains(&row.observed.key)).collect())
-}
 
 // --- [NAMES]
 

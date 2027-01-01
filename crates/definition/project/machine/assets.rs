@@ -11,7 +11,6 @@ use crate::schema::{builder, record, words};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AssetSite<'environment> {
-    pub holder: Asset<'environment>,
     pub machine: &'environment Machine,
     pub scope: ProviderScope<'environment>,
 }
@@ -38,26 +37,16 @@ impl<'environment> Asset<'environment> {
 
     pub(crate) fn references(self) -> AssetReferences<'environment> {
         match self {
-            Self::Disk(Disk { id, on, snapshot, detached, slot, placement, kind, credential, origin, .. }) => {
-                let slot = slot.as_ref().map(|slot| match slot {
-                    DiskSlot::Device(_) => ("slot", AssetOption::Device),
-                    DiskSlot::Lun(_) => ("slot", AssetOption::Lun),
-                });
-                let placement = placement.as_ref().map(|placement| match placement {
-                    DiskPlacement::ResourceGroup(name) => (&**name, ("placement", AssetOption::ResourceGroup)),
-                    DiskPlacement::StoragePool(name) => (&**name, ("placement", AssetOption::StoragePool)),
-                });
-                AssetReferences {
-                    address: id.into(),
-                    origin,
-                    credential: credential.as_ref(),
-                    on: Some(("on", on)),
-                    source: snapshot.as_ref().map(|snapshot| ("snapshot", Address::from(snapshot))),
-                    placement: placement.map(|(name, _)| name),
-                    options: [slot, placement.map(|(_, option)| option), kind.as_ref().map(|_| ("kind", AssetOption::DiskKind))],
-                    attached: !detached,
-                }
-            }
+            Self::Disk(Disk { id, on, snapshot, detached, slot, placement, kind, credential, origin, .. }) => AssetReferences {
+                address: id.into(),
+                origin,
+                credential: credential.as_ref(),
+                on: Some(("on", on)),
+                source: snapshot.as_ref().map(|snapshot| ("snapshot", Address::from(snapshot))),
+                placement: placement.as_deref(),
+                options: [slot.as_ref().map(|slot| ("slot", slot.option())), placement.as_ref().map(|_| ("placement", AssetOption::Placement)), kind.as_ref().map(|_| ("kind", AssetOption::DiskKind))],
+                attached: !detached,
+            },
             Self::Snapshot(DiskSnapshot { id, source, credential, origin, .. }) => {
                 let (on, source) = match source {
                     SnapshotSource::Disk(disk) => (None, Some(("source", Address::from(disk)))),
@@ -72,7 +61,7 @@ impl<'environment> Asset<'environment> {
                 on: Some(("on", on)),
                 placement: resource_group.as_deref(),
                 options: [
-                    resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup)),
+                    resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::Placement)),
                     interface.as_ref().map(|_| ("interface", AssetOption::Interface)),
                     (*family == AddressFamily::Ipv6 && *origin == Origin::Create).then_some(("family", AssetOption::Ipv6)),
                 ],
@@ -115,7 +104,8 @@ pub struct Disk {
     #[schemars(description = "Keep the disk in the machine's location without attaching it.")]
     pub detached: bool = false,
     pub slot: Option<DiskSlot> = None,
-    pub placement: Option<DiskPlacement> = None,
+    #[schemars(description = "Azure resource group or Incus storage pool that holds the disk. Omit to use the one of the machine.")]
+    pub placement: Option<ProviderName> = None,
     #[schemars(description = "Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.")]
     pub credential: Option<VariableName> = None,
 }
@@ -141,18 +131,21 @@ pub struct DiskKind {
     pub throughput: Option<NonZero<u32>> = None,
 }
 
-#[record(PartialOrd, Ord, derive_more::Display)]
-#[schemars(description = "Position at which the provider attaches the disk.")]
+#[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
+#[serde(untagged, expecting = "expected a device name, or a LUN at Azure")]
+#[schemars(description = "Position at which the provider attaches the disk: a LUN at Azure, such as `1`, and elsewhere a device name, such as `/dev/sdf`.")]
 pub enum DiskSlot {
-    Device(ProviderName),
     Lun(u32),
+    Device(ProviderName),
 }
 
-#[record]
-#[schemars(description = "Azure resource group or Incus storage pool that holds the disk.")]
-pub enum DiskPlacement {
-    ResourceGroup(ProviderName),
-    StoragePool(ProviderName),
+impl DiskSlot {
+    const fn option(&self) -> AssetOption {
+        match self {
+            Self::Lun(_) => AssetOption::Lun,
+            Self::Device(_) => AssetOption::Device,
+        }
+    }
 }
 
 #[record(managed)]

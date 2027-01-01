@@ -12,19 +12,18 @@ use tokio::time::sleep;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{App, Instance, Queue, ResourceKind, Stream, Unnamed, app, image, instance, local, node, postgres, queue, receive, stream};
 use zirbana_deployment::requests::databases::{DatabaseReport, QueueActivity, QueueReport};
-use zirbana_deployment::state::{Snapshot, record};
+use zirbana_deployment::state::Snapshot;
 use zirbana_jobs::Outcome::{Completed, Failed};
-use zirbana_jobs::postgres::schema::{Definition, Schema};
+use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{DeadLetter, InitialPosition, JobsError, NewJob, Occurrence, Postgres, Worker, WorkerConfig};
 use zirbana_jobs_tests::postgres::{aged, relay};
 use zirbana_jobs_tests::work;
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_postgres::installation::LOCK_TIMEOUT;
-use zirbana_postgres::schema::installation::SchemaChange;
-use zirbana_postgres_tests::{login, options, sqlstate, until};
+use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects};
+use zirbana_postgres_tests::{sqlstate, until};
 
 use crate::support::checkout::Checkout;
-use crate::support::services::{self, credential, database_server};
+use crate::support::stores::Login;
 use crate::support::{BUSYBOX, Invocation, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -43,14 +42,9 @@ struct Database {
 
 impl Database {
     fn recorded(state: &Snapshot, name: &str) -> Outcome<Self> {
-        Self::at(state.services.instances.values().find(|server| server.logins.contains_key(name)).ok_or_else(|| format!("no server is recorded for {name}"))?, name)
-    }
-
-    fn at(held: &record::Instance, name: &str) -> Outcome<Self> {
-        let (server, role) = (services::postgres(held)?, engine_role(name, EngineRole::Mover));
-        let mover = zirbana_postgres::Connection { user: &role, password: credential(held, &role)?, database: name, ..server.administrator };
-        let pool = |login| PgPoolOptions::new().max_connections(2).connect_lazy_with(login);
-        Ok(Self { app: pool(options(server.administrator.port, name, credential(held, name)?, name)), admin: pool(server.options(name)?), mover: mover.maintenance_options(LOCK_TIMEOUT)? })
+        let pool = |login: Login| PgPoolOptions::new().max_connections(2).connect_lazy_with(login.options());
+        let mover = Login { object: name.to_owned(), ..Login::issued(state, &engine_role(name, EngineRole::Mover))? };
+        Ok(Self { app: pool(Login::issued(state, name)?), admin: pool(Login::administrator(state, name, name)?), mover: mover.options() })
     }
 
     // --- [MESSAGES]
@@ -66,8 +60,9 @@ impl Database {
     fn reader(&self) -> Worker { Postgres::new(self.app.clone(), Schema::default()).stream(EVENTS.to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default()) }
 
     async fn relay(&self, home: &Self, queue: &str) -> Outcome {
-        let stored = Schema::default().queues(&self.admin).await?;
-        let destination = stored.get(queue).and_then(|stored| stored.definition.destination()).ok_or("a queue of another database")?;
+        let installed = Schema::default().installed(&mut *self.admin.acquire().await?).await?;
+        let stored = installed.contents().and_then(|held| held.queues.get(queue));
+        let destination = stored.and_then(|stored| stored.definition.destination()).ok_or("a queue of another database")?;
         relay(&self.mover, [(destination.to_owned(), home.mover.clone())]).await
     }
 
@@ -87,7 +82,7 @@ impl Database {
     async fn uploads(&self) -> Outcome<(Option<String>, bool, Vec<i32>)> {
         let uploads = sqlx::query_as(
             "SELECT split_part(destination, '/', 2), retired, ARRAY(
-                 SELECT (message #>> '{}')::int FROM jobs.outbox WHERE acknowledged_at IS NULL
+                 SELECT (message #>> '{}')::int FROM jobs.outbox WHERE settled_at IS NULL
                  UNION ALL SELECT (message #>> '{}')::int FROM jobs.job WHERE finished_at IS NULL ORDER BY 1)
              FROM jobs.queue WHERE name = $1",
         );
@@ -96,13 +91,6 @@ impl Database {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn administrator(state: &Snapshot) -> Outcome<PgConnection> { Ok(PgConnection::connect_with(&services::postgres(database_server(state)?)?.options("postgres")?).await?) }
-
-async fn producer(state: &Snapshot) -> Outcome<PgConnection> {
-    let server = database_server(state)?;
-    Ok(login(services::postgres(server)?.administrator.port, "notify_uploads", credential(server, "notify_uploads")?, INBOX).await?)
-}
 
 async fn handled(worker: &Worker, count: usize) -> Outcome<Vec<i32>> {
     let mut numbers = Vec::new();
@@ -198,9 +186,9 @@ async fn a_stream_goes_to_another_server_with_its_records_and_the_position_of_it
     publisher.relay(&former, EVENTS).await?;
     assert_eq!(handled(&former.reader(), 1).await?, [1], "the first event at the former server");
 
-    let state = deploy(&trial, &api, Some(instance(ResourceKind::Stream, "vault").serves(&api))).await?;
-    let (_, vault) = state.services.instances.iter().find(|(name, _)| name.to_string() == "vault").ok_or("the server of the stream is recorded")?;
-    let next = Database::at(vault, EVENTS)?;
+    let mut state = deploy(&trial, &api, Some(instance(ResourceKind::Stream, "vault").serves(&api))).await?;
+    state.services.instances.retain(|name, _| name.to_string() == "vault");
+    let next = Database::recorded(&state, EVENTS)?;
     publisher.send(EVENTS, [3]).await?;
     publisher.relay(&next, EVENTS).await?;
     assert_eq!(handled(&next.reader(), 2).await?, [2, 3], "the event its readers had not read, and one sent after the move");
@@ -217,7 +205,7 @@ async fn a_withdrawn_queue_goes_to_no_other_database_while_the_one_with_its_job_
     let trial = Checkout::new("unread").await?;
     let state = deploy(&trial, &received_by(Some("media")), None).await?;
     let [api, media] = [Database::recorded(&state, "api_db")?, Database::recorded(&state, "media_db")?];
-    let mut server = administrator(&state).await?;
+    let mut server = Login::administrator(&state, "media_db", "postgres")?.database().await?;
     api.send(UPLOADS, [1]).await?;
     api.relay(&media, UPLOADS).await?;
     api.expire(&media, UPLOADS).await?;
@@ -320,7 +308,7 @@ async fn a_server_and_the_relay_of_an_app_that_left_the_definition_stay_until_th
 async fn a_command_names_a_database_that_somebody_dropped_while_messages_could_leave_it() -> Outcome {
     let (trial, media) = (Checkout::new("dropped").await?, receiver());
     deploy(&trial, &[sender(), media.clone()], None).await?;
-    let mut server = administrator(&deploy(&trial, slice::from_ref(&media), None).await?).await?;
+    let mut server = Login::administrator(&deploy(&trial, slice::from_ref(&media), None).await?, "media_db", "postgres")?.database().await?;
     let named = async || -> Outcome<_> {
         let told = trial.engine(&["exec", &media.address(), "--", "true"]).env("ZIRBANA_LOG", "warn").refused(ExitCode::Ok).await?;
         Ok(["api_db", "media_db"].map(|name| told.contains(name)))
@@ -338,20 +326,20 @@ async fn an_operator_sees_what_answered_before_an_interrupt_and_repeats_a_failed
     const LOCK: &str = "SELECT pg_backend_pid() FROM jobs.queue WHERE name = 'uploads' FOR UPDATE";
     const ORDER: &str = "order-7";
     const FORMER: &str = "
-drop function jobs.holds_records, jobs.recover_lease;
-create function jobs.recover_lease(name text) returns timestamptz language sql as 'select null::timestamptz';
+drop function jobs.holds_records, jobs.cancel;
+create function jobs.cancel(name text) returns timestamptz language sql as 'select null::timestamptz';
 ";
     const REFUSE_GRANT: &str = "
-GRANT EXECUTE ON FUNCTION jobs.recover_lease TO media_inbox;
+GRANT EXECUTE ON FUNCTION jobs.cancel TO media_inbox;
 CREATE SCHEMA observed;
 CREATE FUNCTION observed.refuse() RETURNS event_trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF has_function_privilege('media_inbox', to_regprocedure('jobs.recover_lease(text, uuid[], interval, text)'), 'EXECUTE') THEN RAISE EXCEPTION 'granted too early'; END IF;
+    IF has_function_privilege('media_inbox', to_regprocedure('jobs.cancel(text, uuid)'), 'EXECUTE') THEN RAISE EXCEPTION 'granted too early'; END IF;
 END $$;
 CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION observed.refuse();
 ";
-    const RECOVER: &str = "SELECT jobs.recover_lease('uploads')";
-    const RECOVER_BY_REQUEST: &str = "SELECT jobs.recover_lease('uploads', ARRAY[uuidv7()], '1 min')";
+    const CANCEL: &str = "SELECT jobs.cancel('uploads')";
+    const CANCEL_BY_ID: &str = "SELECT jobs.cancel('uploads', uuidv7())";
     let trial = Checkout::new("operated").await?;
     let [media, notify] = ["media", "notify"].map(|name| app(name, image(BUSYBOX)));
     let state = deploy(&trial, &[sender(), media.resources("inbox", receive(uploads())), notify.resources("uploads", uploads())], None).await?;
@@ -370,7 +358,8 @@ CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE F
     let answered = databases.iter().map(|report| report.database.name.as_str()).collect_vec();
     assert_eq!((answered, status == ExitCode::Ok), (vec!["api_db"], false), "databases that answered before the interrupt");
 
-    let (mut producer, worker, schema) = (producer(&state).await?, inbox.worker(UPLOADS), Schema::default());
+    let (producer, worker, schema) = (Login { object: INBOX.to_owned(), ..Login::issued(&state, "notify_uploads")? }, inbox.worker(UPLOADS), Schema::default());
+    let mut producer = producer.database().await?;
     let failed = schema.queue(UPLOADS).typed().send(&mut producer, &NewJob::new(&1)?.with_key(ORDER.to_owned())).await?;
     work(&worker).await?.complete(Failed { reason: None }).await?;
     let found = trial.engine(&["queue", "dead", "app:notify/queue:uploads", "--key", ORDER, "--json"]).text().await?;
@@ -385,10 +374,9 @@ CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE F
     let conflicts = trial.engine(&["queue", "conflicts", "queue:uploads", "--database", &format!("main/{INBOX}")]).refused(ExitCode::DataErr).await;
     conflicts.map_err(|failure| format!("messages set aside by a sender, asked of the receiver, which knows of none: {failure}"))?;
 
-    let current = schema.definition();
-    let former = Definition { declaration: format!("{}{FORMER}", current.declaration), ..current };
-    let mut owner = PgConnection::connect_with(&inbox.mover).await?;
-    assert_eq!(former.schema_objects().reconcile(&mut owner).await?, SchemaChange::Repaired, "installing the former definition");
+    let (current, mut owner) = (schema.objects(), PgConnection::connect_with(&inbox.mover).await?);
+    let former = SchemaObjects { declaration: &format!("{}{FORMER}", current.declaration), ..current };
+    assert_eq!(former.reconcile(&mut owner).await?, SchemaChange::Repaired, "installing the former definition");
     owner.close().await?;
     sqlx::raw_sql(REFUSE_GRANT).execute(&inbox.admin).await?;
     schema.queue(UPLOADS).typed().send(&mut producer, &NewJob::new(&1)?).await?;
@@ -399,8 +387,8 @@ CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE F
 
     let refused = trial.apply().await?;
     assert!(refused.failures().iter().any(|failure| failure.contains(INBOX) && failure.contains("granted too early")), "{refused:?}");
-    let recovered = async |statement: &'static str| sqlstate(sqlx::query(statement).execute(&inbox.app).await);
-    assert_eq!([recovered(RECOVER).await?, recovered(RECOVER_BY_REQUEST).await?], [None, Some("42883".to_owned())], "functions of the former definition after the refusal");
+    let cancelled = async |statement: &'static str| sqlstate(sqlx::query(statement).execute(&inbox.app).await);
+    assert_eq!([cancelled(CANCEL).await?, cancelled(CANCEL_BY_ID).await?], [None, Some("42883".to_owned())], "functions of the former definition after the refusal");
     assert_eq!(repeated().await?, sent, "a repeated send after the refusal");
 
     sqlx::raw_sql("DROP EVENT TRIGGER refusing").execute(&inbox.admin).await?;
@@ -408,7 +396,7 @@ CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE F
     assert_eq!(repeated().await?, sent, "a repeated send after the upgrade");
     running.complete(Completed).await?;
     assert_eq!(handled(&worker, 1).await?, [2], "the job that waited through the upgrade");
-    assert_eq!(recovered(RECOVER_BY_REQUEST).await?, None, "a function of the new definition by the worker");
-    assert_eq!(sqlstate(sqlx::query(RECOVER_BY_REQUEST).execute(&mut producer).await)?.as_deref(), Some("42501"), "that function by the producer");
+    assert_eq!(cancelled(CANCEL_BY_ID).await?, None, "a function of the new definition by the worker");
+    assert_eq!(sqlstate(sqlx::query(CANCEL_BY_ID).execute(&mut producer).await)?.as_deref(), Some("42501"), "that function by the producer");
     Ok(())
 }

@@ -44,9 +44,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
         ("PUT", [.., id]) => {
             objects.get(&place).ok_or(StatusCode::NOT_FOUND)?;
             array(&call.body, "/groups").iter().all(Value::is_string).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-            let object = merged(call.body.clone(), &json!({ "id": id }));
-            objects.insert(&place, object.clone());
-            Ok(found(&object))
+            Ok(found(objects.insert(&place, merged(call.body.clone(), &json!({ "id": id })))))
         }
         ("DELETE", ["peers", peer]) if all(objects, "routers").iter().any(|router| router["peer"] == **peer) => Err(StatusCode::PRECONDITION_FAILED),
         ("DELETE", ["groups", group]) if all(objects, "setup-keys").iter().any(|key| array(key, "/auto_groups").iter().any(|assigned| assigned == *group)) => Err(StatusCode::BAD_REQUEST),

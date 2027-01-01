@@ -52,7 +52,6 @@ schemars = { workspace = true, features = ["uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-strum.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
@@ -60,11 +59,11 @@ url.workspace = true
 uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 zirbana-accounts.workspace = true
 zirbana-costs = { workspace = true, features = ["accounts"] }
+zirbana-reachability.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
 zirbana-accounts-tests.workspace = true
-zirbana-docker-tests.workspace = true
 
 [lints]
 workspace = true

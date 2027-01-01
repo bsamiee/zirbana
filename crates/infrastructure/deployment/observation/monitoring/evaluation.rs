@@ -24,7 +24,7 @@ use zirbana_telemetry::storage::{Query, SeriesFilter, StoredSeries};
 use super::heartbeat::{self, Leader};
 use super::roles::{Measurements, Task, Work};
 use super::turns::{RENEWAL, Turns};
-use super::{DEFAULT_RETENTION, Evaluator, NOTIFY_TIMEOUT, Route, evaluation, raised};
+use super::{DEFAULT_RETENTION, Evaluator, NOTIFY_TIMEOUT, Route, enabled_rules, raised};
 use crate::errors::both;
 use crate::host::{Run, each};
 use crate::observation::{Source, before, freshness, ticks};
@@ -33,9 +33,11 @@ use crate::{DeploymentError, during};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
-pub(super) struct Silence {
+pub(super) struct Absence<'monitor> {
     #[serde(skip)]
-    pub(super) rule: DefaultAlert,
+    pub(super) machine: &'monitor Name,
+    #[serde(skip)]
+    pub(super) rule: Option<DefaultAlert>,
     #[serde(skip)]
     pub(super) since: Option<Timestamp>,
     pub(super) latest: Option<Timestamp>,
@@ -43,22 +45,14 @@ pub(super) struct Silence {
     pub(super) recovery: Option<Waiting>,
 }
 
-pub(super) struct Absence<'monitor> {
-    pub(super) machine: &'monitor Name,
-    pub(super) silence: Option<Silence>,
-}
-
 pub(super) struct Standing<'monitor> {
     gaps: BTreeSet<BTreeMap<String, String>>,
-    absence: Option<Absence<'monitor>>,
+    pub(super) absence: Option<Absence<'monitor>>,
 }
 
 impl<'monitor> Standing<'monitor> {
-    pub(super) fn absentee(&self, has_waited: bool) -> Option<&'monitor Name> { self.absence.as_ref().filter(|absence| has_waited || absence.silence.is_none()).map(|absence| absence.machine) }
-
     pub(super) fn excused(&self, reported: &BTreeSet<DefaultAlert>) -> Option<&'monitor Name> {
-        let excuses = |absence: &&Absence<'_>| absence.silence.as_ref().is_none_or(|silence| reported.contains(&silence.rule));
-        self.absence.as_ref().filter(excuses).map(|absence| absence.machine)
+        self.absence.as_ref().filter(|absence| absence.rule.is_none_or(|rule| reported.contains(&rule))).map(|absence| absence.machine)
     }
 }
 
@@ -79,11 +73,15 @@ impl<'settings> Evaluator<'settings> {
 
     // --- [EVALUATIONS]
 
-    pub(super) async fn conclude<Evidence: Serialize>(&self, category: impl Display, evaluation: &Evaluation<Evidence>, through: Timestamp) -> Result<(), DeploymentError> {
-        let definition = self.definition(category);
-        let concluding =
-            if self.settings.judges() { self.alerts.observe(&definition, evaluation, through, &self.receivers).await } else { self.alerts.forward(&definition, evaluation, through).await };
+    pub(super) async fn conclude<Evidence: Serialize>(&self, evaluation: &Evaluation<Evidence>) -> Result<(), DeploymentError> {
+        let concluding = if self.settings.judges() { self.alerts.observe(evaluation, &self.receivers).await } else { self.alerts.forward(evaluation).await };
         Ok(concluding?)
+    }
+
+    pub(super) async fn reported(&self, task: &Task, judging: impl Future<Output = Result<bool, DeploymentError>>) -> Result<(), DeploymentError> {
+        let judged = judging.await;
+        let reported = self.report(task, Timestamp::now(), matches!(judged, Ok(true))).await;
+        both(judged, reported).map(drop).map_err(during(format_args!("judge {task}")))
     }
 
     pub(super) async fn watch(&self, run: &Run, turns: &Turns) -> Result<(), DeploymentError> {
@@ -111,12 +109,12 @@ impl<'settings> Evaluator<'settings> {
     }
 
     fn perform<'run>(&'run self, work: &'settings Work, run: &'run Run, turns: &'run Turns, client: &'run Client, started: Timestamp) -> Result<LocalBoxFuture<'run, ()>, InvalidSetting> {
-        let period = self.settings.period;
+        let period = self.settings.period();
         Ok(match &work.task {
             Task::Evaluation(measurements) => {
                 let rules = self.metrics()?;
                 let evaluating = async move {
-                    let judging = repeated(turns.during(work, || ticks(period)), async |_| self.judge(work, measurements, &rules, started).await);
+                    let judging = repeated(turns.during(work, || ticks(period)), async |_| self.reported(&work.task, self.judge(work, measurements, &rules, started)).await);
                     let pinging = self.alerting.heartbeat.iter().map(async |heartbeat| {
                         repeated(turns.during(work, || ticks(heartbeat.every.into())), async |_| self.ping(heartbeat, client, started).await).await;
                     });
@@ -124,16 +122,16 @@ impl<'settings> Evaluator<'settings> {
                 };
                 evaluating.boxed_local()
             }
-            Task::Routes(routes) => async move { repeated(turns.during(work, || ticks(period)), async |_| self.routes(work, routes, run).await).await }.boxed_local(),
+            Task::Routes(routes) => async move { repeated(turns.during(work, || ticks(period)), async |_| self.reported(&work.task, self.routes(work, routes, run)).await).await }.boxed_local(),
             Task::Objective(declared) => self.follow(work, declared, turns)?,
         })
     }
 
-    async fn routes(&self, work: &Work, routes: &[Route], run: &Run) -> Result<(), DeploymentError> {
+    async fn routes(&self, work: &Work, routes: &[Route], run: &Run) -> Result<bool, DeploymentError> {
         let through = Timestamp::now();
         let checked = each(routes, run.parallel, async |Route { endpoint, target }| {
             let asked = Target::try_from(endpoint.clone())?.with_any_answer();
-            let check = Probe::new(self.probe_identity(endpoint.as_str()), asked, &[], self.settings.period)?.timeout(NOTIFY_TIMEOUT).check().await;
+            let check = Probe::new(self.probe_identity(endpoint.as_str()), asked, &[], self.settings.period())?.timeout(NOTIFY_TIMEOUT).check().await;
             let subject = || [("endpoint", endpoint.to_string()), ("target", target.to_string())];
             let expiry = check.certificate.map_or(AlertState::Undetermined, |validity| (validity.left(check.started) < Self::CERTIFICATE_REMAINING).into());
             let expiring = matches!(endpoint.scheme(), "https" | "grpcs").then(|| raised(DefaultAlert::CertificateExpiring, subject(), expiry, check.clone()));
@@ -141,19 +139,18 @@ impl<'settings> Evaluator<'settings> {
             Ok::<_, DeploymentError>(iter::once(unreachable).chain(expiring).collect::<Vec<_>>())
         });
         let (alerts, failures): (Vec<_>, Vec<_>) = checked.await.into_iter().partition_result();
-        let judged = iter::once(DefaultAlert::RouteUnreachable).chain(self.settings.collecting.is_none().then_some(DefaultAlert::CertificateExpiring));
+        let judged = iter::once(DefaultAlert::RouteUnreachable).chain(self.settings.sources.is_none().then_some(DefaultAlert::CertificateExpiring));
         let coverage = Coverage::Except(failures.iter().map(|_| BTreeMap::new()).collect());
-        let evaluation = evaluation(&self.alerting.defaults, judged, alerts.concat(), coverage);
-        let probed = both(self.conclude(&work.task, &evaluation, through).await, DeploymentError::all(failures));
-        let reported = self.report(&work.task, Timestamp::now(), probed.is_ok()).await;
-        both(probed, reported).map(drop)
+        let rules = enabled_rules(&self.alerting.defaults, judged);
+        let evaluation = Evaluation { definition: self.definition(&work.task), through, rules, alerts: alerts.concat(), coverage };
+        both(self.conclude(&evaluation).await, DeploymentError::all(failures)).map(|_| true)
     }
 
     // --- [MEASUREMENTS]
 
     pub(super) async fn standings(&self, through: Timestamp) -> Result<Vec<Standing<'settings>>, DeploymentError> {
         let Some((_, Measurements { hosts, scrapes })) = self.measured() else { return Ok(Vec::new()) };
-        let (settings, period) = (self.settings, self.settings.period);
+        let (settings, period) = (self.settings, self.settings.period());
         let fresh = before(through, freshness(period), 1);
         let query = Query {
             origin: settings.origin(),
@@ -182,7 +179,7 @@ impl<'settings> Evaluator<'settings> {
     }
 
     fn metrics(&self) -> Result<Vec<MetricRule>, InvalidSetting> {
-        let (period, origin) = (self.settings.period, self.settings.origin());
+        let (period, origin) = (self.settings.period(), self.settings.origin());
         let (fresh_for, window, instant) = (freshness(period), period.saturating_mul(Self::SILENT_PERIODS), Duration::ZERO);
         let defaults = [
             (DefaultAlert::DiskFull, SYSTEM_FILESYSTEM_UTILIZATION, Reading::Value, Side::Above, 0.9, period),
@@ -201,7 +198,7 @@ impl<'settings> Evaluator<'settings> {
         defaults.chain(self.alerting.rules.iter().map(|alert| Ok(super::metric(alert, &origin)))).collect()
     }
 
-    async fn judge(&self, work: &Work, measurements: &Measurements, rules: &[MetricRule], started: Timestamp) -> Result<(), DeploymentError> {
+    async fn judge(&self, work: &Work, measurements: &Measurements, rules: &[MetricRule], started: Timestamp) -> Result<bool, DeploymentError> {
         const ACCEPTANCE_TIME: Duration = Duration::from_mins(5);
         let Self { alerting, receivers, .. } = self;
         let measured = self.measure(work, measurements, rules, started).await;
@@ -211,10 +208,8 @@ impl<'settings> Evaluator<'settings> {
             alerts.iter().for_each(|Occurrence { id, alert, .. }| tracing::warn!(occurrence = %id, rule = %alert.rule, "no receiver accepted this alert"));
             !alerts.is_empty()
         });
-        let is_healthy = both(measured, unheard).map(|(is_healthy, is_unheard)| is_healthy && !is_unheard);
         let has_receivers = receivers.len() == alerting.receivers.declaration.len();
-        let reported = self.report(&work.task, Timestamp::now(), has_receivers && matches!(is_healthy, Ok(true))).await;
-        both(is_healthy, reported).map(drop)
+        both(measured, unheard).map(|(is_healthy, is_unheard)| has_receivers && is_healthy && !is_unheard)
     }
 
     async fn measure(&self, work: &Work, Measurements { hosts, scrapes }: &Measurements, rules: &[MetricRule], started: Timestamp) -> Result<bool, DeploymentError> {
@@ -223,26 +218,22 @@ impl<'settings> Evaluator<'settings> {
         let standings = self.standings(through).await?;
 
         let definition = self.definition(format_args!("{}/metrics", work.task));
-        let (measured, failures) = store.evaluate_metrics(&definition, rules, observations, through).await?;
-        let gaps = standings.iter().flat_map(|standing| &standing.gaps).cloned();
-        let coverage = Coverage::Except(gaps.chain(failures.iter().map(|_| BTreeMap::new())).collect());
-        let is_absence = |alert: &Alert<ThresholdState>| matches!(alert.evidence.threshold, Threshold::Absent { .. });
-        let is_judged = |alert: &Alert<ThresholdState>| {
+        let unread = standings.iter().flat_map(|standing| &standing.gaps).cloned().collect();
+        let (measured, failures) = store.evaluate_metrics(&definition, rules, observations, unread, through).await?;
+        let is_measured = |alert: &Alert<ThresholdState>| {
             let [host, target] = [HOST_NAME, Self::TARGET].map(|label| alert.subject.get(label));
-            let is_measured = host.is_none_or(|host| hosts.contains::<str>(host)) && target.is_none_or(|target| scrapes.contains(target));
-            is_measured && !(is_absence(alert) && coverage.is_unread(&alert.subject))
+            host.is_none_or(|host| hosts.contains::<str>(host)) && target.is_none_or(|target| scrapes.contains(target))
         };
-        let alerts = measured.alerts.into_iter().filter(is_judged).collect();
-        store.observe(&definition, &Evaluation { alerts, coverage, ..measured }, through, receivers).await?;
+        let alerts = measured.alerts.into_iter().filter(is_measured).collect();
+        store.observe(&Evaluation { alerts, ..measured }, receivers).await?;
 
         let silent = standings.iter().filter_map(|standing| {
-            let Absence { machine, silence } = standing.absence.as_ref()?;
-            let silence = silence.as_ref()?;
-            let is_silent = silence.since.map_or(started, |at| at.max(started)) <= before(through, settings.period, Self::SILENT_PERIODS);
-            Some(Alert { since: silence.since, ..raised(silence.rule, [(HOST_NAME, machine.to_string())], AlertState::decided(is_silent, true), silence) })
+            let absence @ Absence { machine, rule, since, .. } = standing.absence.as_ref()?;
+            let is_silent = since.map_or(started, |at| at.max(started)) <= before(through, settings.period(), Self::SILENT_PERIODS);
+            Some(Alert { since: *since, ..raised((*rule)?, [(HOST_NAME, machine.to_string())], AlertState::decided(is_silent, true), absence) })
         });
-        let evaluation = evaluation(&alerting.defaults, [DefaultAlert::MachineSilent, DefaultAlert::CollectionLate], silent, Coverage::default());
-        store.observe(&self.definition(format_args!("{}/machines", work.task)), &evaluation, through, receivers).await?;
+        let (definition, rules) = (self.definition(format_args!("{}/machines", work.task)), enabled_rules(&alerting.defaults, [DefaultAlert::MachineSilent, DefaultAlert::CollectionLate]));
+        store.observe(&Evaluation { definition, through, rules, alerts: silent.collect(), coverage: Coverage::default() }, receivers).await?;
 
         DeploymentError::all(failures.into_iter().map(DeploymentError::from))?;
         Ok(standings.iter().all(|standing| standing.gaps.is_empty() || standing.excused(&alerting.defaults).is_some()))

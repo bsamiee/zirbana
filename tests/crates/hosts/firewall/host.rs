@@ -108,7 +108,9 @@ async fn rules_return_at_boot_and_no_caller_shuts_itself_out(#[values("ubuntu_22
     let machine = Machine::from(client);
     let [first, second] = [1, 2].map(|owner| Firewall { machine: &machine, owner: Uuid::from_u128(owner) });
     let admitting = policy(&machine, port::<443>()).await?;
-    let admissions = BTreeSet::from([IngressRule { protocol: Protocol::Any, source: "192.0.2.0/24".parse()? }]);
+    let (caller, _) = machine.ssh_connection().await?.ok_or("the host has no SSH connection")?;
+    let others = [(Protocol::Any, "192.0.2.0/24".parse()?), (Protocol::Tcp(2222.into()), caller.ip().into())];
+    let admissions = BTreeSet::from(others.map(|(protocol, source)| IngressRule { protocol, source }));
     let elsewhere = Policy { host: admitting.host.clone().map(|host| HostPolicy { admissions, ..host }), ..admitting.clone() };
     let options = ClientConfig { timeout: Duration::from_secs(2), ..container.options.clone() };
     let refused = first.reconcile(Change::Set, &elsewhere, WITHIN).await;
@@ -143,11 +145,11 @@ async fn a_host_policy_opens_public_ports_and_services_of_pods_and_a_published_p
 
     owned(1).reconcile(Change::Set, &Policy::NONE, WITHIN).await?;
     for (owner, port, source) in [(1, "10.1.0.1:15432", "10.1.0.0/24"), (2, "10.1.0.1:15432", "10.2.0.0/24"), (3, "[::]:16379", "fd01::/64")] {
-        let sources = [Source { range: source.parse()?, interface: None }].into();
-        owned(owner).reconcile(Change::Set, &Policy { published: [(port.parse()?, sources)].into(), ..Policy::NONE }, WITHIN).await?;
+        let openings = [(port.parse()?, Source { range: source.parse()?, interface: None })];
+        owned(owner).reconcile(Change::Set, &Policy::publishing(["10.1.0.1:18080".parse()?], openings), WITHIN).await?;
     }
     let ports = ["10.1.0.1/15432", "10.1.0.1/18080", "10.1.0.1/16379", "fd01::1/16379"];
-    let want = ["first second", "first second stranger", "first second stranger", "first"];
+    let want = ["first second", "", "first second stranger", "first"];
     assert_eq!(network.callers(&ports).await?, want, "the first two lead to one port of the server, and a process of the host answers the others");
     Ok(())
 }

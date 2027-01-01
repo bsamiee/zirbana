@@ -2,12 +2,10 @@ use core::fmt;
 
 use async_trait::async_trait;
 use futures::future::OptionFuture;
-use itertools::Itertools;
-use jiff::Timestamp;
-use rust_decimal::Decimal;
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana_accounts::{Observation, Operation, ProviderError, Refusal, Resource, Supplier};
+use zirbana_costs::charges::Subscription;
 
 use crate::addresses::Address;
 use crate::disks::{Disk, Image, Snapshot, check_exclusive};
@@ -40,11 +38,11 @@ pub trait Compute: Catalog + Supplier<Machine> {
         let found = Supplier::<Machine>::find_by_id(self, machine).await?;
         found.map(|_| Operation::default()).ok_or_else(|| self.provider().refuse(machine, Refusal::Absent))
     }
-
-    async fn cancel(&self, orphan: &Orphan) -> Result<Operation, ProviderError> { Err(self.provider().refuse(&orphan.subscription, Refusal::Unsupported("the provider sells without a subscription"))) }
 }
 
 impl dyn Compute + '_ {
+    pub fn machines(&self) -> &dyn Supplier<Machine> { self }
+
     pub async fn check_disks(&self, machine: &Observation<Machine>, disposition: DiskDisposition) -> Result<(), ProviderError> {
         OptionFuture::from(self.suppliers().disks.map(|disks| check_exclusive(disks, machine, Some(disposition)))).await.unwrap_or(Ok(()))
     }
@@ -60,22 +58,18 @@ pub struct Suppliers<'account> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Orphan {
-    pub subscription: String,
+    pub subscription: Subscription,
     pub machine: Option<String>,
-    pub plan: String,
-    pub total: Option<Decimal>,
-    pub currency: Option<String>,
-    pub bought_at: Option<Timestamp>,
 }
 
 impl fmt::Display for Orphan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { subscription, machine, plan, total, currency, bought_at } = self;
+        let Self { subscription, machine } = self;
+        write!(out, "subscription {subscription}")?;
+        subscription.created_at.iter().try_for_each(|at| write!(out, ", bought at {at}"))?;
         match machine {
-            Some(machine) => write!(out, "{} {machine} of subscription {subscription}", Machine::KIND),
-            None => write!(out, "subscription {subscription}, which has no {} yet", Machine::KIND),
-        }?;
-        let price = total.map(|total| [Some(total.to_string()), currency.clone()].into_iter().flatten().join(" "));
-        write!(out, " ({})", [Some(plan.clone()), price, bought_at.map(|at| format!("bought at {at}"))].iter().flatten().format(", "))
+            Some(machine) => write!(out, ", with {} {machine}", Machine::KIND),
+            None => write!(out, ", with no {} yet", Machine::KIND),
+        }
     }
 }

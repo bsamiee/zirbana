@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::future::pending;
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -12,8 +13,7 @@ use std::path::{Path, PathBuf};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use k8s_openapi::api::core::v1::{HostPathVolumeSource, PersistentVolume, PersistentVolumeSpec, Pod};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{DeleteParams, PostParams};
+use kube::api::{DeleteParams, ObjectMeta, PostParams};
 use tar::{Archive, Builder, EntryType, Header};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{Instant, sleep, timeout};
@@ -65,8 +65,10 @@ fn packed(entries: &BTreeMap<PathBuf, Entry>) -> io::Result<Vec<u8>> {
     archive.into_inner()
 }
 
-fn unpacked(archive: &[u8]) -> io::Result<BTreeMap<PathBuf, Entry>> {
-    let mut archive = Archive::new(archive);
+async fn unpacked(archive: impl AsyncRead) -> io::Result<BTreeMap<PathBuf, Entry>> {
+    let mut bytes = Vec::new();
+    pin!(archive).read_to_end(&mut bytes).await?;
+    let mut archive = Archive::new(bytes.as_slice());
     let entries = archive.entries()?.map(|entry| {
         let mut entry = entry?;
         let path = entry.path()?.strip_prefix(".").map_err(io::Error::other)?.to_owned();
@@ -94,9 +96,7 @@ fn sending(bytes: &[u8], end: impl Future<Output = io::Result<()>> + Send) -> im
     StreamReader::new(stream::iter([Ok(bytes)]).chain(stream::once(end).map_ok(|()| <&[u8]>::default())))
 }
 
-async fn open(shared: &SharedCluster, namespace: &Namespace, claim: &Claim, uid: &str) -> Result<OpenClaim, KubernetesError> {
-    namespace.open_claim(&claim.name, uid, &shared.tools(), deadline()).await
-}
+async fn open(shared: &SharedCluster, namespace: &Namespace, uid: &str) -> Result<OpenClaim, KubernetesError> { namespace.open_claim(&claim().name, uid, &shared.tools(), deadline()).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -106,11 +106,9 @@ async fn a_folder_holds_what_its_archive_held_and_stays_with_its_claim_while_a_p
     let uid = namespace.provide(&claim()).await?.uid;
     let (folder, archive) = (Folder::new("r1")?, packed(&contents())?);
 
-    let files = open(&shared, &namespace, &claim(), &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
     assert_eq!(files.write(&folder, archive.as_slice()).await?, "");
-    let mut read = Vec::new();
-    files.read(Some(&folder)).await?.read_to_end(&mut read).await?;
-    assert_eq!(unpacked(&read)?, contents());
+    assert_eq!(unpacked(files.read(Some(&folder)).await?).await?, contents());
     assert_matches!(files.write(&folder, archive.as_slice()).await, Err(KubernetesError::Exists { .. }));
 
     let mount = Mount { claim: claim().name, folder: Some(folder.to_string()), .. };
@@ -143,13 +141,13 @@ async fn a_folder_has_its_name_once_all_of_its_archive_is_there_and_its_sender_h
         end
     };
 
-    let files = open(&shared, &namespace, &claim(), &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
     assert_matches!(files.write(&folder, cut).await, Err(failure @ KubernetesError::Failed { .. }) if !failure.is_transient());
     assert_matches!(files.write(&folder, sending(&archive, late(Err(io::Error::other("the checksum differs"))))).await, Err(KubernetesError::Input(_)));
     assert_matches!(timeout(LATE, files.write(&folder, sending(cut, pending()))).await, Err(_), "the caller gives up between two files");
     drop(files);
 
-    let files = open(&shared, &namespace, &claim(), &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
     let evicting = async {
         sleep(LATE).await;
         namespace.objects::<Pod>().delete(HOLDER, &DeleteParams::default()).await
@@ -159,7 +157,7 @@ async fn a_folder_has_its_name_once_all_of_its_archive_is_there_and_its_sender_h
     assert_matches!(written, Err(failure) if failure.is_transient());
     drop(files);
 
-    let files = open(&shared, &namespace, &claim(), &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
     assert_eq!(files.folders().await?, BTreeSet::new());
     files.write(&folder, sending(&archive, late(Ok(())))).await?;
     assert_eq!(files.folders().await?, BTreeSet::from([folder]));
@@ -177,7 +175,8 @@ async fn staged_files_replace_a_whole_claim_once_no_program_mounts_it_and_can_be
     let program = shared.program(&format!("mkdir /data/.hidden && echo old >/data/former && {WAITS_FOR_WORD}"));
     let writer = begin(&namespace, &Program { mounts, user: Some(User { id: 1000, group: Some(GROUP) }), ..program }).await?;
 
-    let files = open(&shared, &namespace, &claim(), &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
+    assert_matches!(files.stage(&first, u64::MAX, archive.as_slice()).await, Err(KubernetesError::Room { .. }), "the program keeps the room it has");
     let holder = namespace.objects::<Pod>().get(HOLDER).await?;
     assert_eq!(holder.spec.and_then(|spec| spec.security_context?.fs_group), Some(GROUP.into()), "Kubernetes gives a new volume to the group of its first pod");
     files.stage(&first, 0, archive.as_slice()).await?;
@@ -190,13 +189,8 @@ async fn staged_files_replace_a_whole_claim_once_no_program_mounts_it_and_can_be
     files.exchange(&second, deadline()).await?;
     assert!(!files.discard(&second).await?, "the files of the archive are there already");
     files.exchange(&second, deadline()).await?;
-    let mut read = Vec::new();
-    files.read(None).await?.read_to_end(&mut read).await?;
-    let below = |mut entries: BTreeMap<PathBuf, Entry>| {
-        entries.remove(Path::new(""));
-        entries
-    };
-    assert_eq!(below(unpacked(&read)?), below(contents()));
+    let below = Path::new(".");
+    assert_eq!(unpacked(files.read(None).await?).await?.split_off(below), contents().split_off(below));
     Ok(files.close(deadline()).await?)
 }
 
@@ -206,19 +200,19 @@ async fn callers_that_open_one_claim_at_once_take_turns_and_leave_the_pod_of_oth
     let uid = namespace.provide(&claim()).await?.uid;
     let archive = packed(&contents())?;
     let fill = async |name: &str| {
-        let files = open(&shared, &namespace, &claim(), &uid).await?;
+        let files = open(&shared, &namespace, &uid).await?;
         files.write(&Folder::new(name)?, archive.as_slice()).await?;
         files.close(deadline()).await
     };
     let (first, second) = tokio::join!(fill("first"), fill("second"));
     first?;
     second?;
-    let files = open(&shared, &namespace, &claim(), &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
     assert_eq!(files.folders().await?, BTreeSet::from([Folder::new("first")?, Folder::new("second")?]));
     files.close(deadline()).await?;
 
     namespace.objects().create(&PostParams::default(), &pod(HOLDER, &shared.program("sleep 300"))).await?;
-    assert_matches!(open(&shared, &namespace, &claim(), &uid).await, Err(KubernetesError::Foreign { object }) if object.name == HOLDER);
+    assert_matches!(open(&shared, &namespace, &uid).await, Err(KubernetesError::Foreign { object }) if object.name == HOLDER);
     Ok(())
 }
 
@@ -236,12 +230,11 @@ async fn an_archive_larger_than_its_volume_leaves_the_room_it_found() -> Result<
     };
     let volume = PersistentVolume { metadata: ObjectMeta { name: Some(class.clone()), ..ObjectMeta::default() }, spec: Some(spec), status: None };
     namespace.objects().create(&PostParams::default(), &volume).await?;
-    let claim = Claim { storage: Storage::Provisioned { class: Some(class), bytes: SIZE }, ..claim() };
-    let uid = namespace.provide(&claim).await?.uid;
+    let uid = namespace.provide(&Claim { storage: Storage::Provisioned { class: Some(class), bytes: SIZE }, ..claim() }).await?.uid;
     let file = Entry { kind: EntryType::Regular, content: vec![1; 12 << 20], owner: [0, 0], mode: 0o644, modified: 0 };
     let (folder, archive) = (Folder::new("large")?, packed(&BTreeMap::from([(PathBuf::from("data"), file)]))?);
 
-    let files = open(&shared, &namespace, &claim, &uid).await?;
+    let files = open(&shared, &namespace, &uid).await?;
     let room = files.room().await?;
     assert_matches!(files.stage(&folder, room.free + 1, archive.as_slice()).await, Err(KubernetesError::Room { .. }));
     assert_matches!(files.write(&folder, archive.as_slice()).await, Err(failure @ KubernetesError::Failed { .. }) if !failure.is_transient());

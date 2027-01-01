@@ -1,5 +1,4 @@
-use core::assert_matches;
-use core::error::Error;
+use core::{assert_matches, error::Error};
 use std::sync::Arc;
 
 use http::Request;
@@ -45,12 +44,10 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     Ok(Arc::new(builder.with_access_key_id(id).with_secret_access_key(secret).with_conditional_put(S3ConditionalPut::ETagMatch).build()?))
 }
 
-async fn azure(container: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> { Ok(azurite(container).await?.1) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::azure(azure)]
+#[case::azure(azurite)]
 #[case::s3(s3)]
 fn an_object_store_keeps_state(#[case] open: impl AsyncFn(&str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let runtime = Builder::new_current_thread().enable_all().build()?;

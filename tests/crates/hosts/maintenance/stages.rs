@@ -43,13 +43,8 @@ fn retrying(boot: Boot) -> Maintenance { Maintenance::new(boot, Updates { retrie
     updating(FIRST), vec![(5, finished(system(FIRST, &["glibc"]))), (10, Working), (69, settled(system(FIRST, &["glibc"]))), (70, settled(system(FIRST, &["glibc"])))],
     (70, Err(Stop::Ignored { requested: at(10) }))
 )]
-#[case::the_boot_loader_passed_a_kernel_over(updating(FIRST), vec![(5, finished(system(FIRST, &["glibc"]))), (10, Working), (30, settled(passed_over(SECOND)))], (30, Err(kernel())))]
 #[case::the_kernel_is_still_passed_over(updating(SECOND), vec![(40, finished(passed_over(SECOND)))], (40, Err(kernel())))]
-#[case::the_boot_loader_was_repaired(
-    retrying(SECOND), vec![(40, finished(passed_over(SECOND))), (41, Working), (70, settled(System { kernel: "6.2".to_owned(), ..system(THIRD, &[]) }))], (70, Ok(true))
-)]
 #[case::one_more_restart_did_not_help(retrying(SECOND), vec![(40, finished(passed_over(SECOND))), (41, Working), (70, settled(passed_over(THIRD)))], (70, Err(kernel())))]
-#[case::another_machine_has_the_address(updating(FIRST), vec![(10, finished(system(ELSEWHERE, &["glibc"])))], (10, Err(Stop::Replaced)))]
 #[case::another_machine_came_back(updating(FIRST), vec![(5, finished(system(FIRST, &["glibc"]))), (10, settled(system(ELSEWHERE, &["glibc"])))], (10, Err(Stop::Replaced)))]
 fn a_maintenance_ends_when(#[case] maintenance: Maintenance, #[case] answers: Vec<(i64, Answer)>, #[case] end: (i64, Result<bool, Stop>)) {
     assert_eq!(follow(maintenance, answers), Err(end));

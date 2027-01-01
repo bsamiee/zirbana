@@ -1,31 +1,26 @@
 use core::{convert::identity, fmt, time::Duration};
 use std::io::ErrorKind;
 
-use itertools::Either;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use opentelemetry_semantic_conventions::attribute::HOST_NAME;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::{error::Elapsed, timeout};
 use uuid::Uuid;
 use zirbana_telemetry::signals::retry_delay;
 use zirbana_telemetry::storage::StoreError;
 
-use self::pagerduty::PagerDuty;
 use super::occurrences::identifier;
 use super::{AlertIdentity, Severity};
 use crate::InvalidSetting;
 use crate::probes::connections::http_client;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod pagerduty;
-mod slack;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,6 +30,7 @@ pub struct Receiver {
     pub(super) name: String,
     pub(super) minimum: Severity,
     pub(super) delay: Duration,
+    pub(super) pause: Duration,
     pub(super) timeout: Duration,
     #[debug(skip)]
     transport: Transport,
@@ -48,22 +44,22 @@ impl Receiver {
 
     pub fn slack(name: &str, endpoint: Url, timeout: Duration) -> Result<Self, InvalidSetting> {
         let http = Http::new(endpoint)?;
-        Ok(Self::new(identifier(&(name, "slack", http.url.as_str())), name, Transport::Slack(http), timeout))
+        Ok(Self { pause: Duration::from_secs(1), ..Self::new(identifier(&(name, "slack", http.url.as_str())), name, Transport::Slack(http), timeout) })
     }
 
     pub fn pagerduty(name: &str, endpoint: Option<Url>, routing_key: SecretString, timeout: Duration) -> Result<Self, InvalidSetting> {
         let endpoint = endpoint.map_or_else(|| "https://events.pagerduty.com/v2/enqueue".parse(), Ok).map_err(|error| InvalidSetting::new("PagerDuty endpoint", error.to_string()))?;
         let http = Http::new(endpoint)?;
         let id = identifier(&(name, "pagerduty", routing_key.expose_secret(), http.url.as_str()));
-        Ok(Self::new(id, name, Transport::PagerDuty(PagerDuty { http, routing_key }), timeout))
+        Ok(Self::new(id, name, Transport::PagerDuty { http, routing_key }, timeout))
     }
 
     pub fn mail(name: &str, relay: &SecretString, from: &str, to: &str, timeout: Duration) -> Result<Self, InvalidSetting> {
         let relay = AsyncSmtpTransport::<Tokio1Executor>::from_url(relay.expose_secret()).map_err(|_| InvalidSetting::new("mail relay", "requires an SMTP connection URL"))?;
         let mailbox = |text: &str, setting| text.parse::<Mailbox>().map_err(|_| InvalidSetting::new(setting, "requires a mailbox address"));
-        let mail = Mail { client: relay.timeout(Some(timeout)).build(), from: mailbox(from, "mail sender")?, to: mailbox(to, "mail recipient")? };
-        let id = identifier(&(name, "smtp", mail.from.email.to_string(), mail.to.email.to_string()));
-        Ok(Self::new(id, name, Transport::Mail(Box::new(mail)), timeout))
+        let (from, to) = (mailbox(from, "mail sender")?, mailbox(to, "mail recipient")?);
+        let id = identifier(&(name, "smtp", from.email.to_string(), to.email.to_string()));
+        Ok(Self::new(id, name, Transport::Mail { client: relay.timeout(Some(timeout)).build(), from, to }, timeout))
     }
 
     pub fn with_minimum(self, minimum: Severity) -> Self { Self { minimum, ..self } }
@@ -72,13 +68,6 @@ impl Receiver {
     pub fn name(&self) -> &str { &self.name }
 
     pub(super) const fn deduplicates(&self) -> bool { !matches!(self.transport, Transport::Slack(_)) }
-
-    pub(super) const fn pause(&self) -> Duration {
-        match self.transport {
-            Transport::Slack(_) => Duration::from_secs(1),
-            Transport::Webhook { .. } | Transport::PagerDuty(_) | Transport::Mail(_) => Duration::ZERO,
-        }
-    }
 
     pub(super) async fn send(&self, notification: &Notification) -> Result<String, DeliveryError> {
         let sending = async {
@@ -89,24 +78,37 @@ impl Receiver {
                 }
                 Transport::Slack(http) => {
                     let is_posted = |status: StatusCode, reply: &str| (status == StatusCode::OK && reply == "ok").then(|| reply.to_owned());
-                    confirmed(http.post().json(&slack::Message::from(notification)), is_posted).await
+                    confirmed(http.post().json(&notification.slack_message()), is_posted).await
                 }
-                Transport::PagerDuty(pagerduty) => pagerduty.send(notification).await,
-                Transport::Mail(mail) => mail.send(notification).await,
+                Transport::PagerDuty { http, routing_key } => {
+                    let incident = notification.occurrence.to_string();
+                    let is_enqueued = |status: StatusCode, reply: &str| {
+                        let reply = reply.parse::<Value>().ok()?;
+                        (status == StatusCode::ACCEPTED && reply.get("status")? == "success" && reply.get("dedup_key")? == incident.as_str()).then_some(incident)
+                    };
+                    confirmed(http.post().json(&notification.pagerduty_event(routing_key)), is_enqueued).await
+                }
+                Transport::Mail { client, from, to } => {
+                    let id = format!("<{}@{}>", notification.delivery, from.email.domain());
+                    let reply = client.send(notification.mail(from.clone(), to.clone(), id.clone())?).await?;
+                    Ok(format!("{} {id}", reply.code()))
+                }
             }
         };
         timeout(self.timeout, sending).await?
     }
 
-    fn new(id: Uuid, name: &str, transport: Transport, timeout: Duration) -> Self { Self { id, name: name.to_owned(), minimum: Severity::Info, delay: Duration::ZERO, timeout, transport } }
+    fn new(id: Uuid, name: &str, transport: Transport, timeout: Duration) -> Self {
+        Self { id, name: name.to_owned(), minimum: Severity::Info, delay: Duration::ZERO, pause: Duration::ZERO, timeout, transport }
+    }
 }
 
 #[derive(Clone)]
 enum Transport {
     Webhook { http: Http, headers: HeaderMap },
     Slack(Http),
-    PagerDuty(PagerDuty),
-    Mail(Box<Mail>),
+    PagerDuty { http: Http, routing_key: SecretString },
+    Mail { client: AsyncSmtpTransport<Tokio1Executor>, from: Mailbox, to: Mailbox },
 }
 
 #[derive(Clone)]
@@ -118,27 +120,6 @@ struct Http {
 impl Http {
     fn new(url: Url) -> Result<Self, InvalidSetting> { Ok(Self { client: http_client("alert receiver", &url, &[], &[], identity)?, url }) }
     fn post(&self) -> RequestBuilder { self.client.post(self.url.clone()) }
-}
-
-#[derive(Clone)]
-struct Mail {
-    client: AsyncSmtpTransport<Tokio1Executor>,
-    from: Mailbox,
-    to: Mailbox,
-}
-
-impl Mail {
-    async fn send(&self, notification: &Notification) -> Result<String, DeliveryError> {
-        let message_id = format!("<{}@{}>", notification.delivery, self.from.email.domain());
-        let message = Message::builder()
-            .from(self.from.clone())
-            .to(self.to.clone())
-            .message_id(Some(message_id.clone()))
-            .subject(notification.summary().to_string().replace(['\r', '\n'], " "))
-            .header(ContentType::TEXT_PLAIN)
-            .body(notification.message(usize::MAX))?;
-        Ok(format!("{} {message_id}", self.client.send(message).await?.code()))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +145,39 @@ impl Notification {
         let excerpt = excerpt.map(|(shown, left)| format!("{shown}…\n\nThe monitor has {} more characters of this alert.", left.chars().count()));
         excerpt.unwrap_or(whole)
     }
+
+    fn mail(&self, from: Mailbox, to: Mailbox, id: String) -> Result<Message, lettre::error::Error> {
+        let subject = self.summary().to_string().replace(['\r', '\n'], " ");
+        Message::builder().from(from).to(to).message_id(Some(id)).subject(subject).header(ContentType::TEXT_PLAIN).body(self.message(usize::MAX))
+    }
+
+    fn slack_message(&self) -> Value {
+        const SECTION_LIMIT: usize = 3_000;
+        const MESSAGE_LIMIT: usize = 50;
+        let summary = self.summary().to_string().chars().take(SECTION_LIMIT).collect::<String>();
+        let sections = self.message(MESSAGE_LIMIT * SECTION_LIMIT).chars().chunks(SECTION_LIMIT).into_iter().map(String::from_iter).collect::<Vec<_>>();
+        json!({
+            "text": summary.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+            "blocks": sections.iter().map(|text| json!({ "type": "section", "text": { "type": "plain_text", "text": text, "emoji": false } })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn pagerduty_event(&self, routing_key: &SecretString) -> Value {
+        const SUMMARY_LIMIT: usize = 1_024;
+        const EVENT_LIMIT: usize = 512_000;
+        let Self { occurrence, alert, firing, through, severity, .. } = self;
+        let routing_key = routing_key.expose_secret();
+        if !firing {
+            return json!({ "routing_key": routing_key, "dedup_key": occurrence, "event_action": "resolve" });
+        }
+        let trigger = |details: Value| {
+            let summary = self.summary().to_string().chars().take(SUMMARY_LIMIT).collect::<String>();
+            let source = alert.subject.get(HOST_NAME).unwrap_or(&alert.definition);
+            let payload = json!({ "summary": summary, "source": source, "severity": severity, "timestamp": through, "custom_details": details });
+            json!({ "routing_key": routing_key, "dedup_key": occurrence, "event_action": "trigger", "payload": payload })
+        };
+        Some(trigger(json!(self))).filter(|event| event.to_string().len() <= EVENT_LIMIT).unwrap_or_else(|| trigger(json!({ "excerpt": self.message(EVENT_LIMIT / 8) })))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -179,12 +193,8 @@ pub enum DeliveryError {
     Smtp(#[from] smtp::Error),
     #[error("the alert receiver did not confirm acceptance before the deadline")]
     Timeout(#[from] Elapsed),
-    #[error(
-        "the outcome ‘{}’ was not recorded, as {}",
-        outcome.as_ref().map_or_else(Either::Left, Either::Right),
-        source.as_ref().map_or(Either::Left("another sender took over"), Either::Right)
-    )]
-    Unrecorded { outcome: Result<String, Box<Self>>, source: Option<StoreError> },
+    #[error("the outcome ‘{}’ was not recorded, as {source}", outcome.as_ref().map_or_else(Either::Left, Either::Right))]
+    Unrecorded { outcome: Result<String, Box<Self>>, source: StoreError },
 }
 
 impl DeliveryError {
@@ -203,7 +213,7 @@ impl DeliveryError {
             Self::Smtp(source) if source.is_permanent() => ErrorKind::InvalidInput,
             Self::Smtp(source) if source.is_transient() => ErrorKind::ResourceBusy,
             Self::Timeout(_) => ErrorKind::TimedOut,
-            Self::Unrecorded { source, .. } => source.as_ref().map_or(ErrorKind::Interrupted, StoreError::kind),
+            Self::Unrecorded { source, .. } => source.kind(),
             Self::Request(_) | Self::Smtp(_) => ErrorKind::Other,
         }
     }

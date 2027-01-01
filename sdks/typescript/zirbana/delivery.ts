@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { hash } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { setImmediate } from 'node:timers/promises';
 import { inspect } from 'node:util';
 import type { Payload } from '#connections';
 import type { Duration } from '#definition';
-import { createRequests, encode, encodeNumber, type Written } from '#exchange';
-import { describeFailure, explain, isRefused } from '#failure';
+import { encode, encodeNumber, type Written } from '#exchange';
+import { describeFailure, explain } from '#failure';
 import type { Action, Answer, CancellationReason, Envelope, Operation, Request, Reservation, Response } from '#protocol';
 import { type Awaitable, type BeginTransaction, commit, CommitUnknownError, selected, type Transaction, type TransactionOf } from '#transaction';
 
@@ -151,7 +152,7 @@ const startAttempt = <Message>(source: string, { headers, payload, deadline, pos
     const { id, delivery, attempt } = lease;
     const cancellation = new AbortController();
     const revocation = new AbortController();
-    const requests = createRequests<Answer>(revocation.signal);
+    const waiting = new Map<number, PromiseWithResolvers<Answer>>();
     const pauses = new Set<SuspendingOperation>();
     const calls = new Set<Promise<unknown>>();
     let last = 0;
@@ -163,7 +164,19 @@ const startAttempt = <Message>(source: string, { headers, payload, deadline, pos
 
     const tell = (message: Written<Request>): void => { if (!revocation.signal.aborted) write(message); };
 
-    const ask = (request: number, action: Written<Action>): Promise<Answer> => requests.ask(request, () => { write({ call: { delivery, request, action } }); });
+    addAbortListener(revocation.signal, () => { for (const { reject } of waiting.values()) reject(revocation.signal.reason); });
+
+    const ask = async (request: number, action: Written<Action>): Promise<Answer> => {
+        revocation.signal.throwIfAborted();
+        const reply = Promise.withResolvers<Answer>();
+        waiting.set(request, reply);
+        try {
+            write({ call: { delivery, request, action } });
+            return await reply.promise;
+        } finally {
+            waiting.delete(request);
+        }
+    };
 
     const findEnclosing = (): number | undefined => {
         const around = enclosing.getStore();
@@ -232,7 +245,6 @@ const startAttempt = <Message>(source: string, { headers, payload, deadline, pos
     });
 
     const confirm = async (request: number, lost: { readonly error: unknown } | null): Promise<Answer> => {
-        if (lost !== null && isRefused(lost.error)) throw lost.error;
         const answer = await ask(request, 'read').catch((cause: unknown) => {
             throw lost === null ? cause : new CommitUnknownError(id, delivery, { cause: new AggregateError([lost.error, cause]) });
         });
@@ -345,8 +357,8 @@ const startAttempt = <Message>(source: string, { headers, payload, deadline, pos
     };
     return {
         settled: settle(),
-        answer: ({ request, value }: Events['answer']): void => { requests.answer(request, value); },
-        refuse: ({ request, reason }: Events['refused']): void => { requests.refuse(request, new Error(reason)); },
+        answer: ({ request, value }: Events['answer']): void => { waiting.get(request)?.resolve(value); },
+        refuse: ({ request, reason }: Events['refused']): void => { waiting.get(request)?.reject(new Error(reason)); },
         cancel: (reason: CancellationReason): void => { cancellation.abort(reason); },
         revoke: (reason: CancellationReason): void => {
             revocation.abort(cancellation.signal.reason ?? reason);

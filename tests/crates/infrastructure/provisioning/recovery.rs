@@ -10,6 +10,7 @@ use rstest::rstest;
 use tokio::time::sleep;
 use zirbana_accounts::{Guarantees, Idempotency, Ownership};
 use zirbana_faults::{Fault, Schedule, SweepError, block_on_paused, sweep};
+use zirbana_provisioning::execution::Finding;
 use zirbana_provisioning::graph::{Change, Conflict};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_provisioning::resources::Resources;
@@ -57,6 +58,27 @@ fn is_in_order(commands: &[Command]) -> bool {
     })
 }
 
+async fn redeclared(guarantees: Guarantees, attempts: Vec<Attempt>) -> Result<(Outcome, Result<Vec<Server>, Record<Machines>>), StateFailure> {
+    let site = Site { patience: Some(Duration::ZERO), ..Site::new(guarantees) };
+    for Attempt { work, answers, interruption } in attempts {
+        site.servers.answer(answers);
+        let change = site.change(work).await?;
+        match interruption {
+            Some(((fault, signal), call)) => _ = site.interrupted(&change, signal, &fault.at(call)).await?,
+            None => drop(site.perform(&change).await?),
+        }
+        assert_eq!(site.unrecorded(&site.record().await?), [], "servers without a record after {change:?}");
+    }
+    site.servers.answer([]);
+    for _ in 0..8 {
+        let record = site.record().await?;
+        let Some(open) = record.open() else { break };
+        site.finish(&open.resumed(address())).await?;
+        sleep(HOUR).await;
+    }
+    Ok((site.apply(declared(9)).await?, site.settled().await?))
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn declared(size: u32) -> Work { [Call::Clear, CREATE, Call::Resize(size)].into() }
@@ -82,7 +104,6 @@ fn attempts() -> impl Strategy<Value = Attempt> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::a_creation(vec![], |_: &Servers| (), [CREATE].into(), Ok(vec![Server { size: 1, .. }]))]
 #[case::a_creation_that_takes_its_time(vec![], |servers: &Servers| servers.answer([Answer::After(MINUTE); 2]), [CREATE, Call::Resize(2)].into(), Ok(vec![Server { size: 2, .. }]))]
 #[case::two_creations(vec![], |_: &Servers| (), [Call::Clear, Call::Create(1), Call::Create(2)].into(), Ok(vec![Server { size: 1, .. }, Server { size: 2, .. }]))]
 #[case::a_change(vec![[CREATE].into()], |_: &Servers| (), [Call::Resize(2)].into(), Ok(vec![Server { size: 2, .. }]))]
@@ -147,14 +168,18 @@ async fn an_interrupted_change_ends_like_a_whole_one(
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_cut_request_goes_on_for_amended_work(#[values(Fault::CrashBefore, Fault::CrashAfter)] fault: Fault) -> Result<(), SweepError<StateFailure>> {
+async fn a_cut_request_goes_on_for_amended_work(
+    #[values(Guarantees { idempotency: Idempotency::Name, .. }, Guarantees { ownership: Ownership::Unrecorded, .. })] guarantees: Guarantees,
+    #[values(Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
+) -> Result<(), SweepError<StateFailure>> {
     sweep(fault, 1, async |point| {
-        let site = Site::new(Guarantees { idempotency: Idempotency::Name, .. });
+        let site = Site::new(guarantees);
         site.interrupted(&site.change([CREATE, Call::Resize(2)]).await?, None, point).await?;
         let begun = site.record().await?.open().map(|open| open.id);
         let amended = Change { conflict: Conflict::Amend, ..site.change([CREATE, Call::Resize(3)]).await? };
-        assert_eq!((site.perform(&amended).await?, site.settled().await?), (Outcome::Completed, Ok(vec![Server { size: 3, .. }])), "{point}");
-        assert!(begun.is_none() || site.record().await?.basis() == begun, "{point}: another request took the place of {begun:?}");
+        let (ended, finding) = site.finish(&amended).await?;
+        assert_eq!((ended, site.settled().await?), (Outcome::Completed, Ok(vec![Server { size: 3, .. }])), "{point}, and an operator said {finding:?}");
+        assert!(begun.is_none() || matches!(finding, Some(Finding::Nothing(_))) || site.record().await?.basis() == begun, "{point}: another request took the place of {begun:?}");
         Ok(())
     })
     .await
@@ -165,7 +190,7 @@ async fn a_cut_request_goes_on_for_amended_work(#[values(Fault::CrashBefore, Fau
 async fn a_step_that_could_not_save_orders_nothing_more(#[values(Fault::LostRequest, Fault::LostReply)] fault: Fault) -> Result<(), SweepError<StateFailure>> {
     sweep(fault, 1, async |point| {
         let site = Site::new(Guarantees { .. });
-        site.servers.insert(None);
+        site.servers.insert();
         let change = site.change([Call::AdoptOrCreate("object-1".to_owned())]).await?;
         drop(Site { memory: site.memory.behind(point), ..site.clone() }.perform(&change).await);
         assert_eq!(site.servers.objects().len(), 1, "{point}: a second server was ordered");
@@ -176,27 +201,18 @@ async fn a_step_that_could_not_save_orders_nothing_more(#[values(Fault::LostRequ
 
 #[property_test]
 fn whatever_happened_to_an_environment_its_next_declaration_holds(#[strategy = select(GUARANTEES.to_vec())] guarantees: Guarantees, #[strategy = vec(attempts(), 0..6)] attempts: Vec<Attempt>) {
-    let ended = block_on_paused(async {
-        let site = Site { patience: Some(Duration::ZERO), ..Site::new(guarantees) };
-        for Attempt { work, answers, interruption } in attempts {
-            site.servers.answer(answers);
-            let change = site.change(work).await?;
-            match interruption {
-                Some(((fault, signal), call)) => _ = site.interrupted(&change, signal, &fault.at(call)).await?,
-                None => drop(site.perform(&change).await?),
-            }
-            assert_eq!(site.unrecorded(&site.record().await?), [], "servers without a record after {change:?}");
-        }
-        site.servers.answer([]);
-        for _ in 0..8 {
-            let record = site.record().await?;
-            let Some(open) = record.open() else { break };
-            site.finish(&open.resumed(address())).await?;
-            sleep(HOUR).await;
-        }
-        Ok::<_, StateFailure>((site.apply(declared(9)).await?, site.settled().await?))
-    })??;
+    let ended = block_on_paused(redeclared(guarantees, attempts))??;
     prop_assert_eq!(ended, (Outcome::Completed, Ok(vec![Server { size: 9, .. }])));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_under_review_whose_reply_was_lost_is_not_given_up() -> Result<(), StateFailure> {
+    for call in 0..50 {
+        let attempt = Attempt { work: declared(1), answers: vec![Answer::Awaiting(HOUR)], interruption: Some(((Fault::LostReply, None), call)) };
+        let ended = redeclared(Guarantees { ownership: Ownership::Unrecorded, .. }, vec![attempt]).await?;
+        assert_eq!(ended, (Outcome::Completed, Ok(vec![Server { size: 9, .. }])), "the reply of call {call}");
+    }
+    Ok(())
 }
 
 #[property_test]

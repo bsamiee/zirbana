@@ -21,7 +21,7 @@ use zirbana_faults::{Failpoint, Fault};
 use zirbana_registry::{PinnedImage, sha256};
 use zirbana_service_manager::supervision::{Reload, Signal};
 
-use super::{BOUND, ENDING, Outcome, Shop, archive, at_each_write, check, on, refusal, restarting, shell};
+use super::{BOUND, ENDING, Outcome, Shop, archive, at_each_write, check, on, restarting, shell};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +44,7 @@ impl Program {
     fn spec(self, shop: &Shop, revision: &Revision, text: &str) -> ContainerSpec {
         let reload = Reload::Command(nev!["sh".to_owned(), "-c".to_owned(), self.reload.to_owned()]);
         let probe = Probe { check: Some(check("cmp -s /etc/key /tmp/loaded")), within: ENDING, .. };
-        let web = shop.program("web", self.serve, HostConfig { restart_policy: Some(restarting(self.restart)), ..HostConfig::default() });
+        let web = shop.program("web", self.serve, restarting(self.restart));
         ContainerSpec { revision: Some(revision.clone()), uploads: vec![key(text)], reload, probe, keeps_predecessor: true, ..web }
     }
 }
@@ -91,10 +91,10 @@ async fn a_file_update_leaves_whole_files_and_nothing_beside_them(#[case] image:
     spec.body.0.entrypoint = spec.body.0.entrypoint.filter(|_| image == spec.image);
     spec.image = image;
     let id = shop.install(&spec).await?;
-    let path = |name: &str| [folder, name].into_iter().filter(|part| !part.is_empty()).join("/");
+    let path = |name: &str| format!("{folder}/{name}");
     let update = async |uploads: &[(&str, u32, &str)], removed: &[&str]| {
         let uploads = uploads.iter().map(|&(name, mode, content)| Upload { path: path(name), mode, bytes: content.as_bytes().to_vec().into(), .. }).collect();
-        shop.update_files(&id, &FileUpdate { uploads, removed: removed.iter().map(|name| path(name)).collect(), .. }).await
+        shop.update_files(&id, FileUpdate { uploads, removed: removed.iter().map(|name| path(name)).collect(), .. }).await
     };
     let extent = async || shop.download_archive(&id, folder, &mut sink()).await;
     let read = async |name: &str| shop.read_file(&id, &path(name)).await;
@@ -183,7 +183,7 @@ async fn a_file_changes_only_when_the_program_handles_the_signal_to_reload_it() 
     let shop = Shop::open("reload")?;
     let apply = async |text: &str| {
         let containers = programs.map(|(name, script, init, _)| {
-            let host = HostConfig { init: Some(init), restart_policy: Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED)), ..HostConfig::default() };
+            let host = HostConfig { init: Some(init), ..restarting(RestartPolicyNameEnum::UNLESS_STOPPED) };
             nev![ContainerSpec { uploads: vec![key(text)], ..shop.program(name, script, host) }]
         });
         shop.converge(&Desired { containers: containers.into(), .. }).await
@@ -240,18 +240,18 @@ async fn a_fence_that_closes_leaves_a_container_as_it_was(#[case] serves: bool, 
 async fn an_uploaded_file_gets_the_owner_its_image_knows_and_takes_no_place_that_is_taken() -> Outcome<()> {
     const KNOWN: &str = r#"
         nobody=$(id -u nobody)
-        echo "own $(id -u):$(id -g)"
-        echo "named $nobody:$(id -g nobody)"
-        echo "grouped $nobody:$(id -g daemon)"
-        echo "numbered 4000:0"
-        echo "linked $nobody:$(id -g nobody)""#;
+        echo "own $(id -u):$(id -g) 600"
+        echo "named $nobody:$(id -g nobody) 600"
+        echo "grouped $nobody:$(id -g daemon) 600"
+        echo "numbered 4000:0 600"
+        echo "linked $nobody:$(id -g nobody) 600""#;
     let named = |user: &str, group: Option<&str>| FileOwner::Named { user: user.to_owned(), group: group.map(str::to_owned) };
     let upload = |path: &str, owner| Upload { path: path.to_owned(), owner, bytes: b"key".to_vec().into(), .. };
     let shop = Shop::open("files")?;
     let taken = Upload { exclusive: true, ..upload("/etc/passwd", FileOwner::Container) };
     let web = ContainerSpec { uploads: vec![taken], ..shop.echoing("web") };
     for refused in [shop.install(&web).await, shop.create(&web).await] {
-        assert_matches!(refusal(refused)?, DockerError::Occupied { path, .. } if path == "/etc/passwd");
+        assert_matches!(refused, Err(DockerError::Occupied { path, .. }) if path == "/etc/passwd");
     }
     assert_eq!(shop.summaries().await?, []);
 
@@ -260,7 +260,7 @@ async fn an_uploaded_file_gets_the_owner_its_image_knows_and_takes_no_place_that
     let id = shop.install(&ContainerSpec { uploads, ..shop.echoing("web") }).await?;
     docker(&["exec", "--user", "0", &id, "sh", "-c", "cd /etc && mv passwd accounts && ln -s accounts passwd"], "")?;
     shop.upload(&id, &[upload("/tmp/linked", named("nobody", None))]).await?;
-    let owners = shop.commands(&id).exec(shell("cd /tmp && stat -c '%n %u:%g' own named grouped numbered linked")).await?;
+    let owners = shop.commands(&id).exec(shell("cd /tmp && stat -c '%n %u:%g %a' own named grouped numbered linked")).await?;
     assert_eq!(String::from_utf8(owners)?, String::from_utf8(shop.commands(&id).exec(shell(KNOWN)).await?)?);
     Ok(())
 }

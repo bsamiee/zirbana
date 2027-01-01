@@ -268,11 +268,6 @@ impl<R: Resources> Graph<R> {
         })
     }
 
-    pub fn carries(&self, release: Uuid, address: &R::Address, record: &Record<R>) -> bool {
-        let planned = self.find(address).filter(|change| change.recorded).map(|change| Request::planned(change, BTreeMap::new(), Some(release)));
-        planned.zip(record.last()).is_some_and(|(planned, last)| last.release == planned.release && last.has_work_of(&planned) && last.has_edges_of(&planned))
-    }
-
     pub fn metered(&self) -> impl Iterator<Item = &Price> {
         let metered = self.changes().flat_map(|change| &change.cost).flatten().filter(|price| matches!(price.charge, Charge::Metered { .. }));
         metered.sorted_by_key(|price| &price.product).dedup()
@@ -282,20 +277,14 @@ impl<R: Resources> Graph<R> {
         Graph(self.0.into_iter().map(|change| Change { work: work(&change.address, change.work), observed: change.observed.map(&observed), ..change }).collect())
     }
 
-    pub fn select(mut self, chosen: impl Fn(&Change<R>) -> bool) -> (Self, BTreeSet<R::Address>) {
+    pub fn select(mut self, chosen: impl Fn(&Change<R>) -> bool) -> Self {
         let mut included = BTreeSet::new();
         self.iter().rev().for_each(|change| {
             let selected = chosen(change) || included.contains(&change.address);
             included.extend(selected.then(|| change.prerequisites().chain([&change.address]).cloned()).into_iter().flatten());
         });
-        let mut affected = BTreeSet::new();
-        self.0.retain(|change| {
-            let selected = included.contains(&change.address);
-            let reached = !selected && change.prerequisites().any(|needed| included.contains(needed) || affected.contains(needed));
-            affected.extend(reached.then(|| change.address.clone()));
-            selected
-        });
-        (self, affected)
+        self.0.retain(|change| included.contains(&change.address));
+        self
     }
 }
 

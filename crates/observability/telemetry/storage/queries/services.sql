@@ -1,20 +1,20 @@
-WITH selected AS (
-    SELECT kind, path AS route, method, failed, last - first AS duration, namespace, environment, checkout, service, process, deployment, iif(?1 ->> 'baseline' IS NULL, version, NULL) AS version
-    FROM telemetry_latest
-    WHERE kind IS NOT NULL AND last BETWEEN ?1 ->> 'since' AND ?1 ->> 'until' AND batch > ?1 ->> 'after' AND resource IN (SELECT value FROM json_each(?1, '$.resources'))
-        AND ifnull(trace = unhex(?1 ->> 'trace', '-'), ?1 ->> 'trace' IS NULL) AND (?1 ->> 'route' IS NULL OR ?1 ->> 'route' IN (path, address))
-), grouped AS (
-    SELECT *, json_array(namespace, environment, checkout, service, process, kind, route, method, version) AS identity,
-           count(*) AS requests, sum(failed) AS failures, jsonb_group_array(duration ORDER BY duration) AS durations
-    FROM selected GROUP BY identity, deployment
-), timed AS (
-    SELECT *, (
-        SELECT json_insert(json_group_object(name, json_object('value', seconds, 'low', seconds, 'high', seconds)), '$.succeeded', requests - failures, '$.failed', failures, '$.unknown', 0)
-        FROM (SELECT column1 AS name, (durations ->> ((requests * column2 + 99) / 100 - 1)) / 1e9 AS seconds FROM (VALUES ('p50', 50), ('p95', 95), ('p99', 99)))
-    ) AS timing
-    FROM grouped
+with grouped as (
+    select json_object('service.namespace', attributes ->> 'service.namespace', 'deployment.environment.name', attributes ->> 'deployment.environment.name', 'zirbana.checkout',
+           attributes ->> 'zirbana.checkout', 'service.name', attributes ->> 'service.name', 'zirbana.process', attributes ->> 'zirbana.process') as program,
+           kind, route, method, attributes ->> 'deployment.id' as deployment, iif(?1 ->> 'baseline' is null, attributes ->> 'service.version') as version,
+           count(*) as requests, sum(failed) as failures, jsonb_group_array(last - first order by last - first) as durations
+    from telemetry_latest
+    where kind is not null and last between ?1 ->> 'since' and ?1 ->> 'until' and batch > ?1 ->> 'after' and resource in (select value from json_each(?1, '$.resources'))
+        and trace is ifnull(unhex(?1 ->> 'trace', '-'), trace) and (?1 ->> 'route' is null or ?1 ->> 'route' in (route, address))
+    group by program, kind, route, method, deployment, version
+), timed as materialized (
+    select *, (
+        select json_insert(json_group_object(name, json_object('value', seconds, 'low', seconds, 'high', seconds)), '$.succeeded', requests - failures, '$.failed', failures, '$.unknown', 0)
+        from (select column1 as name, (durations ->> ((requests * column2 + 99) / 100 - 1)) / 1e9 as seconds from (values ('p50', 50), ('p95', 95), ('p99', 99)))
+    ) as timing
+    from grouped
 )
-SELECT namespace, environment, checkout, service, process, kind, route, method, ifnull(?1 ->> 'deployment', deployment) AS deployment, version, count(*) OVER () AS total,
-       max(timing) FILTER (WHERE deployment IS ifnull(?1 ->> 'deployment', deployment)) AS latency, max(timing) FILTER (WHERE deployment = ?1 ->> 'baseline') AS baseline
-FROM timed GROUP BY identity, iif(?1 ->> 'baseline' IS NULL, deployment, NULL)
-ORDER BY namespace, environment, checkout, service, process, kind, route, method, deployment, version LIMIT ?1 ->> 'limit'
+select json_set(program, '$."deployment.id"', ifnull(?1 ->> 'deployment', deployment), '$."service.version"', version) as resource, kind, route, method, count(*) over () as total,
+       max(timing) filter (where deployment is ifnull(?1 ->> 'deployment', deployment)) as latency, max(timing) filter (where deployment = ?1 ->> 'baseline') as baseline
+from timed group by program, kind, route, method, version, iif(?1 ->> 'baseline' is null, deployment)
+order by program, kind, route, method, deployment, version limit ?1 ->> 'limit'

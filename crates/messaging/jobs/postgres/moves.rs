@@ -1,7 +1,7 @@
 use core::time::Duration;
 use std::io::ErrorKind;
 
-use futures::{TryStreamExt, future::OptionFuture};
+use futures::TryStreamExt;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use serde::de::IgnoredAny;
@@ -26,7 +26,7 @@ pub enum Step {
     Freeze(Uuid),
     Copy(Uuid),
     Release(Uuid),
-    Open(Uuid),
+    Open,
     Withdraw(Uuid),
     Thaw(Uuid),
     Settled,
@@ -38,7 +38,7 @@ impl Step {
         let arrival = arriving.and_then(|arriving| arriving.former.get(&source.origin)).copied();
         match (held, arriving.map(|arriving| (arriving.stage, arriving.route))) {
             (None, Some((Stage::Reserved(from), id))) if from == source.origin => Ok(Self::Withdraw(id)),
-            (None, Some((Stage::Arrived(from), id))) if from == source.origin => Ok(Self::Open(id)),
+            (None, Some((Stage::Arrived(from), _))) if from == source.origin => Ok(Self::Open),
             (None, Some((Stage::Serving, _))) if arrival.is_some() => Ok(Self::Settled),
             (None, _) => Err(Obstacle::NotStored),
             (Some(held), _) if held.definition.is_stream() != is_stream => Err(Obstacle::OtherKind),
@@ -136,12 +136,6 @@ pub struct Preview {
     pub leases: Vec<LiveLease>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Review {
-    pub next: Result<Step, Obstacle>,
-    pub preview: Option<Preview>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Blocker {
     #[display("handlers at its former database still run, and no other starts there: {}", _0.iter().join(", "))]
@@ -235,20 +229,23 @@ pub struct Move<'connection> {
 }
 
 impl<'connection> Move<'connection> {
-    pub async fn review(&mut self) -> Result<Review, JobsError> {
-        let (definition, [source, target]) = (self.definition, self.observe().await?);
-        let home = holder(&definition.name, [(&mut self.source, &source), (&mut self.target, &target)]);
-        let preview = OptionFuture::from(home.map(|End { schema, connection, .. }| schema.preview_move(&mut **connection, definition))).await.transpose()?;
-        Ok(Review { next: Step::next(&definition.name, definition.location.stream.is_some(), &source, &target), preview })
+    pub async fn run(&mut self, within: Duration) -> Result<Arrival<'_, 'connection>, MoveError> {
+        let QueueDefinition { name, location, .. } = self.definition;
+        let (_, target) = self.follow(|source, target| Step::next(name, location.stream.is_some(), source, target), Instant::now() + within).await?;
+        Ok(Arrival { moving: self, route: target.queues.get(name).map(|arrived| arrived.route), receiver: target.receiver(name) })
     }
 
-    pub async fn run(&mut self, within: Duration) -> Result<Arrival<'_, 'connection>, MoveError> {
-        let (until, QueueDefinition { name, location, .. }, mut former) = (Instant::now() + within, self.definition, None);
-        let (id, receiver) = loop {
+    pub async fn give_up(&mut self) -> Result<bool, MoveError> {
+        let name = &self.definition.name;
+        let (is_undone, _) = self.follow(|source, target| Step::back(name, source, target), Instant::now()).await?;
+        Ok(is_undone)
+    }
+
+    async fn follow(&mut self, decide: impl Fn(&Installation, &Installation) -> Result<Step, Obstacle>, until: Instant) -> Result<(bool, Installation), MoveError> {
+        let (name, mut has_acted) = (&self.definition.name, false);
+        loop {
             let [source, target] = self.observe().await?;
-            let step = Step::next(name, location.stream.is_some(), &source, &target).and_then(|step| (former != Some(step)).ok_or(Obstacle::Unfinished).map(|()| step));
-            let step = step.map_err(|obstacle| self.refused(obstacle))?;
-            match step {
+            match decide(&source, &target).map_err(|obstacle| MoveError::Refused { queue: name.clone(), obstacle })? {
                 Step::Reserve => self.reserve(&source, &target).await?,
                 Step::Freeze(id) => self.freeze(id, &source, &target, until).await?,
                 Step::Copy(id) => {
@@ -260,27 +257,12 @@ impl<'connection> Move<'connection> {
                     let IgnoredAny = ask!(self.source.schema, &mut *self.source.connection, "jobs.release_queue($1, $2)", name, id);
                 }
                 Step::Withdraw(id) => drop(self.target.forget(name, Some(id), Some(self.source.name)).await?),
-                Step::Open(id) => break (Some(id), target.receiver(name)),
-                Step::Thaw(_) | Step::Settled => break (None, target.receiver(name)),
+                Step::Thaw(id) => drop(self.source.forget(name, Some(id), None).await?),
+                Step::Open | Step::Settled => break Ok((has_acted, target)),
             }
-            former = Some(step);
-        };
-        Ok(Arrival { moving: self, id, receiver })
-    }
-
-    pub async fn give_up(&mut self) -> Result<bool, MoveError> {
-        let (name, mut is_undone) = (self.definition.name.as_str(), false);
-        loop {
-            let [source, target] = self.observe().await?;
-            is_undone |= match Step::back(name, &source, &target).map_err(|obstacle| self.refused(obstacle))? {
-                Step::Withdraw(id) => self.target.forget(name, Some(id), Some(self.source.name)).await?,
-                Step::Thaw(id) => self.source.forget(name, Some(id), None).await?,
-                Step::Reserve | Step::Freeze(_) | Step::Copy(_) | Step::Release(_) | Step::Open(_) | Step::Settled => break Ok(is_undone),
-            };
+            has_acted = true;
         }
     }
-
-    fn refused(&self, obstacle: Obstacle) -> MoveError { MoveError::Refused { queue: self.definition.name.clone(), obstacle } }
 
     async fn observe(&mut self) -> Result<[Installation; 2], JobsError> {
         let Self { source, target, definition } = self;
@@ -299,7 +281,6 @@ impl<'connection> Move<'connection> {
     async fn reserve(&mut self, source: &Installation, target: &Installation) -> Result<(), JobsError> {
         let (QueueDefinition { name, location, .. }, End { schema, connection, .. }) = (self.definition, &mut self.target);
         let (Receiver { origin, former }, route) = (source.receiver(name), target.queues.get(name).map(|arriving| arriving.route));
-        let former = former.into_iter().collect::<Vec<_>>();
         let IgnoredAny = ask!(schema, &mut **connection, "jobs.reserve_queue($1, $2, $3, $4, $5)", name, route, location.stream.is_some(), origin, former);
         Ok(())
     }
@@ -348,21 +329,19 @@ impl<'connection> Move<'connection> {
 #[must_use = "the target gives no leases until `open`"]
 pub struct Arrival<'moving, 'connection> {
     moving: &'moving mut Move<'connection>,
-    id: Option<Uuid>,
+    route: Option<Uuid>,
     receiver: Receiver,
 }
 
 impl Arrival<'_, '_> {
-    pub async fn redirect(&mut self, schema: &Schema, sender: &mut PgConnection) -> Result<bool, JobsError> {
+    pub async fn redirect(&mut self, schema: &Schema, sender: &mut PgConnection) -> Result<(), JobsError> {
         let (Move { target, definition: QueueDefinition { name, .. }, .. }, Receiver { origin, former }) = (&mut *self.moving, &self.receiver);
-        let former = former.iter().copied().collect::<Vec<_>>();
-        let is_changed = ask!(schema, &mut *sender, "jobs.redirect($1, $2, $3, $4)", name, target.name, origin, former);
-        target.receive(name, schema, sender).await?;
-        Ok(is_changed)
+        let IgnoredAny = ask!(schema, &mut *sender, "jobs.redirect($1, $2, $3, $4)", name, target.name, origin, former);
+        target.receive(name, schema, sender).await
     }
 
-    pub async fn open(self) -> Result<Holdings, JobsError> {
-        let Self { moving: Move { source: End { schema, connection, .. }, target, definition: QueueDefinition { name, .. } }, id, receiver: Receiver { origin, former } } = self;
+    pub async fn open(self) -> Result<(), JobsError> {
+        let Self { moving: Move { source: End { schema, connection, .. }, target, definition: QueueDefinition { name, .. } }, route, receiver: Receiver { origin, former } } = self;
         let IgnoredAny = ask!(
             schema,
             &mut **connection,
@@ -370,12 +349,10 @@ impl Arrival<'_, '_> {
             name,
             target.name,
             origin,
-            former.into_iter().collect::<Vec<_>>()
+            former
         );
         target.receive(name, schema, connection).await?;
-        let holdings = ask!(target.schema, &mut *target.connection, "jobs.holdings($1)", name);
-        target.forget(name, id, None).await?;
-        Ok(holdings)
+        target.forget(name, route, None).await.map(drop)
     }
 }
 
@@ -405,22 +382,12 @@ impl Schema {
         Ok(ask!(
             self,
             executor,
-            "EXISTS (SELECT FROM jobs.queue q JOIN jobs.outbox o ON o.queue = q.name AND o.sent_at <= $3 AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL
+            "EXISTS (SELECT FROM jobs.queue q JOIN jobs.outbox o ON o.queue = q.name AND o.sent_at <= $3 AND o.settled_at IS NULL
                      WHERE q.name = $1 AND q.destination = $2 AND q.stage = 'sending')",
             queue,
             destination,
             jiff_sqlx::Timestamp::from(begun)
         ))
-    }
-}
-
-pub(super) fn holder<Place>(queue: &str, [(source, departing), (target, arriving)]: [(Place, &Installation); 2]) -> Option<Place> {
-    let stage = |installation: &Installation| installation.queues.get(queue).map(|stored| stored.stage);
-    match (stage(departing), stage(arriving)) {
-        (Some(Stage::Serving | Stage::Closing(_)), _) => Some(source),
-        (_, Some(Stage::Serving | Stage::Arrived(_))) => Some(target),
-        (Some(Stage::Frozen(_)), _) => Some(source),
-        (..) => None,
     }
 }
 

@@ -10,13 +10,13 @@ use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 use zirbana_docker::containers::{Container, events::Action, files::Upload, health::Probe, published_ports};
-use zirbana_docker::projects::plan::{Desired, at_once};
+use zirbana_docker::projects::plan::Desired;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, DockerError};
 use zirbana_docker_tests::{Call, events_during};
 use zirbana_faults::{Failpoint, Fault, Pause};
 
-use super::{ENDING, ORDERS, Outcome, PORT, STORED, Shop, at_each_write, check, echoed, orders, published, shell, words};
+use super::{ENDING, ORDERS, Outcome, PORT, STORED, Shop, at_each_write, check, echoed, orders, publishing, shell};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,7 +61,7 @@ impl Deployment {
         let volume = |source, target: &str| Mount { typ: Some(MountType::VOLUME), source, target: Some(target.to_owned()), ..Mount::default() };
         let mounts = [Some(volume(Some(self.project.container_name("data")), "/data")), removes_itself.then(|| volume(None, "/scratch/"))];
         let mounts = Some(mounts.into_iter().flatten().filter(|_| name == "store").collect());
-        let host = HostConfig { mounts, auto_remove: Some(removes_itself), port_bindings: publishes.then(|| published(None)), ..HostConfig::default() };
+        let host = HostConfig { mounts, auto_remove: Some(removes_itself), port_bindings: publishing(None).port_bindings.filter(|_| publishes), ..HostConfig::default() };
         let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT} && test ! -e /tmp/refused"))), within: ENDING, .. };
         let uploads = removes_itself.then(|| Upload { path: REVISION.to_owned(), bytes: revision.as_bytes().to_vec().into(), .. }).into_iter().collect();
         ContainerSpec { probe, uploads, keeps_predecessor: former == Former::Stays, started, ..self.service(name, Some(vec![format!("REVISION={revision}")]), host) }
@@ -73,7 +73,7 @@ impl Deployment {
         let observed = self.observe().await?;
         let serving = observed.containers.iter().filter(|held| used.contains(&revision(held))).map(|held| held.id.clone()).collect();
         let plan = self.plan(&Desired { containers: NEVec::try_from_slice(specs).into_iter().collect(), serving, .. }, &observed)?;
-        self.apply(plan, at_once).await.into_result().map(drop)
+        self.apply(plan).await.map(drop)
     }
 
     async fn converge(&self, revision: &str) -> Result<(), DockerError> { Box::pin(self.release(&self.specs(revision), &[])).await }
@@ -87,7 +87,7 @@ impl Deployment {
             let endpoint = held.inspection.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&network));
             let is_named = endpoint.into_iter().flat_map(|endpoint| endpoint.aliases.iter().flatten()).any(|alias| self.shape.names.contains(&alias.as_str()));
             let service = held.name.rsplit('.').next().filter(|_| current.contains(held.id.as_str())).map(str::to_owned);
-            Ok::<_, DockerError>(Version { service, revision: revision(held).to_owned(), answers: is_named && held.is_running() && self.readiness(held).await?.is_none() })
+            Ok::<_, DockerError>(Version { service, revision: revision(held).to_owned(), answers: is_named && held.is_running() && self.readiness(held, Duration::ZERO).await?.1.is_none() })
         });
         Ok(join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().sorted().collect())
     }
@@ -137,7 +137,7 @@ impl Operation {
             Self::Release => trial.converge(next).await,
             Self::FailedRelease => {
                 let mut specs = trial.specs(next);
-                specs.last_mut().into_iter().for_each(|last| last.probe = never_ready());
+                specs.last_mut().into_iter().for_each(|last| last.probe = Probe { check: Some(check("false")), within: Duration::from_millis(500), .. });
                 match trial.release(&specs, &[]).await {
                     Err(DockerError::NotReady { .. }) => Ok(()),
                     ended => ended,
@@ -149,13 +149,6 @@ impl Operation {
             },
         }
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Moment(Fault, usize, fn(&Call) -> bool);
-
-impl Moment {
-    const INSTALLED: Self = Self(Fault::CrashAfter, 1, Call::is_rename);
 }
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -174,10 +167,6 @@ fn revision(held: &Container) -> &str {
     let environment = held.inspection.config.as_ref().and_then(|config| config.env.as_deref()).unwrap_or_default();
     environment.iter().find_map(|entry| entry.strip_prefix("REVISION=")).unwrap_or_default()
 }
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn never_ready() -> Probe { Probe { check: Some(check("false")), within: Duration::from_millis(500), .. } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -283,23 +272,34 @@ async fn a_release_held_up_at_any_write_leaves_a_newer_one_alone(#[case] shape: 
 }
 
 #[rstest]
-#[case::a_successor_ends_before_docker_would_restart_it(WEB, Deployment::end_successor, &["first"], ErrorKind::Other, Moment(Fault::DelayedRequest, 0, Call::is_update))]
-#[case::the_former_version_removes_itself(Shape { former: Former::RemovesItself, ..WEB }, Deployment::remove_former, &["second"], _, Moment(Fault::DelayedRequest, 0, Call::is_connect))]
+#[case::a_successor_ends_before_docker_would_restart_it(WEB, Deployment::end_successor, &["first"], ErrorKind::Other, Fault::DelayedRequest.at(0), Call::is_update)]
+#[case::the_former_version_removes_itself(Shape { former: Former::RemovesItself, ..WEB }, Deployment::remove_former, &["second"], _, Fault::DelayedRequest.at(0), Call::is_connect)]
 #[case::one_that_never_started_removes_itself(
     Shape { former: Former::RemovesItself, starts: false, ..WEB },
     Deployment::remove_former,
     &["second"],
     _,
-    Moment(Fault::DelayedRequest, 0, Call::is_rename)
+    Fault::DelayedRequest.at(0),
+    Call::is_rename
 )]
-#[case::somebody_removes_the_former_version(WEB, Deployment::remove_former, &[], ErrorKind::ResourceBusy, Moment(Fault::DelayedRequest, 0, Call::is_rename))]
+#[case::somebody_removes_the_former_version(WEB, Deployment::remove_former, &[], ErrorKind::ResourceBusy, Fault::DelayedRequest.at(0), Call::is_rename)]
 #[case::the_former_version_is_withdrawn_in_the_middle_of_its_way_back(
     STORE,
     async |trial: &Deployment| trial.withdraw(&trial.version("first").await?.id).await,
     &["first"],
     _,
-    Moment(Fault::CrashAfter, 0, Call::is_remove),
+    Fault::CrashAfter.at(0),
+    Call::is_remove,
     Operation::FailedRelease
+)]
+#[case::an_installed_successor_is_withdrawn(KEPT, async |trial: &Deployment| trial.withdraw(&trial.version("second").await?.id).await, &["first"])]
+#[case::an_installed_successor_is_withdrawn_and_then_the_version_that_replaced_none(
+    KEPT,
+    async |trial: &Deployment| {
+        trial.withdraw(&trial.version("second").await?.id).await?;
+        trial.withdraw(&trial.version("first").await?.id).await
+    },
+    &[]
 )]
 #[case::an_installed_successor_ended(WEB, async |trial: &Deployment| trial.end_successor().and_then(|()| trial.converge("second")).await, &["second"])]
 #[case::an_installed_successor_refuses(
@@ -353,11 +353,11 @@ async fn a_release_goes_by_what_happened_to_its_containers_and_the_next_one_inst
     #[case] meanwhile: impl AsyncFn(&Deployment) -> Result<(), DockerError>,
     #[case] serving: &[&str],
     #[case(opt)] refusal: Option<ErrorKind>,
-    #[case(default(Moment::INSTALLED))] moment: Moment,
+    #[case(default(Fault::CrashAfter.at(1)))] point: Arc<Failpoint>,
+    #[case(default(Call::is_rename))] is_moment: fn(&Call) -> bool,
     #[case(default(Operation::Release))] operation: Operation,
 ) -> Outcome<()> {
-    let Moment(fault, call, is_moment) = moment;
-    let (trial, point) = (Deployment::open(shape)?, fault.at(call));
+    let trial = Deployment::open(shape)?;
     trial.converge("first").await?;
     let docker = trial.cut(&point, is_moment)?;
     let interrupted = trial.through(&docker);
@@ -390,7 +390,7 @@ async fn a_version_that_stores_is_announced_before_it_stops_and_has_ended_before
                 asked.borrow_mut().extend(leaving.iter().map(|container| (container.name.clone(), container.is_running())));
                 admits.ok_or(DockerError::OwnerTimeout)
             };
-            let failed = trial.apply(plan, announced).await.failed;
+            let failed = trial.apply_with(plan, announced).await.failed;
             assert_eq!((failed.len(), trial.held().await?), (usize::from(!admits), left), "{revision:?}, admitted by its caller: {admits}. {failed:?}");
         }
         Outcome::Ok(())
@@ -423,7 +423,7 @@ async fn a_successor_starts_once_and_its_predecessor_serves_its_clients_until_th
     let trial = Deployment::open(Shape { publishes: true, ..WEB })?;
     let version = |revision| {
         let mut once = ContainerSpec { drain: 20 * ENDING, ..trial.spec("web", revision) };
-        once.body.entrypoint = Some(words(shell(&format!("mkdir /tmp/once && exec nc -lk -p {PORT} -e cat"))));
+        once.body.entrypoint = Some(shell(&format!("mkdir /tmp/once && exec nc -lk -p {PORT} -e cat")).map(str::to_owned).into());
         once
     };
     let mut client = trial.client(&trial.install(&version("first")).await?).await?;

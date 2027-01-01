@@ -1,4 +1,4 @@
-use core::{fmt, iter, net::SocketAddr, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 use std::collections::BTreeSet;
 use std::error::Report;
 use std::io::{self, ErrorKind};
@@ -9,7 +9,7 @@ use itertools::{Either, Itertools};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use zirbana_machine::MachineError;
 use zirbana_registry::RegistryError;
-use zirbana_service_manager::supervision::Signal;
+use zirbana_service_manager::supervision::{Check, Signal};
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::CommandError;
 
@@ -29,8 +29,8 @@ pub enum NotReady {
     Unprobed,
     #[display("{_0}")]
     Failed(CommandError),
-    #[display("its gRPC server at {server} is not ready: {reason}")]
-    Unhealthy { server: SocketAddr, reason: String },
+    #[display("{check} is not ready: {reason}")]
+    Unhealthy { check: Check, reason: String },
     #[display("the host reached no server at published port {} before the deadline", _0.iter().join(", "))]
     Unpublished(BTreeSet<ContainerPort>),
     #[display("its caller stopped waiting")]

@@ -3,68 +3,39 @@ use core::assert_matches;
 use core::iter;
 use core::net::Ipv4Addr;
 use core::time::Duration;
-use std::collections::BTreeMap;
 
 use aws_sdk_s3::primitives::ByteStream;
 use itertools::Itertools;
 use tokio::time::sleep;
 use url::Url;
 use zirbana::daemon::HostDuty;
-use zirbana::literal;
-use zirbana::reference::Segment;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{App, ArchiveDeletion, BackupSchedule, Copies, ResourceKind, RouteTarget, Unnamed, Visibility, app, backups, bucket, identity, image, instance, kv, place, postgres, route};
+use zirbana_declarations::{App, ArchiveDeletion, BackupSchedule, Copies, ResourceKind, Unnamed, app, backups, bucket, image, instance, kv, place, postgres};
 use zirbana_deployment::continuity::Backups;
 use zirbana_object_storage::{Endpoint, REGION};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_valkey::PORT;
 
 use super::reach::CURL;
 use crate::support::deployment::{Deployment, HOST, RECEIPT_RESOLUTION, servers};
 use crate::support::programs::{client, httpd, idle, tenant};
-use crate::support::services::recorded_port;
-use crate::support::stores::{Answer, Tenant, bucket_of, holding};
+use crate::support::stores::{Answer, Login, Tenant, bucket_of, holding};
 use crate::support::{BUSYBOX, Invocation};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn apps_on_the_same_servers_are_refused_repaired_and_released_alone_and_one_that_left_loses_its_logins_but_no_data_with_the_state() -> Outcome {
-    const MISTAKEN: &str = "CREATE TABLE kept (mark missing_type);";
-    const REPAIRED: &str = "CREATE TABLE kept (mark text PRIMARY KEY);";
+async fn an_app_is_released_alone_beside_another_on_its_servers_and_one_that_left_loses_its_logins_but_no_data_with_the_state() -> Outcome {
     const IMPOSSIBLE: &str = "CREATE TABLE kept (mark text PRIMARY KEY, cost integer NOT NULL);";
     let shop = Deployment::start("shared").await?;
     let [machine] = &shop.machines;
     let web = |word: &str| tenant("web").processes("serve", httpd(word).port(8080));
     let reduced = app("blog", image(BUSYBOX)).resources("db", postgres().structure("./sql")).processes("serve", idle());
     let blog = reduced.clone().resources("cart", kv()).resources("files", bucket(Unnamed));
-    let desk = app("desk", image(BUSYBOX)).resources("login", identity()).processes("serve", idle());
-    let serving = |web: &App| shop.serving(web.select("serve"), machine);
-    let declaring = |web: &App| shop.backend().apps(web).environments(serving(web).instances(servers()));
-    let programs = async || -> Outcome<BTreeMap<String, String>> {
-        let apps = machine.components().await?.into_iter().filter(|(address, _)| matches!(address.root(), Segment::App(_)));
-        Ok(apps.map(|(address, id)| (address.to_string(), id)).collect())
-    };
-
-    let (first, next) = (web("first"), web("next"));
-    let signing_in = serving(&first).instances(servers()).routes(route(RouteTarget::identity()).visibility(Visibility::Private));
-    shop.write("sql/kept.sql", MISTAKEN)?;
-    shop.declare(&shop.backend().apps([&first, &blog, &desk]).environments(signing_in))?;
-    let refused = shop.apply().await?;
-    assert!(refused.failures().iter().any(|failure| failure.contains("app:blog/database:db")), "{refused:?}");
-    assert!(refused.withheld().contains("app:desk/process:serve") && refused.withheld().iter().all(|address| !address.starts_with("app:web")), "{refused:?}");
-    assert_eq!((&refused.outcome.released, machine.served(HOST).await?.as_str()), (&[literal!(Name, "web")].into(), "first"), "{refused:?}");
-    let released = programs().await?;
-    assert_eq!(released.keys().collect_vec(), [1, 2].map(|copy| format!("app:web/process:serve/replica:{copy}")).each_ref(), "neither of the other two runs");
-
-    shop.write("sql/kept.sql", REPAIRED)?;
-    let repaired = shop.apply().await?;
-    let of_the_third = repaired.failures().iter().filter(|failure| failure.starts_with("instance:identity")).count();
-    assert_eq!((repaired.outcome.released.contains("blog"), of_the_third), (true, repaired.failures().len()), "what no deployment can run stays refused alone: {repaired:?}");
-    let (blogs, others): (BTreeMap<_, _>, BTreeMap<_, _>) = programs().await?.into_iter().partition(|(address, _)| address.starts_with("app:blog/"));
-    assert_eq!((blogs.len(), others), (1, released), "the repair of one app replaces nothing of its neighbor and does not start the third");
-    let state = shop.state().await?;
+    let declaring = |web: &App| shop.backend().apps(web).environments(shop.serving(&web.select("serve"), machine).instances(servers()));
+    shop.write("sql/kept.sql", "CREATE TABLE kept (mark text PRIMARY KEY);")?;
+    shop.deploy(&declaring(&web("first")).apps(&blog)).await?;
+    let (next, state) = (web("next"), shop.state().await?);
     let [stayed, left] = [Tenant::recorded(&state, "web")?.through(machine).await?, Tenant::recorded(&state, "blog")?.through(machine).await?];
     stayed.write("stayed").await?;
     left.write("before").await?;
@@ -83,12 +54,6 @@ async fn apps_on_the_same_servers_are_refused_repaired_and_released_alone_and_on
     assert_eq!([administrator.read().await?, current.read().await?], [holding(["left"; 3]), holding(["stayed"; 3])], "data of the app that left, and of its neighbor on the same servers");
     current.write("served").await?;
     assert_eq!(machine.served(HOST).await?, "next", "the neighbor answers at its address");
-
-    let [rows, keys, files] = servers();
-    shop.declare(&shop.backend().apps(&next).environments(serving(&next).instances([rows, keys.settings("dir", "/elsewhere"), files.settings("s3.config", "/elsewhere")])))?;
-    let refused = shop.review().await?.failures;
-    let named = [("instance:keys", "dir"), ("instance:files", "s3.config")].map(|(server, option)| refused.iter().any(|failure| failure.contains(server) && failure.contains(option)));
-    assert_eq!(named, [true; 2], "a plan names each server that was given an option of the engine: {refused:?}");
     Ok(())
 }
 
@@ -129,7 +94,7 @@ async fn an_app_reaches_the_keys_and_the_bucket_of_another_machine_over_an_open_
     const GIVEN: &str = "printenv ZIRBANA_FILES_ENDPOINT ZIRBANA_FILES_BUCKET ZIRBANA_FILES_ACCESS_KEY_ID ZIRBANA_FILES_SECRET_ACCESS_KEY";
     let shop = Deployment::on("encrypted", ["web", "store"]).await?;
     let [web, store] = &shop.machines;
-    let carts = client("carts", ServiceEngine::Valkey).resources("cart", kv()).processes("serve", idle());
+    let carts = client("carts", ServiceEngine::KeyValue(zirbana_valkey::Engine::Valkey)).resources("cart", kv()).processes("serve", idle());
     let reader = app("reader", image(CURL)).resources("files", bucket(Unnamed)).processes("serve", idle());
     let servers = [(ResourceKind::Kv, "keys"), (ResourceKind::Bucket, "files")].map(|(kind, name)| instance(kind, name));
     let places = iter::chain([&carts, &reader].map(|app| place(app).on(web)), servers.each_ref().map(|server| place(server).on(store)));
@@ -141,7 +106,7 @@ async fn an_app_reaches_the_keys_and_the_bucket_of_another_machine_over_an_open_
     for (client, script, refusal) in [("one that does not", UNTRUSTING, "certificate verify failed"), ("one without TLS", UNENCRYPTED, "I/O error")] {
         assert_matches!(ask(script), Err(refused) if refused.to_string().contains(refusal), "{client}");
     }
-    let plain = shop.state().await?.services.instances.values().find_map(|server| recorded_port(server, PORT).ok()).ok_or("the key-value server has no recorded port")?;
+    let plain = Login::issued(&shop.state().await?, "carts_cart")?.port;
     let reached = [(store, Ipv4Addr::LOCALHOST), (web, store.address())].map(|(machine, address)| machine.reaches(format_args!("{address}:{plain}")));
     assert_eq!(reached, [true, false], "the port without TLS serves programs of its own machine alone");
 

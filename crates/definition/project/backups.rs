@@ -34,6 +34,8 @@ pub struct Backups {
     pub lock: Option<Duration> = None,
     #[schemars(description = "Distinct credential used to remove expired archives and unfinished uploads. Omit to keep them all.")]
     pub deletion: Option<ArchiveDeletion> = None,
+    #[schemars(description = "Restore scheduled copies into disposable instances, and with `continuous` replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.")]
+    pub rehearsals: Option<Rehearsals> = None,
 }
 
 #[record]
@@ -41,6 +43,19 @@ pub struct ArchiveDeletion {
     #[schemars(description = "Credential variable prefix for deletion. The writer uses a different credential.")]
     pub credential: VariableName,
     #[schemars(description = "Machine that runs retention, for `continuous` too. It must not write archives. Omit to run retention through the operator.")]
+    pub on: Option<Id<{ Kind::Machine }>> = None,
+}
+
+#[record]
+pub struct Rehearsals {
+    #[schemars(description = "Time between rehearsal attempts for each archive subject.")]
+    pub every: Interval,
+    #[schemars(description = "Time since the last successful rehearsal before the alert fires.")]
+    pub fresh_for: Duration,
+    #[schemars(description = "Maximum time for one rehearsal. Defaults to the interval between attempts.")]
+    pub within: Option<Duration> = None,
+    #[schemars(description = "Machine that runs disposable restorations. Defaults to the first shared store, or the first reachable machine in name order. \
+        Continuous archives are replayed on the disk of their own server.")]
     pub on: Option<Id<{ Kind::Machine }>> = None,
 }
 

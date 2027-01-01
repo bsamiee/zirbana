@@ -11,11 +11,10 @@ use aws_sdk_route53::types::{
 use aws_sdk_route53::{Client, config::Builder};
 use aws_smithy_json::codec::JsonCodec;
 use aws_smithy_schema::{codec::Codec, serde::ShapeSerializer};
-use futures::future::{BoxFuture, OptionFuture, join_all, join3};
+use futures::future::{OptionFuture, join_all, join3};
 use futures::stream::{self, TryChunksError};
-use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use hickory_resolver::proto::rr::Name;
-use itertools::Itertools;
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, PROVIDER, items, read_error, submitted, write_error};
@@ -75,24 +74,16 @@ fn read_each<'zones>(account: &'zones Account, zones: impl Stream<Item = Result<
 
 async fn read_zones(account: &Account, ids: Vec<String>) -> Result<Vec<Observation<Zone>>, ProviderError> {
     let client = client(account);
-    let tagged = tag_sets(&client, ids.clone()).await?;
-    let zones = ids.iter().map(async |id| {
-        let answer = present(client.get_hosted_zone().id(id).send().await.map_err(read_error))?;
-        answer.map(|answer| observed(id, &answer, &tagged)).transpose()
+    let answers = ids.into_iter().map(async |id| {
+        let answer = present(client.get_hosted_zone().id(&id).send().await.map_err(read_error))?;
+        Ok::<_, ProviderError>(answer.map(|answer| (id, answer)))
     });
-    join_all(zones).await.into_iter().filter_map(Result::transpose).collect()
-}
-
-fn tag_sets(client: &Client, ids: Vec<String>) -> BoxFuture<'_, Result<Vec<ResourceTagSet>, ProviderError>> {
-    let request = client.list_tags_for_resources().resource_type(TagResourceType::Hostedzone).set_resource_ids(Some(ids.clone()));
-    let read = async move {
-        match present(request.send().await.map_err(read_error))? {
-            Some(answer) => Ok(answer.resource_tag_sets),
-            None if ids.len() == 1 => Ok(Vec::new()),
-            None => join_all(ids.into_iter().map(|id| tag_sets(client, vec![id]))).await.into_iter().flatten_ok().collect(),
-        }
-    };
-    read.boxed()
+    let zones = join_all(answers).await.into_iter().filter_map(Result::transpose).collect::<Result<BTreeMap<_, _>, _>>()?;
+    if zones.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tagged = client.list_tags_for_resources().resource_type(TagResourceType::Hostedzone).set_resource_ids(Some(zones.keys().cloned().collect())).send().await.map_err(read_error)?;
+    zones.iter().map(|(id, answer)| observed(id, answer, tagged.resource_tag_sets())).collect()
 }
 
 fn observed(id: &str, answer: &GetHostedZoneOutput, tagged: &[ResourceTagSet]) -> Result<Observation<Zone>, ProviderError> {
@@ -149,7 +140,7 @@ impl ZoneProvider for Account {
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (id, apex) = (zone.identity.id.as_str(), zone.observed.apex()?);
         let names = keys.map(|keys| keys.iter().map(|key| &key.name).collect());
-        let rows = list_record_sets(self.limits(), names, 300, rows(self, id, None), async |name| rows(self, id, Some(name)).try_collect::<Vec<_>>().await).await?;
+        let rows = list_record_sets(self.limits(), names, 300, |name| rows(self, id, name)).await?;
         let observe = |row: ResourceRecordSet| {
             let key = RecordKey::from_provider(&apex, row.name(), row.r#type().as_str(), PresentationFormat::OCTAL)?;
             let ttl = row.ttl().and_then(|ttl| ttl.try_into().ok());

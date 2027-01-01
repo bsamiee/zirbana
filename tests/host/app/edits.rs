@@ -219,7 +219,7 @@ async fn a_version_that_cannot_build_or_serve_holds_back_who_waits_for_it_alone_
     files.into_iter().try_for_each(|(file, text)| trial.write(file, text))?;
     let shop = |origin: &str| {
         let source = dockerfile("shop/Dockerfile").env("ORIGIN", granted::process(origin).public_url());
-        app("shop", source).processes("web", Process::new().port(8080).keep(kill_on_stop().ready(Ready::http("/").within("3s"))))
+        app("shop", source).processes("web", Process::new().port(8080).keep(kill_on_stop().ready(Ready::http("/")).start_timeout("3s")))
     };
     let (notes, site) = (site("notes", "idle"), trial.static_site("first")?);
     let idle = notes.select("web").address();

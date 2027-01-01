@@ -19,12 +19,6 @@ public sealed record HostingerOrder : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("price", Price), ("template", Template), ("paymentMethod", PaymentMethod), ("postInstallScript", PostInstallScript)];
 }
 
-/// <summary>A VPS plan in the Hostinger billing catalog. Without <c>order</c>, the plan prices the offering and creates nothing.</summary>
-public sealed partial class HostingerVps : Declaration
-{
-    internal HostingerVps(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Hostinger
 {
@@ -32,6 +26,6 @@ public static class Hostinger
     /// <param name="plan">The billing catalog item ID of the VPS plan.</param>
     /// <param name="credential">Credential variable prefix for Hostinger.</param>
     /// <param name="dataCenter">The VPS data center ID. Omit it to discover every VPS data center the account can see. Required with <c>order</c>.</param>
-    public static HostingerVps Vps(string plan, string? credential = null, long? dataCenter = null, HostingerOrder? order = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Capacity Vps(string plan, string? credential = null, long? dataCenter = null, HostingerOrder? order = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Hostinger.Vps", new(sourceFilePath, sourceLineNumber)) { Tag = "hostinger.vps", Fields = [("plan", plan), ("credential", credential), ("dataCenter", dataCenter), ("order", order)] });
 }

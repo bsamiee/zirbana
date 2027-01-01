@@ -14,7 +14,6 @@ use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::serve::fetch;
 use zirbana_telemetry::storage::{Filter, Page, Query, StoreError};
 
-use super::collection;
 use super::monitoring::{self, Message};
 use crate::DeploymentError;
 use crate::host::paths::{EngineHome, Location};
@@ -35,8 +34,8 @@ pub(crate) struct Monitors<'run> {
 
 impl<'run> Monitors<'run> {
     pub(super) fn judges(&self) -> Vec<&'run Id<{ Kind::Machine }>> {
-        let stores = self.stores();
-        if stores.is_empty() { self.installed().filter(|(_, settings)| settings.alerting.is_some()).map(|(id, _)| id).min().into_iter().collect() } else { stores }
+        let known = self.evaluators().into_iter().min().unwrap_or_default();
+        known.into_iter().filter(|judge| !self.state.target(judge.name()).is_down()).collect()
     }
 
     fn installed(&self) -> impl Iterator<Item = (&'run Id<{ Kind::Machine }>, &'run MonitorSettings)> + use<'run> {
@@ -48,12 +47,10 @@ impl<'run> Monitors<'run> {
         })
     }
 
-    fn stores(&self) -> Vec<&'run Id<{ Kind::Machine }>> {
-        let stores = self.installed().filter_map(|(id, settings)| {
-            let position = settings.collecting.as_ref()?.collection.stores.iter().position(|store| store.on == *id)?;
-            Some((position, id))
-        });
-        stores.sorted().map(|(_, id)| id).collect()
+    pub(super) fn evaluators(&self) -> Vec<Vec<&'run Id<{ Kind::Machine }>>> {
+        let stores = self.installed().filter_map(|(id, settings)| Some((settings.collection.as_ref()?.stores.iter().position(|store| store.on == *id)?, id)));
+        let stores = stores.sorted().map(|(_, id)| id).collect_vec();
+        if stores.is_empty() { self.installed().filter(|(_, settings)| settings.alerting.is_some()).map(|(id, _)| vec![id]).collect() } else { vec![stores] }
     }
 
     // --- [ALERTS]
@@ -61,7 +58,7 @@ impl<'run> Monitors<'run> {
     pub(crate) async fn tell_leadership(&self, session: Option<Session>, current: impl AsyncFn() -> Result<(), StateFailure>) -> Vec<DeploymentError> {
         let Self { operator, state } = self;
         let is_awaited = state.declared.is_some() && !state.is_stopped() && operator.environment.monitoring.as_ref().is_some_and(|monitor| monitor.heartbeat.is_some());
-        let told = each(self.judges().into_iter().filter(|id| is_awaited && !state.target(id.name()).is_down()), operator.run.parallel, async |id| {
+        let told = each(self.judges().into_iter().filter(|_| is_awaited), operator.run.parallel, async |id| {
             let telling = async {
                 let machine = self.connect(id).await?;
                 current().await?;
@@ -77,11 +74,11 @@ impl<'run> Monitors<'run> {
     }
 
     pub(super) async fn ask_all<Answer: DeserializeOwned>(&self, selected: Option<&Name>, request: monitoring::Request) -> Result<(BTreeMap<Name, Answer>, Vec<DeploymentError>), DeploymentError> {
-        let (message, stores) = (Message::from(request), self.stores());
-        let is_asked = |(id, settings): &(&Id<{ Kind::Machine }>, &MonitorSettings)| selected.map_or_else(|| settings.alerting.is_some(), |chosen| id.name() == chosen);
-        let alone = self.installed().filter(is_asked).map(|(id, _)| vec![id]);
-        let instead = Some(stores).filter(|stores| selected.is_none() && !stores.is_empty()).map(|stores| vec![stores]);
-        let asked = instead.unwrap_or_else(|| alone.collect());
+        let message = Message::from(request);
+        let asked = match selected {
+            None => self.evaluators(),
+            Some(chosen) => self.installed().filter(|(id, _)| id.name() == chosen).map(|(id, _)| vec![id]).collect(),
+        };
         asked.first().ok_or_else(|| DeploymentError::refused(selected.unwrap_or_else(|| self.operator.name()), "no deployed monitoring machine matches"))?;
         let ask = async |id: &Id<{ Kind::Machine }>| self.ask::<Answer>(id, &message).await.map(|answer| (id.name().clone(), answer)).map_err(|error| error.at(id));
         let asking = async || Ok::<_, DeploymentError>(each(asked, self.operator.run.parallel, async |alike| first_success(alike, &ask).await).await);
@@ -93,7 +90,7 @@ impl<'run> Monitors<'run> {
 
     // --- [OBSERVATIONS]
 
-    pub(super) fn period(&self) -> Duration { collection::period(self.operator.environment) }
+    pub(super) fn period(&self) -> Duration { self.operator.environment.effective_collection().every.into() }
 
     pub(super) async fn query<F: Filter<Record: DeserializeOwned>>(
         &self,
@@ -101,7 +98,7 @@ impl<'run> Monitors<'run> {
         query: Query<F>,
     ) -> Result<(Vec<F::Record>, Vec<DeploymentError>), DeploymentError> {
         let Self { operator, state } = self;
-        match fetch(&Client::new(), collection::stores(operator.environment).map(|store| store.endpoint.as_ref()), &query, Limits::default()).await {
+        match fetch(&Client::new(), operator.environment.effective_collection().stores.iter().map(|store| store.endpoint.as_ref()), &query, Limits::default()).await {
             Ok(page) => return Ok((page.records, Vec::new())),
             Err(StoreError::Unanswered(stores)) if stores.is_empty() => (),
             Err(error) => tracing::warn!(%error, "the machines are asked in place of a shared store"),

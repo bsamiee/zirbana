@@ -1,4 +1,4 @@
-use core::{assert_matches, fmt};
+use core::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::{Arc, nonpoison::Mutex};
 
@@ -8,9 +8,10 @@ use http::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH,
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, response};
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::{DateTimeParser, DateTimePrinter};
+use uuid::Uuid;
 use zirbana_accounts::azure;
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, online, reply, swept};
-use zirbana_backup::{Hold, Need, RepositoryError, Store, Versions};
+use zirbana_backup::{Extent, Hold, Need, Problem, RepositoryError, Store, Versions};
 use zirbana_backup_tests::{Archives, a_cut_backup_keeps_what_it_reports, contents, keeps_the_contract};
 use zirbana_faults::{Failpoint, Fault};
 
@@ -53,7 +54,6 @@ impl State {
         (blob.current.is_none() || !request.headers().contains_key(IF_NONE_MATCH)).ok_or((StatusCode::CONFLICT, "BlobAlreadyExists"))?;
         self.created += 1;
         let id = format!("2026-12-29T00:00:00.{:07}Z", self.created);
-        blob.blocks.clear();
         blob.versions.insert(id.clone(), Version { headers: declared(request), contents });
         blob.current = Some(id.clone());
         built(Response::builder().status(StatusCode::CREATED).header(ETAG, etag(&id)).header("x-ms-version-id", id), Bytes::new())
@@ -61,15 +61,12 @@ impl State {
 
     fn list(&self, prefix: &str, has_versions: bool) -> Result<Reply, Refused> {
         let created = DateTimePrinter::new().timestamp_to_rfc9110_string(&Timestamp::now()).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"))?;
-        let listed = fmt::from_fn(|out| {
-            let mut versions =
-                self.blobs.iter().filter(|(name, _)| name.starts_with(prefix)).flat_map(|(name, blob)| blob.versions.keys().map(move |id| (name, id, blob.current.as_ref() == Some(id))));
-            versions.try_for_each(|(name, id, is_current)| match (is_current, has_versions) {
-                (false, false) => Ok(()),
-                (_, true) => write!(out, "<Blob><Name>{name}</Name><VersionId>{id}</VersionId><Properties><Creation-Time>{created}</Creation-Time></Properties></Blob>"),
-                (true, false) => write!(out, "<Blob><Name>{name}</Name><Properties><Creation-Time>{created}</Creation-Time></Properties></Blob>"),
-            })
+        let versions = self.blobs.iter().filter(|(name, _)| name.starts_with(prefix)).flat_map(|(name, blob)| blob.versions.keys().map(move |id| (name, id, blob.current.as_ref() == Some(id))));
+        let listed = versions.filter(|(.., is_current)| has_versions || *is_current).map(|(name, id, _)| {
+            let version = if has_versions { format!("<VersionId>{id}</VersionId>") } else { String::new() };
+            format!("<Blob><Name>{name}</Name>{version}<Properties><Creation-Time>{created}</Creation-Time></Properties></Blob>")
         });
+        let listed = listed.collect::<String>();
         Ok(reply(StatusCode::OK, format!("<EnumerationResults><Blobs>{listed}</Blobs></EnumerationResults>")))
     }
 
@@ -116,7 +113,7 @@ impl State {
                 let contents = listed.map(|(id, _)| blocks.get(id).map(AsRef::as_ref)).collect::<Option<Vec<&[u8]>>>().ok_or((StatusCode::BAD_REQUEST, "InvalidBlockList"))?.concat();
                 self.store(name, request, contents.into())
             }
-            ("PUT", _) => self.store(name, request, request.body().clone()),
+            ("PUT", None) => self.store(name, request, request.body().clone()),
             ("DELETE", _) => self.delete(&name, request, version),
             (method, _) => {
                 let blob = self.blobs.get(&name).ok_or(Self::MISSING)?;
@@ -205,15 +202,45 @@ fn a_backup_to_azure_killed_after_any_request_is_finished_by_the_next_one() -> O
 }
 
 #[test]
-fn a_login_that_may_delete_no_versions_at_azure_hides_no_archive() -> Outcome {
+fn a_run_ends_the_open_deletion_of_a_former_version_and_leaves_the_newer_archive_alone() -> Outcome {
+    at_azure(async |internet, container, store| {
+        let killed = async |point: &Arc<Failpoint>| {
+            internet.reset().await?;
+            let orders = Archives::new(store.clone())?;
+            let [former] = orders.saved([1]).await?;
+            drop(internet.losing(point, Loss::Closed, point.run(orders.remove(&orders.subject, &former.id))).await);
+            if let Err(refused) = orders.saved([1]).await {
+                assert_matches!(refused, RepositoryError::Archive { problem: Problem::Deleting { .. }, .. }, "the version is still there, and its deletion is open");
+                assert_matches!(orders.expire().await?.findings.as_slice(), []);
+            }
+            let [saved] = orders.saved([1]).await?;
+            orders.reserve(&saved, Uuid::from_u128(9), Extent::Archive).await?;
+            orders.release(&orders.subject, Uuid::from_u128(9)).await?;
+            for _ in 0..2 {
+                let pruned = orders.expire().await?;
+                assert_matches!(pruned.findings.as_slice(), []);
+                assert_eq!(pruned.remaining, [remaining(&saved, Need::Recent)], "a new version under the ID of {former:?}");
+            }
+            let present = container.0.lock().blobs.iter().filter(|(_, blob)| blob.current.is_some()).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+            assert_eq!((present, orders.list(Some(&orders.subject), Versions::All).await?.archives), (vec![orders.key(&orders.subject, saved.id.uuid)], vec![saved]), "no entry of a deletion is left");
+            Ok(())
+        };
+        swept(Fault::CrashAfter, killed).await
+    })
+}
+
+#[test]
+fn a_refused_deletion_is_reported_hides_no_archive_and_leaves_it_to_a_restore() -> Outcome {
     at_azure(async |_, container, store| {
-        let orders = Archives::new(store)?;
+        let (orders, request) = (Archives::new(store)?, Uuid::from_u128(9));
         let [older, newest] = orders.saved([1, 2]).await?;
         container.0.lock().can_delete_versions = false;
         let refused = orders.expire().await?;
-        assert_matches!(refused.findings.as_slice(), [RepositoryError::Storage(_)]);
+        assert_matches!((refused.expired.as_slice(), refused.findings.as_slice()), ([], [RepositoryError::Storage(_)]));
         assert_eq!(refused.remaining, [remaining(&newest, Need::Recent), remaining(&older, Need::Overdue)]);
-        assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [newest.clone(), older]);
+        assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [newest.clone(), older.clone()]);
+        orders.reserve(&older, request, Extent::Archive).await?;
+        orders.release(&orders.subject, request).await?;
         container.0.lock().can_delete_versions = true;
         assert_matches!(orders.expire().await?.findings.as_slice(), []);
         assert_eq!(orders.list(Some(&orders.subject), Versions::All).await?.archives, [newest]);
@@ -235,8 +262,9 @@ fn an_archive_locked_while_azure_deletes_it_is_reported_as_held_until_its_lock_e
             let needs = pruned.remaining.iter().map(|remaining| (&remaining.archive.id, remaining.need)).collect::<Vec<_>>();
             assert_eq!((needs.as_slice(), pruned.restorable_since()), (needed.as_slice(), Some(older.captured)), "{run}");
         }
-        container.0.lock().blobs.values_mut().flat_map(|blob| blob.versions.values_mut()).for_each(|version| drop(version.headers.remove(LOCKED_UNTIL)));
-        assert_eq!(orders.expire().await?.expired, [older]);
+        let ended = HeaderValue::from_static("Thu, 24 Dec 2026 00:00:00 GMT");
+        container.0.lock().blobs.values_mut().flat_map(|blob| blob.versions.values_mut()).filter_map(|version| version.headers.get_mut(LOCKED_UNTIL)).for_each(|until| until.clone_from(&ended));
+        assert_eq!(orders.expire().await?.expired.iter().map(|archive| &archive.id).collect::<Vec<_>>(), [&older.id], "once its lock has ended");
         assert_eq!(orders.list(Some(&orders.subject), Versions::All).await?.archives, [newest]);
         Ok(())
     })

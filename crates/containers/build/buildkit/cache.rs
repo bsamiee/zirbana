@@ -6,7 +6,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use zirbana_registry::{Client, Connection, Host, platforms, tagged};
 
-use super::{COMPRESSION, frontend::option};
+use super::{COMPRESSION, gateway::option};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,10 +38,7 @@ pub(crate) fn with_platform(reference: &Reference, platform: &Platform) -> Refer
 }
 
 pub(super) fn insecure(registry: &Client, reference: &Reference) -> Option<(&'static str, &'static str)> {
-    match registry.connection(&Host::from(reference)) {
-        Some(Connection::Http) => Some(("registry.insecure", "true")),
-        Some(Connection::Authority(_)) | None => None,
-    }
+    matches!(registry.connection(&Host::from(reference)), Some(Connection::Http)).then_some(("registry.insecure", "true"))
 }
 
 fn attributes(reference: &Reference, platform: &Platform, registry: &Client, written: &[(&str, &str)]) -> HashMap<String, String> {

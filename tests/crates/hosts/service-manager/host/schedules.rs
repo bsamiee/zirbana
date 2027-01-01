@@ -16,12 +16,12 @@ use rstest::rstest;
 use serde_json::Value;
 use tokio::time::timeout;
 use zirbana_machine::files::Content;
-use zirbana_service_manager::supervision::{Period, Scope, Stop};
-use zirbana_service_manager::{Control, Manager, ProcessState, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing, Trigger};
+use zirbana_service_manager::supervision::{Manager, Period, Scope, Stop};
+use zirbana_service_manager::{Control, ProcessState, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing, Trigger};
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{DEADLINE, Host, NOTHING, exporting, pending, settles};
-use crate::fixtures::{HOURLY, property_list, service, services};
+use crate::fixtures::{property_list, service, services};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -43,8 +43,8 @@ const SLOW: &str = r#"
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn weekly(script: &str) -> Service {
-    let schedule = Schedule { timing: Timing::Interval(const { Period::from_mins(7 * 24 * 60).unwrap() }), within: Duration::from_secs(2) };
-    Service { trigger: Trigger::Schedule { schedule, .. }, stop: Stop { signal: None, within: Duration::from_secs(1) }, ..exporting(script) }
+    let trigger = Trigger::Schedule { timing: Timing::Interval(const { Period::from_mins(7 * 24 * 60).unwrap() }), within: Duration::from_secs(2), .. };
+    Service { trigger, stop: Stop { signal: None, within: Duration::from_secs(1) }, ..exporting(script) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -112,8 +112,8 @@ async fn a_timer_elapses_at_the_times_its_patterns_state() -> Result<(), Box<dyn
         let crons = patterns.iter().map(|pattern| pattern.replace("HOUR", hour).parse::<Cron>()).collect::<Result<Vec<_>, _>>()?;
         let from = base.to_zoned_datetime(zone.clone());
         let expected = crons.iter().flat_map(|cron| cron.iter_after(from.clone()).take(TIMES)).map(|time| time.timestamp()).collect();
-        let schedule = Schedule { timing: Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: Some(zone) }, ..HOURLY };
-        let export = Service { trigger: Trigger::Schedule { schedule, .. }, ..exporting(":") };
+        let timing = Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: Some(zone) };
+        let export = Service { trigger: Trigger::Schedule { timing, within: Duration::from_mins(5), .. }, ..exporting(":") };
         let units = String::from_utf8(services.files(&export)?.values().filter_map(Content::bytes).collect::<Vec<_>>().concat())?;
         let command = ["systemd-analyze", "calendar", &format!("--iterations={TIMES}"), &format!("--base-time=@{second}")].map(str::to_owned);
         let events = units.lines().filter_map(|line| line.strip_prefix("OnCalendar=")).map(str::to_owned);
@@ -132,8 +132,8 @@ async fn a_job_of_a_leap_day_ends_at_a_start_launchd_moved_to_april_and_makes_up
         printf '%s\n' '#!/bin/sh' 'echo "$BLAME"' > /bin/launchctl
         printf '%s\n' '#!/bin/sh' 'echo "kern.sleeptime: { sec = $SLEPT, usec = 0 } kern.waketime: { sec = $WOKE, usec = 0 }"' > /usr/sbin/sysctl
         chmod +x /bin/launchctl /usr/sbin/sysctl"#;
-    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["7 5 29 2 *".parse()?], zone: None }, within: Duration::from_mins(5) };
-    let export = Service { trigger: Trigger::Schedule { schedule, .. }, ..service("export", Scope::User, &["/usr/bin/echo", "ran"]) };
+    let trigger = Trigger::Schedule { timing: Timing::Calendar { patterns: nev!["7 5 29 2 *".parse()?], zone: None }, within: Duration::from_mins(5), .. };
+    let export = Service { trigger, ..service("export", Scope::User, &["/usr/bin/echo", "ran"]) };
     let job = property_list(&services(Manager::Launchd, Path::new("/Users/dev")).files(&export)?, "/Users/dev/Library/LaunchAgents/example.export.plist")?;
     let words = job.get("ProgramArguments").and_then(Value::as_array).ok_or("the job has no command")?.iter().filter_map(Value::as_str).collect::<Vec<_>>();
     let host = Host::start().await?;

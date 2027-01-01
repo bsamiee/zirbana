@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use tokio::task_local;
 
-use super::errors::RequestError;
+use super::errors::{ProblemKind, RequestError};
 use crate::certificate::{CertificateError, ExternalAccountKey, PrivateKey};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -62,16 +62,17 @@ pub(super) static PROVIDER: LazyLock<CryptoProvider> = LazyLock::new(|| CryptoPr
 
 pub(super) fn connect(client: &Client) -> Result<AccountBuilder, Error> { instant_acme::Account::builder(Box::new(Transport(client.clone())), &PROVIDER) }
 
-pub(super) async fn exchange(client: &Client, request: Request<BodyWrapper<Bytes>>) -> Result<BytesResponse, RequestError> {
+async fn exchange(client: &Client, request: Request<BodyWrapper<Bytes>>) -> Result<BytesResponse, RequestError> {
     let (parts, contents) = http::Response::<Body>::from(client.execute(request.map(Body::wrap).try_into()?).await?).into_parts();
     let contents = contents.collect().await?.to_bytes();
     let refusal = (parts.status.is_client_error() || parts.status.is_server_error()).then(|| {
         let unexplained = Problem { r#type: None, detail: Some(parts.status.to_string()), status: None, subproblems: Vec::new() };
         let retry_at = parts.headers.get(RETRY_AFTER).and_then(|value| retry_at(value.to_str().ok()?.trim(), Timestamp::now()));
-        RequestError::refused(parts.status, serde_path_to_error::deserialize(&mut Deserializer::from_slice(&contents)).unwrap_or(unexplained), retry_at)
+        let problem = serde_path_to_error::deserialize(&mut Deserializer::from_slice(&contents)).unwrap_or(unexplained);
+        RequestError::Refused { status: parts.status, problem, retry_at }
     });
     match refusal {
-        Some(refusal) if !refusal.rejects_nonce() => Err(refusal),
+        Some(refusal) if !refusal.is_refused_as(&[ProblemKind::BadNonce]) => Err(refusal),
         Some(_) | None => Ok(BytesResponse { parts, body: Box::new(contents) }),
     }
 }

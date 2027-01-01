@@ -9,16 +9,16 @@ use crate::declaration::Body;
 crate::declaration::types! {
     /// An Azure image resource ID or a version of a platform image.
     Image;
-    ImageMarketplaceFields from serde_json::Value;
+    ImageMarketplaceFields;
     /// Image and network of a virtual machine to create.
-    Launch from serde_json::Value;
+    Launch;
     VirtualMachine by virtual_machine;
     Files by files;
     FlexibleServer by flexible_server;
     VirtualNetwork by virtual_network;
     KeyVault by key_vault;
     Blob by blob;
-    Dns by dns;
+    Dns by dns at fixed;
 }
 
 crate::declaration::words! {
@@ -103,8 +103,6 @@ impl Blob {
 }
 
 impl Dns {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", credential)) }
@@ -137,10 +135,9 @@ pub fn files(subscription: impl Into<String>, region: impl Into<String>, resourc
 /// - `subscription`: The Azure subscription ID.
 /// - `region`: The Azure location name.
 /// - `resource_group`: Resource group of the server.
-/// - `tier`: The Flexible Server SKU tier.
 /// - `size`: The Flexible Server SKU name.
 #[track_caller]
-pub fn flexible_server(subscription: impl Into<String>, region: impl Into<String>, resource_group: impl Into<String>, tier: impl Into<String>, size: impl Into<String>) -> FlexibleServer { FlexibleServer(Body::declared("flexible_server", Some("azure.flexibleServer"), None).with("subscription", subscription).with("region", region).with("resourceGroup", resource_group).with("tier", tier).with("size", size)) }
+pub fn flexible_server(subscription: impl Into<String>, region: impl Into<String>, resource_group: impl Into<String>, size: impl Into<String>) -> FlexibleServer { FlexibleServer(Body::declared("flexible_server", Some("azure.flexibleServer"), None).with("subscription", subscription).with("region", region).with("resourceGroup", resource_group).with("size", size)) }
 
 /// Azure virtual network in one region of a resource group.
 #[track_caller]

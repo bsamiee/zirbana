@@ -12,7 +12,7 @@ use zirbana_volumes::mounts::Mount;
 use zirbana_volumes::{Contents, Listing, Permissions, VolumeRefusal, subpath};
 
 use crate::DeploymentError;
-use crate::changes::comparison::{Field, Reading};
+use crate::changes::observation::{Field, Reading};
 use crate::containers::volumes::permissions;
 use crate::errors::refused;
 use crate::host::each;
@@ -27,7 +27,7 @@ impl Draft<'_> {
     pub(super) async fn compare_volumes(&self, state: &Snapshot) -> Findings {
         let held = state.volumes.iter().filter(|volume| self.covers(&volume.owner())).collect::<Vec<_>>();
         let places = held.iter().filter_map(|volume| {
-            let (on, reached) = volume.machines().filter(|on| state.reaches(volume, on)).find_map(|on| self.connections.get_key_value(on))?;
+            let (on, reached) = volume.machines().filter(|on| state.reaches(volume, on)).find_map(|on| Some((on, self.inventory.host(on)?)))?;
             Some((volume.filesystem()?, (reached, state.mounted(volume.storage()?, on))))
         });
         let looked = each(places.unique_by(|(address, _)| address.clone()), self.run.parallel, async |(address, (reached, mounted))| {
@@ -37,13 +37,13 @@ impl Draft<'_> {
         });
         let (catalogs, failed): (BTreeMap<_, _>, Vec<_>) = looked.await.into_iter().partition_result();
         let declared = self.placement.iter().flat_map(|placement| &placement.resources.volumes);
-        let declared = declared.filter_map(|volume| Some((&volume.id, permissions::declared(volume).ok()?))).collect::<BTreeMap<_, _>>();
+        let declared = declared.filter_map(|volume| Some((&volume.id, permissions(volume).ok()?))).collect::<BTreeMap<_, _>>();
         let mounted = held.into_iter().flat_map(|volume| volume.machines().map(move |machine| (volume, machine)));
         let volumes = each(mounted, self.run.parallel, async |(volume, machine)| {
             let (owner, name) = (volume.owner(), volume.name());
             let unread = || refused(&owner, format!("could not read volume {name} on {machine}"));
-            let reached = self.connections.get(machine).ok_or_else(unread)?;
-            let seen = &reached.engine.as_ref().ok_or_else(unread)?.observed;
+            let reached = self.inventory.host(machine).ok_or_else(unread)?;
+            let seen = &reached.engine().ok_or_else(unread)?.observed;
             let actual = seen.volumes.iter().find(|volume| volume.name == name);
             let observed = match actual {
                 Some(found) => json!(found.name).into(),

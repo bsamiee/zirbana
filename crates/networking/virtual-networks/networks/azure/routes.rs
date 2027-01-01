@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use futures::{StreamExt, TryStreamExt, future::join_all, stream::BoxStream};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, PROVIDER, Reference, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Submission, SyncStatus, azure};
@@ -19,15 +19,10 @@ const TABLES: ResourceType = ResourceType { name: "routeTables", ..NETWORKS };
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Table {
-    resource_guid: Option<String>,
-    #[serde(default)]
     routes: Vec<azure::Resource<TableRoute>>,
-    #[serde(default)]
     subnets: Vec<Reference>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -36,8 +31,6 @@ struct TableRoute {
     address_prefix: Option<String>,
     next_hop_ip_address: Option<String>,
     next_hop_type: Option<String>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -53,7 +46,7 @@ impl Kind<Subscription> for RouteTable {
         let (native, table) = native.into_parts();
         let subnets = table.subnets.iter().filter_map(|subnet| attached(Some(subnet))).collect::<BTreeSet<_>>();
         let network = subnets.first().map_or_default(|subnet| parent_resource_id(subnet));
-        observed(native, table.resource_guid, Self { network, subnets, routes: table.routes.iter().filter_map(route).collect(), inherited: BTreeSet::new() })
+        observed(native, Self { network, subnets, routes: table.routes.iter().filter_map(route).collect(), ..Self::default() })
     }
 
     async fn create(account: &Subscription, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -90,7 +83,7 @@ fn route(native: &azure::Resource<TableRoute>) -> Option<Route> {
 }
 
 fn table_routes(request: &RouteTableRequest<'_>, owner: Uuid, natives: Vec<azure::Resource<TableRoute>>) -> Result<Vec<azure::Resource<TableRoute>>, ProviderError> {
-    let table = RouteTable { network: request.network.to_owned(), subnets: BTreeSet::new(), routes: natives.iter().filter_map(route).collect(), inherited: BTreeSet::new() };
+    let table = RouteTable { routes: natives.iter().filter_map(route).collect(), ..RouteTable::default() };
     let changes = table.changes(request).collect::<Vec<_>>();
     let is_left = |native: &azure::Resource<TableRoute>| {
         changes.iter().any(|change| matches!(change, RouteChange::Delete(route) | RouteChange::Write { former: Some(route), .. } if native.id.as_ref() == Some(&route.id)))
@@ -99,7 +92,7 @@ fn table_routes(request: &RouteTableRequest<'_>, owner: Uuid, natives: Vec<azure
     let written = written.map(|(destination, next_hop)| {
         let address = next_hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a route needs an appliance address")))?;
         let (address_prefix, next_hop_ip_address) = (Some(destination.to_string()), Some(address.to_string()));
-        let properties = TableRoute { address_prefix, next_hop_ip_address, next_hop_type: Some("VirtualAppliance".to_owned()), ..TableRoute::default() };
+        let properties = TableRoute { address_prefix, next_hop_ip_address, next_hop_type: Some("VirtualAppliance".to_owned()) };
         Ok(azure::Resource { name: Some(part_name(owner, destination)), properties, ..azure::Resource::<TableRoute>::default() })
     });
     let written = written.collect::<Result<Vec<_>, ProviderError>>()?;
@@ -127,8 +120,7 @@ impl Kind<Subscription> for IpForwarding {
         let next_hops = addresses.filter_map(|held| held.private_ip_address.as_deref()?.parse::<IpAddr>().ok().filter(|address| address.is_ipv6() || held.primary != Some(false)));
         let owner = native.tag(Self::MARK).and_then(Owner::parse);
         let forwarding = Self { network, enabled: settings.enable_ip_forwarding == Some(true), marked: owner.is_some(), next_hops: next_hops.map(NextHop::Address).collect() };
-        let guid = settings.rest.get("resourceGuid").and_then(Value::as_str).map(str::to_owned);
-        Ok(Observation { owner, ..observed(native, guid, forwarding)? })
+        Ok(Observation { owner, ..observed(native, forwarding)? })
     }
 
     async fn find_order(account: &Subscription, IpForwardingRequest { subnet, machine, .. }: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {

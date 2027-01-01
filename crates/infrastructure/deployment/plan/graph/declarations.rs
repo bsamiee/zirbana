@@ -7,33 +7,36 @@ use zirbana::daemon::HostDuty;
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::{Hostname, Name};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Origin, Segment};
-use zirbana::route::{Addressed, Visibility};
+use zirbana::route::Addressed;
 use zirbana_docker::installation::RELEASE;
-use zirbana_docker::projects::Storage;
 use zirbana_firewall::{Change, Policy};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement, Share};
 use zirbana_provisioning::desired::{Desired, Management, ObservedState};
-use zirbana_provisioning::graph::{Action, Reason};
+use zirbana_provisioning::graph::{Action, DataEffect, Interruption, Reason};
 
 use super::Planning;
 use crate::DeploymentError;
 use crate::application::task::data_shares;
-use crate::changes::{Workloads, acquisition_action};
+use crate::changes::acquisition_action;
+use crate::changes::observation::ResourceObservation;
 use crate::containers::volumes;
-use crate::machines::hosts::{self, Provision};
-use crate::machines::{filesystems, storage};
+use crate::filesystems;
+use crate::machines::hosts;
+use crate::machines::storage;
 use crate::network::certificates::answering;
 use crate::network::ingress::{dns, edge};
+use crate::plan::resources::Workloads;
 use crate::services::external::ExternalRequest;
 use crate::services::unclaimed;
 use crate::state::claimed;
-use crate::state::record;
 use crate::state::work::certificates::CertificateRequest;
 use crate::state::work::clusters::Cluster;
 use crate::state::work::continuity::Copying;
 use crate::state::work::machines::{Engine, HostKey, HostUpkeep, MachineOrder, Runtime};
 use crate::state::work::meshes::MembershipRequest;
+use crate::state::work::observed::Observed;
 use crate::state::work::routes::{Announcement, Proxy, Routes, Tunnel};
 use crate::state::work::steps::StepKind;
 use crate::state::work::workloads::Purpose;
@@ -41,31 +44,30 @@ use crate::state::work::{Infrastructure, Work};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Obsolete<'plan> {
+pub(super) struct Obsolete {
     pub entrances: BTreeSet<Name>,
-    pub hostnames: BTreeSet<&'plan Hostname>,
-    pub closing: Vec<Address>,
-    pub containers: BTreeMap<&'plan Name, BTreeMap<&'plan str, Storage<'plan>>>,
+    pub observations: BTreeMap<Address, ResourceObservation>,
     publications: BTreeSet<Address>,
 }
 
-impl<'plan> Obsolete<'plan> {
-    pub(super) fn of(planning: &'plan Planning<'plan>) -> Self {
+impl Obsolete {
+    pub(super) fn of(planning: &Planning<'_>) -> Self {
         let published = planning.state.published().filter(|(_, publication)| publication.is_routed());
         let withdrawn = published.map(|(workload, _)| claimed(&workload)).filter(|owner| !(planning.routes.contains_key(owner) || planning.is_kept(owner)));
         let is_closing = planning.public_ingress().is_none();
         let answered = planning.state.answered_directly().filter(|_| is_closing);
-        let hostnames = dns::former(planning.placement.routes.iter(), planning.state).into_iter().chain(answered).collect::<BTreeSet<_>>();
+        let hostnames = dns::former(planning.placement.routes.iter(), planning.state).into_iter().chain(answered).cloned().collect::<BTreeSet<Hostname>>();
         let entrances = planning.leaving();
         let staying = planning.entrances.iter().map(Id::name).filter(|entrance| !hostnames.is_empty() && !entrances.contains(*entrance));
-        let closing = staying.map(|entrance| StepKind::ProxyRelease(entrance).into()).collect();
-        Self {
-            entrances,
-            hostnames,
-            closing,
-            containers: planning.hosts().map(|name| (name, planning.unclaimed(name))).filter(|(_, containers)| !containers.is_empty()).collect(),
-            publications: withdrawn.filter(|_| planning.is_complete()).collect(),
-        }
+        let closing = staying.map(|entrance| (StepKind::ProxyRelease(entrance).into(), (Interruption::None, DataEffect::None), Observed::Entrance { hostnames: hostnames.clone() }));
+        let unclaimed = planning.hosts().map(|name| (name, planning.unclaimed(name))).filter(|(_, containers)| !containers.is_empty());
+        let removing = unclaimed.map(|(name, containers)| {
+            let data = if containers.values().all(|storage| storage.removed.is_empty()) { DataEffect::Retained } else { DataEffect::Deleted };
+            (StepKind::MachineRelease(name).into(), (Interruption::Service, data), Observed::Undeclared(containers))
+        });
+        let observations =
+            removing.chain(closing).map(|(address, effects, observed)| (address, ResourceObservation { effects: Some(effects), observed: Some(observed), ..ObservedState::Current.into() })).collect();
+        Self { entrances, observations, publications: withdrawn.filter(|_| planning.is_complete()).collect() }
     }
 }
 
@@ -73,7 +75,7 @@ impl<'plan> Obsolete<'plan> {
 
 impl<'plan> Planning<'plan> {
     pub(crate) fn changed_rules(&self, machine: &Name, policy: &Policy) -> BTreeSet<Address> {
-        let settings = self.inventory.machines.get(machine).and_then(|seen| seen.settings.as_ref());
+        let settings = self.inventory.host(machine).and_then(|facts| facts.settings.as_ref());
         let mut changed = settings.map_or_default(|settings| settings.changed_rules(self.state, &self.project, machine));
         let runtime = Address::from(StepKind::Runtime(machine));
         changed.retain(|address| self.is_complete() || *address == runtime && *policy != Policy::NONE);
@@ -85,9 +87,13 @@ impl<'plan> Planning<'plan> {
     pub(super) fn is_loading(&self, owner: &Address) -> bool { self.inventory.copies.contains_key(owner) || self.state.awaited.contains(owner) }
 
     pub(super) fn infrastructure(&self) -> Result<Vec<Desired<Infrastructure>>, DeploymentError> {
-        let zones = dns::followed(self.environment, self.state).map(|(address, zone, origin)| {
-            let first = if matches!(origin, Origin::Adopt { .. }) { Action::Adopt } else { Action::Read };
-            Desired::supplied(address, first, zone.clone().into())
+        let zones = dns::declared(self.environment).into_iter().filter_map(|(address, (zone, origin))| {
+            let first = match origin {
+                Origin::Adopt { .. } => Action::Adopt,
+                Origin::Create | Origin::Existing(_) if self.state.is_vacant(&address) => return None,
+                Origin::Create | Origin::Existing(_) => Action::Read,
+            };
+            Some(Desired::supplied(address, first, zone.clone().into()))
         });
         let networks = self.topology.parts.iter().map(|(address, part)| {
             let first = if address.kind() == Kind::Peering { Action::Create } else { part.origin.as_ref().map_or(Action::Update, acquisition_action) };
@@ -214,7 +220,7 @@ impl<'plan> Planning<'plan> {
             processes.collect_vec().into_iter().chain([workloads.change(artifacts)])
         });
         let volumes = resources.volumes.iter().filter_map(|volume| {
-            let volume = &*volumes::in_place(&self.state.volumes, volume);
+            let volume = &*self.state.volumes.in_place(volume);
             let machines = volume.on.machines().map(Id::name);
             let clusters = volume.on.clusters().map(Address::from).collect_vec();
             let runtimes = machines.clone().map(|on| Address::from(StepKind::Runtime(on))).filter(|runtime| self.prepares(runtime));
@@ -224,18 +230,17 @@ impl<'plan> Planning<'plan> {
                 Some(filesystem) => {
                     let mounts = machines.map(|on| StepKind::Mount(filesystem.name(), on).into());
                     let whole = volumes::change(volume).needing(clusters).needing([Address::from(filesystem)]).following(mounts);
-                    volumes::shared::changes(volume).into_iter().chain([whole]).collect()
+                    volumes::shared::changes(volume, filesystem).into_iter().chain([whole]).collect()
                 }
                 None => vec![volumes::change(volume).needing(runtimes)],
             })
         });
-        let volumes = volumes.flatten().collect_vec();
-        let is_silent = |change: &Desired<Infrastructure>| matches!(StepKind::of(&change.address), Some(StepKind::VolumeMount(_, on)) if self.inventory.is_silent(on));
-        let left = if restores { Vec::new() } else { self.state.withdrawn_mounts(&self.environment.machines, &volumes) };
-        let volumes = volumes.into_iter().chain(left.into_iter().filter(|change| !is_silent(change)));
+        let is_reached = |on: &Name| self.find::<Machine>(on).is_some() && self.state.target(on).retains_work() && !self.inventory.is_silent(on);
+        let mounted = self.state.occupied().filter(|address| matches!(StepKind::of(address), Some(StepKind::VolumeMount(_, on)) if !restores && is_reached(on)));
+        let withdrawn = mounted.map(|address| Desired::withdrawn(address.clone()));
         let fetched = self.fetched(&self.placement).filter(|app| !self.waiting.contains_key(&Address::from(&app.id)));
         let fetched = fetched.map(|app| Desired::step(StepKind::Artifacts(app.id.name()).into(), Action::Check));
-        hosted.chain(replicated).chain(managed).chain(deployed).chain(fetched).chain(volumes).chain(self.copying()).collect()
+        hosted.chain(replicated).chain(managed).chain(deployed).chain(fetched).chain(withdrawn).chain(volumes.flatten()).chain(self.copying()).collect()
     }
 
     pub(super) fn copying(&self) -> Option<Desired<Infrastructure>> {
@@ -246,11 +251,11 @@ impl<'plan> Planning<'plan> {
         (!copying.resources.is_empty()).then(|| Desired { work: copying.into(), ..Desired::<Infrastructure>::step(StepKind::DataCopy.into(), Action::Run) })
     }
 
-    pub(super) fn traffic(&self, obsolete: &Obsolete<'_>) -> Vec<Desired<Infrastructure>> {
+    pub(super) fn traffic(&self, obsolete: &Obsolete) -> Vec<Desired<Infrastructure>> {
         let owners = self.routes.iter().filter(|(owner, _)| self.includes(owner)).collect::<BTreeMap<_, _>>();
         let returns = self.review.machine().is_some_and(|cut| self.entrances.contains(cut.machine) && self.state.entrance(cut.machine).is_some());
         let opens = !owners.is_empty() || returns;
-        let proxied = owners.values().copied().flatten().filter(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some());
+        let proxied = owners.values().copied().flatten().filter(|route| route.route.tunnel().is_some());
         let proxied = proxied.map(|route| Address::from(route.zone.id())).collect::<BTreeSet<_>>();
         let tunnels = edge::tunnels(self.environment).into_iter().filter(|(tunnel, _)| tunnel.parent().is_some_and(|zone| proxied.contains(&zone))).flat_map(|(tunnel, (_, declared))| {
             let connector = Desired::step(tunnel.child(Segment::Runtime), Action::Check);
@@ -267,11 +272,10 @@ impl<'plan> Planning<'plan> {
         };
         let published = owners.iter().map(|(owner, routes)| publication(owner, Routes::from(routes.as_slice())));
         let withdrawn = obsolete.publications.iter().map(|owner| publication(owner, Routes::default()));
-        let visibilities = Addressed::published(self.routes.values().flatten().copied());
-        let announced = owners.iter().flat_map(|(owner, routes)| routes.iter().map(move |route| (owner, route)));
-        let announced = announced.filter(|(_, route)| visibilities.get(&route.hostname) == Some(&route.route.visibility)).map(|(owner, route)| {
+        let announced = Addressed::published(self.routes.values().flatten().copied()).filter_map(|route| Some((claimed(route.route.target.declared()?), route)));
+        let announced = announced.filter(|(owner, _)| self.includes(owner)).map(|(owner, route)| {
             let zone = route.zone.id();
-            let connector = route.route.edge.as_ref().map(|_| StepKind::Connector(zone.domain()).into());
+            let connector = route.route.tunnel().map(|_| StepKind::Connector(zone.domain()).into());
             let work = Announcement::new(route, self.environment.ingress.as_ref());
             Desired::recorded(StepKind::Route(&route.hostname).into(), work.into()).needing(connector).needing([zone.into(), owner.child(Segment::Ingress)])
         });
@@ -280,7 +284,7 @@ impl<'plan> Planning<'plan> {
         tunnels.chain(proxies).chain(published).chain(withdrawn).chain(announced).collect()
     }
 
-    pub(super) fn releases(&self, obsolete: &Obsolete<'_>) -> Vec<Desired<Infrastructure>> {
+    pub(super) fn releases(&self, obsolete: &Obsolete) -> Vec<Desired<Infrastructure>> {
         let deployed = self.deployed().map(|app| app.id.name()).map(|app| {
             let work = self.contents.get(app).cloned().map_or_default(Work::Release);
             Desired::recorded(StepKind::Release(app).into(), work)
@@ -293,28 +297,25 @@ impl<'plan> Planning<'plan> {
             return deployed.chain(images).chain(networks.filter(|step| unread.contains(&step.address))).collect();
         }
         let removed = self.undeclared().into_iter().map(|app| Desired::withdrawn(StepKind::Release(&app).into()));
-        let retires = |is_obsolete: bool| if is_obsolete { Action::Remove } else { Action::Check };
-        let has_logins = |instance: &&Instance<Hosting>| instance.hosting.engine().is_none_or(|engine| record::Engine::of(engine).is_some_and(|engine| engine != record::Engine::ReverseProxy));
+        let has_logins = |instance: &&Instance<Hosting>| instance.hosting.engine().is_none_or(|engine| !matches!(engine, ServiceEngine::Traefik | ServiceEngine::Zitadel));
         let shared = self.placement.resources.instances.iter().filter(has_logins).map(|instance| {
             let is_obsolete = !unclaimed(instance, self.state).is_empty() || self.state.services.is_passing(instance);
-            Desired::step(instance.address().child(Segment::Release), retires(is_obsolete))
+            Desired::step(instance.address().child(Segment::Release), if is_obsolete { Action::Remove } else { Action::Check })
         });
         let backends = self.state.backends();
         let serving = backends.keys().filter_map(ComputeTarget::try_as_machine_ref).map(Id::name).collect::<BTreeSet<_>>();
         let mut owners = self.routes.keys().filter(|owner| self.includes(owner)).chain(&obsolete.publications);
         let routes_container = owners.any(|owner| owner.kind() == Kind::Container);
-        let hosts = self.hosts().map(|name| (name, obsolete.containers.contains_key(name))).filter(|(name, is_obsolete)| *is_obsolete || routes_container || serving.contains(name));
-        let hosts = hosts.map(|(name, is_obsolete)| Desired::step(StepKind::MachineRelease(name).into(), retires(is_obsolete)));
-        let entrances = obsolete.entrances.iter().map(|name| StepKind::ProxyRelease(name).into()).chain(obsolete.closing.iter().cloned());
-        let entrances = entrances.map(|entrance| Desired::step(entrance, Action::Remove));
-        deployed.chain(images).chain(removed).chain(shared).chain(hosts).chain(networks).chain(entrances).collect()
+        let hosts = self.hosts().filter(|name| routes_container || serving.contains(name)).map(|name| Desired::step(StepKind::MachineRelease(name).into(), Action::Check));
+        let leaving = obsolete.entrances.iter().map(|name| StepKind::ProxyRelease(name).into()).chain(obsolete.observations.keys().cloned());
+        let leaving = leaving.map(|address| Desired::step(address, Action::Remove));
+        deployed.chain(images).chain(removed).chain(shared).chain(hosts).chain(networks).chain(leaving).collect()
     }
 
     fn preparation(&self, host: &Machine) -> Desired<Infrastructure> {
         let name = host.id.name();
         let address = Address::from(StepKind::Runtime(name));
-        let reached = self.inventory.machines.get(name).filter(|seen| seen.provision != Some(Provision::Allocate)).and_then(|seen| seen.host.as_ref());
-        let is_silent = self.inventory.is_silent(name);
+        let (reached, is_silent) = (self.inventory.host(name), self.inventory.is_silent(name));
         let (action, engine) = match reached.map(|reached| &reached.docker) {
             Some(hosts::Runtime::Answering(docker)) => {
                 let registries = docker.missing_registries.0.as_ref().ok().cloned().unwrap_or_default();
@@ -325,7 +326,7 @@ impl<'plan> Planning<'plan> {
             Some(hosts::Runtime::Absent { .. }) | None => (Action::Create, Engine::Missing { release: RELEASE.to_string() }),
         };
         let declared = &host.upkeep;
-        let has_profile = self.inventory.machines.get(name).and_then(|seen| seen.settings.as_ref()?.profile.as_ref()).is_some() || self.state.has_profile(name);
+        let has_profile = reached.and_then(|facts| facts.settings.as_ref()?.profile.as_ref()).is_some() || self.state.has_profile(name);
         let is_managed = !declared.is_empty() || has_profile || self.environment.maintenance.is_some();
         let upkeep = is_managed.then(|| HostUpkeep { declared: declared.clone(), maintenance: self.environment.maintenance.clone() });
         let policy = reached.map_or(Policy::NONE, |reached| self.connectivity.host_policy(host, reached));
@@ -334,7 +335,7 @@ impl<'plan> Planning<'plan> {
         let former = self.state.work_of::<Runtime>(&address);
         let is_redeclared = former.and_then(|runtime| runtime.upkeep.as_ref()) != upkeep.as_ref();
         let prepared = self.state.record(&address).filter(|record| record.open().is_none()).and_then(|record| record.outputs_of::<Runtime>()?.as_deref());
-        let is_unchanged = prepared.is_some() && prepared == reached.and_then(|reached| reached.engine());
+        let is_unchanged = prepared.is_some() && prepared == reached.and_then(|reached| reached.engine_id());
         let is_changing = action == Action::Check && !is_silent && (!is_ruled || is_lost || is_redeclared);
         let is_known = action == Action::Check && !is_changing && !self.is_whole() && self.is_known(name) && is_unchanged;
         let action = if is_changing { Action::Update } else { action };

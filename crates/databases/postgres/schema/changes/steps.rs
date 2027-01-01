@@ -189,7 +189,7 @@ impl<'schema> Schedule<'schema> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Step {
-    fn transaction(work: Work, statements: impl IntoIterator<Item = String>) -> Self { Self { mode: Mode::Transaction(work), statements: statements.into_iter().collect(), .. } }
+    fn transaction(work: Work, statements: impl IntoIterator<Item = String>) -> Self { Self { mode: Mode::Transaction(Some(work)), statements: statements.into_iter().collect(), .. } }
     fn definition(statement: impl Into<String>) -> Self { Self::transaction(Work::Definition, [statement.into()]) }
 
     fn joined(self, next: Self) -> Self {
@@ -253,7 +253,7 @@ impl<'schema> Comparison<'schema> {
 
     fn is_part(&self, id: &Id) -> bool {
         self.desired.get(id).is_some_and(|object| {
-            let is_installed = id.kind == Kind::Index && object.parent.as_ref().is_some_and(|parent| self.changes.get(parent) == Some(&Change::Prepared));
+            let is_installed = id.kind == Kind::Index && object.parent.as_ref().is_some_and(|parent| matches!(self.changes.get(parent), Some(Change::Prepared(_))));
             let is_attached = object.is_inline || object.origin != Origin::Declared || is_installed;
             self.is_given(object) || is_attached && object.parent.as_ref().is_some_and(|parent| self.arrives(parent))
         })
@@ -269,18 +269,18 @@ impl<'schema> Comparison<'schema> {
         let Some(&object) = self.desired.get(id) else { return Vec::new() };
         let completion = || object.completion.clone().map(|step| (Point::Completion(id), step));
         let is_separate = object.parent.as_ref().is_none_or(|parent| !self.arrives(parent));
-        match (change, &object.beside, &object.online) {
-            (Change::Altered { statements, work }, ..) => vec![(Point::Arrival(id), Step::transaction(*work, statements.iter().map(Cow::to_string)))],
-            (Change::Validated, ..) => completion().into_iter().collect(),
+        match (change, &object.online) {
+            (Change::Altered { statements, work }, _) => vec![(Point::Arrival(id), Step::transaction(*work, statements.iter().map(Cow::to_string)))],
+            (Change::Validated, _) => completion().into_iter().collect(),
             _ if self.is_part(id) => Vec::new(),
-            (Change::Prepared, Some(beside), _) => {
+            (Change::Prepared(beside), _) => {
                 let standing = self.live.objects.get(&beside.place);
                 let build = standing.is_none_or(|held| held.is_unfinished).then(|| (Point::Build(id), beside.build.clone()));
                 let installed = chain!(standing.and_then(|held| held.renaming.clone()), [beside.install.clone()], self.privileges(id, object));
                 chain!(build, [(Point::Arrival(id), Step::transaction(Work::Definition, installed))]).collect()
             }
-            (Change::Exchanged, _, Some(online)) if is_separate => chain!([(Point::Arrival(id), online.clone())], completion()).collect(),
-            (Change::Exchanged | Change::Prepared, ..) => vec![(Point::Arrival(id), self.creation(id, object))],
+            (Change::Exchanged, Some(online)) if is_separate => chain!([(Point::Arrival(id), online.clone())], completion()).collect(),
+            (Change::Exchanged, _) => vec![(Point::Arrival(id), self.creation(id, object))],
         }
     }
 

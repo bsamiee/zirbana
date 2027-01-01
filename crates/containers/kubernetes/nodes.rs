@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use k8s_openapi::api::core::v1::{self, NodeCondition, NodeSystemInfo, Pod, Taint};
+use k8s_openapi::api::core::v1::{self, NodeSystemInfo, Pod, Taint};
 use kube::api::{DeleteParams, EvictParams, ListParams, Patch, PatchParams, Preconditions};
 use kube::core::Status;
 use kube::{Api, ResourceExt};
@@ -31,18 +31,6 @@ pub enum Readiness {
     Silent { since: Option<Timestamp> },
 }
 
-impl Readiness {
-    fn of(conditions: &[NodeCondition]) -> Self {
-        let Some(condition) = conditions.iter().find(|condition| condition.type_ == "Ready") else { return Self::Silent { since: None } };
-        let since = condition.last_transition_time.as_ref().map(instant);
-        match condition.status.as_str() {
-            "True" => Self::Ready,
-            "False" => Self::NotReady { reason: condition.message.clone().or_else(|| condition.reason.clone()).unwrap_or_default(), since },
-            _ => Self::Silent { since },
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub name: String,
@@ -61,10 +49,17 @@ impl From<v1::Node> for Node {
         let (spec, status) = (node.spec.unwrap_or_default(), node.status.unwrap_or_default());
         let addresses = |kind: &str| status.addresses.iter().flatten().filter(|address| address.type_ == kind).filter_map(|address| address.address.parse().ok()).collect();
         let (internal_addresses, external_addresses) = (addresses("InternalIP"), addresses("ExternalIP"));
+        let ready = status.conditions.into_iter().flatten().find(|condition| condition.type_ == "Ready").unwrap_or_default();
+        let since = ready.last_transition_time.as_ref().map(instant);
+        let readiness = match ready.status.as_str() {
+            "True" => Readiness::Ready,
+            "False" => Readiness::NotReady { reason: ready.message.or(ready.reason).unwrap_or_default(), since },
+            _ => Readiness::Silent { since },
+        };
         Self {
             name,
             uid,
-            readiness: Readiness::of(status.conditions.as_deref().unwrap_or_default()),
+            readiness,
             is_schedulable: spec.unschedulable != Some(true),
             is_out_of_service: spec.taints.iter().flatten().any(|taint| taint.key == OUT_OF_SERVICE),
             internal_addresses,
@@ -120,14 +115,6 @@ impl Occupant {
         let Reading { is_leaving, is_ended, .. } = pod.into();
         let occupancy = if is_leaving { Occupancy::Terminating } else { Occupancy::Running };
         (!is_bound && !is_ended).then(|| Self { namespace: pod.namespace().unwrap_or_default(), name: pod.name_any(), uid: pod.uid().unwrap_or_default(), losses, occupancy })
-    }
-
-    fn may_leave(&self) -> bool {
-        match self.occupancy {
-            Occupancy::Terminating | Occupancy::Postponed(_) => true,
-            Occupancy::Running => self.losses.contains(&Loss::Progress),
-            Occupancy::Refused(_) => false,
-        }
     }
 }
 
@@ -189,6 +176,11 @@ impl Cluster {
     pub async fn drain(&self, node: &str, Drain { within, accepts }: &Drain) -> Result<Vec<Occupant>, KubernetesError> {
         const PAUSE: Duration = Duration::from_secs(1);
         let begun = Instant::now();
+        let may_leave = |occupant: &Occupant| match occupant.occupancy {
+            Occupancy::Terminating | Occupancy::Postponed(_) => true,
+            Occupancy::Running => occupant.losses.contains(&Loss::Progress),
+            Occupancy::Refused(_) => false,
+        };
         self.cordon(node).await?;
         loop {
             let evictions = self.occupants(node).await?.into_iter().map(async |occupant| match occupant.occupancy {
@@ -196,7 +188,7 @@ impl Cluster {
                 Occupancy::Running | Occupancy::Terminating | Occupancy::Postponed(_) | Occupancy::Refused(_) => Ok(occupant),
             });
             let occupants = join_all(evictions).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-            if !occupants.iter().any(Occupant::may_leave) || begun.elapsed() >= *within {
+            if !occupants.iter().any(may_leave) || begun.elapsed() >= *within {
                 break Ok(occupants);
             }
             sleep(PAUSE).await;
@@ -208,15 +200,11 @@ impl Cluster {
         let params = EvictParams { delete_options: Some(DeleteParams { preconditions: Some(preconditions), ..DeleteParams::default() }), ..EvictParams::default() };
         let evicted = Api::<Pod>::namespaced(self.api().clone(), &occupant.namespace).evict(&occupant.name, &params).await.map_err(KubernetesError::from);
         let occupancy = match evicted {
-            Ok(refusal) if refusal.is_failure() => Occupancy::Refused(refusal.message),
             Ok(_) | Err(KubernetesError::Replaced { .. }) => Occupancy::Terminating,
             Err(failure) => match failure.status() {
                 Some(status) if status.is_not_found() || cause(status, "NamespaceTerminating").is_some() => Occupancy::Terminating,
-                Some(status) => match cause(status, "DisruptionBudget") {
-                    Some(budget) => Occupancy::Postponed(budget.to_owned()),
-                    None if failure.is_transient() => Occupancy::Postponed(status.message.clone()),
-                    None => Occupancy::Refused(status.message.clone()),
-                },
+                Some(status) if failure.is_transient() => Occupancy::Postponed(cause(status, "DisruptionBudget").unwrap_or(&status.message).to_owned()),
+                Some(status) => Occupancy::Refused(status.message.clone()),
                 None => return Err(failure),
             },
         };

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::errors::{ProviderError, Refusal};
 use crate::operations::Operation;
 use crate::orders::{Guarantees, Submission};
-use crate::resource::{Discovery, Lookup, Observation, Resource};
+use crate::resource::{Discovery, Lookup, Observation, Owner, Resource};
 use crate::supplier::{Scope, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -20,11 +20,16 @@ pub trait Endpoint: Copy + Send + Sync + 'static {
 
 pub trait Natives<Native: Send>: Scope {
     type Endpoint: Endpoint = ();
+    type Order: Send = !;
 
     fn guarantees(_: Self::Endpoint) -> Guarantees { Guarantees { .. } }
     fn rows(&self, endpoint: Self::Endpoint, lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Native, ProviderError>>;
     fn fetch(&self, endpoint: Self::Endpoint, id: &str) -> impl Future<Output = Result<Option<Native>, ProviderError>> + Send;
     fn id(&self, _: Self::Endpoint, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+
+    fn submit(&self, _: Self::Endpoint, _: Option<String>, owner: Uuid, _: Self::Order) -> impl Future<Output = Result<Submission, ProviderError>> + Send {
+        ready(Err(self.provider().uncreatable(owner)))
+    }
 
     fn tag<T: Sync>(&self, _: Self::Endpoint, found: &Observation<T>, _: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send {
         ready(Err(self.provider().unmarkable(&found.identity.id)))
@@ -61,7 +66,9 @@ where Account: Natives<Self::Native>
 
     // --- [ORDERS]
 
-    fn check(_: &Account, _: &Self::Request<'_>) -> Result<(), ProviderError> { Ok(()) }
+    fn order(_: &Account, _: &Self::Request<'_>, _: Uuid) -> Result<Option<<Account as Natives<Self::Native>>::Order>, ProviderError> { Ok(None) }
+
+    fn check(account: &Account, request: &Self::Request<'_>) -> Result<(), ProviderError> { Self::order(account, request, Owner::NOBODY).and(Self::id(account, request, Owner::NOBODY)).map(drop) }
 
     fn id(account: &Account, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         Self::name(request).map_or_else(|| account.id(Self::ENDPOINT, owner), |name| Ok(Some(name.to_owned())))
@@ -74,7 +81,12 @@ where Account: Natives<Self::Native>
         }
     }
 
-    fn create(account: &Account, _: Self::Request<'_>, owner: Uuid) -> impl Future<Output = Result<Submission, ProviderError>> + Send { ready(Err(account.provider().uncreatable(owner))) }
+    fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> impl Future<Output = Result<Submission, ProviderError>> + Send {
+        async move {
+            let order = Self::order(account, &request, owner)?.ok_or_else(|| account.provider().uncreatable(owner))?;
+            account.submit(Self::ENDPOINT, Self::id(account, &request, owner)?, owner, order).await
+        }
+    }
 
     // --- [CHANGES]
 

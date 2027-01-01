@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{num::NonZero, time::Duration};
 
 use futures::StreamExt;
 use reqwest::{Method, StatusCode};
@@ -6,7 +6,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Lookup, ProviderError, Refusal, Resource, Status, Supplier};
+use zirbana_accounts::{Kind, ProviderError, Refusal, Resource, Status, Supplier};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, census, online, reply};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::attachments::{self, Placement};
@@ -17,22 +17,23 @@ use crate::accounts::{OWNER, ZONE, found, google, order, owned, request};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const WITHIN: Duration = Duration::from_mins(10);
 const LOST: Uuid = Uuid::from_u128(3);
 const FOREIGN: Uuid = Uuid::from_u128(8);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &str, change: Option<T::Change<'_>>) -> Outcome<T> {
-    let listed = async || Ok::<_, ProviderError>(census(supplier).await?.into_iter().any(|resource| resource.identity.id == id));
-    let (is_listed, reference) = (listed().await?, owned(&found(supplier, id).await?));
-    supplier.adopt(&reference, None).await?;
-    if let Some(change) = &change {
-        supplier.settle(&reference, change, Uuid::new_v4(), supplier.limits().step).await?;
-    }
-    let changed = supplier.require(&reference).await?.observed;
-    supplier.remove(&reference, Uuid::new_v4()).await?;
-    assert_eq!((is_listed, listed().await?, supplier.read(Lookup::Id(id)).await?.is_some()), (true, false, false), "{id} is listed by its ID and then removed");
-    Ok(changed)
+    let listed = async || Outcome::Ok(census(supplier).await?.into_iter().map(|resource| resource.identity.id).collect::<Vec<_>>());
+    let before = listed().await?;
+    let (reference, adopted) = supplier.adopt(&found(supplier, id).await?, OWNER, None, WITHIN).await?;
+    let changed = match &change {
+        Some(change) => supplier.change(&reference, change, Uuid::new_v4(), WITHIN).await?,
+        None => adopted,
+    };
+    supplier.remove(&reference, Uuid::new_v4(), WITHIN).await?;
+    assert_eq!((before, listed().await?), (vec![id.to_owned()], Vec::new()), "listed by its ID and then removed");
+    Ok(changed.observed)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -116,10 +117,9 @@ fn a_machine_that_was_taken_back_goes(
     online(shelf, async |_| {
         let project = &google()?;
         let machines: &dyn Supplier<Machine> = project;
-        let web = owned(&found(machines, "web").await?);
-        machines.adopt(&web, Some(LOST)).await?;
-        machines.settle(&web, &machines::Change::Retain(DiskDisposition { boot: kept, data: kept }), Uuid::new_v4(), machines.limits().step).await?;
-        let refusal = machines.remove(&web, Uuid::new_v4()).await.err().and_then(|error| error.refusal());
+        let (web, _) = machines.adopt(&found(machines, "web").await?, OWNER, Some(LOST), WITHIN).await?;
+        machines.change(&web, &machines::Change::Retain(DiskDisposition { boot: kept, data: kept }), Uuid::new_v4(), WITHIN).await?;
+        let refusal = machines.remove(&web, Uuid::new_v4(), WITHIN).await.err().and_then(|error| error.refusal());
         let remaining = census::<Disk>(project).await?.into_iter().map(|disk| disk.identity.id).collect::<Vec<_>>();
         assert_eq!((refusal, machines.recorded(&web).await?.is_none()), ((!is_removed).then_some(Refusal::Foreign), is_removed));
         assert_eq!(remaining, left, "the disks that are left");
@@ -176,10 +176,10 @@ fn a_machine_takes_a_reserved_ipv6_range_for_its_ephemeral_one(#[case] answer: f
         let range = owned(&bought(addresses, addresses::Request { family: AddressFamily::Ipv6(None), machine: Some(&machine) }, OWNER).await?);
         let place = Placement { machine: &machine, interface: None };
         let held = async || Outcome::Ok(addresses.require(&range).await?.observed.attached.into_iter().filter_map(|held| held.interface).collect::<Vec<_>>());
-        let sent = addresses.change(&range, &attachments::Change::Attach { to: place, .. }, Uuid::new_v4()).await;
+        let sent = addresses.change(&range, &attachments::Change::Attach { to: place, .. }, Uuid::new_v4(), WITHIN).await;
         assert_eq!(sent.as_ref().err().map(|error| (error.status(), error.is_rejected())), refused, "{sent:?}");
         assert_eq!(held().await?, interfaces);
-        addresses.change(&range, &attachments::Change::Detach { from: &place.into(), .. }, Uuid::new_v4()).await?;
+        addresses.change(&range, &attachments::Change::Detach { from: &place.into(), .. }, Uuid::new_v4(), WITHIN).await?;
         assert_eq!(held().await?, Vec::<String>::new(), "a range that is given back is at no machine");
         Ok(())
     })

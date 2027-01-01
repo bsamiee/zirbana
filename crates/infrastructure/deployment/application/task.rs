@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::Trigger;
@@ -26,8 +24,8 @@ use zirbana_state::records::Fingerprint;
 
 use super::{Attempts, Runtime, Version};
 use crate::DeploymentError;
-use crate::continuity::lost_machine::Awaited;
 use crate::continuity::writers;
+use crate::errors::failure::report;
 use crate::errors::refused;
 use crate::operator::{Claimed, Context, Operator};
 use crate::releases::Applied;
@@ -37,25 +35,22 @@ use crate::state::{Claim, Snapshot, environment_address};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 #[serde(deny_unknown_fields)]
 pub struct Repetition {
-    backend: Name,
-    pub(crate) environment: Name,
+    environment: Name,
     pub(crate) task: ProcessReference,
     request: Uuid,
     moves: BTreeMap<Address, Address>,
     pub last: TaskRun,
-    pub output: Option<String>,
+    pub output: Option<String> = None,
 }
 
 impl Repetition {
     pub(crate) fn without_output(self) -> Self { Self { output: None, ..self } }
 
     pub(crate) async fn apply(self, operator: &Operator<'_>) -> Result<Applied, DeploymentError> {
-        let Self { backend, environment, task, request, moves, last, .. } = self;
-        operator.require_own(&backend, &environment)?;
+        let Self { environment, task, request, moves, last, .. } = self;
         let address = Address::from(&task);
         let changed = || DeploymentError::stale(&environment, format!("{address} or its last run changed after review"));
         let scope = Scope::write([Address::from(&task.app)]).reading([environment_address(), Segment::Backup.into()]);
@@ -147,7 +142,7 @@ impl Claim {
         runtime: impl AsyncFn(Option<&ComputeTarget>) -> Result<Box<dyn Runtime + 'run>, DeploymentError>,
         purpose: impl Future<Output = Result<Purpose, DeploymentError>>,
         version: impl AsyncFnOnce(&dyn Runtime) -> Result<Version, DeploymentError>,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
+        step: &mut Step<'_, Infrastructure>,
     ) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let sent = Attempt::of(&step.request).cloned();
         let due = match seeds(app).find(|(seed, _)| *seed == step.change.address) {
@@ -179,9 +174,6 @@ impl Claim {
 
 impl Claimed<'_, Context<'_>> {
     pub(crate) async fn intend_seeds(&self, created: &BTreeSet<&Address>) -> Result<(), DeploymentError> {
-        if created.is_empty() {
-            return Ok(());
-        }
         self.claim.try_update(|state| state.intend_seeds(self.document, self.claim.begun(), |database| created.contains(database))).await
     }
 
@@ -196,7 +188,7 @@ impl Claimed<'_, Context<'_>> {
 
 impl Snapshot {
     fn intend_seeds(&mut self, document: &Document, release: Option<Uuid>, is_created: impl Fn(&Address) -> bool) -> Result<(), DeploymentError> {
-        let lost = Awaited::of(self).addresses(self);
+        let lost = self.awaited_addresses();
         let due = document.apps.iter().flat_map(seeds).filter(|(_, database)| is_created(database) && !lost.contains(database) && !self.awaited.contains(database)).collect::<Vec<_>>();
         due.into_iter().try_for_each(|(seed, database)| {
             let request = Request { release, receipt: Some(Attempt::Due(Purpose::Seed(database)).into()), ..Request::new(Action::Run, Work::None) };
@@ -206,15 +198,15 @@ impl Snapshot {
 }
 
 fn seeds(app: &App) -> impl Iterator<Item = (Address, Address)> {
-    app.processes().filter_map(move |(name, process)| {
+    app.processes().filter_map(|process| {
         let Trigger::Seed(key) = &process.run else { return None };
-        Some((Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() }), app.address(key)?))
+        Some((process.address(), app.address(key)?))
     })
 }
 
 // --- [RESULTS]
 
-pub(crate) async fn resume(attempts: &dyn Attempts, run: TaskRun, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+pub(crate) async fn resume(attempts: &dyn Attempts, run: TaskRun, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
     if run.exit.is_some() {
         return report(attempts, &step.change.address, &run).await;
     }
@@ -224,14 +216,14 @@ pub(crate) async fn resume(attempts: &dyn Attempts, run: TaskRun, step: &mut Ste
     follow(attempts, run, step).await
 }
 
-async fn follow(attempts: &dyn Attempts, run: TaskRun, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+async fn follow(attempts: &dyn Attempts, run: TaskRun, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
     match ended(attempts, run, Dispatch::Start, step).await? {
         Ok(run) => report(attempts, &step.change.address, &run).await,
         Err(unstarted) => Err(refused(&step.change.address, unstarted)),
     }
 }
 
-async fn finish_earlier(attempts: &dyn Attempts, earlier: TaskRun, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+async fn finish_earlier(attempts: &dyn Attempts, earlier: TaskRun, step: &mut Step<'_, Infrastructure>) -> Result<(), DeploymentError> {
     let Ok(earlier) = ended(attempts, earlier, Dispatch::Retire, step).await? else { return Ok(()) };
     let address = &step.change.address;
     match report(attempts, address, &earlier).await {
@@ -244,7 +236,7 @@ async fn finish_earlier(attempts: &dyn Attempts, earlier: TaskRun, step: &mut St
     Ok(())
 }
 
-async fn ended(attempts: &dyn Attempts, run: TaskRun, dispatch: Dispatch, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Result<TaskRun, Outcome>, DeploymentError> {
+async fn ended(attempts: &dyn Attempts, run: TaskRun, dispatch: Dispatch, step: &mut Step<'_, Infrastructure>) -> Result<Result<TaskRun, Outcome>, DeploymentError> {
     let admitting = Box::pin(async { Ok::<_, DeploymentError>(step.admit().await.map(|_| dispatch)?) });
     match attempts.supervise(&run.id, run.timeout.map(Duration::from), admitting).await? {
         Outcome::Exited { exit, .. } => {
@@ -277,7 +269,7 @@ impl Operator<'_> {
             .bounded(async || {
                 let state = self.state().await?;
                 let (request, last, output) = self.unfinished(&state, &task).await?;
-                Ok(Repetition { backend: self.document.backend.clone(), environment: self.name().clone(), task, request: request.id, moves: state.moving, last, output })
+                Ok(Repetition { environment: self.name().clone(), task, request: request.id, moves: state.moving, last, output })
             })
             .await
     }

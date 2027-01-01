@@ -3,17 +3,15 @@ use core::fmt;
 use futures::FutureExt;
 use futures::future::join;
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::fs::File;
 use tokio::io::duplex;
 use tokio_util::io::SyncIoBridge;
 use uuid::Uuid;
+use zirbana::View;
 use zirbana::declaration::Lookup;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
-use zirbana::values::View;
 use zirbana_backup::Selection;
 use zirbana_docker::{Docker, ProjectClient};
 use zirbana_object_storage::BucketArchive;
@@ -21,16 +19,17 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_postgres::backup::{self, VerifiedRestore};
 use zirbana_postgres::docker::{RecoveryEnd, rehearse};
-use zirbana_postgres::pgbackrest;
+use zirbana_postgres::pgbackrest::Target;
 use zirbana_state::Scope;
 use zirbana_valkey::container::Dataset;
 use zirbana_volumes::Summary;
 
-use super::data::{Captured, Contents, bucket_error, declared, summary};
-use super::{Archives, archiving, volumes};
+use super::data::{Captured, Contents, declared, summary};
+use super::{Archives, volumes};
 use crate::DeploymentError;
-use crate::definition::target::local_resources;
+use crate::definition::target::local_intent;
 use crate::errors::both;
+use crate::errors::failure::report;
 use crate::operator::{Context, Operator};
 use crate::services::{ServiceTarget, object_storage};
 use crate::state::work::continuity::{Data, Database, Selector};
@@ -38,11 +37,10 @@ use crate::state::{Snapshot, claimed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[report]
 pub struct Rehearsal {
     pub data: Data,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine: Option<Name>,
+    pub machine: Option<Name> = None,
     #[serde(flatten)]
     pub trial: zirbana_backup::Rehearsal<Restored>,
 }
@@ -78,8 +76,8 @@ impl fmt::Display for Rehearsal {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[report]
+#[serde(tag = "kind")]
 #[schemars(rename = "Rehearsed")]
 pub enum Restored {
     Postgres { source: backup::Snapshot, restored: VerifiedRestore },
@@ -98,12 +96,13 @@ impl Operator<'_> {
         let state = self.state().await?;
         let selector = &selector.clone().stored(&state)?;
         let archives = Archives::holding(self, Some((selector, selection))).await?;
-        let instances = state.intent(self)?.resources.instances;
-        let data = declared(&instances, volumes(self.environment)).map(|declared| declared.data).find(|data| selector.selects(data));
-        let data = match (data, selector) {
-            (Some(data), _) => data,
-            (None, Selector::Database(database)) => database.clone().into(),
-            (None, Selector::Resource(owner)) => return Err(DeploymentError::refused(owner, "choose a declared volume or self-hosted bucket")),
+        let data = match selector {
+            Selector::Database(database) => database.clone().into(),
+            Selector::Resource(owner) => {
+                let instances = state.intent(self)?.resources.instances;
+                let data = declared(&instances, volumes(self.environment)).map(|declared| declared.data).find(|data| selector.selects(data));
+                data.ok_or_else(|| DeploymentError::refused(owner, "choose a declared volume or self-hosted bucket"))?
+            }
         };
         let downloading = self.run.bounded(async || {
             let repository = archives.repository().await?;
@@ -141,29 +140,22 @@ impl Operator<'_> {
 
 impl Operator<'_> {
     pub(crate) async fn rehearse_instant(&self, selector: &Selector, at: Timestamp, timeline: Option<u32>) -> Result<Rehearsal, DeploymentError> {
-        let data = if let Selector::Database(database) = selector.clone().stored(&self.state().await?)? { Some(Data::from(database)) } else { None };
-        let Some(data @ Data::Database(database)) = &data else { return Err(DeploymentError::refused(selector, "returns to an instant only where it is a PostgreSQL database")) };
-        let (machine, zirbana_backup::Rehearsal { name, took, checked: end, .. }) =
-            self.rehearse_recovery(&database.instance, Some(&database.name), pgbackrest::Target::Instant { at, timeline }).await?;
-        let trial = zirbana_backup::Rehearsal { subject: database.subject(), name, instant: at, took, checked: Restored::Recovered { end } };
-        Ok(Rehearsal { data: data.clone(), machine: Some(machine), trial })
+        let Selector::Database(database) = selector.clone().stored(&self.state().await?)? else {
+            return Err(DeploymentError::refused(selector, "is no PostgreSQL database, so it returns to no instant"));
+        };
+        self.rehearse_recovery(database.into(), Target::Instant { at, timeline }).await
     }
 
-    pub(crate) async fn rehearse_server(&self, instance: &Name) -> Result<zirbana_backup::Rehearsal<RecoveryEnd>, DeploymentError> {
-        let (_, rehearsed) = self.rehearse_recovery(instance, None, pgbackrest::Target::Newest).await?;
-        Ok(zirbana_backup::Rehearsal { instant: rehearsed.checked.committed.unwrap_or(rehearsed.instant), ..rehearsed })
-    }
-
-    async fn rehearse_recovery(&self, instance: &Name, database: Option<&str>, target: pgbackrest::Target) -> Result<(Name, zirbana_backup::Rehearsal<RecoveryEnd>), DeploymentError> {
+    pub(crate) async fn rehearse_recovery(&self, data: Data, target: Target) -> Result<Rehearsal, DeploymentError> {
+        let (Data::Database(Database { instance, .. }) | Data::Server(instance)) = &data else { return Err(DeploymentError::refused(&data, "has no log of PostgreSQL to return by")) };
         let state = self.state().await?;
-        let recovery = self.recovery(&state, instance, target).await?;
-        let stored = state.writer(instance)?;
+        let (recovery, stored) = (self.recovery(&state, instance, target).await?, state.writer(instance)?);
         let machine = stored.machine.ok_or_else(|| DeploymentError::refused(instance, "stands on no machine of this environment"))?.name();
         let docker = self.run.bounded(async || Context::docker(self, Some(machine), &state).await).await?;
-        let server = ServiceTarget { docker: &docker, stored };
-        let restoring = Box::pin(self.replay(server, database, &recovery));
-        let rehearsal = zirbana_backup::Rehearsal::timed(archiving::subject(instance.as_ref()), recovery.backup().label.clone(), recovery.backup().completed, restoring).await?;
-        Ok((machine.clone(), rehearsal))
+        let replaying = Box::pin(self.replay(ServiceTarget { docker: &docker, stored }, data.database().map(|database| database.name.as_str()), &recovery));
+        let trial = zirbana_backup::Rehearsal::timed(data.subject(&state), recovery.backup().label.clone(), recovery.backup().completed, replaying).await?;
+        let machine = Some(machine.clone());
+        Ok(Rehearsal { data, machine, trial: zirbana_backup::Rehearsal { instant: trial.checked.until, checked: Restored::Recovered { end: trial.checked }, ..trial } })
     }
 }
 
@@ -174,13 +166,13 @@ impl Context<'_> {
         let rehearsing = self.run.bounded(async || {
             let state = self.state().await?;
             let data = match self.environment {
-                local if local.is_local() => requested(&self.view, &local_resources(self.document, &state.native())?.instances, request),
+                local if local.is_local() => requested(&self.view, &local_intent(self.document, &state.native())?.resources.instances, request),
                 _ => requested(&self.view, &state.intent(self)?.resources.instances, request),
             }?;
             let capture = async |state: &Snapshot| {
                 let machine = (!self.environment.is_local()).then(|| data.machine(state)).transpose()?;
                 let docker = self.docker(machine, state).await?;
-                let captured = data.open(&docker, self.home(), state).await?.capture(|_| false, drop).await?;
+                let captured = data.open(&docker, self.home(), state, None).await?.capture(|_| false, drop).await?;
                 Ok::<_, DeploymentError>((captured, machine.cloned(), docker))
             };
             let (Captured { at, contents, file }, machine, docker) = match self.environment {
@@ -201,8 +193,8 @@ impl Context<'_> {
 fn requested<P: ServicePlacement>(view: &View<'_>, instances: &[Instance<P>], request: &Address) -> Result<Data, DeploymentError> {
     let missing = || DeploymentError::refused(request, "choose a deployed `postgres()` or `kv()` of an app");
     let [Segment::App(app), Segment::Database(key) | Segment::Kv(key)] = request.segments() else { return Err(missing()) };
-    let app = view.document.apps.find(app).ok_or_else(missing)?;
-    match Bindings::new(instances).get(view, app, key)?.ok_or_else(missing)? {
+    let connection = view.document.apps.find(app).and_then(|app| app.connection(key)).ok_or_else(missing)?;
+    match Bindings::new(instances).get(view, connection)? {
         Binding::Service(binding) =>
             Data::of(binding.instance, binding.share).ok_or_else(|| Database { instance: binding.instance.name().clone().into(), name: binding.share.object().to_owned() }.unmanaged()),
         Binding::Endpoint(endpoint) => Err(DeploymentError::refused(request, format_args!("its data belongs to `{}`, who archives it", endpoint.owner))),
@@ -220,7 +212,7 @@ impl Context<'_> {
             let service = ServiceTarget { docker, stored: state.writer(instance)? };
             let rehearsing = object_storage::connected(service, async |server| {
                 let name = format!("rehearsal-{}", Uuid::new_v5(&Uuid::NAMESPACE_OID, owner.to_string().as_bytes()).simple());
-                server.rehearse(&name, file.path(), run.interrupted().map(drop)).await.map_err(bucket_error)
+                Ok(server.rehearse(&name, file.path(), run.interrupted().map(drop)).await?)
             });
             return match rehearsing.await? {
                 Some(archive) => Ok(Restored::Bucket(archive)),
@@ -228,10 +220,10 @@ impl Context<'_> {
             };
         }
         let restoring = run.bounded(async || {
-            let (image, archive) = (async || image(docker, contents).await, file.reopen()?);
+            let archive = File::from_std(file.reopen()?);
             match contents {
-                Contents::Postgres(source) => Ok(Restored::Postgres { source: source.clone(), restored: Box::pin(rehearse(docker, &image().await?, File::from_std(archive))).await? }),
-                Contents::KeyValue(source) => Ok(Restored::KeyValue { source: source.clone(), keys: Box::pin(source.rehearse(docker, &image().await?, File::from_std(archive))).await?.keys() }),
+                Contents::Postgres(source) => Ok(Restored::Postgres { source: source.clone(), restored: Box::pin(rehearse(docker, None, archive)).await? }),
+                Contents::KeyValue(source) => Ok(Restored::KeyValue { source: source.clone(), keys: Box::pin(source.rehearse(docker, &image(docker, contents).await?, archive)).await?.keys() }),
                 Contents::Volume(captured) => {
                     const BUFFER: usize = 1 << 16;
                     let (extracted, output) = duplex(BUFFER);

@@ -6,7 +6,7 @@ use reqwest::StatusCode;
 use rstest::rstest;
 use serde_json::json;
 use zirbana_accounts::{Provider, Refusal, Supplier};
-use zirbana_accounts_tests::{Objects, Outcome, Shelf, Suppliers, accounts, online};
+use zirbana_accounts_tests::{Objects, Outcome, Shelf, accounts};
 use zirbana_costs::Gap;
 use zirbana_costs::prices::Charge;
 use zirbana_costs::prices::Measure::{self, Gibibyte, Gigabyte};
@@ -14,7 +14,7 @@ use zirbana_costs::rates::Period::{self, Hour, Month};
 use zirbana_managed_databases::offers::{Offer, Restriction, Terms};
 use zirbana_managed_databases::servers::{Engine, Server};
 
-use crate::scenarios::{EMPTY, capacity, order, service};
+use crate::suppliers::{EMPTY, capacity, order, served};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -125,12 +125,13 @@ fn instances(objects: &mut Objects) {
     }
 }
 
-const fn terms(size: &str) -> Terms<'_> { Terms { engine: Engine::Postgres, size, tier: None, major: None, at: Timestamp::constant(1_798_070_400, 0), .. } }
+const fn terms(size: &str) -> Terms<'_> { Terms { engine: Engine::Postgres, size, major: None, at: Timestamp::constant(1_798_070_400, 0), .. } }
 
-fn neon(plan: &'static str, prices: String) -> Shelf {
+fn neon(plan: &'static str, prices: &str) -> Shelf {
+    let prices = json!(prices);
     Shelf::neon(move |objects| {
         objects.publish("organizations", &json!({ "plan": plan }));
-        objects.publish("pricing", &json!(prices));
+        objects.publish("pricing", &prices);
         objects.publish("extensions", &json!(EXTENSIONS));
     })
 }
@@ -138,39 +139,35 @@ fn neon(plan: &'static str, prices: String) -> Shelf {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::plain_cluster(Provider::Digitalocean, "db-s-1vcpu-1gb", &[("0.01935", None, Hour), ("0.00032", Some(Gibibyte), Hour)])]
-#[case::cluster_on_amd(Provider::Digitalocean, "db-amd-1vcpu-1gb", &[("0.02232", None, Hour), ("0.00032", Some(Gibibyte), Hour)])]
-#[case::cluster_on_intel(Provider::Digitalocean, "db-intel-1vcpu-1gb", &[("0.02381", None, Hour), ("0.00032", Some(Gibibyte), Hour)])]
-#[case::azure_size_sold_whole(Provider::Azure, "Standard_E4ds_v5", &[("0.604", None, Hour)])]
-#[case::azure_size_sold_by_the_vcore(Provider::Azure, "Standard_D4ds_v6", &[("0.5336", None, Hour)])]
-#[case::azure_series_nobody_lists(Provider::Azure, "Standard_D4ps_v7", &[])]
-#[case::cloud_sql_shape(Provider::Google, "db-custom-2-8192", &[("0.162", None, Hour)])]
-#[case::cloud_sql_tier(Provider::Google, "db-perf-optimized-N-2", &[("0.2956", None, Hour)])]
-#[case::older_tier_of_the_enterprise_edition(Provider::Google, "db-n1-standard-2", &[("0.1579", None, Hour)])]
-fn a_server_costs_what_its_supplier_lists_for_its_size(#[case] provider: Provider, #[case] size: &str, #[case] want: &[(&str, Option<Measure>, Period)]) -> Outcome {
-    let suppliers =
-        Suppliers([("azure.com", Box::new(Shelf::azure(flexible_servers))), ("digitalocean.com", Box::new(Shelf::digitalocean(clusters))), ("googleapis.com", Box::new(Shelf::google(instances)))]);
-    online(suppliers, async |internet| {
-        assert_priced(&service(provider, internet).await?.offer(&terms(size)).await?, want, !want.is_empty());
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::free("free", "0.25-2", &[("0", None, Hour)])]
-#[case::range("launch", "0.25-2", &[("0.212", None, Hour), ("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)])]
-#[case::one_size("scale", "4", &[("0.888", None, Hour), ("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)])]
-#[case::plan_of_no_price_list("agent", "4", &[], false)]
-#[case::rate_in_other_words("launch", "1", &[("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)], false, PRICING.replace("$0.106/CU-hour", "from $0.106 for each CU-hour"))]
-fn a_neon_server_costs_its_compute_units_at_the_rates_of_the_plan(
-    #[case] plan: &'static str,
+#[case::plain_cluster(Provider::Digitalocean, Shelf::digitalocean(clusters), "db-s-1vcpu-1gb", &[("0.01935", None, Hour), ("0.00032", Some(Gibibyte), Hour)])]
+#[case::cluster_on_amd(Provider::Digitalocean, Shelf::digitalocean(clusters), "db-amd-1vcpu-1gb", &[("0.02232", None, Hour), ("0.00032", Some(Gibibyte), Hour)])]
+#[case::cluster_on_intel(Provider::Digitalocean, Shelf::digitalocean(clusters), "db-intel-1vcpu-1gb", &[("0.02381", None, Hour), ("0.00032", Some(Gibibyte), Hour)])]
+#[case::azure_size_sold_whole(Provider::Azure, Shelf::azure(flexible_servers), "Standard_E4ds_v5", &[("0.604", None, Hour)])]
+#[case::azure_size_sold_by_the_vcore(Provider::Azure, Shelf::azure(flexible_servers), "Standard_D4ds_v6", &[("0.5336", None, Hour)])]
+#[case::azure_series_nobody_lists(Provider::Azure, Shelf::azure(flexible_servers), "Standard_D4ps_v7", &[], false)]
+#[case::cloud_sql_shape(Provider::Google, Shelf::google(instances), "db-custom-2-8192", &[("0.162", None, Hour)])]
+#[case::cloud_sql_tier(Provider::Google, Shelf::google(instances), "db-perf-optimized-N-2", &[("0.2956", None, Hour)])]
+#[case::older_tier_of_the_enterprise_edition(Provider::Google, Shelf::google(instances), "db-n1-standard-2", &[("0.1579", None, Hour)])]
+#[case::free_plan_of_neon(Provider::Neon, neon("free", PRICING), "0.25-2", &[("0", None, Hour)])]
+#[case::most_compute_units_at_neon(Provider::Neon, neon("launch", PRICING), "0.25-2", &[("0.212", None, Hour), ("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)])]
+#[case::one_size_at_neon(Provider::Neon, neon("scale", PRICING), "4", &[("0.888", None, Hour), ("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)])]
+#[case::plan_of_no_price_list(Provider::Neon, neon("agent", PRICING), "4", &[], false)]
+#[case::compute_units_at_a_rate_in_other_words(
+    Provider::Neon,
+    neon("launch", &PRICING.replace("$0.106/CU-hour", "from $0.106 for each CU-hour")),
+    "1",
+    &[("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)],
+    false
+)]
+fn a_server_costs_what_its_supplier_lists_for_its_size(
+    #[case] provider: Provider,
+    #[case] shelf: Shelf,
     #[case] size: &str,
     #[case] want: &[(&str, Option<Measure>, Period)],
     #[case(default(true))] is_complete: bool,
-    #[case(default(PRICING.to_owned()))] prices: String,
 ) -> Outcome {
-    online(neon(plan, prices), async |internet| {
-        assert_priced(&service(Provider::Neon, internet).await?.offer(&terms(size)).await?, want, is_complete);
+    served(provider, shelf, async |_, service, _| {
+        assert_priced(&service.offer(&terms(size)).await?, want, is_complete);
         Ok(())
     })
 }
@@ -178,12 +175,11 @@ fn a_neon_server_costs_its_compute_units_at_the_rates_of_the_plan(
 #[rstest]
 #[case::newest_version_is_supported(None, Some(EIGHTEEN), &[])]
 #[case::newest_version_is_too_old(None, Some(NINETEEN), &[Restriction::Outdated { major: EIGHTEEN, oldest: NINETEEN }])]
-#[case::declared_version_is_too_old(Some(EIGHTEEN), Some(NINETEEN), &[Restriction::Outdated { major: EIGHTEEN, oldest: NINETEEN }])]
-#[case::declared_version_is_not_listed(Some(NINETEEN), Some(EIGHTEEN), &[Restriction::Unlisted { major: NINETEEN }])]
 #[case::declared_version_is_sold_no_more(Some(THIRTEEN), None, &[Restriction::Unlisted { major: THIRTEEN }])]
+#[case::declared_version_is_too_old(Some(THIRTEEN), Some(EIGHTEEN), &[Restriction::Unlisted { major: THIRTEEN }, Restriction::Outdated { major: THIRTEEN, oldest: EIGHTEEN }])]
 fn an_offer_restricts_versions_a_program_cannot_use(#[case] major: Option<NonZero<u16>>, #[case] oldest_major: Option<NonZero<u16>>, #[case] want: &[Restriction]) -> Outcome {
-    online(Shelf::digitalocean(clusters), async |internet| {
-        let offer = service(Provider::Digitalocean, internet).await?.offer(&Terms { major, oldest_major, ..terms("db-s-1vcpu-1gb") }).await?;
+    served(Provider::Digitalocean, Shelf::digitalocean(clusters), async |_, service, _| {
+        let offer = service.offer(&Terms { major, oldest_major, ..terms("db-s-1vcpu-1gb") }).await?;
         assert_eq!(offer.restrictions, want);
         Ok(())
     })
@@ -194,8 +190,8 @@ fn an_offer_restricts_versions_a_program_cannot_use(#[case] major: Option<NonZer
 #[case::plan_with_allowed_addresses("scale", true, false)]
 #[case::open_server("launch", false, false)]
 fn a_neon_plan_without_allowed_addresses_restricts_who_wants_them(#[case] plan: &'static str, #[case] admits: bool, #[case] is_restricted: bool) -> Outcome {
-    online(neon(plan, PRICING.to_owned()), async |internet| {
-        let offer = service(Provider::Neon, internet).await?.offer(&Terms { admits, ..terms("1") }).await?;
+    served(Provider::Neon, neon(plan, PRICING), async |_, service, _| {
+        let offer = service.offer(&Terms { admits, ..terms("1") }).await?;
         assert_eq!(!offer.restrictions.is_empty(), is_restricted, "{:?}", offer.restrictions);
         Ok(())
     })
@@ -205,8 +201,8 @@ fn a_neon_plan_without_allowed_addresses_restricts_who_wants_them(#[case] plan: 
 #[case::default_version(None, &["anon", "autoinc", "btree_gin", "pgvector", "vector", "wal2json"])]
 #[case::newest_version(Some(NINETEEN), &["autoinc", "btree_gin", "wal2json"])]
 fn neon_offers_the_extensions_of_the_version(#[case] major: Option<NonZero<u16>>, #[case] extensions: &[&str]) -> Outcome {
-    online(neon("launch", PRICING.to_owned()), async |internet| {
-        let offer = service(Provider::Neon, internet).await?.offer(&Terms { major, ..terms("1") }).await?;
+    served(Provider::Neon, neon("launch", PRICING), async |_, service, _| {
+        let offer = service.offer(&Terms { major, ..terms("1") }).await?;
         assert_eq!((offer.default_major, offer.extensions.iter().flatten().map(String::as_str).collect::<Vec<_>>().as_slice()), (Some(EIGHTEEN), extensions));
         Ok(())
     })
@@ -215,8 +211,8 @@ fn neon_offers_the_extensions_of_the_version(#[case] major: Option<NonZero<u16>>
 #[test]
 fn neon_stays_on_offer_while_its_documents_cannot_be_read() -> Outcome {
     let shelf = Shelf::neon(|objects| ["pricing.md", "v2.json", "pg-extensions.md"].into_iter().for_each(|document| objects.hide(document, StatusCode::NOT_FOUND)));
-    online(shelf, async |internet| {
-        let offer = service(Provider::Neon, internet).await?.offer(&Terms { admits: true, ..terms("1") }).await?;
+    served(Provider::Neon, shelf, async |_, service, _| {
+        let offer = service.offer(&Terms { admits: true, ..terms("1") }).await?;
         assert_eq!((offer.default_major, &offer.versions, &offer.extensions), (None, &None, &None));
         assert_matches!(offer.restrictions.as_slice(), [Restriction::Restricted { .. }], "the plan of the organization has no allowed addresses");
         assert_matches!((offer.estimate.gaps.len(), offer.estimate.gaps.first()), (1, Some(Gap::Unread(_))), "a price nobody could read");

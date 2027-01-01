@@ -1,6 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { inspect } from 'node:util';
-import type { Payload, QueueReceiver, Receiver, Sender, Stream } from '#connections';
+import { Validator } from 'ata-validator';
+import type { MessageSchema, Payload, QueueReceiver, Receiver, Sender, Stream } from '#connections';
 import type { Duration } from '#definition';
 import {
     type Cancellation, type EffectOutcome, EffectUnknownError, type Events, type Handler, type Job, type Outcome, type Recorded, startAttempt, type SuspendingOperation,
@@ -8,12 +9,18 @@ import {
 } from '#delivery';
 import { Engine } from '#engine';
 import { encode, exchange, type Written } from '#exchange';
-import { explain } from '#failure';
-import { encodeMessage } from '#message';
-import { type CancellationReason, type Initialize, PROTOCOL } from '#protocol';
-import { type Gap, type Keepalive, type RecordOptions, records, type SessionClient, streamCursor, type StreamItem, type StreamRecord } from '#records';
+import { EngineError, explain } from '#failure';
+import { type Initialize, PROTOCOL } from '#protocol';
+import { encodePosition, type Gap, type Keepalive, type RecordOptions, records, type SessionClient, streamCursor, type StreamItem, type StreamRecord } from '#records';
 import { loadTracing } from '#telemetry';
 import { type BeginTransaction, CommitUnknownError, type IdleClient, selected, type Transaction, type TransactionOf } from '#transaction';
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+/** Lists and records within each other that a worker reads. */
+const DEEPEST = 127;
+
+const validators = new WeakMap<MessageSchema<never>, Validator>();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,11 +36,6 @@ interface SendOptions {
     readonly deadline?: Duration | undefined;
     /** Text handed to the handler beside the payload. A header stated here replaces the one of the current trace. */
     readonly headers?: Readonly<Record<string, string>> | undefined;
-}
-
-interface SendReceipt {
-    /** The job, record or outbox entry in the sending database. */
-    readonly id: string;
 }
 
 // --- [WORKERS]
@@ -90,19 +92,32 @@ type Attempt = ReturnType<typeof startAttempt>;
 
 // --- [SENDS]
 
-/** Send a job to a queue or a record to a stream in the transaction that records the change, so both commit or neither does. A payload that the declared schema does not admit throws a `TypeError` before the transaction sees it. */
+const compileSchema = (schema: MessageSchema<never>): Validator =>
+    new Validator(JSON.parse(encode(schema)) as object, { assertFormat: false, useDefaults: false });
+
+const isWithin = (value: unknown, levels: number): boolean =>
+    typeof value !== 'object' || value === null || (levels > 0 && Object.values(value).every((part) => isWithin(part, levels - 1)));
+
+const findMismatch = (schema: MessageSchema<never>, payload: unknown): string | undefined => {
+    if (!isWithin(payload, DEEPEST)) return `payload: nests deeper than ${DEEPEST} levels`;
+    const [mismatch] = validators.getOrInsertComputed(schema, compileSchema).validate(payload).errors;
+    return mismatch && `payload${mismatch.instancePath}: ${mismatch.message} (${mismatch.schemaPath})`;
+};
+
+/** Send a job to a queue or a record to a stream in the transaction that records the change, so both commit or neither does. Returns the ID of the job, the record or the outbox entry in this database. A payload that the declared schema does not admit throws a `TypeError` before the transaction sees it. */
 const send = async <Message extends Payload = Payload>(
     transaction: Transaction,
     queue: Sender<Message>,
     payload: NoInfer<Message>,
     { key, keyRetention, delay, deadline, headers }: SendOptions = {},
-): Promise<SendReceipt> => {
-    const message = encodeMessage(queue, payload);
+): Promise<string> => {
+    const message = encode(payload);
+    const mismatch = queue.message && findMismatch(queue.message, JSON.parse(message));
+    if (mismatch !== undefined) throw new TypeError(`Cannot send to ${queue.name}: ${mismatch}`);
     const { inject } = await loadTracing();
-    const id = await selected(transaction, 'SELECT jobs.send($1, $2::text::json, $3, $4::interval, $5::text::jsonb, $6::interval, $7::interval)::text', [
+    return String(await selected(transaction, 'SELECT jobs.send($1, $2::text::json, $3, $4::interval, $5::text::jsonb, $6::interval, $7::interval)::text', [
         queue.name, message, key ?? null, delay ?? null, JSON.stringify({ ...inject(), ...headers }), keyRetention ?? null, deadline ?? null,
-    ]);
-    return { id: String(id) };
+    ]));
 };
 
 /** Resume the jobs of a queue that wait for this name, now or later, and return how many woke. The first signal of a name stands, and a queue in another database counts none. */
@@ -136,12 +151,6 @@ const untilTerminated = (): Disposable & { readonly signal: AbortSignal } => {
 
 // --- [WORKERS]
 
-/** The process, release and copy that the engine names in the environment of what it runs. */
-const describeProgram = ({ ZIRBANA_PROCESS, ZIRBANA_RELEASE, ZIRBANA_REPLICA }: NodeJS.ProcessEnv) => ({
-    origin: ZIRBANA_PROCESS === undefined || ZIRBANA_RELEASE === undefined ? undefined : { process: ZIRBANA_PROCESS, release: ZIRBANA_RELEASE },
-    replica: ZIRBANA_REPLICA,
-});
-
 /** Pass each line of the engine to the attempt it is about. One about a delivery that has settled comes too late and reaches none. */
 const createReceiver = (start: (delivered: Events['work']) => Attempt) => {
     const running = new Map<string, Attempt>();
@@ -164,8 +173,8 @@ const createReceiver = (start: (delivered: Events['work']) => Attempt) => {
             if (receive === undefined) throw new TypeError(`The engine wrote ${inspect(line)}, which is no line of the worker protocol`);
             receive(event as never);
         },
-        end: async (reason: CancellationReason): Promise<void> => {
-            for (const attempt of running.values()) attempt.revoke(reason);
+        end: async (): Promise<void> => {
+            for (const attempt of running.values()) attempt.revoke('lost');
             await Promise.all(running.values().map(({ settled }) => settled));
         },
     };
@@ -182,7 +191,7 @@ const run = async <Message>(
     if (draining.aborted) return;
     const initialize: Written<Initialize> = {
         protocol: PROTOCOL, slots, source: { url, pool_url: poolUrl, name, group },
-        worker: { ...worker, message, grace_period: gracePeriod, ...describeProgram(process.env) },
+        worker: { ...worker, message, grace_period: gracePeriod },
     };
     const opening = encode(initialize);
     const { child, closed, messages, write } = await exchange(engine, 'work')
@@ -192,37 +201,35 @@ const run = async <Message>(
 
     const { follow } = await loadTracing();
     const { receive, end } = createReceiver((delivered) => follow(delivered.headers, () => startAttempt(name, delivered, handler, write)));
-    const listen = async (): Promise<'shutdown' | 'lost'> => {
+    const listen = async (): Promise<boolean> => {
         for await (const line of messages) {
-            if (line === 'shutdown') return line;
+            if (line === 'shutdown') return true;
             receive(line);
         }
-        return 'lost';
+        return false;
     };
-    const ended = await listen().catch((cause: unknown) => {
+    const { isDone, fault } = await listen().then((confirmed) => ({ isDone: confirmed, fault: {} }), (cause: unknown) => {
         child.kill('SIGKILL');
-        return new Error(`The worker of ${name} stopped: ${explain(cause)}`, { cause });
+        return { isDone: false, fault: { cause } };
     });
     child.stdin.end();
-    await end(ended === 'shutdown' ? ended : 'lost');
-    const status = await closed;
-    if (Error.isError(ended)) throw ended;
-    if (ended === 'shutdown' && child.exitCode === 0) return;
-    const missing = ended === 'lost' ? ' before acknowledging shutdown' : '';
-    throw new Error(`The worker of ${name} exited with ${status}${missing}`, { cause: { status: child.exitCode, signal: child.signalCode } });
+    await end();
+    await closed;
+    if (!isDone || child.exitCode !== 0) throw new EngineError(`The worker of ${name}`, child, fault);
 };
 
 /** Run the handler for each job of a queue, at least once, until a drain, which starts no further job and waits for the running ones. */
 const work = <Message = Payload>(queue: Receiver<Message>, handler: Handler<NoInfer<Message>>, options: WorkOptions = {}): Promise<void> => run(queue, handler, options);
 
 /** Run the handler for each record of a stream, as `work` does for a queue. Workers of one name share the records, and each name gets all of them. */
-const subscribe = <Message = Payload>(stream: Stream<Message>, name: string, handler: Handler<NoInfer<Message>>, { from, ...options }: SubscribeOptions = {}): Promise<void> =>
-    run(stream, handler, options, { name: `${stream.app}/${name}`, from: typeof from === 'number' || typeof from === 'bigint' ? { at: from } : from });
+const subscribe = async <Message = Payload>(stream: Stream<Message>, name: string, handler: Handler<NoInfer<Message>>, { from = 'start', ...options }: SubscribeOptions = {}): Promise<void> => {
+    await run(stream, handler, options, { name: `${stream.app}/${name}`, from: encodePosition(from) });
+};
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 export {
     type BeginTransaction, type Cancellation, CommitUnknownError, type EffectOutcome, EffectUnknownError, type Gap, type Handler, type IdleClient, type Job, type Keepalive, type Outcome, type Recorded, type RecordOptions, records,
-    type RetryPolicy, type Schedule, send, type SendOptions, type SendReceipt, type SessionClient, signal, streamCursor, type StreamItem, type StreamRecord, subscribe, type SubscribeOptions, type SuspendingOperation,
+    type RetryPolicy, type Schedule, send, type SendOptions, type SessionClient, signal, streamCursor, type StreamItem, type StreamRecord, subscribe, type SubscribeOptions, type SuspendingOperation,
     type Suspension, type Transaction, type TransactionOf, work, type WorkerOptions, type Workflow, type WorkOptions,
 };

@@ -2,28 +2,26 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{array, assert_matches, error::Error, iter, net::Ipv4Addr, num::NonZero, slice, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::{io, sync::Arc};
 
 use futures::future::join_all;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Barrier, watch};
-use tokio::task::JoinSet;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use url::Host;
 use zirbana_docker_tests::docker;
 use zirbana_faults::{Fault, sweep, wire};
-use zirbana_postgres::connection::{Access, Tls};
+use zirbana_postgres::connection::{Access, Transport};
 use zirbana_postgres::databases::{Acquisition, Contents, DatabaseChange};
 use zirbana_postgres::docker::{Container, Instance, MemberAddress, PoolerConfiguration, Router, Undrained};
-use zirbana_postgres::installation::{ADMINISTRATOR, PORT, RoleNames};
+use zirbana_postgres::installation::{ADMINISTRATOR, POOLER, PORT, RoleNames};
 use zirbana_postgres::pgbouncer::{Pooler, PoolerLimits, Routes, Traffic, UserLimits};
 use zirbana_postgres::replication::Timeline;
-use zirbana_postgres::roles::{IssuedLogin, Login, OpenTransactions, Principal, Service, ServiceLogin};
+use zirbana_postgres::roles::{IssuedLogin, Login, OpenTransactions, Principal, Service};
 use zirbana_postgres::{DatabaseSpec, Demand, PostgresError, Server, ServerSpec};
-use zirbana_postgres_tests::{OwnServer, eventually, image, login, sqlstate, stated};
+use zirbana_postgres_tests::{OwnServer, image, login, sqlstate, stated};
 
 use super::settings::serves;
 use super::standbys::{Cluster, one_server};
@@ -70,24 +68,6 @@ async fn asks(port: NonZero<u16>, user: &str, password: &SecretString, name: &st
     client.close().await.map(|()| answer)
 }
 
-async fn withhold_challenge(listener: TcpListener, port: NonZero<u16>, meeting: Arc<Barrier>) -> io::Result<()> {
-    let ((mut client, _), mut pooler) = (listener.accept().await?, TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?);
-    let message = async |from: &mut TcpStream| {
-        let mut message = Vec::with_capacity(1 << 12);
-        from.read_buf(&mut message).await.map(|_| message)
-    };
-    let mut answer = Vec::new();
-    for _ in ["the ways to sign in", "the challenge"] {
-        client.write_all(&answer).await?;
-        pooler.write_all(&message(&mut client).await?).await?;
-        answer = message(&mut pooler).await?;
-    }
-    meeting.wait().await;
-    meeting.wait().await;
-    client.write_all(&answer).await?;
-    copy_bidirectional(&mut client, &mut pooler).await.map(drop)
-}
-
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn to(database: &str, host: &str) -> Routes { Routes::fixed([database], &Host::Domain(host.to_owned()), PORT) }
@@ -97,7 +77,7 @@ async fn served(server: &Server<'_>, roles: &RoleNames, settings: &[(&str, &str)
     let acquisition = Acquisition::Create(Contents { settings: &settings, .. });
     let databases = vec![DatabaseSpec { name: &roles.writer, roles, acquisition, demand: Demand { reserved_connections: 5, .. }, .. }];
     server.reconcile(&ServerSpec { databases, credentials: roles.iter().map(|role| (role, server.administrator.password)).collect(), .. }).await?;
-    server.login_secrets(&roles.runtime()).await
+    server.login_secrets(roles.runtime()).await
 }
 
 fn configured(logins: BTreeMap<String, SecretString>, connections: u64, routes: Routes) -> PoolerConfiguration {
@@ -115,9 +95,9 @@ async fn a_restart_under_load_is_a_pause_and_a_change_cut_at_any_step_goes_on_wi
     let roles = RoleNames { writer: database.clone(), ..RoleNames::derived("shop") };
     let (logins, leading) = (served(&server, &roles, &[]).await?, Server { poolers: slice::from_ref(&pooler), ..*server });
     let routes = to(&database, "postgres");
-    pooler.run(&configured(logins, 4, routes.clone()), pooler.spec(image("postgres")?)?, PATIENCE).await?;
+    pooler.run(&configured(logins, 4, routes.clone()), pooler.spec(image("postgres")?), PATIENCE).await?;
     assert_matches!(pooler.route(&to(&"x".repeat(59), "postgres"), PATIENCE).await, Err(PostgresError::Refused { .. }), "a name the console of PgBouncer cannot take");
-    let mut listening = login(pooler.console.port, &database, password, &database).await?;
+    let mut listening = login(pooler.port, &database, password, &database).await?;
     sqlx::raw_sql("LISTEN changed").execute(&mut listening).await?;
 
     let restarting = async {
@@ -133,7 +113,7 @@ async fn a_restart_under_load_is_a_pause_and_a_change_cut_at_any_step_goes_on_wi
         }
         Ok::<_, Box<dyn Error>>((is_drained, left, is_moved))
     };
-    assert_eq!(Box::pin(trading(pooler.console.port, (&database, password), restarting)).await?, (true, 0, true), "drained in time, sessions left at the server that restarts, and served again");
+    assert_eq!(Box::pin(trading(pooler.port, (&database, password), restarting)).await?, (true, 0, true), "drained in time, sessions left at the server that restarts, and served again");
     assert!(listening.ping().await.is_err(), "a session that listened learns that it ended");
 
     let elsewhere = to(&database, "elsewhere");
@@ -145,13 +125,10 @@ async fn a_restart_under_load_is_a_pause_and_a_change_cut_at_any_step_goes_on_wi
     server.reload(&own.configured(&next)).await?;
     served(&leading, &roles, &[("statement_timeout", "8min")]).await?;
     let logs = "SELECT current_setting('log_disconnections')::bool";
-    assert!(
-        asks(pooler.console.port, &database, password, &Access::Transaction.name(&database), logs).await?,
-        "a pooled session keeps a setting from before the reload after an apply that names its pooler"
-    );
+    assert!(asks(pooler.port, &database, password, &Access::Transaction.name(&database), logs).await?, "a pooled session keeps a setting from before the reload after an apply that names its pooler");
     let swept = sweep(Fault::CrashAfter, 1, async |point| {
         renew(&first, "before the cut").await?;
-        let (port, _console) = wire::postgres(format!("127.0.0.1:{}", pooler.console.port), point).await?;
+        let (port, _console) = wire::postgres(format!("127.0.0.1:{}", pooler.port), point).await?;
         let port = NonZero::try_from(port)?;
         let changing = async |cut: Instance<'_>| {
             let beside = Container { name: "beside", ..cut.container() }.pooler(port, password);
@@ -162,15 +139,15 @@ async fn a_restart_under_load_is_a_pause_and_a_change_cut_at_any_step_goes_on_wi
         };
         interrupted(&server, point, changing).await?.transpose()?;
         pooler.route(&routes, PATIENCE).await?;
-        sqlx::raw_sql("RELOAD").execute(&mut login(pooler.console.port, pooler.console.user, password, pooler.console.database).await?).await?;
+        sqlx::raw_sql("RELOAD").execute(&mut login(pooler.port, POOLER, password, POOLER).await?).await?;
         renew(&next, &format!("after the next run, {point}")).await?;
         for access in Access::ALL {
             let is_current = "SELECT current_database() LIKE 'shop%' AND current_setting('log_disconnections')::bool";
-            assert!(asks(pooler.console.port, &database, password, &access.name(&database), is_current).await?, "{access:?} with the new settings after the next run, {point}");
+            assert!(asks(pooler.port, &database, password, &access.name(&database), is_current).await?, "{access:?} with the new settings after the next run, {point}");
         }
         Ok::<_, Box<dyn Error>>(())
     });
-    Ok(swept.await.map_err(|broken| broken.to_string())?)
+    Ok(swept.await?)
 }
 
 #[tokio::test]
@@ -178,7 +155,7 @@ async fn pooled_clients_take_a_new_value_between_transactions_also_when_the_cons
     let (own, roles) = (OwnServer::start().await?, RoleNames::derived("store"));
     let (server, credentials, pooler) = (own.server(), roles.iter().map(|role| (role, &own.password)).collect::<BTreeMap<_, _>>(), own.beside("beside")?);
     let configuration = configured(served(&server, &roles, &[]).await?, 4, to("store", "postgres"));
-    pooler.run(&configuration, pooler.spec(image("postgres")?)?, PATIENCE).await?;
+    pooler.run(&configuration, pooler.spec(image("postgres")?), PATIENCE).await?;
     let limited = async |limit: &str, poolers: &[Pooler<'_>], drain| {
         let server = Server { poolers, drain, ..*server };
         let settings = stated(&[("statement_timeout", limit), ("temp_file_limit", "1GB")]);
@@ -190,7 +167,7 @@ async fn pooled_clients_take_a_new_value_between_transactions_also_when_the_cons
         Ok::<_, PostgresError>((plan.is_empty(), configured.count()))
     };
     assert_eq!(limited("1s", &[pooler], PATIENCE).await?, (true, 0), "a plan of the applied database");
-    let mut client = login(pooler.console.port, "store", &own.password, "store~tx").await?;
+    let mut client = login(pooler.port, "store", &own.password, "store~tx").await?;
     sqlx::raw_sql("BEGIN").execute(&mut client).await?;
     assert_eq!(limited("2s", &[pooler], Duration::from_secs(1)).await?, (false, 1), "databases whose settings alone are left while a pooled transaction keeps the former value");
     sqlx::raw_sql("COMMIT").execute(&mut client).await?;
@@ -200,7 +177,7 @@ async fn pooled_clients_take_a_new_value_between_transactions_also_when_the_cons
 
     sqlx::raw_sql("BEGIN").execute(&mut client).await?;
     let point = Fault::LostReply.at(40);
-    let (port, _console) = wire::postgres(format!("127.0.0.1:{}", pooler.console.port), &point).await?;
+    let (port, _console) = wire::postgres(format!("127.0.0.1:{}", pooler.port), &point).await?;
     let cut = Container { docker: &own.docker, name: "beside", .. }.pooler(port.try_into()?, &own.password);
     let releasing = async {
         point.reached().await;
@@ -212,7 +189,7 @@ async fn pooled_clients_take_a_new_value_between_transactions_also_when_the_cons
 
     assert_eq!(shown(&mut client).await?, "3s", "a session that stays in the pool");
     limited("4s", &[], PATIENCE).await?;
-    pooler.run(&PoolerConfiguration { renews_sessions: true, ..configuration }, pooler.spec(image("postgres")?)?, PATIENCE).await?;
+    pooler.run(&PoolerConfiguration { renews_sessions: true, ..configuration }, pooler.spec(image("postgres")?), PATIENCE).await?;
     assert_eq!(shown(&mut client).await?, "4s", "the same client, once a pooler that nobody had told of the change is run again");
     Ok(())
 }
@@ -224,7 +201,7 @@ async fn routes_that_another_program_overtook_change_nothing_on_the_pooler() -> 
     let own = OwnServer::start().await?;
     let (logins, pooler) = (served(&own.server(), &RoleNames::derived("shop"), &[]).await?, own.beside("beside")?);
     let on = |id, host: &str| Routes { timeline: Some(Timeline { system: 1, id }), ..to("shop", host) };
-    pooler.run(&configured(logins, 4, on(2, "postgres")), pooler.spec(image("postgres")?)?, PATIENCE).await?;
+    pooler.run(&configured(logins, 4, on(2, "postgres")), pooler.spec(image("postgres")?), PATIENCE).await?;
 
     let container = own.docker.project.container_name("beside-pgbouncer");
     docker(&["exec", "--detach", "--user=root", &container, "sh", "-c", OVERTAKING], "")?;
@@ -232,18 +209,18 @@ async fn routes_that_another_program_overtook_change_nothing_on_the_pooler() -> 
     assert_matches!(pooler.route(&on(2, "elsewhere"), PATIENCE).await, Err(PostgresError::Refused { .. }), "the routes of timeline 2, once those of timeline 3 are there");
     assert_eq!(pooler.observe().await?.routes.timeline, on(3, "postgres").timeline, "the timeline the pooler follows");
     pooler.route(&on(3, "postgres"), PATIENCE).await?;
-    assert!(asks(pooler.console.port, "shop", &own.password, "shop~tx", "SELECT true").await?, "requests after the next run");
+    assert!(asks(pooler.port, "shop", &own.password, "shop~tx", "SELECT true").await?, "requests after the next run");
     Ok(())
 }
 
 #[tokio::test]
-async fn poolers_share_the_connections_and_logins_of_one_server() -> Result<(), Box<dyn Error>> {
+async fn poolers_share_the_connections_and_logins_of_one_server_and_an_ended_password_keeps_nobody_in() -> Result<(), Box<dyn Error>> {
     let own = OwnServer::start().await?;
     let (server, password, roles) = (own.server(), &own.password, RoleNames::derived("shop"));
     let (logins, poolers) = (served(&server, &roles, &[]).await?, [own.beside("near")?, own.beside("far")?]);
     let configuration = configured(logins, 1, to("shop", "postgres"));
     for pooler in &poolers {
-        pooler.run(&configuration, pooler.spec(image("postgres")?)?, PATIENCE).await?;
+        pooler.run(&configuration, pooler.spec(image("postgres")?), PATIENCE).await?;
     }
     let divided = async |consumers: [&BTreeSet<&str>; 2], machines| {
         let poolers = array::from_fn::<_, 2, _>(|index| Pooler { consumers: Some(consumers[index]), ..poolers[index] });
@@ -255,7 +232,7 @@ async fn poolers_share_the_connections_and_logins_of_one_server() -> Result<(), 
         Ok::<_, Box<dyn Error>>(usize::try_from(plan.limits.pooled["shop"])?)
     };
     let fill = async |pooler: &Pooler<'_>, count| {
-        let mut clients = join_all(iter::repeat_with(|| login(pooler.console.port, "shop", password, "shop~tx")).take(count)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let mut clients = join_all(iter::repeat_with(|| login(pooler.port, "shop", password, "shop~tx")).take(count)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         join_all(clients.iter_mut().map(|client| sqlx::raw_sql("BEGIN; SELECT pg_sleep(0.3); COMMIT").execute(client))).await.into_iter().try_for_each(|busy| busy.map(drop))
     };
     let ([near, far], [nobody, shop]) = (&poolers, [BTreeSet::new(), BTreeSet::from(["shop"])]);
@@ -265,7 +242,7 @@ async fn poolers_share_the_connections_and_logins_of_one_server() -> Result<(), 
     divided([&shop, &shop], 2).await?;
 
     let server = Server { poolers: &poolers, ..*server };
-    let signs_in = async |pooler: &Pooler<'_>, user: &str, password: &SecretString| asks(pooler.console.port, user, password, "shop~tx", &format!("SELECT session_user = '{user}'")).await;
+    let signs_in = async |pooler: &Pooler<'_>, user: &str, password: &SecretString| asks(pooler.port, user, password, "shop~tx", &format!("SELECT session_user = '{user}'")).await;
     let rotated = IssuedLogin { user: "shop_next", principal: Principal::Role("shop"), password, database: "shop" };
     server.issue(&rotated).await?;
     let (others, beside) = (["shop_third", "shop_fourth"].map(|user| IssuedLogin { user, ..rotated }), Server { poolers: slice::from_ref(near), ..server });
@@ -277,7 +254,7 @@ async fn poolers_share_the_connections_and_logins_of_one_server() -> Result<(), 
     assert_matches!(Server { poolers: &[own.beside("absent")?], ..server }.issue(&rotated).await, Err(_), "a login whose pooler does not exist");
     server.issue(&rotated).await?;
     assert!(
-        asks(near.console.port, "shop_next", password, "shop~tx", "SELECT current_setting('work_mem') = '7MB'").await?,
+        asks(near.port, "shop_next", password, "shop~tx", "SELECT current_setting('work_mem') = '7MB'").await?,
         "a pooled session keeps the former memory of its role, whose change no pooler had learned"
     );
     let users = far.observe().await?.limits.users;
@@ -286,50 +263,21 @@ async fn poolers_share_the_connections_and_logins_of_one_server() -> Result<(), 
         server.remove_login(user, OpenTransactions::Await).await?;
     }
 
-    let (mut open, next) = (login(near.console.port, "shop_next", password, "shop~tx").await?, SecretString::from("next"));
+    let (mut open, next) = (login(near.port, "shop_next", password, "shop~tx").await?, SecretString::from("next"));
+    let mut entering = TcpStream::connect((Ipv4Addr::LOCALHOST, near.port.get())).await?;
+    entering.write_all(b"\0\0\0)\0\x03\0\0user\0shop_next\0database\0shop~tx\0\0").await?;
+    entering.read_u8().await?;
+    let retired = Server { drain: Duration::from_secs(2), ..server }.retire_login("shop_next", "shop_next", Some(&next)).await;
+    assert_matches!(retired, Err(PostgresError::Refused { .. }), "while a client is about to prove the former password");
+    assert!(open.ping().await.is_err(), "a client that had proved it");
+    drop(entering);
     server.retire_login("shop_next", "shop_next", Some(&next)).await?;
-    assert!(open.ping().await.is_err(), "a client of the former password");
     for pooler in &poolers {
         assert!(signs_in(pooler, "shop_next", &next).await?, "the next password");
     }
     server.remove_login("shop_next", OpenTransactions::Await).await?;
     for pooler in &poolers {
-        assert_eq!(sqlstate(login(pooler.console.port, "shop_next", &next, "shop~tx").await)?.as_deref(), Some("08P01"), "a login that is gone");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_client_in_the_middle_of_its_login_does_not_outlive_the_end_of_that_login() -> Result<(), Box<dyn Error>> {
-    let own = OwnServer::start().await?;
-    let (server, password, next, poolers) = (own.server(), &own.password, SecretString::from("next"), [own.beside("near")?, own.beside("far")?]);
-    let configuration = configured(served(&server, &RoleNames::derived("shop"), &[]).await?, 4, to("shop", "postgres"));
-    for pooler in &poolers {
-        pooler.run(&configuration, pooler.spec(image("postgres")?)?, PATIENCE).await?;
-    }
-    let (meeting, mut relays, mut entrances) = (Arc::new(Barrier::new(3)), JoinSet::new(), Vec::new());
-    for (pooler, name) in iter::zip(&poolers, ["shop~tx", "shop"]) {
-        let (listener, port) = (TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?, pooler.console.port);
-        entrances.push((NonZero::<u16>::try_from(listener.local_addr()?.port())?, name, login(port, "shop", password, name).await?));
-        relays.spawn(withhold_challenge(listener, port, Arc::clone(&meeting)));
-    }
-    let leading = Server { poolers: &poolers, ..*server };
-    let ending = async {
-        timeout(PATIENCE, meeting.wait()).await?;
-        let releasing = async {
-            sleep(Duration::from_secs(1)).await;
-            meeting.wait().await;
-        };
-        Ok::<_, Box<dyn Error>>(tokio::join!(leading.retire_login("shop", "shop", Some(&next)), releasing).0?)
-    };
-    let (entered, retired) = tokio::join!(join_all(entrances.iter().map(|(port, name, _)| login(*port, "shop", password, name))), ending);
-    retired?;
-    let entered = entered.into_iter().collect::<Result<Vec<_>, _>>()?;
-    for mut client in entrances.into_iter().map(|(.., seated)| seated).chain(entered) {
-        assert!(client.ping().await.is_err(), "a client that proved the former password, before the change or right after it");
-    }
-    for (pooler, name) in iter::zip(&poolers, ["shop~tx", "shop"]) {
-        assert!(asks(pooler.console.port, "shop", &next, name, "SELECT session_user = 'shop'").await?, "the next password, which nobody disconnects");
+        assert_eq!(sqlstate(login(pooler.port, "shop_next", &next, "shop~tx").await)?.as_deref(), Some("08P01"), "a login that is gone");
     }
     Ok(())
 }
@@ -337,17 +285,16 @@ async fn a_client_in_the_middle_of_its_login_does_not_outlive_the_end_of_that_lo
 #[tokio::test]
 async fn a_router_holds_requests_from_a_crash_to_the_promotion_and_during_a_switchover() -> Result<(), Box<dyn Error>> {
     let cluster = Cluster::start(one_server().await?, None).await?;
-    let (writer, own, roles) = (cluster.instance("postgres")?, &cluster.own, RoleNames::derived("shop"));
-    let (password, pooler) = (&own.password, own.beside("beside")?);
+    let ((own, first), roles) = (&cluster.members["postgres"], RoleNames::derived("shop"));
+    let (writer, password, pooler) = (own.server(), &own.password, own.beside("beside")?);
     let logins = served(&writer, &roles, &[]).await?;
-    writer.issue_service_login(ServiceLogin { service: Service::Routing, login: Login { user: "router", password } }).await?;
+    writer.issue_service_login(Service::Routing, Login { user: "router", password }).await?;
     let system = own.value::<i64>("postgres", "SELECT system_identifier FROM pg_control_system()").await?.cast_unsigned();
-    let (_, first) = cluster.address("postgres")?;
     let stale = configured(logins, 4, Routes::fixed(["shop"], &first.host, first.port));
-    pooler.run(&stale, pooler.spec(image("postgres")?)?, PATIENCE).await?;
-    let members = cluster.addresses.iter().map(|(name, (_, address))| Ok((name.parse()?, MemberAddress { address: address.clone(), .. }))).collect::<Result<_, Box<dyn Error>>>()?;
+    pooler.run(&stale, pooler.spec(image("postgres")?), PATIENCE).await?;
+    let members = cluster.members.iter().map(|(name, (_, address))| Ok((name.parse()?, MemberAddress { address: address.clone(), .. }))).collect::<Result<_, Box<dyn Error>>>()?;
     let databases = [("shop".to_owned(), Some(Duration::from_secs(10)))].into();
-    let router = Router { timeline: Timeline { system, id: 1 }, members, databases, user: "router".to_owned(), password: password.clone(), tls: Tls::Disabled };
+    let router = Router { timeline: Timeline { system, id: 1 }, members, databases, user: "router".to_owned(), password: password.clone(), tls: Transport::Plain };
 
     let (told, mut turns) = watch::channel(None);
     let pauses = Cell::new(0);
@@ -360,7 +307,7 @@ async fn a_router_holds_requests_from_a_crash_to_the_promotion_and_during_a_swit
         let mut leads = async |expected: [Traffic; 2]| timeout(PATIENCE, turns.wait_for(|led| *led == Some(expected))).await.map(|settled| settled.is_ok());
         let is_standby = async |access: Access| {
             let user = if access == Access::Reading { &roles.reader } else { &roles.writer };
-            asks(pooler.console.port, user, password, &access.name("shop"), "SELECT pg_is_in_recovery()").await
+            asks(pooler.port, user, password, &access.name("shop"), "SELECT pg_is_in_recovery()").await
         };
         assert!(leads([Traffic::Open; 2]).await?, "the router goes on");
         assert_eq!([is_standby(Access::Session).await?, is_standby(Access::Transaction).await?, is_standby(Access::Reading).await?], [false, false, true]);
@@ -385,14 +332,14 @@ async fn a_router_holds_requests_from_a_crash_to_the_promotion_and_during_a_swit
         assert_eq!((waited, asked.elapsed() > Duration::from_secs(2)), (vec![false; 8], true), "requests during the failover wait for the new writer and reach it");
 
         docker(&["start", &own.container()], "")?;
-        eventually(async || Ok(cluster.execute("postgres", &["CREATE TABLE only_there ()"]).await)).await?;
-        pooler.run(&stale, pooler.spec(image("postgres")?)?, PATIENCE).await?;
+        own.until("postgres", "NOT pg_is_in_recovery()").await?;
+        pooler.run(&stale, pooler.spec(image("postgres")?), PATIENCE).await?;
         sleep(Duration::from_secs(2)).await;
         let is_new = "SELECT (pg_split_walfile_name(pg_walfile_name(pg_current_wal_lsn()))).timeline_id = 2";
-        assert!(asks(pooler.console.port, "shop", password, "shop~tx", is_new).await?, "neither the former writer nor a deployment with its address takes requests back");
+        assert!(asks(pooler.port, "shop", password, "shop~tx", is_new).await?, "neither the former writer nor a deployment with its address takes requests back");
         cluster.kill(&["postgres"])?;
 
-        let second = cluster.instance("second")?;
+        let second = cluster.server("second")?.server();
         let switching = async {
             let left = second.with_poolers_drained(PATIENCE, async |undrained| {
                 let left = second.with_cluster("postgres", async |connection| Ok(sqlx::query_scalar::<_, i64>(SESSIONS).fetch_one(connection).await?));
@@ -402,7 +349,7 @@ async fn a_router_holds_requests_from_a_crash_to_the_promotion_and_during_a_swit
             sleep(Duration::from_secs(2)).await;
             Ok::<_, Box<dyn Error>>(left)
         };
-        assert_eq!(trading(pooler.console.port, ("shop", password), switching).await?, (Undrained::default(), 0), "every pooler let go of a writer that is about to stop, and it cost no transaction");
+        assert_eq!(trading(pooler.port, ("shop", password), switching).await?, (Undrained::default(), 0), "every pooler let go of a writer that is about to stop, and it cost no transaction");
         Ok::<_, Box<dyn Error>>(())
     };
     tokio::select! {

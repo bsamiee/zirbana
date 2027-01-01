@@ -2,7 +2,6 @@ use core::error::Error;
 use core::time::Duration;
 use core::{array, assert_matches};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
 
 use futures::future::join_all;
 use itertools::Itertools;
@@ -12,7 +11,6 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use tempfile::TempDir;
 use tokio::time::timeout;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{app, node};
@@ -31,7 +29,7 @@ use zirbana_resources::{Cache, KeyValue, ObjectStorage, Queue, QueueReceiver, Qu
 
 use crate::support::Invocation;
 use crate::support::checkout::Checkout;
-use crate::support::fixtures::{Holder, Kind, engine_at, eventually, home_of_run, settles, tenants};
+use crate::support::fixtures::{Holder, Kind, eventually, settles, tenants};
 use crate::support::programs::site;
 use crate::support::stores::{Answer, Bucket, Tenant, call, holding};
 
@@ -69,15 +67,6 @@ const fn shop<T>(variable: &'static str, key: &'static str, declaration: &'stati
     Resource::new("shop", variable).with_request(Request { key, declaration, local: None })
 }
 
-fn engine(directory: &Path) -> Outcome<Engine> { Ok(engine_at(&home_of_run()?, directory)?) }
-
-fn declaring(tables: impl IntoIterator<Item = (String, String)>) -> Outcome<TempDir> {
-    let project = tempfile::tempdir()?;
-    fs_err::create_dir(project.path().join("sql"))?;
-    tables.into_iter().try_for_each(|(name, statement)| fs_err::write(project.path().join(format!("sql/{name}.sql")), statement))?;
-    Ok(project)
-}
-
 fn database(instance: &str) -> Value { json!({ "resources": [{ "key": "db", "request": { "postgres": {} } }], "instance": instance }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -86,12 +75,18 @@ fn database(instance: &str) -> Value { json!({ "resources": [{ "key": "db", "req
 
 #[tokio::test]
 async fn two_fixtures_on_the_same_servers_have_the_rights_of_their_app_and_none_on_each_other() -> Outcome {
-    const NOTES: Resource<RelationalDatabase, Request> = shop("ZIRBANA_NOTES", "notes", r#"{"postgres":{"extensions":["vector"],"structure":"sql","settings":{"statement_timeout":"1137ms"}}}"#);
+    const NOTES: Resource<RelationalDatabase, Request> = Resource::new("shop", "ZIRBANA_NOTES").with_request(Request {
+        key: "notes",
+        declaration: r#"{"postgres":{"extensions":["vector"],"structure":"sql","settings":{"statement_timeout":"1137ms"}}}"#,
+        local: Some(r#"{"postgres":{"work_mem":"7MB"}}"#),
+    });
     const EVENTS: Resource<Stream, Request> = shop("ZIRBANA_EVENTS", "events", r#"{"stream":{}}"#);
     const PAGES: Resource<Cache, Request> = shop("ZIRBANA_PAGES", "pages", r#"{"cache":{}}"#);
-    const FIRST: &str = "INSERT INTO note (body, place) VALUES ('mine', '[1,2,3]') RETURNING id, place <-> '[1,2,7]', current_setting('statement_timeout')";
-    let project = declaring([("note".to_owned(), "CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text NOT NULL, place vector(3));".to_owned())])?;
-    let engine = engine(project.path())?;
+    const FIRST: &str = "INSERT INTO note (body, place) VALUES ('mine', '[1,2,3]') RETURNING id, place <-> '[1,2,7]', current_setting('statement_timeout'), current_setting('work_mem')";
+    let trial = Checkout::new("isolated").await?;
+    trial.write("sql/note.sql", "CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text NOT NULL, place vector(3));")?;
+    let _session = trial.session_process().await?;
+    let engine = trial.fixtures();
     let lease = || engine.fixture((DB, CARTS, PHOTOS, PAGES, CONTRACTS, NOTES, EVENTS));
     let (mine, theirs) = tokio::join!(lease(), lease());
     let leases = [mine?, theirs?];
@@ -112,7 +107,11 @@ async fn two_fixtures_on_the_same_servers_have_the_rights_of_their_app_and_none_
     assert_eq!(contract.read().await?, Answer::Holds("first".to_owned()));
 
     let (mut pooled, mut direct, mut reader) = (PgConnection::connect(&notes.pool_url).await?, PgConnection::connect(&notes.url).await?, PgConnection::connect(&notes.read_url).await?);
-    assert_eq!(sqlx::query_as::<_, (i64, f64, String)>(FIRST).fetch_one(&mut pooled).await?, (1, 4.0, "1137ms".to_owned()), "identity, extension and setting");
+    assert_eq!(
+        sqlx::query_as::<_, (i64, f64, String, String)>(FIRST).fetch_one(&mut pooled).await?,
+        (1, 4.0, "1137ms".to_owned(), "7MB".to_owned()),
+        "identity, extension, and the settings of the database and its server"
+    );
     let altered = sqlstate(sqlx::query("ALTER TABLE note ADD COLUMN extra text").execute(&mut direct).await)?;
     let deleted = sqlstate(sqlx::query("DELETE FROM note").execute(&mut reader).await)?;
     assert_eq!([altered.as_deref(), deleted.as_deref()], [Some("42501"), Some("25006")], "the app changes its schema, and its reader a row");
@@ -136,7 +135,9 @@ async fn two_fixtures_on_the_same_servers_have_the_rights_of_their_app_and_none_
 #[case::that_receives(RECEIVED.queue())]
 #[tokio::test]
 async fn a_message_commits_with_the_rows_of_its_database_and_reaches_the_test_of_an_app(#[case] queue: Resource<Queue, Request>) -> Outcome {
-    let shop = engine(Path::new("."))?.fixture((DB, queue)).await?;
+    let trial = Checkout::new("messages").await?;
+    let _session = trial.session_process().await?;
+    let shop = trial.fixtures().fixture((DB, queue)).await?;
     let (db, receipts) = &*shop;
     let mut app = PgConnection::connect(&db.url).await?;
     sqlx::raw_sql("CREATE TABLE orders (id integer PRIMARY KEY)").execute(&mut app).await?;
@@ -162,8 +163,10 @@ async fn a_message_commits_with_the_rows_of_its_database_and_reaches_the_test_of
 #[tokio::test]
 async fn twenty_four_fixtures_at_once_each_get_a_copy_of_a_schema_with_three_hundred_tables() -> Outcome {
     const STOCK: Resource<RelationalDatabase, Request> = shop("ZIRBANA_STOCK", "stock", r#"{"postgres":{"structure":"sql"}}"#);
-    let project = declaring((0..300).map(|index| (format!("{index:03}"), format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL);"))))?;
-    let engine = engine(project.path())?;
+    let trial = Checkout::new("crowded").await?;
+    (0..300).try_for_each(|index| trial.write(&format!("sql/{index:03}.sql"), &format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL);")))?;
+    let _session = trial.session_process().await?;
+    let engine = trial.fixtures();
     let counting = (0..24).map(async |_| {
         let stock = engine.fixture(STOCK).await?;
         let mut app = PgConnection::connect(&stock.url).await?;
@@ -195,7 +198,7 @@ async fn a_lease_reads_the_schema_of_the_nearest_project() -> Outcome {
 
     let _session = trial.session_process().await?;
     let reading = [(&through_link, &root), (&in_nested, &nested), (&in_former, &former), (&bare, &bare)].map(async |(directory, project)| {
-        let (refused, folder) = (engine_at(trial.home.path(), directory)?.fixture(ABSENT).await.err(), format!("`{}`", project.join("absent").display()));
+        let (refused, folder) = (Engine { directory: directory.clone(), ..trial.fixtures() }.fixture(ABSENT).await.err(), format!("`{}`", project.join("absent").display()));
         let is_named = refused.as_ref().is_some_and(|refused| refused.reason.contains(&folder));
         Ok::<_, Box<dyn Error>>((!is_named).then(|| format!("{refused:?} in {} does not name {folder}", directory.display())))
     });
@@ -208,7 +211,9 @@ async fn a_lease_reads_the_schema_of_the_nearest_project() -> Outcome {
 
 #[tokio::test]
 async fn servers_of_their_own_come_back_at_their_addresses_with_what_was_committed() -> Outcome {
-    let shop = engine(Path::new("."))?.own_fixture((DB, CARTS, PHOTOS, CONTRACTS)).await?;
+    let trial = Checkout::new("crashed").await?;
+    let _session = trial.session_process().await?;
+    let shop = trial.fixtures().own_fixture((DB, CARTS, PHOTOS, CONTRACTS)).await?;
     let (db, carts, photos, contracts) = &*shop;
     let (tenant, contract) = (Tenant::leased(db, carts, photos)?, Bucket::leased(contracts)?);
     assert_eq!(contract.put("signed").await, Ok(()));
@@ -241,7 +246,7 @@ async fn servers_of_their_own_come_back_at_their_addresses_with_what_was_committ
 async fn a_shared_server_that_lost_its_pooler_gets_another_and_one_that_died_a_successor() -> Outcome {
     let trial = Checkout::new("shared").await?;
     let _session = trial.session_process().await?;
-    let engine = trial.fixtures()?;
+    let engine = trial.fixtures();
     let former = engine.fixture(DB).await?;
     let [server, pooler] = server_and_pooler(&trial).await?;
 
@@ -296,7 +301,7 @@ async fn a_database_withdrawn_while_its_roles_its_copy_or_its_grants_are_made_le
     let _session = trial.session_process().await?;
     let process = trial.sessions().await?;
     let sessions = async || -> Outcome<_> { Ok(process.status::<Vec<(SessionKey, Occupancy)>>().await?.ok_or("the session process has ended")?) };
-    let kept = trial.fixtures()?.fixture(DB).await?;
+    let kept = trial.fixtures().fixture(DB).await?;
     let [server, _] = server_and_pooler(&trial).await?;
     trial.docker.run(&server, &["psql", "--username=postgres", "-Xq", "--set=ON_ERROR_STOP=1", "--command", OBSERVER]).await?;
     let login = kept.url.parse::<PgConnectOptions>()?.username("observer").password("observer").database("postgres");

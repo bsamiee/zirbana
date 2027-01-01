@@ -4,7 +4,6 @@ use std::sync::{Arc, Weak, nonpoison::Mutex};
 
 use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream::{FuturesUnordered, StreamExt};
-use jiff::Timestamp;
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::{self, oneshot, watch};
 use tokio::time::Instant;
@@ -16,7 +15,7 @@ use self::state_machine::WorkerState;
 use crate::errors::JobsError;
 use crate::job::{CancellationReason, IntoOutcome, Lease, Outcome};
 use crate::operation::{Action, Answer, Failure};
-use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, WorkerActivity};
+use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, StepRequest, WorkerActivity};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -30,7 +29,7 @@ mod workflow;
 
 // --- [EXCHANGE]
 
-type Reply = oneshot::Sender<Result<Answer, JobsError>>;
+type Reply<T> = oneshot::Sender<Result<T, JobsError>>;
 
 #[derive(Debug)]
 enum Input {
@@ -40,40 +39,25 @@ enum Input {
     Abandoned,
     Called { delivery: Uuid, call: Call },
     Recorded { delivery: Uuid, request: u32, record: Result<Answer, JobsError> },
-    Leased(Result<Leased, JobsError>),
+    Leased { asked: Instant, result: Result<Leased, JobsError> },
     Updated { changes: Vec<(Lease, DeliveryChange)>, result: Result<Vec<LeaseStatus>, JobsError> },
-    Scheduled { schedule: usize, result: Result<ScheduleState, JobsError> },
+    Failed(JobsError),
 }
 
 #[derive(Debug)]
 enum Call {
-    Ask { request: u32, action: Action, reply: Reply },
+    Ask { request: u32, action: Action, reply: Reply<Answer> },
     End { request: u32, failure: Option<Failure> },
-    Complete(Outcome, Reply),
+    Complete(Outcome),
     Leave,
 }
 
 #[derive(Debug)]
 enum Command {
     Ready,
-    Answer(Reply, Result<Answer, JobsError>),
     Record { request: u32, step: StepRequest },
     Lease(Arc<LeaseRequest>),
     Update(Vec<(Lease, DeliveryChange)>),
-    EnqueueScheduled { schedule: usize, name: String, due: Option<Timestamp> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Revocation {
-    pub(crate) is_final: bool,
-    pub(crate) reason: CancellationReason,
-}
-
-impl Revocation {
-    async fn reached(mut latest: watch::Receiver<Option<Self>>, is_awaited: impl Fn(Self) -> bool) -> CancellationReason {
-        let told = latest.wait_for(|told| told.is_some_and(&is_awaited)).await.ok().and_then(|told| *told);
-        told.map_or(CancellationReason::Lost, |revocation| revocation.reason)
-    }
 }
 
 // --- [HANDLES]
@@ -83,7 +67,6 @@ pub struct Worker {
     id: Uuid,
     link: Arc<Link>,
     activity: watch::Receiver<WorkerActivity>,
-    slots: watch::Sender<Option<u16>>,
     state: Weak<Mutex<WorkerState>>,
     readiness: sync::Mutex<Receiver<()>>,
 }
@@ -94,16 +77,23 @@ impl Worker {
 
     pub async fn poll(&self, slots: u16) -> Result<Option<Delivery<'static>>, JobsError> {
         let mut readiness = self.readiness.lock().await;
-        let _polling = DropGuard::new(&self.slots, |offered| _ = offered.send_replace(None));
-        self.slots.send_replace(Some(slots));
+        let _polling = DropGuard::new(self, |worker| worker.offer(None));
+        self.offer(Some(slots));
         while readiness.recv().await.is_some() {
             let Some(state) = self.state.upgrade() else { break };
-            let available = NonZero::new(slots).filter(|_| !self.link.stopping.is_cancelled());
-            let event = state.lock().next_event(Instant::now(), available);
+            let is_accepting = slots > 0 && !self.link.stopping.is_cancelled();
+            let event = state.lock().next_event(Instant::now(), is_accepting, &self.link);
             let Some(event) = event else { continue };
-            return event.map(|(envelope, revocation)| Some(Delivery::new(envelope, revocation, Arc::clone(&self.link))));
+            return event.map(Some);
         }
         self.link.stopped.clone().await.map(|()| None)
+    }
+
+    fn offer(&self, slots: Option<u16>) {
+        if let Some(state) = self.state.upgrade() {
+            state.lock().offered = slots;
+        }
+        self.link.tell(Input::Tick);
     }
 
     pub async fn run<R: IntoOutcome>(self, slots: NonZero<u16>, stop: impl Future<Output = ()>, process: impl AsyncFn(Delivery<'_>) -> R) -> Result<(), JobsError> {
@@ -135,10 +125,9 @@ impl Worker {
         ended
     }
 
-    pub fn shutdown(&self) { self.link.stopping.cancel(); }
+    pub fn shutdown(&self) { self.link.stop(Input::ShutdownRequested); }
 
     pub async fn close(self) -> Result<(), JobsError> {
-        self.shutdown();
         let stopped = self.link.stopped.clone();
         drop(self);
         stopped.await
@@ -146,7 +135,7 @@ impl Worker {
 }
 
 impl Drop for Worker {
-    fn drop(&mut self) { drop(self.link.inputs.send(Input::Abandoned)); }
+    fn drop(&mut self) { self.link.stop(Input::Abandoned); }
 }
 
 #[derive(Debug)]
@@ -159,7 +148,12 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    fn tell(&self, delivery: Uuid, call: Call) { drop(self.inputs.send(Input::Called { delivery, call })); }
+    fn tell(&self, input: Input) { drop(self.inputs.send(input)); }
+
+    fn stop(&self, request: Input) {
+        self.stopping.cancel();
+        self.tell(request);
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

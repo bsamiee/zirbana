@@ -30,25 +30,22 @@ pub struct Dataset {
 
 impl Dataset {
     pub async fn rehearse(&self, docker: &ProjectClient, image: &str, copy: File) -> Result<ServerSample, ValkeyError> {
-        self.loaded(docker, image, HostConfig::default(), copy, async |server, _| server.statistics().await).await
+        self.loaded(docker, image, HostConfig::default(), copy, async |server, _| Ok(server.statistics().await?)).await
     }
 
     pub async fn with_server<T, E: From<DockerError> + From<ValkeyError>>(&self, docker: &ProjectClient, image: &str, copy: File, work: impl AsyncFnOnce(Server) -> Result<T, E>) -> Result<T, E> {
-        let connected = async |server: Container<'_>, login: Login<'_>| {
-            let connecting = async |stream| work(Server::over(stream, login, None).await?).await;
-            Ok(docker.with_stream(server.name, PORT, connecting).await)
-        };
-        self.loaded(docker, image, HostConfig::default(), copy, connected).await?
+        let connected = async |server: Container<'_>, login: Login<'_>| docker.with_stream(server.name, PORT, async |stream| work(Server::over(stream, login, None).await?).await).await;
+        self.loaded(docker, image, HostConfig::default(), copy, connected).await
     }
 
-    async fn loaded<T>(
+    async fn loaded<T, E: From<DockerError> + From<ValkeyError>>(
         &self,
         docker: &ProjectClient,
         image: &str,
         limits: HostConfig,
         copy: File,
-        work: impl AsyncFnOnce(Container<'_>, Login<'_>) -> Result<T, DockerError>,
-    ) -> Result<T, ValkeyError> {
+        work: impl AsyncFnOnce(Container<'_>, Login<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let (engine, password) = (self.engine, SecretString::from(self.image.as_str()));
         let administrator = Login { user: ADMINISTRATOR, password: &password };
         let config = ServerConfig { engine, storage: Storage::Durable { volume: None }, administrator, .. };
@@ -61,7 +58,7 @@ impl Dataset {
             docker.upload_file(server.name, &format!("{DATA}/dump.rdb"), copy).await?;
             let serving = async {
                 scratch.commands().within(Duration::MAX).exec(command).await?;
-                Err(DockerError::missing(format!("the {engine} server that loads the copy")))
+                Err::<T, E>(DockerError::missing(format!("the {engine} server that loads the copy")).into())
             };
             let working = async {
                 server.wait_ready().await?;
@@ -69,7 +66,7 @@ impl Dataset {
             };
             select(pin!(serving), pin!(working)).await.factor_first().0
         };
-        Ok(temporary::Container::start(docker, body, None).await?.scoped(load).await?)
+        temporary::Container::start(docker, body, None).await?.scoped(load).await
     }
 }
 
@@ -86,8 +83,10 @@ pub enum Capacity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[schemars(rename = "DatasetRehearsal")]
 pub struct Rehearsal {
-    pub keys: u64,
+    pub current_keys: u64,
+    pub archived_keys: u64,
     pub used_memory: u64,
     pub capacity: Capacity,
 }
@@ -208,12 +207,9 @@ sync ."#;
                 _ if chain!(&datasets.serving, &datasets.replaced).contains(&dataset) => Position::Replaced,
                 _ => server.docker.file_status(helper.id(), &format!("{DATA}/{dataset}")).await?.map_or(Position::Absent, |_| Position::Staged),
             };
-            match work(DataVolume(helper), datasets, position).await {
-                Err(ValkeyError::Docker(failure)) => Err(*failure),
-                outcome => Ok(outcome),
-            }
+            work(DataVolume(helper), datasets, position).await
         };
-        temporary::Container::start(server.docker, body, None).await?.scoped(working).await?
+        temporary::Container::start(server.docker, body, None).await?.scoped(working).await
     }
 
     fn changed(&self, datasets: &Datasets) -> ValkeyError { self.refused(Refusal::Changed { serving: datasets.serving.first().clone() }) }
@@ -264,24 +260,22 @@ impl Container<'_> {
     pub async fn rehearse(&self, dataset: &Dataset, copy: File) -> Result<Rehearsal, ValkeyError> {
         let (image, server) = (self.docker.image_of(self.name).await?.id.to_string(), self.docker.container(self.name).await?);
         let inspection = server.ok_or_else(|| DockerError::missing(format!("container {}", self.name)))?.inspection;
-        let command = inspection.config.and_then(|config| config.cmd).unwrap_or_default();
-        let option = |name: &str| command.array_windows().find_map(|[option, value]| (option.strip_prefix("--")? == name).then_some(value.as_str()));
         let HostConfig { memory, memory_swap, .. } = inspection.host_config.unwrap_or_default();
-        let limits = HostConfig { memory, memory_swap, ..HostConfig::default() };
-        let loaded = dataset.loaded(self.docker, &image, limits, copy, async |server, _| server.statistics().await).await;
+        let (limits, current) = (HostConfig { memory, memory_swap, ..HostConfig::default() }, self.statistics().await?);
+        let loaded = dataset.loaded(self.docker, &image, limits, copy, async |server, _| Ok::<_, ValkeyError>(server.statistics().await?)).await;
         let sample = loaded.map_err(|failure| match (failure, memory) {
             (ValkeyError::Docker(ended), Some(limit @ 1..)) if matches!(*ended, DockerError::Exited { source: CommandError { status: ExitStatus::Exited(137), .. }, .. }) =>
                 ValkeyError::Memory { container: self.name.to_owned(), limit: limit.cast_unsigned(), source: ended },
             (failure, _) => failure,
         })?;
         let used_memory = sample.info.get("used_memory").and_then(Reading::number).ok_or_else(|| DockerError::missing("memory use of the server that loaded the copy"))?;
-        let exceeded = option("maxmemory").and_then(|bytes| bytes.parse::<NonZero<u64>>().ok()).filter(|limit| used_memory > limit.get());
-        let capacity = match (exceeded, option("maxmemory-policy")) {
+        let exceeded = current.max_memory().and_then(NonZero::new).filter(|limit| used_memory > limit.get());
+        let capacity = match (exceeded, current.info.get("maxmemory_policy")) {
             (None, _) => Capacity::Sufficient,
-            (Some(limit), None | Some(NO_EVICTION)) => Capacity::Exhausted { limit },
-            (Some(limit), Some(_)) => Capacity::Evicting { limit },
+            (Some(limit), Some(Reading::Text(policy))) if policy != NO_EVICTION => Capacity::Evicting { limit },
+            (Some(limit), _) => Capacity::Exhausted { limit },
         };
-        Ok(Rehearsal { keys: sample.keys(), used_memory, capacity })
+        Ok(Rehearsal { current_keys: current.keys(), archived_keys: sample.keys(), used_memory, capacity })
     }
 
     async fn serve(&self, dataset: &str) -> Result<Result<(), DockerError>, DockerError> {

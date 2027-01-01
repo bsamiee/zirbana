@@ -46,7 +46,7 @@ const routes = [
         const parts = body.matchAll(/name="(\w+)"(?:; filename="([^"]+)")?(?:\r\ncontent-type: ([^\r]+))?\r\n(?:content-length: \d+\r\n)?\r\n([^\r]*)/gi);
         answer(response, 200, 'text/plain', [id, ...parts.map(([, name, file, type, text]) => [name, file, type, text].filter((part) => part !== undefined).join(':'))].join('\n'));
     }],
-    ['PUT', /^\/orders\/\d+\/note$/, echo],
+    ['PUT', /^\/orders\/\d+\/(?:note|label)$/, echo],
     ['PATCH', /^\/orders\/\d+\/note$/, echo],
     ['GET', /^\/events$/, async (request, response) => {
         response.writeHead(Number(request.headers['x-status'] ?? 200), { 'content-type': request.headers['x-type'] ?? 'text/event-stream; charset=utf-8' });

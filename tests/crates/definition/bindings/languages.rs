@@ -1,11 +1,9 @@
-use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use itertools::Itertools;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 use zirbana::decoding::read;
 use zirbana_bindings::Language;
@@ -28,10 +26,10 @@ pub(crate) struct Evaluation {
 }
 
 impl Evaluation {
-    pub(crate) fn of(language: Language, folder: &Path, stem: &str) -> Result<Self, Failure> {
+    pub(crate) fn of(language: Language, folder: &Path) -> Result<Self, Failure> {
         const EVALUATOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/typescript/zirbana/evaluation.ts");
-        let (written, file) = (TempDir::new_in(SCRATCH)?, filename(language, stem));
-        let (output, file) = (written.path().as_os_str(), OsStr::new(&file));
+        let (written, file) = (TempDir::new_in(SCRATCH)?, OsStr::new(filename(language)));
+        let output = written.path().as_os_str();
         let program: &[&OsStr] = match language {
             Language::TypeScript => &[OsStr::new(EVALUATOR), output, file],
             Language::Python => &[OsStr::new("-m"), OsStr::new("zirbana.evaluation"), output, file],
@@ -47,59 +45,33 @@ impl Evaluation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn filename(language: Language, stem: &str) -> String {
-    let extension = match language {
-        Language::TypeScript => "ts",
-        Language::Python => "py",
-        Language::CSharp => "cs",
-        Language::Rust => "rs",
-    };
-    format!("{stem}.{extension}")
+pub(crate) const fn filename(language: Language) -> &'static str {
+    match language {
+        Language::TypeScript => "backend.ts",
+        Language::Python => "backend.py",
+        Language::CSharp => "backend.cs",
+        Language::Rust => "backend.rs",
+    }
 }
 
 pub(crate) fn run(language: Language, folder: &Path, program: &[&OsStr]) -> Result<String, Failure> {
     let output = match language {
         Language::TypeScript => Command::new("node").args(program).current_dir(folder).output()?,
         Language::Python => Command::new("python3").arg("-B").args(program).env("PYTHONPATH", format!("python:{PYTHON_PACKAGES}")).current_dir(folder).output()?,
-        Language::CSharp => {
-            let (file, arguments) = program.split_first().ok_or("a program has a file")?;
-            dotnet(folder, &[&["run", "--no-launch-profile", "--file"].map(OsStr::new)[..], &[file, OsStr::new("--")], arguments].concat())?
-        }
+        Language::CSharp => dotnet(folder, program)?,
         Language::Rust => cargo(folder, program)?,
     };
-    Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned()).ok_or_else(|| printed(&output))?)
+    let printed = || [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat();
+    Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned()).ok_or_else(printed)?)
 }
 
-pub(crate) fn check(language: Language, folder: &Path, stems: &[&str]) -> Result<Output, Failure> {
-    let files = stems.iter().map(|stem| filename(language, stem)).collect_vec();
-    let paths = files.iter().map(|file| folder.join(file));
-    match language {
-        Language::TypeScript => {
-            let (root, settings) = (Path::new(ROOT), TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?);
-            let options = json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": { "types": ["node"] }, "files": paths.collect_vec() });
-            fs_err::write(settings.path().join("tsconfig.json"), options.to_string())?;
-            Ok(Command::new(root.join("node_modules/.bin/tsc")).args(["--pretty", "false", "-p"]).arg(settings.path()).output()?)
-        }
-        Language::Python => {
-            let own = folder.join("python");
-            let packages = if fs_err::exists(&own)? { own } else { PYTHON_PACKAGES.into() };
-            Ok(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(packages).args(paths).output()?)
-        }
-        Language::CSharp => dotnet(folder, &iter::chain(["build"], files.iter().map(String::as_str)).map(OsStr::new).collect_vec()),
-        Language::Rust => cargo(folder, &iter::chain(["check", "--message-format", "short", "--manifest-path"], files.iter().map(String::as_str)).map(OsStr::new).collect_vec()),
-    }
-}
-
-pub(crate) fn printed(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }
-
-fn dotnet(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
-    let project = TempDir::new_in(SCRATCH)?;
+fn dotnet(folder: &Path, program: &[&OsStr]) -> Result<Output, Failure> {
+    let (project, (file, arguments)) = (TempDir::new_in(SCRATCH)?, program.split_first().ok_or("a program has a file")?);
     let sources = fs_err::read_dir(folder)?.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "cs"));
     sources.map(|entry| fs_err::copy(entry.path(), project.path().join(entry.file_name()))).collect::<Result<Vec<_>, _>>()?;
     fs_err::write(project.path().join("NuGet.Config"), nuget_config(Path::new(SCRATCH))?)?;
-    let settings = ["--property:PublishAot=false", "--property:DeterministicSourcePaths=false"];
-    let (command, rest) = arguments.split_first().ok_or("`dotnet` takes a command")?;
-    Ok(Command::new("dotnet").arg(command).args(settings).args(rest).current_dir(project.path()).output()?)
+    let options = ["run", "--property:PublishAot=false", "--property:DeterministicSourcePaths=false", "--no-launch-profile", "--file"];
+    Ok(Command::new("dotnet").args(options).arg(file).arg("--").args(arguments).current_dir(project.path()).output()?)
 }
 
 fn cargo(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {

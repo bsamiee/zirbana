@@ -1,4 +1,4 @@
-use core::{error::Error, time::Duration};
+use core::{error::Error, iter, time::Duration};
 use std::collections::BTreeSet;
 
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
@@ -47,8 +47,14 @@ pub enum Batch {
     Traces(#[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))] ExportTraceServiceRequest),
 }
 
+pub impl(crate) trait Record: Sized {
+    type Group;
+
+    fn of_resource(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, records: impl IntoIterator<Item = Self>) -> Self::Group;
+}
+
 macro_rules! batches {
-    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident { $records:ident: $record:ident } } }) by $retain:ident;)+) => {
+    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } } }) by $retain:ident;)+) => {
         impl Batch {
             pub fn decode(signal: Signal, protocol: Protocol, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
                 let batch = match signal { $(Signal::$signal => Self::$signal(protocol.decode(bytes)?),)+ };
@@ -67,15 +73,8 @@ macro_rules! batches {
                 })
             })+
 
-            pub fn record_count(&self) -> usize {
-                let points = self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_data_points!(series = data => series.data_points.len()));
-                points.sum::<usize>() + self.log_records().count() + self.spans().count()
-            }
-
-            pub fn is_empty(&self) -> bool { self.record_count() == 0 }
-
             pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> { match self { $(Self::$signal(request) => protocol.encode(request),)+ } }
-            pub fn to_protobuf(&self) -> Vec<u8> { match self { $(Self::$signal(request) => request.encode_to_vec(),)+ } }
+            pub(crate) fn to_protobuf(&self) -> Vec<u8> { match self { $(Self::$signal(request) => request.encode_to_vec(),)+ } }
 
             pub fn with_records(mut self, positions: &BTreeSet<usize>) -> Self {
                 let mut position = 0..;
@@ -93,41 +92,43 @@ macro_rules! batches {
             }
         }
 
-        $(impl From<$group> for Batch {
-            fn from(resource: $group) -> Self { Self::from_iter([resource]) }
+        $(impl FromIterator<$group> for Batch {
+            fn from_iter<I: IntoIterator<Item = $group>>(resources: I) -> Self { Self::$signal($request { $groups: resources.into_iter().collect() }) }
         }
 
-        impl FromIterator<$group> for Batch {
-            fn from_iter<I: IntoIterator<Item = $group>>(resources: I) -> Self { Self::$signal($request { $groups: resources.into_iter().collect() }) }
+        impl Record for $record {
+            type Group = $group;
+
+            fn of_resource(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, records: impl IntoIterator<Item = Self>) -> $group {
+                let resource = Resource { attributes: Attributes::from(attributes).0, ..Resource::default() };
+                let scope = $scope { scope: Some(instrumentation_scope()), $records: records.into_iter().collect(), schema_url: SCHEMA_URL.to_owned() };
+                $group { resource: Some(resource), $scopes: vec![scope], schema_url: SCHEMA_URL.to_owned() }
+            }
         })+
     };
 }
 
 batches! {
-    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics { metrics: Metric } } }) by retain_points;
-    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs { log_records: LogRecord } } }) by retain_record;
-    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans { spans: Span } } }) by retain_record;
+    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } } }) by retain_points;
+    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } } }) by retain_record;
+    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } } }) by retain_record;
+}
+
+impl Batch {
+    pub fn new<R: Record>(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, records: impl IntoIterator<Item = R>) -> Self
+    where Self: FromIterator<R::Group> {
+        iter::once(R::of_resource(attributes, records)).collect()
+    }
+
+    pub fn record_count(&self) -> usize {
+        let points = self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_data_points!(series = data => series.data_points.len()));
+        points.sum::<usize>() + self.log_records().count() + self.spans().count()
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [BATCHES]
-
-macro_rules! resource_groups {
-    ($($groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } };)+) => {$(
-        pub fn $groups(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, $records: Vec<$record>) -> $group {
-            let resource = Resource { attributes: Attributes::from(attributes).0, ..Resource::default() };
-            let scope = $scope { scope: Some(instrumentation_scope()), $records, schema_url: SCHEMA_URL.to_owned() };
-            $group { resource: Some(resource), $scopes: vec![scope], schema_url: SCHEMA_URL.to_owned() }
-        }
-    )+};
-}
-
-resource_groups! {
-    resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } };
-    resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } };
-    resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } };
-}
+// --- [RECORDS]
 
 pub(crate) fn instrumentation_scope() -> InstrumentationScope {
     InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }

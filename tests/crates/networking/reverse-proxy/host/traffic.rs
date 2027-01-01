@@ -1,6 +1,6 @@
 use core::future::ready;
 use core::{error::Error, net::SocketAddr};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use axum::body::{Body, Bytes};
@@ -48,11 +48,11 @@ async fn calls_count_for_their_route_with_and_without_tls_and_have_an_outcome_on
     let _serving = AbortOnDropHandle::new(tokio::spawn(Server::builder().add_routes(calls().into()).serve_with_incoming(incoming)));
     let backends = [Backend { endpoint: SocketAddr::new(address.parse()?, BACKEND).into(), protocol: Protocol::Http2, .. }].into();
     let route = Route { entry_point: FRONT.into(), http: Some(Http { .. }), revisions: BTreeMap::from([("v1".to_owned(), Revision { backends, .. })]) };
-    proxy.install([("shop", &Routes::new([route.clone()])?)], WITHIN).await?;
+    proxy.install(&proxy.loaded().await?, [("shop", &Routes::new([route.clone()])?)], WITHIN).await?;
 
-    for call in ["http://127.0.0.1/ended/0", "http://127.0.0.1/ended/13", "https://127.0.0.1:80/refused/12"] {
-        proxy.host.exec(&format!("wget -qO /dev/null --no-check-certificate --header 'content-type: application/grpc' --post-data call {call}"))?;
-    }
+    let calls = ["http://127.0.0.1/ended/0", "http://127.0.0.1/ended/13", "https://127.0.0.1:80/refused/12"];
+    let calls = calls.map(|call| format!("wget -qO /dev/null --no-check-certificate --header 'content-type: application/grpc' --post-data call {call}"));
+    proxy.host.exec(&calls.join(" && "))?;
     let traffic = proxy.traffic().await?;
     let received = traffic.route(&route.name());
     let received = received.iter().flat_map(points).flat_map(Point::readings).filter(|reading| reading.name.starts_with("route."));
@@ -61,8 +61,9 @@ async fn calls_count_for_their_route_with_and_without_tls_and_have_an_outcome_on
         HashMap::from([("route.requests", Some(3.0)), ("route.errors", Some(1.0))].map(|(name, count)| (name.to_owned(), count)))
     );
     assert_eq!(traffic.connections.keys().map(String::as_str).collect::<Vec<_>>(), ["traefik", FRONT.name]);
-    assert_eq!(traffic.revisions(&route.name()), BTreeSet::from(["v1"]));
-    let requests = traffic.revision(&route.name(), "v1", None).ok_or("Traefik counted no request")?;
+    let mut revisions = traffic.revisions(&route.name(), |_| None);
+    let requests = revisions.remove("v1").ok_or("Traefik counted no request")?;
+    assert!(revisions.is_empty(), "{revisions:?}");
     let counts = points(&requests).flat_map(Point::readings).filter(|reading| reading.name.ends_with("_count"));
     let outcomes = counts.map(|reading| (["rpc.system.name", "rpc.response.status_code", "error.type"].map(|key| text(reading.point.attributes, key)), reading.value)).collect::<HashMap<_, _>>();
     let refused = [Some("grpc"), Some("UNIMPLEMENTED"), Some("UNIMPLEMENTED")];

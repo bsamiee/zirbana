@@ -5,6 +5,8 @@ use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 
+use crate::hazards::split_path;
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const ADMINISTRATOR: &str = "postgres";
@@ -21,11 +23,33 @@ pub(crate) const REVISION: &str = "configuration.revision";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
+#[serde(try_from = "String", into = "String")]
 #[display("{schema}.{name}")]
 pub struct QualifiedName {
     pub schema: String,
     pub name: String,
 }
+
+impl QualifiedName {
+    pub fn sql(&self) -> String { [&self.schema, &self.name].map(|part| format!("\"{}\"", part.replace('"', "\"\""))).join(".") }
+}
+
+impl From<QualifiedName> for String {
+    fn from(name: QualifiedName) -> Self { name.sql() }
+}
+
+impl TryFrom<String> for QualifiedName {
+    type Error = InvalidName;
+
+    fn try_from(path: String) -> Result<Self, InvalidName> {
+        let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |quoted| quoted.replace("\"\"", "\""));
+        split_path(&path).map(|[schema, name, _]| Self { schema: unquoted(schema), name: unquoted(name) }).ok_or(InvalidName(path))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is no name with its schema")]
+pub struct InvalidName(String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -143,10 +167,11 @@ impl Installation {
             Ok(database) => Either::Left((setting.to_owned(), (*database).to_owned())),
             Err(several) => Either::Right(InvalidSetting::new(setting, format!("names one database of a server, requested by {}", several.format(", ")))),
         });
-        let spatial = required.iter().any(|(_, requirement, _)| *requirement == Requirement::Spatial);
-        let libraries = required.into_iter().filter(|(_, requirement, _)| *requirement != Requirement::Spatial).map(|(name, ..)| name.to_owned()).collect();
-        accepted(conflicts.into_iter().chain(unavailable(&libraries)))?;
-        Ok(Self { spatial, libraries, databases })
+        let unavailable = required.iter().filter(|(_, requirement, _)| *requirement == Requirement::Unavailable);
+        let unavailable = unavailable.map(|(name, ..)| InvalidSetting::new("shared_preload_libraries", format!("requires the `{name}` library, which the bundled PostgreSQL images do not contain")));
+        accepted(conflicts.into_iter().chain(unavailable))?;
+        let (spatial, libraries): (Vec<_>, Vec<_>) = required.into_iter().partition(|(_, requirement, _)| *requirement == Requirement::Spatial);
+        Ok(Self { spatial: !spatial.is_empty(), libraries: libraries.into_iter().map(|(name, ..)| name.to_owned()).collect(), databases })
     }
 
     pub const fn is_spatial(&self) -> bool { self.spatial }
@@ -158,7 +183,7 @@ impl Installation {
             let requested = self.databases.entry(key.clone()).or_insert_with(|| owner.clone());
             (requested != owner).then(|| InvalidSetting::new(key, format!("already belongs to retained database {owner}, but is requested for {requested}")))
         });
-        accepted(conflicts.chain(unavailable(&self.libraries)))?;
+        accepted(conflicts)?;
         Ok(self)
     }
 
@@ -226,9 +251,4 @@ pub fn is_reserved(setting: &str) -> bool {
 
 fn accepted(refused: impl IntoIterator<Item = InvalidSetting>) -> Result<(), InvalidSettings> {
     NEVec::try_from_vec(refused.into_iter().collect()).map_or(Ok(()), |refused| Err(InvalidSettings(refused)))
-}
-
-fn unavailable(libraries: &BTreeSet<String>) -> impl Iterator<Item = InvalidSetting> {
-    let missing = libraries.iter().filter(|library| Requirement::of(library) == Some(Requirement::Unavailable));
-    missing.map(|library| InvalidSetting::new("shared_preload_libraries", format!("requires the `{library}` library, which the bundled PostgreSQL images do not contain")))
 }

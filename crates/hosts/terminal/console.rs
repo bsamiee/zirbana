@@ -4,7 +4,7 @@ use std::{error::Report, io, os::fd::AsFd};
 
 use futures::{Stream, TryStreamExt, future::OptionFuture};
 use rustix::termios::Winsize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, empty};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, empty, sink};
 
 use crate::process::{ignore_closed, is_closed};
 use crate::raw_mode::{RawGuard, Terminal};
@@ -27,9 +27,9 @@ pub struct Console<'caller> {
     #[debug(skip)]
     pub input: Option<Pin<Box<dyn AsyncRead + Send + 'caller>>>,
     #[debug(skip)]
-    pub stdout: Option<Box<dyn AsyncWrite + Unpin + Send + 'caller>>,
+    pub stdout: Box<dyn AsyncWrite + Unpin + Send + 'caller>,
     #[debug(skip)]
-    pub stderr: Option<Box<dyn AsyncWrite + Unpin + Send + 'caller>>,
+    pub stderr: Box<dyn AsyncWrite + Unpin + Send + 'caller>,
     pub terminal: Option<Terminal>,
 }
 
@@ -40,7 +40,7 @@ impl<'caller> Console<'caller> {
     }
 
     pub fn new(stdout: impl AsyncWrite + Unpin + Send + 'caller, stderr: impl AsyncWrite + Unpin + Send + 'caller) -> Self {
-        Self { input: None, stdout: Some(Box::new(stdout)), stderr: Some(Box::new(stderr)), terminal: None }
+        Self { input: None, stdout: Box::new(stdout), stderr: Box::new(stderr), terminal: None }
     }
 
     pub fn with_input(self, input: impl AsyncRead + Send + 'caller) -> Self { Self { input: Some(Box::pin(input)), ..self } }
@@ -52,8 +52,7 @@ impl<'caller> Console<'caller> {
             OutputStream::Stdout => (&mut self.stdout, "write standard output"),
             OutputStream::Stderr => (&mut self.stderr, "write standard error"),
         };
-        let Some(writer) = output else { return Ok(()) };
-        let written = write_and_flush(writer, bytes.as_ref()).await.inspect_err(|_| *output = None);
+        let written = write_and_flush(output, bytes.as_ref()).await.inspect_err(|_| *output = Box::new(sink()));
         match self.terminal {
             None => written.map_err(during(operation)),
             Some(_) => {

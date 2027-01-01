@@ -62,6 +62,7 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["io", "io-util", "rt"] }
 tracing.workspace = true
 url = { workspace = true, features = ["serde"] }
@@ -91,7 +92,7 @@ zirbana-machine = { workspace = true, features = ["opentelemetry", "ssh"] }
 zirbana-maintenance.workspace = true
 zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "neon"] }
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale", "wireguard"] }
-zirbana-monitoring = { workspace = true, features = ["schema", "storage"] }
+zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["docker", "transfers"] }
 zirbana-placement.workspace = true
 zirbana-postgres = { workspace = true, features = ["accounts", "docker", "opentelemetry", "schema"] }
@@ -99,7 +100,7 @@ zirbana-provisioning = { workspace = true, features = ["suppliers"] }
 zirbana-reachability.workspace = true
 zirbana-registry.workspace = true
 zirbana-reverse-proxy = { workspace = true, features = ["docker", "opentelemetry"] }
-zirbana-rollouts = { workspace = true, features = ["provisioning"] }
+zirbana-rollouts.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager", "schema"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
@@ -113,9 +114,7 @@ zirbana-volumes = { workspace = true, features = ["aws", "azure", "google", "mac
 toml.workspace = true
 
 [dev-dependencies]
-age.workspace = true
 aws-credential-types.workspace = true
-futures = { workspace = true, features = ["executor"] }
 proptest.workspace = true
 rcgen.workspace = true
 rstest.workspace = true

@@ -12,8 +12,9 @@ use google_cloud_wkt::FieldMask;
 use jiff::Timestamp;
 use zirbana_accounts::google::{PROVIDER, items, optional, write_error};
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
+use zirbana_object_storage::transfers::Uploaded;
 
-use super::{Backend, DELETE, DOWNLOAD, Hold, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, write_to};
+use super::{Backend, DELETE, DOWNLOAD, Hold, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, streams::write_to};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,14 +64,14 @@ impl Backend for Google {
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until }: Upload<'_>) -> Result<Uploaded, ProviderError> {
         const ATTEMPTS: u32 = 10;
         const LOCKED_IN_JSON: &str = "Locked";
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let upload = self.storage.write_object(&self.bucket, key, file.into_parts().0).with_retry_policy(RetryableErrors.with_attempt_limit(ATTEMPTS));
         let upload = upload.set_if_generation_match(0).set_content_type(content_type).set_metadata(record.map(|record| (RECORD, record)));
         let upload = retain_until.map(|until| retention(LOCKED_IN_JSON.into(), until)).into_iter().fold(upload, WriteObject::set_retention);
-        Box::pin(upload.send_unbuffered()).await.map(|stored| Some(stored.generation.to_string())).map_err(write_error(UPLOAD))
+        Box::pin(upload.send_unbuffered()).await.map(|stored| Uploaded::Stored { version: Some(stored.generation.to_string()) }).map_err(write_error(UPLOAD))
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> {
@@ -78,7 +79,7 @@ impl Backend for Google {
         let request = version.map(generation).transpose()?.into_iter().fold(request, ReadObject::set_generation);
         let Some(response) = optional(request.send().await, DOWNLOAD)? else { return Ok(false) };
         let contents = stream::unfold(response, async |mut response| response.next().await.map(|chunk| (chunk, response)));
-        write_to(file, contents.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await
+        write_to(file, contents, PROVIDER).await
     }
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {

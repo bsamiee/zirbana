@@ -197,14 +197,18 @@ impl Release {
         Ok(reading.await.map_err(io::Error::from)??)
     }
 
-    pub(crate) async fn is_installed(&self, machine: &Machine, home: EngineHome<'_>) -> Result<bool, MachineError> { Ok(matches!(self.installed(machine, home).await?, Installed::Current)) }
+    pub(crate) async fn is_installed(&self, machine: &Machine, home: EngineHome<'_>) -> Result<bool, MachineError> {
+        let (current, engine) = (home.path(Location::CurrentVersion), home.path(Location::Engine { version: &self.version }));
+        let nodes = machine.observe::<()>([&current, &engine]).await?;
+        let is_current = matches!(nodes.get(&current), Some(Node::Link { target, .. }) if target.as_os_str() == self.version.as_str());
+        Ok(is_current && matches!(nodes.get(&engine), Some(Node::File(File { mode, .. })) if is_executable(*mode)))
+    }
 
     pub(crate) async fn install(&self, machine: &Machine, home: EngineHome<'_>) -> Result<(), MachineError> {
-        match self.installed(machine, home).await? {
-            Installed::Current => return Ok(()),
-            Installed::Present => (),
-            Installed::Absent => self.place(machine, &home.path(Location::Engine { version: &self.version })).await?,
+        if self.is_installed(machine, home).await? {
+            return Ok(());
         }
+        self.place(machine, &home.path(Location::Engine { version: &self.version })).await?;
         machine.place([(home.path(Location::CurrentVersion), Content::Link(self.version.clone().into()))]).await.map(drop)
     }
 
@@ -228,16 +232,6 @@ impl Release {
         machine.place([(path, Content::Absent)]).await?;
         Err(changed(source).into())
     }
-
-    async fn installed(&self, machine: &Machine, home: EngineHome<'_>) -> Result<Installed, MachineError> {
-        let (current, engine) = (home.path(Location::CurrentVersion), home.path(Location::Engine { version: &self.version }));
-        let nodes = machine.observe::<()>([&current, &engine]).await?;
-        Ok(match (nodes.get(&engine), nodes.get(&current)) {
-            (Some(Node::File(File { mode, .. })), Some(Node::Link { target, .. })) if is_executable(*mode) && target.as_os_str() == self.version.as_str() => Installed::Current,
-            (Some(Node::File(File { mode, .. })), _) if is_executable(*mode) => Installed::Present,
-            _ => Installed::Absent,
-        })
-    }
 }
 
 enum Checksum {
@@ -248,12 +242,6 @@ enum Checksum {
 enum Asset {
     File(PathBuf),
     Download(String),
-}
-
-enum Installed {
-    Current,
-    Present,
-    Absent,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

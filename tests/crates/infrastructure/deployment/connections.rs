@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use zirbana::literal;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Environment, HostIdentity, Machine, MachineConnection};
-use zirbana_declarations::{backend, environment, machine, ssh};
+use zirbana_declarations::{environment, machine, ssh};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::state::work::lifecycle::MachineStage;
 use zirbana_ssh::SshError;
@@ -64,7 +64,7 @@ fn dialing(declared: impl FnOnce(u16) -> Environment, run: impl AsyncFnOnce(&Che
     let running = async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let declared = declared(listener.local_addr()?.port());
-        run(&Checkout::declaring(&backend("tools").environments(declared))?, listener).await
+        run(&Checkout::with(&declared)?, listener).await
     };
     temp_env::with_vars(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_API_KEY"].map(|name| (name, Some(login.as_str()))), || runtime()?.block_on(running))
 }

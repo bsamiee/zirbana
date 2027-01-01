@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use oci_spec::image::Digest;
 use secrecy::SecretSlice;
 use tokio_util::sync::CancellationToken;
@@ -13,9 +13,7 @@ use zirbana::app::source::{self, ImageDigest};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_build::{Development, Reaction, VariableName, WorkingTree};
-use zirbana_filesystem::locks::Lock;
 
-use super::cleanup::discard_builds;
 use super::environment::{Inputs, Lease, LocalEnvironment};
 use crate::DeploymentError;
 use crate::application::image::Runnable;
@@ -55,31 +53,24 @@ pub(super) struct Source {
     work: Result<Work, DeploymentError>,
 }
 
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool { (&self.digest, &self.tasks) == (&other.digest, &other.tasks) }
-}
-
-pub(super) struct Prepared {
-    image: Runnable,
-    _archives: Option<Lock>,
-}
-
 #[derive(Clone)]
 pub(super) struct Build {
     pub(super) source: Arc<Source>,
-    pub(super) outcome: Option<Result<Arc<Prepared>, DeploymentError>>,
+    pub(super) outcome: Option<Result<Arc<Runnable>, DeploymentError>>,
     pub(super) superseded: CancellationToken,
 }
 
 impl Build {
     pub(super) fn new(source: &Arc<Source>) -> Self { Self { source: Arc::clone(source), outcome: source.work.as_ref().err().cloned().map(Err), superseded: CancellationToken::new() } }
-    pub(super) fn image(&self) -> Option<&Runnable> { Some(&self.outcome.as_ref()?.as_ref().ok()?.image) }
+    pub(super) fn image(&self) -> Option<&Runnable> { self.outcome.as_ref()?.as_ref().ok().map(AsRef::as_ref) }
     pub(super) fn refusal(&self) -> Option<&DeploymentError> { self.outcome.as_ref()?.as_ref().err() }
     pub(super) fn holds_for(&self, source: &Source) -> bool { source.digest.is_some() && source.digest == self.source.digest && !self.refusal().is_some_and(|failure| failure.class().is_transient()) }
 }
 
 impl PartialEq for Build {
-    fn eq(&self, other: &Self) -> bool { self.source == other.source && self.outcome.as_ref().map(Result::is_ok) == other.outcome.as_ref().map(Result::is_ok) }
+    fn eq(&self, other: &Self) -> bool {
+        (&self.source.digest, &self.source.tasks, self.outcome.as_ref().map(Result::is_ok)) == (&other.source.digest, &other.source.tasks, other.outcome.as_ref().map(Result::is_ok))
+    }
 }
 
 enum Work {
@@ -97,34 +88,31 @@ impl LocalEnvironment<'_> {
         Some((build, build.image()?))
     }
 
-    pub(super) async fn files(&self, tree: impl Future<Output = Result<WorkingTree, DeploymentError>>) -> Result<Files, DeploymentError> {
+    pub(super) async fn files(&self, captured: Option<WorkingTree>) -> Result<Files, DeploymentError> {
         let files = self.schemas().await;
-        let reading = (!self.selection.selected.processes.is_empty()).then(async || {
-            let tree = tree.await?;
-            Ok::<_, DeploymentError>((name(&tree), self.sources(tree).await?))
-        });
-        let (revision, sources) = OptionFuture::from(reading).await.transpose()?.unzip();
-        Ok(Files { revision, sources: sources.unwrap_or_default(), ..files })
+        if self.selection.selected.processes.is_empty() {
+            return Ok(files);
+        }
+        let tree = match captured {
+            Some(tree) => tree,
+            None => WorkingTree::read(&self.host.root, None).await?,
+        };
+        Ok(Files { revision: Some(name(&tree)), sources: self.sources(tree).await?, ..files })
     }
 
-    pub(super) async fn build(&self, artifact: &Artifact, source: &Source) -> Result<Arc<Prepared>, DeploymentError> {
+    pub(super) async fn build(&self, artifact: &Artifact, source: &Source) -> Result<Arc<Runnable>, DeploymentError> {
         let (Lease { docker, daemon, .. }, work) = (self.leased()?, source.work.as_ref().map_err(DeploymentError::clone)?);
         let docker = docker.clone().with(|docker| docker.observed(self.run.observer(&artifact.address())));
         let building = self.run.bounded(async || match work {
             Work::Image(image) => {
                 let image = pinned(image);
                 let held = docker.acquire(&image, Some(&daemon.platform)).await?;
-                Ok((Runnable::new(image, held), None))
+                Ok(Runnable::new(image, held))
             }
-            Work::Build { development, secrets } => {
-                let built = self.develop_image(&docker, &daemon.platform, self.require::<App>(&artifact.app)?, development, secrets).await;
-                built.map(|(image, archives)| (image, Some(archives)))
-            }
+            Work::Build { development, secrets } => self.develop_image(&docker, &daemon.platform, self.require::<App>(&artifact.app)?, development, secrets).await,
         });
-        building.await.map(|(image, archives)| Arc::new(Prepared { image, _archives: archives })).map_err(|failure| self.located(failure))
+        building.await.map(Arc::new).map_err(|failure| self.located(failure))
     }
-
-    pub(super) async fn discard(&self) -> Result<(), DeploymentError> { discard_builds(&self.leased()?.docker, self.home()).await }
 
     async fn sources(&self, tree: WorkingTree) -> Result<BTreeMap<Artifact, Arc<Source>>, DeploymentError> {
         let Lease { docker, daemon, .. } = self.leased()?;
@@ -135,7 +123,7 @@ impl LocalEnvironment<'_> {
             let writing = async {
                 let values = values.as_ref().map_err(Clone::clone)?;
                 let is_read = self.connections.is_none() && !matches!(app.source, source::Source::Image(_));
-                let written = if is_read { sources.write(&self.document.apps, app, values).await? } else { Vec::new() };
+                let written = if is_read { sources.write(app).await? } else { Vec::new() };
                 Ok::<_, DeploymentError>((values, Arc::<[PathBuf]>::from(written)))
             };
             let written = writing.await;
@@ -148,11 +136,10 @@ impl LocalEnvironment<'_> {
                         source::Source::Image(image) => (image.reference.digest.clone(), Work::Image(image.reference.clone())),
                         source::Source::Base(_) | source::Source::Files(_) | source::Source::Dockerfile(_) => {
                             let development = sources.develop((app, artifact.reaction, process), (docker, &daemon.platform), &*self.development_registry(app)?, values).await?;
-                            (development.digest().clone(), Work::Build { development: Box::new(development), secrets: values.secrets.clone() })
+                            (development.digest.clone(), Work::Build { development: Box::new(development), secrets: values.secrets.clone() })
                         }
                     };
-                    let releases = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Release));
-                    let releases = releases.map(|(name, process)| (ProcessReference { app: app.id.clone(), process: name.clone() }, process));
+                    let releases = app.processes().filter(|process| matches!(process.run, Trigger::Release)).map(|process| (process.reference(), process));
                     let tasks = releases.filter(|(task, _)| Artifact::of(self.document, task).as_ref() == Some(&artifact)).map(async |(task, process)| {
                         let inputs = match process.inputs.as_slice() {
                             [] => digest.to_string(),

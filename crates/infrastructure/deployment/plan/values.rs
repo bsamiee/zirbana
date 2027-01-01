@@ -4,23 +4,22 @@ use std::path::Path;
 
 use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
-use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
-use serde::{Deserialize, Serialize};
 use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
-use zirbana::errors::{Subject, grouped, prefixed};
+use zirbana::errors::{grouped, prefixed};
 use zirbana::names::VariableName;
 use zirbana::overrides::Binding;
 use zirbana::program::Destination;
-use zirbana::reference::{Address, Id, Kind, LOCAL, Producer, Segment};
-use zirbana::resource::connection::{Connection, Encoding, Property};
+use zirbana::reference::{Address, Id, Kind, Producer};
+use zirbana::resource::connection::{Encoding, Property};
 use zirbana::values::{Content, Output, SettingValue, Source};
 use zirbana_placement::connection::{Bindings, Servers};
 use zirbana_placement::services::Hosting;
 use zirbana_reachability::paths::Namespace;
 
 use crate::definition::values::{Issuer, Program, Suppliers, Unstarted, Values};
+use crate::errors::failure::report;
 use crate::errors::{Unsupplied, waiting};
 use crate::grants::Grants;
 use crate::host::paths::EngineHome;
@@ -32,13 +31,11 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[report(Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Inputs {
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub variables: BTreeMap<String, Input>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub files: BTreeMap<String, Input>,
+    pub variables: BTreeMap<String, Input> = BTreeMap::new(),
+    pub files: BTreeMap<String, Input> = BTreeMap::new(),
 }
 
 impl Extend<Either<(String, Input), (String, Input)>> for Inputs {
@@ -57,15 +54,13 @@ impl Extend<Either<(String, Input), (String, Input)>> for Inputs {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 pub struct Input {
     #[serde(rename = "type")]
     pub encoding: Encoding,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub sources: BTreeSet<InputSource>,
+    pub sources: BTreeSet<InputSource> = BTreeSet::new(),
     pub declared: Address,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<String> = None,
     #[serde(flatten)]
     pub state: State,
 }
@@ -73,14 +68,13 @@ pub struct Input {
 impl fmt::Display for Input {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { encoding, sources, declared, content, state } = self;
-        let declared = Some(declared).filter(|declared| declared.kind() == Kind::Environment);
+        let declared = Some(declared).filter(|declared| matches!(declared.kind(), Kind::Backend | Kind::Environment));
         let sources = (!sources.is_empty()).then(|| sources.iter().format(" and "));
         write!(out, "({encoding}){}{}{state}{}", prefixed(" of ", declared), prefixed(" from ", sources), prefixed(", as ", content.as_ref()))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum InputSource {
     #[display("{} of {}", _0.field.member(), _0.from)]
     Output(Output),
@@ -90,8 +84,8 @@ pub enum InputSource {
 
 // --- [RESOLUTION]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(tag = "state")]
 #[schemars(rename = "ValueState")]
 pub enum State {
     Known {
@@ -217,10 +211,8 @@ struct Planned<'plan> {
 
 impl Suppliers for Planned<'_> {
     fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        let view = self.values.view;
         match issuer {
-            Issuer::Connection(app, key) if let Some((_, Binding::Granted(contract))) = view.binding(app, key) => self.value(&Issuer::Granted(contract), property),
-            Issuer::Connection(app, key) => Ok(self.bindings.field(view, app, (key, property), &self.servers)?),
+            &Issuer::Connection(connection) => Ok(self.bindings.field(self.values.view, connection, property, &self.servers)?),
             Issuer::Granted(contract) => self.addresses.grants.field(Some((&self.consumer, &self.machine.clone().into())), contract, property, &self.servers.authorities),
             Issuer::Machine(_) => self.addresses.value(issuer, property),
             Issuer::Workload(workload) => Ok(self.servers.workload(workload, property)?.map(SecretString::from)),
@@ -243,13 +235,13 @@ pub(crate) fn placed<'plan>(connectivity: &'plan Connectivity<'plan>, addresses:
             let servers = connectivity.planned(connectivity.caller(machine.into(), namespace), trust.clone());
             Box::new(Planned { values, bindings: Bindings::new(&resources.instances), servers, consumer: owner.owner(), machine, addresses }) as Box<dyn Suppliers + 'plan>
         });
-        NEVec::try_from_vec(runs.collect()).unwrap_or_else(|| nev![Box::new(Unstarted) as Box<dyn Suppliers + 'plan>])
+        runs.collect()
     })
 }
 
-pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'plan>) -> NEVec<Box<dyn Suppliers + 'plan>>) -> BTreeMap<Address, Inputs> {
+pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'plan>) -> Vec<Box<dyn Suppliers + 'plan>>) -> BTreeMap<Address, Inputs> {
     let read = values.programs().flat_map(|program| {
-        let (owner, runs) = (program.owner(), suppliers(&program));
+        let (owner, runs) = (program.owner(), NEVec::try_from_vec(suppliers(&program)).unwrap_or_else(|| nev![Box::new(Unstarted) as Box<dyn Suppliers + 'plan>]));
         let own = program.inputs().iter().map(|input| {
             let state = State::read(&runs, input.content.encoding, (&input.content).into(), |suppliers| program.content(input, suppliers));
             let reader = match input.destination {
@@ -266,7 +258,7 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
                 Source::Secret(name) => Some(InputSource::Secret(name.clone().into_owned())),
                 Source::Literal(_) | Source::Authority(..) => None,
             });
-            let read = (input.name(), Input { encoding: input.content.encoding, sources: sources.collect(), declared: place(&input.content.at.subject), content, state });
+            let read = (input.name(), Input { encoding: input.content.encoding, sources: sources.collect(), declared: input.content.at.subject.clone(), content, state });
             (reader, [if let Destination::File(..) = input.destination { Either::Left(read) } else { Either::Right(read) }])
         });
         own.chain(requested(values, &program, &runs)).collect_vec()
@@ -276,14 +268,14 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
 
 fn requested(values: Values<'_>, program: &Program<'_>, runs: &NEVec<Box<dyn Suppliers + '_>>) -> Vec<(Address, [Either<(String, Input), (String, Input)>; 1])> {
     let Some(app) = values.document.apps.find(&program.owner().owner()) else { return Vec::new() };
-    let bound = program.inputs().iter().filter_map(|input| if let Destination::Connection(_, key, _) = input.destination { Some(key) } else { None }).collect::<BTreeSet<_>>();
-    let unbound = app.connections().filter(|(key, _)| !bound.contains(key));
-    let fields = unbound.filter_map(|(key, Connection { fields, .. })| Some((key, app.address(key)?, fields))).flat_map(|(key, address, fields)| {
-        let contract = values.binding(app, key).and_then(|(_, binding)| if let Binding::Granted(contract) = binding { Some(contract) } else { None });
-        fields.into_iter().map(move |field| {
+    let bound = program.inputs().iter().filter_map(|input| if let Destination::Connection(connection, _) = input.destination { Some(connection.key) } else { None }).collect::<BTreeSet<_>>();
+    let fields = app.connections().filter(|connection| !bound.contains(connection.key)).flat_map(|connection| {
+        let address = connection.address();
+        let contract = values.binding(connection).and_then(|(_, binding)| if let Binding::Granted(contract) = binding { Some(contract) } else { None });
+        connection.fields().map(move |field| {
             let output = Output { from: address.clone().into(), field: field.property };
             let state = State::read(runs, field.encoding, field.encoding.into(), |suppliers| {
-                let value = suppliers.value(&contract.map_or(Issuer::Connection(app, key), Issuer::Granted), field.property)?;
+                let value = suppliers.value(&contract.map_or(Issuer::Connection(connection), Issuer::Granted), field.property)?;
                 Ok(value.map(|value| value.expose_secret().as_bytes().to_vec().into()))
             });
             let input = Input { encoding: field.encoding, sources: [InputSource::Output(output)].into(), declared: (&app.id).into(), content: None, state };
@@ -300,11 +292,4 @@ fn typed(encoding: Encoding, text: &str) -> SettingValue {
         Encoding::Text | Encoding::Secret => None,
     };
     value.unwrap_or_else(|| text.into())
-}
-
-fn place(subject: &Subject) -> Address {
-    match subject {
-        Subject::Declared(address) => address.clone(),
-        Subject::Backend => Segment::Environment(zirbana::literal!(Name, LOCAL)).into(),
-    }
 }

@@ -6,9 +6,9 @@ use itertools::Either;
 use crate::hosting::ServiceKind;
 use crate::names::{Key, RoutePath, text};
 use crate::quantities::Duration;
-use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
+use crate::reference::{ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
-use crate::resource::connection::{Capability, Client, Interface};
+use crate::resource::connection::{Capability, Interface};
 use crate::resource::message::Message;
 use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Queue, Receive, Received};
@@ -102,19 +102,9 @@ macro_rules! options {
 }
 
 impl Request {
-    pub fn segment(&self, key: &Key) -> Option<Segment> { Interface::new(self, Client::Confidential).facts().segment.map(|(_, segment)| segment(key)) }
-
-    pub fn address(&self, app: &Id<{ Kind::App }>, key: &Key) -> Address {
-        match self {
-            Self::Bucket(Bucket { name: Some(name), .. }) => Segment::Bucket(name.into()).into(),
-            Self::Queue(Queue { name: Some(name), .. }) | Self::Receive(Receive { queue: Received { name, .. }, .. }) => Segment::Queue(name.into()).into(),
-            Self::Process(reference) => reference.into(),
-            request => Address::from(app).join(request.segment(key)),
-        }
-    }
-
+    pub fn segment(&self, key: &Key) -> Option<Segment> { Interface::from(self).facts().segment.map(|(_, segment)| segment(key)) }
     pub const fn options(&self) -> Option<&ResourceOptions> { options!(self) }
-    pub const fn capabilities(&self) -> &'static [Capability] { Interface::new(self, Client::Confidential).capabilities() }
+    pub fn capabilities(&self) -> &'static [Capability] { Interface::from(self).capabilities() }
     pub fn message(&self) -> Option<&Message> { self.messages()?.0 }
 
     pub const fn is_copied(&self) -> bool {
@@ -151,7 +141,7 @@ impl Request {
 }
 
 impl From<&Request> for ServiceKind {
-    fn from(value: &Request) -> Self { Interface::new(value, Client::Confidential).kind() }
+    fn from(value: &Request) -> Self { Interface::from(value).kind() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

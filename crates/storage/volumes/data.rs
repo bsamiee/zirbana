@@ -4,18 +4,17 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use tokio::io::AsyncRead;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_machine::commands::shell;
 use zirbana_machine::{Machine, MachineError};
 
 use crate::catalog::Volume;
-use crate::directory::Use;
-use crate::errors::{Look, VolumeError, VolumeRefusal};
+use crate::directory::{Access, Directory, Ledger, Use};
+use crate::errors::{VolumeError, VolumeRefusal};
 use crate::folders::{Data, Direction, Record, Restored};
-use crate::ledger::{Access, Directory, Ledger};
 use crate::mounts::{Mount, Source, identity};
-use crate::trees::{Attribute, Basis, Copied, Depth, Tree, Writers};
+use crate::trees::{Basis, Depth, Pause, Tree};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -26,44 +25,26 @@ impl Volume<Data> {
 
     // --- [CAPTURE]
 
-    pub async fn capture<E: From<VolumeError>>(
-        &mut self,
-        id: Uuid,
-        writers: &[(&Machine, &Mount)],
-        limit: Duration,
-        within: Duration,
-        pausing: impl Future<Output = Result<(), E>>,
-    ) -> Result<Tree, E> {
-        const CLONE: &str = r#"cp -a --reflink=always -T -- "$1" "$2" && exec sync --file-system -- "$2""#;
+    pub async fn capture<E: From<VolumeError>>(&mut self, id: Uuid, pause: Pause<'_>, pausing: impl Future<Output = Result<(), E>>) -> Result<Tree, E> {
         let capturing = async |volume: &mut Self, folder: Uuid| {
             let (present, stage) = (volume.tree(), volume.directory.tree(folder));
             let copying = async |source: Tree| {
-                let slow = |look| source.refused(VolumeRefusal::Slow { limit, look });
                 if stage.clones().await? {
                     pausing.await?;
                     let cloning = async {
-                        Writers::Stopped(writers).flush().await?;
-                        Ok::<_, VolumeError>(stage.machine.exec(shell(CLONE).args([source.files(), &stage.path])).await.map(drop)?)
+                        pause.flush().await?;
+                        source.reflink(&stage, &[]).await?;
+                        stage.flush().await
                     };
-                    return Ok(timeout(limit, cloning).await.map_err(|_| slow(None))??);
+                    let slow = |_| source.refused(VolumeRefusal::Slow { limit: pause.limit, look: None });
+                    return Ok(timeout(pause.limit, cloning).await.map_err(slow)??);
                 }
-                let looking = async |basis: Option<Basis>, refused: &BTreeSet<Attribute>| {
-                    let started = Instant::now();
-                    let Copied { files, refused, .. } = source.copy(&stage.path, basis, refused, Writers::Running, within).await?;
-                    Ok::<_, VolumeError>((Look { files, took: started.elapsed() }, refused))
-                };
                 let basis = volume.contents.basis.map(|basis| Basis::Linked(volume.directory.tree(basis).path));
-                let (first, refused) = looking(basis, &BTreeSet::new()).await?;
-                let (look, refused) = if first.took > limit { looking(None, &refused).await? } else { (first, refused) };
                 let keeping = |record: &mut Record<Data>| {
                     record.contents.basis = Some(folder);
                     record.require_transfer(folder)
                 };
-                volume.change(keeping).await?;
-                (look.took <= limit).ok_or_else(|| slow(Some(look)))?;
-                pausing.await?;
-                timeout(limit, source.copy(&stage.path, None, &refused, Writers::Stopped(writers), within)).await.map_err(|_| slow(Some(look)))??;
-                Ok::<_, E>(())
+                source.copy_at_standstill(&stage, basis, volume.change(keeping), pause, pausing).await.map(drop)
             };
             present.while_open(copying).await
         };
@@ -82,23 +63,24 @@ impl Volume<Data> {
         self.receive(id, async |volume: &mut Self, folder: Uuid| Ok((volume.directory.tree(folder).unpack(archive).await?, Restored::Staged(folder)))).await
     }
 
-    pub async fn copy(&mut self, id: Uuid, source: &Path, writers: Writers<'_>, within: Duration) -> Result<String, VolumeError> {
+    pub async fn copy<E: From<VolumeError>>(&mut self, id: Uuid, source: &Path, pause: Pause<'_>, pausing: impl Future<Output = Result<(), E>>) -> Result<String, E> {
         let copying = async |volume: &mut Self, folder: Uuid| {
-            let (directory, stage) = (&volume.directory, volume.directory.files(folder));
-            let [source, present] = [source, &volume.path()].map(|path| Tree::new(directory.machine.clone(), path));
+            let directory = volume.directory.clone();
+            let [source, present, stage] = [source, &volume.path(), &directory.files(folder)].map(|path| Tree::new(directory.machine.clone(), path));
             let copying = async |present: Tree| {
-                let basis = directory.uses(present.path()).await?.is_empty().then(|| Basis::Copied(present.files().to_owned()));
-                source.copy(&stage, basis, &BTreeSet::new(), writers, within).await
+                let basis = match volume.contents.restorations.get(&id) {
+                    Some(Restored::Copied(former)) => Some(Basis::Linked(directory.files(*former))),
+                    _ if !directory.uses(present.path()).await?.is_empty() => None,
+                    _ if stage.clones().await? => present.reflink(&stage, &["--no-preserve=links"]).await.map(|()| None)?,
+                    Some(Restored::Staged(_) | Restored::Installed { .. }) | None => Some(Basis::Copied(present.files().to_owned())),
+                };
+                let keeping = |record: &mut Record<Data>| {
+                    record.contents.restorations.insert(id, Restored::Copied(folder));
+                    record.require_transfer(folder)
+                };
+                source.copy_at_standstill(&stage, basis, volume.change(keeping), pause, pausing).await
             };
-            let Copied { refused, remarks, .. } = match volume.contents.restorations.get(&id) {
-                Some(Restored::Copied { folder, refused }) => source.copy(&stage, Some(Basis::Linked(directory.files(*folder))), refused, writers, within).await?,
-                Some(Restored::Staged(_) | Restored::Installed { .. }) | None => present.while_open(copying).await?,
-            };
-            let restored = match writers {
-                Writers::Running => Restored::Copied { folder, refused },
-                Writers::Stopped(_) => Restored::Staged(folder),
-            };
-            Ok((remarks, restored))
+            Ok((present.while_open(copying).await?, Restored::Staged(folder)))
         };
         self.receive(id, copying).await
     }
@@ -113,7 +95,7 @@ impl Volume<Data> {
         self.receive(id, emptying).await.map(drop)
     }
 
-    async fn receive(&mut self, id: Uuid, fill: impl AsyncFnOnce(&mut Self, Uuid) -> Result<(String, Restored), VolumeError>) -> Result<String, VolumeError> {
+    async fn receive<E: From<VolumeError>>(&mut self, id: Uuid, fill: impl AsyncFnOnce(&mut Self, Uuid) -> Result<(String, Restored), E>) -> Result<String, E> {
         let staged = |data: &mut Data| matches!(data.restorations.get(&id), Some(Restored::Staged(_) | Restored::Installed { .. })).then(String::new);
         let admit = |data: &mut Data, _, (remarks, restored)| {
             data.restorations.insert(id, restored);
@@ -133,7 +115,7 @@ impl Volume<Data> {
             let folder = match data.restorations.get(&id) {
                 Some(Restored::Staged(folder)) => *folder,
                 Some(Restored::Installed { .. }) => return Ok(()),
-                Some(Restored::Copied { .. }) | None => return Err(directory.refused(VolumeRefusal::Unstaged(id))),
+                Some(Restored::Copied(_)) | None => return Err(directory.refused(VolumeRefusal::Unstaged(id))),
             };
             let present = directory.files(data.current);
             directory.require_unused(&present).await?;
@@ -156,7 +138,7 @@ impl Volume<Data> {
     pub fn former(&self, id: Uuid) -> Option<PathBuf> {
         match self.contents.restorations.get(&id)? {
             Restored::Installed { former } => Some(self.directory.files(*former)),
-            Restored::Copied { .. } | Restored::Staged(_) => None,
+            Restored::Copied(_) | Restored::Staged(_) => None,
         }
     }
 
@@ -179,26 +161,17 @@ impl Volume<Data> {
 
     // --- [MACHINES]
 
-    pub async fn assign(&mut self) -> Result<(), VolumeError> {
+    pub async fn assign(&mut self) -> Result<(), VolumeError> { self.hand_over(|_, own| Some(own)).await.map(drop) }
+    pub async fn claim(&mut self) -> Result<bool, VolumeError> { self.hand_over(|holder, own| holder.or(Some(own))).await }
+    pub async fn unassign(&mut self) -> Result<(), VolumeError> { self.hand_over(|_, _| None).await.map(drop) }
+
+    async fn hand_over(&mut self, next: impl FnOnce(Option<Uuid>, Uuid) -> Option<Uuid>) -> Result<bool, VolumeError> {
         let own = identity(&self.directory.machine).await?;
         let assigning = |record: &mut Record<Data>| {
-            record.contents.machine = Some(own);
-            Ok(())
+            record.contents.machine = next(record.contents.machine, own);
+            Ok(record.contents.machine == Some(own))
         };
         self.change(assigning).await
-    }
-
-    pub async fn claim(&mut self) -> Result<bool, VolumeError> {
-        let own = identity(&self.directory.machine).await?;
-        self.change(|record| Ok(*record.contents.machine.get_or_insert(own) == own)).await
-    }
-
-    pub async fn unassign(&mut self) -> Result<(), VolumeError> {
-        let leaving = |record: &mut Record<Data>| {
-            record.contents.machine = None;
-            Ok(())
-        };
-        self.change(leaving).await
     }
 }
 
@@ -229,7 +202,7 @@ impl Directory {
             let aside = self.aside(data, *id);
             let (place, displaced, moved) = match restored {
                 _ if !stopped.contains_key(&aside) => continue,
-                Restored::Copied { folder, .. } | Restored::Staged(folder) => (self.files(data.current), self.files(*folder), self.path().join(data.current.to_string())),
+                Restored::Copied(folder) | Restored::Staged(folder) => (self.files(data.current), self.files(*folder), self.path().join(data.current.to_string())),
                 Restored::Installed { former } => (self.files(*former), PathBuf::new(), aside.clone()),
             };
             match self.require_unused(&moved).await {

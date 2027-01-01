@@ -136,7 +136,7 @@ impl Kind<Team> for Machine {
             Change::Resize(size) => json!({ "type": "resize", "size": size.name(PROVIDER)?, "disk": false }),
             Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's boot disk goes with it and its volumes stay"))),
         };
-        let started = team.act::<Self>(id, body).await?;
+        let started = team.act(DROPLETS.at(id), body).await?;
         Ok(if matches!(change, Change::Power(Power::Off)) { Operation::default() } else { started })
     }
 }
@@ -163,6 +163,7 @@ fn order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Value, Provi
     let (Launch { image, vpc, subnet, ipv6 }, MachineOrder { size, boot, .. }) = (request.launch::<Launch>(PROVIDER)?, request.order);
     (*boot == BootDisk::default()).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the Droplet size fixes its boot disk")))?;
     (subnet.is_none() || vpc.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "a subnet needs its VPC"))?;
+    request.require_unprivileged(PROVIDER)?;
     Ok(json!({
         "name": request.name,
         "region": team.region()?,

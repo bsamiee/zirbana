@@ -30,13 +30,13 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid, earlier: Option
     let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), .. };
     let order = MachineOrder { size: Size::Named("s-1vcpu-1gb".to_owned()), launch: Some(Box::new(launch)), .. };
     let request = Request { name: "builder", order: &order, login: LoginKey { user: "deploy", public: public_key }, .. };
-    machines.order(&request, owner, earlier, &[], Duration::from_mins(5)).await
+    machines.order(&request, owner, earlier, Duration::from_mins(5)).await
 }
 ```
 
 Save `owner` and the time before the call, and use a new one for each server. The Droplet has the tag `owning-request:<owner>`. After a crash, call `builder` with the same `owner` and the time that passed as `earlier`, and it returns the Droplet of the first call. DigitalOcean would sell a second server for a repeated order, so `order` sends none and fails when it finds nothing. Look for the tag in the console then. [Orders](../accounts/README.md#04-orders) has the rule for each supplier.
 
-Log in with `public_key` as `user`, who has `sudo` without a password. `port` moves SSH to another port at the first boot. Hostinger admits `root` on port 22 alone, and another login takes a `Launch::post_install_script` of yours. SSH answers some time after the machine runs.
+Log in with `public_key` as `user`, who has `sudo` without a password. `port` moves SSH to another port at the first boot. Azure, DigitalOcean and Google Cloud take another `user` than `root`. Hostinger admits `root` on port 22 alone, and another login takes a `Launch::post_install_script` of yours. SSH answers some time after the machine runs, and [`wait_for_login`](../../hosts/ssh/README.md#04-connection) waits for it.
 
 No order was ever sent to a real account by the tests, so try yours with the smallest size first.
 
@@ -84,14 +84,14 @@ use zirbana_compute::machines::MachineOrder;
 use zirbana_compute::offers::Catalog;
 
 pub async fn room(account: &dyn Catalog, order: &MachineOrder) -> Result<Option<u64>, ProviderError> {
-    let offering = account.offering(order, Timestamp::now()).await?;
-    println!("{offering}");
-    let is_complete = offering.limits.gaps.is_empty();
-    Ok(offering.limits.headroom().filter(|_| is_complete).map(|(machines, _)| machines))
+    let offer = account.offer(order, Timestamp::now()).await?;
+    println!("{offer}");
+    let is_complete = offer.limits.gaps.is_empty();
+    Ok(offer.limits.headroom().filter(|_| is_complete).map(|(machines, _)| machines))
 }
 ```
 
-Pass the `order` of the request you are about to send. `MachineOrder { size, .. }` asks about a size alone. Set `boot` too, or the size of the boot disk stays unknown at AWS, Azure and Google Cloud. `Offering::limits` says what the order counts against:
+Pass the `order` of the request you are about to send. `MachineOrder { size, .. }` asks about a size alone. Set `boot` too, or the size of the boot disk stays unknown at AWS, Azure and Google Cloud. `Offer::limits` says what the order counts against. `Catalog::offers` lists every size without limits, as they belong to one order:
 - `items` has a `Quota` for each limit, with what is used and what the order requires
 - `Quota::reservations` have free slots, which the order takes first
 - `gaps` names limits the supplier does not publish (`Gap::Omitted`), and what could not be read this time (`Gap::Unread`)
@@ -100,7 +100,7 @@ Pass the `order` of the request you are about to send. `MachineOrder { size, .. 
 
 Hostinger publishes no limit, so its answer is a gap alone. `Offer::is_unavailable` says whether none of the locations sells the size. Suppliers can still refuse an order within its quotas when a location has no capacity left.
 
-`Offering::cost` is what the machine costs by the hour and by the month, or the reason why nobody can say. AWS, Azure and Google Cloud bill the boot disk and the public address of a server beside it. The estimate of the offer adds them up, and `Offering::limits` has the quotas of each. What an order leaves out is read where the supplier decides it:
+`cost` of its `estimate` is what the machine costs by the hour and by the month, or the reason why nobody can say. AWS, Azure and Google Cloud bill the boot disk and the public address of a server beside it. The estimate adds them up, and `limits` has the quotas of each. What an order leaves out is read where the supplier decides it:
 
 | [INDEX] | [SUPPLIER]   | [BOOT_DISK]                                                                       | [PUBLIC_ADDRESS]                     |
 | :-----: | :----------- | :-------------------------------------------------------------------------------- | :----------------------------------- |
@@ -131,9 +131,29 @@ pub async fn snapshot(account: &dyn Catalog) -> Result<String, ProviderError> {
 }
 ```
 
+This function prices a server with a data disk and a reserved address. Call it with an account of each supplier to compare them:
+
+```rust
+use core::iter;
+
+use futures::future::join_all;
+use zirbana_compute::addresses::AddressFamily;
+use zirbana_compute::offers::DiskOrder;
+use zirbana_costs::{Partial, prices::Price};
+
+pub async fn estimate(account: &dyn Catalog, server: &MachineOrder, disk: DiskOrder<'_>) -> Result<Partial<Price>, ProviderError> {
+    let (at, others) = (Timestamp::now(), [Order::Disk(disk), Order::Address(AddressFamily::Ipv4)]);
+    let server = account.offer(server, at).await?.estimate;
+    let others = join_all(others.iter().map(async |order| Ok::<_, ProviderError>(account.quote(order, at).await?.estimate.await))).await;
+    iter::once(Ok(server)).chain(others).collect()
+}
+```
+
+`estimate.cost()?.over(Period::Month)` is the amount to hold against what the account [was charged](../costs/README.md#01-monthly_totals) for a whole month. `Charge::resource_id` names the server or disk where the supplier says which one it bills.
+
 - `quote` returns an error for an order the supplier cannot take, such as a kind of disk its region does not sell
 - Prices and limits that nobody states or that could not be read are gaps in the answers
-- `DiskOrder::current` names a disk that grows, and only the added space counts
+- `DiskOrder::current` prices the new size and counts only the added capacity, twice for a regional disk at Google Cloud
 - Orders have no quota where the supplier publishes none, such as snapshots at DigitalOcean. An unknown quota for a kind of disk or machine is a gap
 
 `zirbana_costs::quotas::QuotaDemand::of` adds up orders by quota. `QuotaDemand::units` says what those you choose take from `QuotaDemand::remaining`. Each free slot of a reservation covers one of the machines in `Slots::orders`, whichever you choose. AWS reservations count for the system of the image and the zone of the account or the subnet. If no zone is known while slots are free, they are a gap, as EC2 picks the zone.
@@ -149,14 +169,15 @@ Each account reads price lists once a day, and sizes and limits once. Open a new
 - EC2 and Google Cloud stop no suspended server, so `Off` resumes it first
 - Incus reports an instance that was stopped with its memory as stopped. Here it is `Suspended`, as `incus start` goes on where it was
 - `On` and `Off` start such an instance without that memory
-- Changes of a machine send one request and return. Some need another, such as `Off` at Azure, and `settle` sends each until the change is done
+- `change` sends requests until the machine is as you ask. `Off` at Azure takes more than one
 - `Resize` needs a stopped machine. Hostinger sells a larger plan as an order of its own, so it is refused there
 - `Size::fits` tells before the stop whether a machine has a size, could change to it, or is refused
 - `Grow` enlarges a disk. Extend partition and filesystem in the guest afterwards
+- DigitalOcean makes a copy as large as its snapshot, as Incus does in another pool. `order` grows it, and after `create` you send `Grow`
 - `attachments::Change` puts a disk or a reserved address on a machine and takes it away. `disks::Change::Attachment` holds it for a disk
 - `Attach` takes one that nothing holds. Name the machine that has it in `from` to move it from there
 - Every supplier moves an address, and Google Cloud regional disks too
-- Azure and Google Cloud take what moves from the former machine first, so a move needs `settle`
+- Azure and Google Cloud take what moves from the former machine first, and then attach it
 - `Detach` takes one from a machine. Unmount a disk in the guest first
 - With a proof in `halted`, `Detach` takes a disk by force. A proof about another server, or about a suspended one, is refused
 - `Placement::accepts` compares the disk identity and location with the target and its occupied slots. Use it before stopping a source server
@@ -183,13 +204,35 @@ Azure machines that somebody shut down from inside are `PowerState::ShutDown` an
 |  [02]   | `Persistent { local: Temporary }` | Azure sizes with a temporary disk            | Empties that disk |
 |  [03]   | `Persistent { local: Data }`      | Those with local SSDs                        | Erases them       |
 |  [04]   | `Ephemeral`                       | AWS, Azure, Google Cloud and Incus, as below | Refused           |
-|  [05]   | `Prepaid`                         | Hostinger                                    | Loses nothing     |
+|  [05]   | `Prepaid { renews }`              | Hostinger                                    | Loses nothing     |
 
 `Lifecycle::loses_data_when_stopped` is true for the third and fourth.
 
-`Ephemeral` machines are Spot and instance-store servers at AWS, servers with an ephemeral boot disk at Azure, TPUs at Google and ephemeral instances at Incus. `remove` ends such a machine as it runs. After `remove`, a `Prepaid` machine runs on until its term ends.
+`Ephemeral` machines are Spot and instance-store servers at AWS, servers with an ephemeral boot disk at Azure, TPUs at Google and ephemeral instances at Incus. `remove` ends such a machine as it runs. A `Prepaid` machine runs on until its term ends, and `renews` is then `Some(false)`. It is `None` while the subscription is unknown.
 
-To retire a machine, ask `Compute::check_disks` whether a disk that would go with it belongs to somebody else or has another machine. Send `Power::Off` until it is `Stopped`, choose what happens to its disks with `Change::Retain`, and call `remove`. Without `Retain`, the boot disk stays on AWS, Azure and Google Cloud and costs money. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere.
+Each change is a call of `change`, which sends what is missing and returns once the machine is there. These functions give a machine another size, and end one that is not `Ephemeral` with its boot disk:
+
+```rust
+use uuid::Uuid;
+use zirbana_accounts::{ObjectReference, ProviderError, Supplier};
+use zirbana_compute::machines::{Change, DiskDisposition, DiskRetention, Machine, Power, Size};
+
+pub async fn resize(machines: &dyn Supplier<Machine>, server: &ObjectReference, size: &Size) -> Result<(), ProviderError> {
+    for change in [Change::Power(Power::Off), Change::Resize(size), Change::Power(Power::On)] {
+        machines.change(server, &change, Uuid::new_v4(), machines.limits().step).await?;
+    }
+    Ok(())
+}
+
+pub async fn retire(machines: &dyn Supplier<Machine>, server: &ObjectReference) -> Result<(), ProviderError> {
+    for change in [Change::Power(Power::Off), Change::Retain(DiskDisposition { boot: DiskRetention::Delete, .. })] {
+        machines.change(server, &change, Uuid::new_v4(), machines.limits().step).await?;
+    }
+    machines.remove(server, Uuid::new_v4(), machines.limits().step).await.map(drop)
+}
+```
+
+Before you retire a machine, ask `Compute::check_disks` whether a disk that would go with it belongs to somebody else or has another machine. Without `Retain`, the boot disk stays on AWS, Azure and Google Cloud and costs money. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere.
 
 - `Machine::address` picks the address to dial, public before private unless you name one. Of either kind, the primary interface comes first
 - Removing a machine of a persistent Spot request also cancels the request, which needs `ec2:CancelSpotInstanceRequests`
@@ -218,7 +261,7 @@ use zirbana_compute::machines::Machine;
 pub async fn take_over(machines: &dyn Supplier<Machine>, lost: &ObjectReference, disks: &dyn Supplier<Disk>, disk: &ObjectReference) -> Result<Halted, Box<dyn Error>> {
     let halted = fence(machines, lost, Ending::Cut, Uuid::new_v4(), Duration::from_mins(5)).await?;
     let change = Change::Detach { from: &halted.place, halted: Some(&halted) }.into();
-    let freed = disks.settle(disk, &change, Uuid::new_v4(), disks.limits().step).await?;
+    let freed = disks.change(disk, &change, Uuid::new_v4(), disks.limits().step).await?;
     if freed.observed.attached.is_empty() { Ok(halted) } else { Err("another server has the disk".into()) }
 }
 ```
@@ -229,7 +272,7 @@ pub async fn take_over(machines: &dyn Supplier<Machine>, lost: &ObjectReference,
 
 `Machine::lifecycle` tells in advance which local disks the cut erases, or that only a deletion ends the server. Fence such a server with `Ending::Deletion`.
 
-`Halted` is true for the time in `at`, and somebody can start the server again later. So take its disks away, or keep it from starting, before you rely on it. `Halted::read` asks the supplier and answers with the proof, or with the server that can still run. `Halted::server` is that server as its supplier reported it, and `None` once it is gone. `Halted::of` takes an observation you have, with the time before you asked for it.
+`Halted` is true for the moment in which the supplier answered, and somebody can start the server again later. So take its disks away, or keep it from starting, before you rely on it. `Halted::read` asks the supplier and answers with the proof, or with the server that can still run. `Halted::server` is that server as its supplier reported it, and `None` once it is gone. `Halted::of` judges an observation you have.
 
 Some servers run again without a request of their owner. `Machine::recovery` says so, and then neither `Stopped` nor `Suspended` is a proof:
 - `Group`: its group starts it or puts another one in its place. At Google Cloud, remove `created-by` from the metadata of one that left
@@ -292,21 +335,20 @@ Failed checks are no proof that a server is off. Only `fence` gives one.
 
 ## [06]-[EXISTING_MACHINES]
 
-`survey` reads all kinds of an account at once and says who holds each object. Use it before you adopt anything. It changes nothing.
+`survey` reads all objects of one kind and says who holds each. Use it before you adopt anything. It changes nothing.
 
 ```rust
-use zirbana_accounts::Records;
-use zirbana_compute::Compute;
-use zirbana_compute::inventory::{Inventory, Requested};
+use zirbana_accounts::{Records, Supplier, Survey};
+use zirbana_compute::machines::Machine;
 
-pub async fn review(account: &dyn Compute, records: &Records, machine: &str) -> Inventory {
-    account.survey(records, &Requested { machines: vec![machine], .. }).await
-}
+pub async fn review(machines: &dyn Supplier<Machine>, records: &Records, machine: &str) -> Survey<Machine> { machines.survey(records, &[machine]).await }
 ```
+
+Every account is a `&dyn Supplier<Machine>`, which `machines` returns for a `dyn Compute`. `Compute::suppliers` has its disks, snapshots, images and addresses, each where the supplier offers them.
 
 When you reclaim a marked machine, its disks with the same former mark must report a single attachment to that machine at the recorded slot. They receive the new mark too. On Azure this also covers the marked network card and address.
 
-`Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder. Objects you name are read even where a listing leaves them out, and an ID nobody knows is `absent`. While a listing could not be read in full, no ID counts as `absent`, and `failures` says why. The listing alone finds an object whose ID you wrote with other capitals.
+`Records` holds the objects and orders you know. `Survey` prints one line for each object with its holder. Objects you name are read even where a listing leaves them out, and an ID nobody knows is `absent`. While a listing could not be read in full, no ID counts as `absent`, and `failures` says why. The listing alone finds an object whose ID you wrote with other capitals.
 
 To see what an adoption would change, compare the object you found, as in `machines.compare(&surveyed.found, &Change::Resize(&size))`. The answer has the desired and the observed value of each field. Those of `attached` say where the disk or the address stands, as a `Position`.
 
@@ -314,7 +356,6 @@ To see what an adoption would change, compare the object you found, as in `machi
 
 - Azure: images need a machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
 - AWS: removed images take their snapshots along, which needs `ec2:DeleteSnapshot`. A snapshot that another image uses stays
-- DigitalOcean: name a `user` other than `root`, whose expired password refuses every command over SSH
 - DigitalOcean: reserved addresses record no owner, so store the IP that `create` returns
 - Incus: volumes of kind `filesystem` are attached with `disks::incus::mount`, which takes the path in the guest
 - Incus: `Grow`, `adopt` and `release` send the description of a volume back as they read it
@@ -358,7 +399,7 @@ At Google Cloud:
 
 ### [07.2]-[HOSTINGER]
 
-Hostinger sells a subscription that renews and charges the default payment method. `status` does more than read: once an order is paid, it sends the setup, so ask it until it is `Finished`. `Progress::Awaiting` means that the order is unpaid, or that you have to finish its setup in hPanel. Do not order again. `remove` turns off the renewal without a stop, and `status` is `Ending` while the server runs until its term ends. `rebuild` and `restore` overwrite the server, the second with its snapshot or a backup.
+Hostinger sells a subscription that renews and charges the default payment method. `status` does more than read: once an order is paid, it sends the setup, so ask it until it is `Finished`. `Progress::Awaiting` means that the order is unpaid, or that you have to finish its setup in hPanel. Do not order again. `remove` turns off the renewal without a stop, and returns the server, which runs until its term ends. `rebuild` and `restore` overwrite the server, the second with its snapshot or a backup.
 
 When a purchase gets no answer, its server can stand in the account without the host name that marks your order, and is billed. This function shows what nobody set up yet, or sets the server up that a person chose from it:
 
@@ -382,7 +423,7 @@ pub async fn resume(account: &dyn Compute, request: &Request<'_>, owner: Uuid, c
 `orphans` lists the subscriptions that renew, have the plan of the request and no server that was set up. The last purchase comes first, and `machine` is `None` until Hostinger makes the server. Let the owner of the account choose, also when it lists one alone:
 - Hostinger names no order it lost the answer to, so a purchase made by hand or by another order looks the same until it is set up
 - Payments can settle hours later. An empty list does not prove that nothing was bought, so look into hPanel before you order again
-- `set_up` refuses a server that another order has set up, and `cancel` turns off the renewal of one you do not want
+- `set_up` refuses a server that another order has set up, and `hostinger::Client::set_renewal` turns off the renewal of one you do not want
 
 Larger plans are upgrades of the subscription. `Account::subscription` lists those on offer in `upgrade_prices`, each with the ID that `price` takes here:
 
@@ -455,10 +496,10 @@ use zirbana_compute::machines::incus::snapshots::{InstanceSnapshot, SnapshotRequ
 
 pub async fn capture(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<ObjectReference, ProviderError> {
     let (snapshots, images): (&dyn Supplier<InstanceSnapshot>, &dyn Supplier<Image>) = (project, project);
-    let request = SnapshotRequest { machine, stateful: false, expires_at: None };
-    let (_, snapshot) = snapshots.order(&request, owner, None, &[], Duration::from_mins(2)).await?;
+    let request = SnapshotRequest { machine, .. };
+    let (_, snapshot) = snapshots.order(&request, owner, None, Duration::from_mins(2)).await?;
     let request = ImageRequest { machine, snapshot: snapshot.name.as_deref() };
-    let (image, _) = images.order(&request, owner, None, &[], Duration::from_mins(30)).await?;
+    let (image, _) = images.order(&request, owner, None, Duration::from_mins(30)).await?;
     Ok(image)
 }
 ```
@@ -480,9 +521,9 @@ serde_json = "1"
 
 ```rust
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Submission};
+use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError};
 use zirbana_compute::hardware::Hardware;
 use zirbana_compute::machines::{Change, Machine, Power, PowerState};
 
@@ -512,10 +553,9 @@ impl Kind<Harbor> for Machine {
         Ok(Observation::new(name, uid, owner, power.into(), machine))
     }
 
-    async fn create(harbor: &Harbor, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn order(_: &Harbor, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Value>, ProviderError> {
         let Berth { image } = request.launch::<Berth>(HARBOR)?;
-        let stated = json!({ "owner": owner, "size": request.order.size.name(HARBOR)?, "image": image, "user_data": request.login.user_data(request.port) });
-        harbor.order("machines", owner, &stated).await
+        Ok(Some(json!({ "owner": owner, "size": request.order.size.name(HARBOR)?, "image": image, "user_data": request.login.user_data(request.port) })))
     }
 
     async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
@@ -536,7 +576,8 @@ Set `Attachment::device` where you observe a disk, or no guest can find it. Say 
 When the disks of a listing need a second read, such as the machines that hold them, make it in `Kind::related`. It runs once for all rows, and `observe` gets what it read. If it fails, `observe` gets the default of `Kind::Related` and the listing ends with the error, so return what the row itself tells and leave the rest unknown.
 
 - Any type with `Debug` and `PartialEq` can be `launch`
-- `Request::launch` refuses the settings of another company. In `Kind::check`, it does so before an order
+- `Request::launch` refuses the settings of another company
+- State the whole request in `Kind::order`. A plan then meets every refusal before the order
 - `LoginKey::user_data` writes the login, its key and the SSH port for cloud-init
 - Refuse a login the image has for a service, such as `backup`, before the order. cloud-init leaves that account as it is, without a login
 - Report the disks of a machine in `Machine::disks`, which is empty by default, or nothing can tell what its removal deletes
@@ -546,9 +587,10 @@ When the disks of a listing need a second read, such as the machines that hold t
 - Report `PowerState::Stopped` only when the company has taken the server from its host, as `fence` relies on it
 - Report `ShutDown` for a server that ended by itself and keeps its host
 - List the addresses of the primary interface first, as `Machine::address` takes the first one that can be dialed
+- List that interface first too, as a reserved address goes there unless its `Placement` names another
 - Set `Machine::recovery` for a server that a group or the company itself starts again
 - Set `Machine::lifecycle` if a stop erases local disks, or if only its deletion ends a server
-- For `survey` of a whole account, implement `Compute`. Name its disks, snapshots, images and addresses in `suppliers`
+- Implement `Compute` to hand out disks, snapshots, images and addresses beside the machines. Name them in `suppliers`
 - Health, logins and lost purchases have defaults in `Compute`
 
 ### [08.1]-[OFFERS_AND_QUOTAS]
@@ -592,4 +634,4 @@ impl Catalog for Harbor {
 - `UnitPrice::listed` reads the tiers and the unit of a price list. Its first argument says what the list means by `GB`
 - Implement [`PriceList`](../costs/README.md#04-prices) for a list with many products and select from it with `Partial::of`
 - Override `quote` once the company sells disks, snapshots, images or addresses. `Quote::new` takes the reading of the price and that of the limits
-- Override `launch_orders` if it bills the boot disk or the public address of a server beside it. `offering` then prices and counts them too
+- Override `launch_orders` if it bills the boot disk or the public address of a server beside it. `offer` then prices and counts them too

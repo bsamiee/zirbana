@@ -10,9 +10,9 @@ use zirbana_declarations::{app, aws, bucket, cloudflare, cluster, ingress, insta
 use zirbana_placement::inventory::{Availability, Resource};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::scheduling::proxy;
-use zirbana_placement::{PlacementConflict, PlanError, UnsuitableReason};
+use zirbana_placement::{MachineConflict, PlacementConflict, PlanError, UnsuitableReason};
 
-use crate::{Failure, Fleet, copies, office, on, production, program, refusals, server, studio, waking, web};
+use crate::{Failure, Fleet, copies, of_machine, office, on, production, program, refusals, server, studio, waking, web};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -96,9 +96,10 @@ fn entered(production: Environment) -> Backend {
 #[case::every_entrance_that_leads_to_it(entered, "app:shop/process:web", "machine:box", &[])]
 fn a_workload_has_to_reach(#[case] declared: fn(Environment) -> Backend, #[case] workload: Address, #[case] destination: Address, #[case] servers: &[&str]) -> Result<(), Failure> {
     let machines = ["box", "web"];
-    let paths =
-        |conflicts: Vec<PlacementConflict>| conflicts.into_iter().filter(|conflict| matches!(conflict, PlacementConflict::Unreachable { workload: from, .. } if *from == workload)).collect_vec();
-    let unreached = vec![PlacementConflict::Unreachable { workload: workload.clone(), machine: literal!(Name, "web"), destination, is_running: true }];
+    let paths = |conflicts: Vec<PlacementConflict>| {
+        conflicts.into_iter().filter(|conflict| matches!(of_machine(conflict), Some(MachineConflict::Unreachable { workload: from, .. }) if *from == workload)).collect_vec()
+    };
+    let unreached = vec![MachineConflict::Unreachable { workload: workload.clone(), destination, is_running: true }.on(&literal!(Name, "web"))];
 
     let joined = Fleet::new(&declared(production(machines).networks(office(machines))))?;
     let placement = joined.clone().unaddressed().placed()?;
@@ -118,7 +119,7 @@ fn a_machine_that_is_admitted_alone_waits_for_the_peers_nobody_has_read_yet() ->
     let (placement, both, on) = (fleet.placed()?, fleet.unaddressed(), literal!(Id<Machine>, "web"));
     let mut first = both.clone();
     first.evidence.machines.retain(|machine, _| *machine == on);
-    let refused = [&both, &first].map(|fleet| placement.admit(Some(&on), &fleet.evidence).result.is_err());
+    let refused = [&both, &first].map(|fleet| placement.admit(Some(&on), &fleet.evidence).is_err());
     assert_eq!(refused, [true, false]);
     Ok(())
 }
@@ -133,26 +134,26 @@ fn a_public_address_needs_no_path() -> Result<(), Failure> {
 #[rstest]
 #[case::in_two_places(
     |fleet: Fleet| fleet.running(files(), on(&[("box", 1), ("web", 1)])),
-    |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unsuitable { workload, reason: UnsuitableReason::Ambiguous(on), .. } if *workload == files() && on.len() == 2)
+    MachineConflict::Unsuitable { workload: files(), reason: UnsuitableReason::Ambiguous(["box", "web"].map(|machine| literal!(Id<Machine>, machine)).into()) }.on(&literal!(Name, "box"))
 )]
 #[case::on_another_machine(
     |fleet: Fleet| fleet.running(files(), on(&[("box", 1)])).storing(files(), &["box"]),
-    |conflict: &PlacementConflict| *conflict == PlacementConflict::Unreachable { workload: web("shop"), machine: literal!(Name, "web"), destination: files(), is_running: true }
+    MachineConflict::Unreachable { workload: web("shop"), destination: files(), is_running: true }.on(&literal!(Name, "web"))
 )]
-fn admission_refuses_a_program_whose_volume_is(#[case] observed: fn(Fleet) -> Fleet, #[case] is_told: fn(&PlacementConflict) -> bool) -> Result<(), Failure> {
+fn admission_refuses_a_program_whose_volume_is(#[case] observed: fn(Fleet) -> Fleet, #[case] want: PlacementConflict) -> Result<(), Failure> {
     let apps = ["shop", "blog"].map(|name| program(name, Process::new().mounts("/uploads", volume("files"))));
     let fleet = Fleet::new(&studio(production(["box", "web"]).volumes(volume("files"))).apps(apps))?.running(files(), on(&[("web", 1)]));
     let placement = fleet.applied("app:shop".parse()?)?;
     let conflicts = observed(fleet).admission(&placement);
-    assert!(conflicts.first().is_some_and(is_told), "{conflicts:?}");
+    assert_eq!(conflicts.first(), Some(&want), "{conflicts:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::an_entrance_in_service(|fleet: Fleet| fleet.each(|limits| limits.availability = Availability::Unreachable), |workload: Address| PlacementConflict::Unreachable {
-    workload, machine: literal!(Name, "web"), destination: (&literal!(Id<Machine>, "web")).into(), is_running: true
+#[case::an_entrance_in_service(|fleet: Fleet| fleet.each(|limits| limits.availability = Availability::Unreachable), |workload: Address| {
+    MachineConflict::Unreachable { workload, destination: (&literal!(Id<Machine>, "web")).into(), is_running: true }.on(&literal!(Name, "web"))
 })]
-#[case::a_running_program(Fleet::stopped, |workload: Address| PlacementConflict::Count { workload, copies: 1, assigned: 0 })]
+#[case::a_running_program(|fleet: Fleet| fleet.known(web("shop"), |known| known.running = None), |workload: Address| PlacementConflict::Count { workload, copies: 1, assigned: 0 })]
 fn a_route_alone_needs(#[case] observed: fn(Fleet) -> Fleet, #[case] want: fn(Address) -> PlacementConflict) -> Result<(), Failure> {
     let shop = program("shop", Process::new().port(3_000));
     let closed = Fleet::new(&studio(production(["web"])).apps(&shop))?;
@@ -202,7 +203,7 @@ fn a_proxy_needs_its_room(#[case] rule: Option<Place>, #[case] want: &[&str]) ->
     let fleet = Fleet::new(&calling(joined().place([at("api", "web"), at("blog", "box")]).place(rule)).apps(blog))?;
     let placement = fleet.with("box", |limits| limits.memory_bytes = Some(256 << 20)).placed()?;
     let proxy = proxy(&literal!(Id<Machine>, "box"));
-    let is_short = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Memory, needed, .. } if needed.get(&proxy) == Some(&(64 << 20)));
+    let is_short = |conflict: &PlacementConflict| matches!(of_machine(conflict), Some(MachineConflict::Capacity { resource: Resource::Memory, needed, .. }) if needed.get(&proxy) == Some(&(64 << 20)));
     let refused = placement.refused.iter().map(|(app, conflicts)| (app.to_string(), conflicts.iter().any(is_short))).collect_vec();
     assert_eq!(refused, want.iter().map(|app| ((*app).to_owned(), true)).collect_vec());
     Ok(())

@@ -36,7 +36,7 @@ client = [
     "dep:tokio-rustls",
 ]
 docker = ["client", "dep:bollard", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-registry", "dep:zirbana-terminal", "schemars/uuid1", "tokio/fs"]
-opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+opentelemetry = ["client", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
 bollard = { workspace = true, optional = true }
@@ -46,11 +46,10 @@ hex = { workspace = true, optional = true }
 itertools = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"], optional = true }
 nonempty-collections = { workspace = true, optional = true }
-opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, optional = true }
 percent-encoding.workspace = true
-redis = { workspace = true, features = ["acl"], optional = true }
+redis = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
 schemars.workspace = true
 secrecy.workspace = true
@@ -63,6 +62,7 @@ tokio-rustls = { workspace = true, optional = true }
 url.workspace = true
 uuid = { workspace = true, features = ["serde", "std", "v7"], optional = true }
 zirbana-docker = { workspace = true, optional = true }
+zirbana-reachability.workspace = true
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 zirbana-terminal = { workspace = true, optional = true }

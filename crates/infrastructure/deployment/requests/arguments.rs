@@ -17,7 +17,7 @@ use serde_with::DeserializeFromStr;
 use zirbana::decoding;
 use zirbana::quantities::Duration;
 
-use super::{Open, Operation, Project};
+use super::{Operation, Project};
 use crate::host::{DefinitionSource, Host, Run};
 use crate::{DeploymentError, FailureClass};
 
@@ -38,10 +38,6 @@ impl FromStr for Moment {
 #[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String", bound = "", description = "A name and its value as name=value")]
 pub struct Assignment<Name, Value>(pub Name, pub Value);
-
-impl<Name, Value> Assignment<Name, Value> {
-    pub(super) fn into_pair(self) -> (Name, Value) { (self.0, self.1) }
-}
 
 impl<Name: FromStr<Err: Display>, Value: FromStr<Err: Display>> FromStr for Assignment<Name, Value> {
     type Err = String;
@@ -69,11 +65,9 @@ impl Place {
     pub async fn open(self, run: Run, host: &Host, project: Project) -> Result<(Run, Host), DeploymentError> {
         let Self { directory, timeout, definition } = self;
         let stated = directory.map(|directory| host.root.join(directory));
-        let folder = stated.clone().unwrap_or_else(|| host.root.clone());
-        let directory = stated.or_else(|| run.directory.clone());
-        let run = run.within(timeout).with_directory(directory);
+        let run = run.within(timeout).with_directory(stated.clone().or_else(|| run.directory.clone()));
         let definition = definition.map_or_else(|| host.definition.clone(), |document| DefinitionSource::Document(Value::Object(document).to_string().into_bytes().into()));
-        let root = run.bounded(async || project.resolve(&folder, &definition).await).await?;
+        let root = run.bounded(async || project.resolve(stated.as_ref().unwrap_or(&host.root), &definition).await).await?;
         Ok((run, Host { root, definition, ..host.clone() }))
     }
 }
@@ -87,7 +81,7 @@ pub struct Request<Input> {
     pub input: Input,
 }
 
-impl<Input: clap::Args + DeserializeOwned + JsonSchema> Request<Input> {
+impl<Input: DeserializeOwned + JsonSchema> Request<Input> {
     pub fn read(mut stated: Map<String, Value>) -> Result<Self, DeploymentError> {
         let place = stated.remove("in").map(|place| decode(&place)).transpose()?.unwrap_or_default();
         let schema = SchemaSettings::draft2020_12().into_generator().into_root_schema_for::<Input>();
@@ -105,7 +99,7 @@ impl<Input: clap::Args + DeserializeOwned + JsonSchema> Request<Input> {
 impl<O: Operation> Request<O> {
     pub async fn open(self, run: Run, host: &Host) -> Result<Call<O>, DeploymentError> {
         let Self { place, input } = self;
-        let (run, host) = place.open(run, host, input.on().project()).await?;
+        let (run, host) = place.open(run, host, input.project()).await?;
         Ok(Call { run, host, input })
     }
 }

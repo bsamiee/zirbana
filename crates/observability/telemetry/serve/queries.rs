@@ -25,27 +25,22 @@ pub async fn fetch<'store, F: Filter>(client: &Client, stores: impl IntoIterator
     let mut unanswered = Vec::new();
     for store in stores {
         match ask(client, store, query, limits).await {
-            Err(StoreError::Unanswered(failure)) => unanswered.extend(failure),
-            answered => return answered,
+            Ok(answered) => return answered,
+            Err(error) => unanswered.push(format!("at {}: {}", store.origin().ascii_serialization(), Report::new(&*error))),
         }
     }
     Err(StoreError::Unanswered(unanswered))
 }
 
-async fn ask<F: Filter>(client: &Client, store: &Url, query: &Query<F>, limits: Limits) -> Result<Page<F::Record>, StoreError> {
+async fn ask<F: Filter>(client: &Client, store: &Url, query: &Query<F>, limits: Limits) -> Result<Result<Page<F::Record>, StoreError>, Box<dyn Error + Send + Sync>> {
     let mut address = store.clone();
     address.set_path(&format!("{}/query/{}", address.path().trim_end_matches('/'), query.filter.kind()));
-    let asking = async {
-        let response = client.get(address).query(query).timeout(limits.timeout).send().await.map_err(reqwest::Error::without_url)?;
-        let (status, limit) = (response.status(), usize::try_from(limits.body_bytes.get()).unwrap_or(usize::MAX));
-        let body = Limited::new(Body::from(response), limit).collect().await?.to_bytes();
-        if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
-            return Ok(Err(StoreError::Query(format!("{status}: {}", String::from_utf8_lossy(&body)))));
-        }
-        status.is_success().ok_or_else(|| format!("HTTP {status}"))?;
-        Ok::<_, Box<dyn Error + Send + Sync>>(Ok(query.filter.decode(&body)?))
-    };
-    asking.await.unwrap_or_else(|error| Err(StoreError::Unanswered(vec![format!("at {}: {}", store.origin().ascii_serialization(), Report::new(&*error))])))
+    let response = client.get(address).query(query).timeout(limits.timeout).send().await.map_err(reqwest::Error::without_url)?;
+    let (status, limit) = (response.status(), usize::try_from(limits.body_bytes.get()).unwrap_or(usize::MAX));
+    let body = Limited::new(Body::from(response), limit).collect().await?.to_bytes();
+    let is_refused = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
+    (status.is_success() || is_refused).ok_or_else(|| format!("HTTP {status}"))?;
+    Ok(if is_refused { Err(StoreError::Query(format!("{status}: {}", String::from_utf8_lossy(&body)))) } else { Ok(query.filter.decode(&body)?) })
 }
 
 // --- [SERVER]
@@ -77,9 +72,7 @@ fn refusal(error: StoreError) -> (StatusCode, String) {
 }
 
 fn follow(service: &Service, query: Query<AnyFilter>) -> Response {
-    let mut stopping = service.stopping.subscribe();
-    let stopped = async move { drop(stopping.wait_for(|stopping| *stopping).await) };
-    let events = service.store.follow(query).take_until(stopped).map(|page| {
+    let events = service.store.follow(query).take_until(service.stop.clone().cancelled_owned()).map(|page| {
         let page = page?;
         Ok::<_, Box<dyn Error + Send + Sync>>(Event::default().id(page.after.to_string()).json_data(&page)?)
     });

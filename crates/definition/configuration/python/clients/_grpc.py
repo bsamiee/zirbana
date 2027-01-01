@@ -1,6 +1,7 @@
-from collections.abc import Callable, Iterable
+from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from pathlib import Path
-from typing import ClassVar, override, TypedDict, Unpack
+from typing import override, TypedDict, Unpack
 from connectrpc.client import ConnectClient, ConnectClientSync
 from connectrpc.codec import Codec
 from connectrpc.compression import Compression
@@ -31,16 +32,9 @@ class _Transport(TypedDict):
     follow_redirects: bool
 
 
-type _Default = staticmethod[[], Connection]
-
-
-class _Caller:
-    _default: ClassVar[_Default]
-
-    def __init_subclass__(cls, /, default: Callable[[], Connection] | None = None) -> None:
-        super().__init_subclass__()
-        if default is not None:
-            cls._default = staticmethod(default)
+class _Caller(ABC):
+    @abstractmethod
+    def _default(self) -> Connection: ...
 
 
 class Client(_Caller, ConnectClient):

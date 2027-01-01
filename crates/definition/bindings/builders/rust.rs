@@ -8,84 +8,15 @@ use zirbana::resource::message::Scalar;
 use zirbana::schema::{Annotation, Outputs};
 
 use crate::builders::annotations::{Builder, Child, Conversion, Parameter};
-use crate::builders::declarations::{Admitted, Target, split_qualified};
-use crate::builders::{Content, Module, Syntax};
+use crate::builders::declarations::{Admitted, Target, local, split_qualified};
+use crate::builders::{Content, Module};
 use crate::rust::{JSON, documentation, is_keyword, scalar_name};
 use crate::types::{Body, Case, Declaration, Field, Shape, Type, Word};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ADDRESS: &str = "/// Address in a definition, as commands, plans and records name it.\npub fn address(&self) -> String { self.0.address() }";
-
-const REQUESTED_ADDRESS: &str = "/// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
-pub fn address(&self) -> std::io::Result<String> { self.0.requested_address() }";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Rust;
-
-impl Syntax for Rust {
-    fn header(&self) -> &'static str {
-        "// Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition.\n\n#![cfg_attr(rustfmt, rustfmt::skip)]\n\n"
-    }
-
-    fn parameters(&self, builder: &Builder) -> Vec<String> {
-        let names = builder.parameters().map(|parameter| if is_argument(builder, parameter) { variable(parameter.name()) } else { method(&parameter.key) });
-        names.chain(builder.parts.iter().map(|part| method(&part.key))).collect()
-    }
-
-    fn files(&self, module: Module<'_>) -> Vec<(PathBuf, String)> {
-        let types = module.nominal_types().map(|(name, own)| type_declaration(module, name, own));
-        let keys = module.catalog.targets.values().filter_map(|target| if let Target::Key(request) = target { Some(request) } else { None }).collect::<BTreeSet<_>>();
-        let keys = keys.into_iter().filter(|request| split_qualified(request).0 == module.name).map(|request| key(module, request));
-        let children = module.children().map(|own| child(module, own));
-        let handles = module.builders().filter(|built| !built.is_expression && original(module, built).is_none()).map(|built| handle(module, built));
-        let (rows, blocks): (Vec<_>, Vec<_>) = types.chain(keys).chain(children).chain(handles).unzip();
-        let words = module.nominal_types().filter_map(|(name, own)| if let Body::Words { words, .. } = &own.body { enumeration(name, own, words) } else { None });
-        let tables = [("types", rows.concat()), ("words", words.collect())].map(|(table, rows)| block(&format!("{}declaration::{table}!", scope(module)), rows));
-        let groups = module.name.is_none().then(|| groups(module)).into_iter().flatten();
-        let types = tables.into_iter().flatten().chain(blocks.concat()).chain(groups).join("\n\n");
-        let functions = module.builders().map(|built| function(module, built)).join("\n\n");
-        let sections = [("TYPES", types), ("OPERATIONS", functions)].into_iter().filter(|(_, body)| !body.is_empty()).map(|(label, body)| format!("{}{body}\n", divider(label))).join("\n");
-        let Some(provider) = module.name else {
-            let providers = module.others().flatten().map(|provider| format!("pub mod {};", variable(provider))).join("\n");
-            let modules = ["mod declaration;\nmod evaluation;", &providers].into_iter().filter(|group| !group.is_empty()).join("\n\n");
-            let exports = concat!(
-                "pub use declaration::{Admitted, Elements, Expression, Granted, Input, Named, Naming, Operand, Private, Public, Secrecy, Selection, Setting, Tree, Unnamed, setting};\n",
-                "pub use serde_json::{self, json};"
-            );
-            let root = format!("use declaration::Body;\n\n{}{modules}\n\n{sections}\n{}{exports}\n", divider("MODULES"), divider("EXPORTS"));
-            return vec![(PathBuf::from("lib.rs"), root)];
-        };
-        vec![(PathBuf::from(format!("{}.rs", variable(provider))), format!("use crate::declaration::Body;\n\n{sections}"))]
-    }
-}
-
-struct Place {
-    bound: String,
-    generic: Option<String>,
-    method: &'static str,
-    is_row: bool,
-}
-
-impl Place {
-    fn new(module: Module<'_>, owner: &str, form: String, value: &Type) -> Self {
-        let resolved = module.catalog.resolved(value);
-        let row = resolved.row().map(|row| module.catalog.resolved(row));
-        let item = match spelled(module, resolved) {
-            item if item == owner => "Self".to_owned(),
-            item => item,
-        };
-        let [list, one] = if row.is_some() { ["with_row_items", "with_row"] } else { ["with_items", "with"] };
-        match row.unwrap_or(resolved).item() {
-            Some(_) => Self { bound: format!("impl {}Elements<{item}, {form}>", scope(module)), generic: Some(form), method: list, is_row: row.is_some() },
-            None => Self { bound: format!("impl Into<{item}>"), generic: None, method: one, is_row: row.is_some() },
-        }
-    }
-}
-
 struct Argument {
-    documentation: Option<String>,
+    documentation: Option<String> = None,
     generic: Option<String>,
     parameter: String,
     call: String,
@@ -93,20 +24,31 @@ struct Argument {
 }
 
 impl Argument {
-    fn new(module: Module<'_>, name: &str, key: &str, description: Option<&str>, value: &Type) -> Self {
-        let name = variable(name);
-        let Place { generic, bound, method, is_row } = Place::new(module, "", format!("{}Form", name.to_upper_camel_case()), value);
-        let (bound, call) = if is_row {
-            (format!("impl IntoIterator<Item = (impl Into<String>, {bound})>"), format!(".with_rows({key:?}, {name}, Body::{method})"))
-        } else {
-            (bound, format!(".{method}({key:?}, {name})"))
+    fn new(module: Module<'_>, owner: Option<&str>, name: &str, form: String, key: &str, value: &Type) -> Self {
+        let resolved = module.catalog.resolved(value);
+        let row = resolved.row().map(|row| module.catalog.resolved(row));
+        let item = Some(spelled(module, resolved)).filter(|item| owner != Some(item.as_str())).unwrap_or_else(|| "Self".to_owned());
+        let (bound, generic, items) = match row.unwrap_or(resolved).item() {
+            Some(_) => (format!("impl {}Elements<{item}, {form}>", scope(module)), Some(form), "_items"),
+            None => (format!("impl Into<{item}>"), None, ""),
         };
-        Self { documentation: description.map(|text| format!("- `{name}`: {text}")), generic, parameter: format!("{name}: {bound}"), call, .. }
+        let (parameter, call) = match (row, owner) {
+            (None, _) => (format!("{name}: {bound}"), format!(".with{items}({key:?}, {name})")),
+            (Some(_), Some(_)) => (format!("name: impl Into<String>, value: {bound}"), format!(".with_row{items}({key:?}, name, value)")),
+            (Some(_), None) => (format!("{name}: impl IntoIterator<Item = (impl Into<String>, {bound})>"), format!(".with_rows({key:?}, {name}, Body::with_row{items})")),
+        };
+        Self { generic, parameter, call, .. }
+    }
+
+    fn required(module: Module<'_>, name: &str, key: &str, description: Option<&str>, value: &Type) -> Self {
+        let name = variable(name);
+        let documentation = description.map(|text| format!("- `{name}`: {text}"));
+        Self { documentation, ..Self::new(module, None, &name, format!("{}Form", name.to_upper_camel_case()), key, value) }
     }
 
     fn converted(module: Module<'_>, built: &Builder, parameter: &Parameter) -> Self {
         let (key, name, scope) = (&parameter.key, variable(parameter.name()), scope(module));
-        let own = Self::new(module, parameter.name(), key, parameter.description(), module.catalog.accepted(parameter));
+        let own = Self::required(module, parameter.name(), key, parameter.description(), module.catalog.accepted(parameter));
         let generic = |own: Self, mark: &str, bound: &str, level: &str, call: String| {
             let (generic, level) = (Some(format!("{mark}: {bound}")), Some(format!("{mark}::{level}")));
             Self { generic, parameter: format!("{name}: {mark}"), call, level, ..own }
@@ -128,6 +70,37 @@ impl Argument {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(super) fn files(module: Module<'_>) -> Vec<(PathBuf, String)> {
+    let types = module.nominal_types().map(|(name, own)| type_declaration(module, name, own));
+    let keys = module.catalog.targets.values().filter_map(|target| if let Target::Key(request) = target { Some(request) } else { None }).collect::<BTreeSet<_>>();
+    let keys = keys.into_iter().filter(|request| module.declares(request)).map(|request| key(module, request));
+    let choices = module.handles().filter(|built| built.case != built.handle).map(|built| {
+        let cases = handles(module, &built.handle).into_iter().skip(1);
+        (vec![row(&documentation("", module.annotations.description(built)), local(&built.handle), cases)], Vec::new())
+    });
+    let children = module.children().map(|own| child(module, own));
+    let handles = module.builders().filter(|built| !built.is_expression && original(module, built).is_none()).map(|built| handle(module, built));
+    let (rows, blocks): (Vec<_>, Vec<_>) = types.chain(choices).chain(keys).chain(children).chain(handles).unzip();
+    let words = module.nominal_types().filter_map(|(name, own)| if let Body::Words { words, .. } = &own.body { enumeration(name, own, words) } else { None });
+    let tables = [("types", rows.concat()), ("words", words.collect())].map(|(table, rows)| block(&format!("{}declaration::{table}!", scope(module)), rows));
+    let groups = module.name.is_none().then(|| groups(module)).into_iter().flatten();
+    let types = tables.into_iter().flatten().chain(blocks.concat()).chain(groups).join("\n\n");
+    let functions = module.builders().map(|built| function(module, built)).join("\n\n");
+    let sections = [("TYPES", types), ("OPERATIONS", functions)].into_iter().filter(|(_, body)| !body.is_empty()).map(|(label, body)| format!("{}{body}\n", divider(label))).join("\n");
+
+    let root = || {
+        let providers = module.others().flatten().map(|provider| format!("pub mod {};", variable(provider))).join("\n");
+        let modules = ["mod declaration;\nmod evaluation;", &providers].into_iter().filter(|group| !group.is_empty()).join("\n\n");
+        let exports = concat!(
+            "pub use declaration::{Admitted, Elements, Expression, Granted, Input, Naming, Operand, Private, Public, Secrecy, Selection, Setting, Tree, Unnamed, setting};\n",
+            "pub use serde_json::{self, json};"
+        );
+        ("lib".to_owned(), format!("use declaration::Body;\n\n{}{modules}\n\n{sections}\n{}{exports}\n", divider("MODULES"), divider("EXPORTS")))
+    };
+    let (stem, source) = module.name.map_or_else(root, |provider| (variable(provider), format!("use crate::declaration::Body;\n\n{sections}")));
+    vec![(PathBuf::from(format!("{stem}.rs")), format!("// {}\n\n#![cfg_attr(rustfmt, rustfmt::skip)]\n\n{source}", module.header))]
+}
+
 // --- [NAMES]
 
 fn variable(word: &str) -> String {
@@ -148,7 +121,6 @@ fn variant(word: &str) -> String {
     if name.starts_with(char::is_alphabetic) { name } else { format!("_{name}") }
 }
 
-fn local(name: &str) -> &str { split_qualified(name).1 }
 fn scope(module: Module<'_>) -> &'static str { module.name.map_or("", |_| "crate::") }
 fn marked(module: Module<'_>, name: &str, mark: &str) -> String { format!("{}<{}>", path(module, name), path(module, mark)) }
 fn key_name(request: &str) -> String { format!("{request}Key") }
@@ -185,10 +157,10 @@ fn constructor(head: &str, description: Option<&str>, arguments: &[Argument], re
 }
 
 fn setter(module: Module<'_>, owner: &str, key: &str, description: Option<&str>, value: &Type, declaring: &str) -> String {
-    let (name, Place { generic, bound, method, is_row }) = (method(key), Place::new(module, owner, "Form".to_owned(), value));
-    let (parameters, arguments) = if is_row { (format!("name: impl Into<String>, value: {bound}"), "name, value") } else { (format!("{name}: {bound}"), name.as_str()) };
+    let name = method(key);
+    let Argument { generic, parameter, call, .. } = Argument::new(module, Some(owner), &name, "Form".to_owned(), key, value);
     let generic = generic.map_or_default(|generic| format!("<{generic}>"));
-    format!("{}pub fn {name}{generic}(self, {parameters}) -> Self {{ Self(self.0.{method}({key:?}, {arguments}){declaring}) }}", documentation("", description))
+    format!("{}pub fn {name}{generic}(self, {parameter}) -> Self {{ Self(self.0{call}{declaring}) }}", documentation("", description))
 }
 
 // --- [MODEL]
@@ -218,16 +190,18 @@ fn spelled(module: Module<'_>, value: &Type) -> String {
 fn is_argument(built: &Builder, parameter: &Parameter) -> bool { parameter.is_required || built.naming().is_some_and(|naming| naming.key == parameter.key) }
 
 fn original<'builders>(module: Module<'builders>, granted: &Builder) -> Option<&'builders Builder> {
-    module.annotations.builders.iter().find(|built| granted.is_recorded() && !built.is_recorded() && built.outputs == granted.outputs && !module.is_told_by_name(built))
+    module.annotations.builders.iter().find(|built| granted.is_recorded() && !built.is_recorded() && built.outputs == granted.outputs && !module.is_named(built))
 }
 
 fn handles(module: Module<'_>, name: &str) -> Vec<String> {
     let built = module.annotations.built(name);
-    let is_marked = built.is_some_and(|built| module.is_told_by_name(built)) || module.annotations.children().any(|child| child.handle() == name);
     match built.and_then(|built| original(module, built)) {
         Some(built) => vec![marked(module, &built.handle, "Granted")],
-        None if is_marked => ["Named", "Unnamed"].map(|mark| marked(module, name, mark)).to_vec(),
-        None => vec![path(module, name)],
+        None if built.is_some_and(|built| module.is_named(built)) => vec![path(module, name), marked(module, name, "Unnamed")],
+        None => {
+            let cases = module.annotations.builders.iter().filter(|built| built.handle == name).map(|built| built.case.as_str());
+            iter::once(name).chain(cases).unique().map(|name| path(module, name)).collect()
+        }
     }
 }
 
@@ -248,7 +222,7 @@ fn enumeration(name: &str, own: &Declaration, words: &[Word]) -> Option<String> 
 }
 
 fn arguments(module: Module<'_>, fields: &[Field]) -> Vec<Argument> {
-    fields.iter().filter(|field| field.is_required).map(|Field { key, description, annotation, .. }| Argument::new(module, key, key, description.as_deref(), annotation)).collect()
+    fields.iter().filter(|field| field.is_required).map(|Field { key, description, annotation, .. }| Argument::required(module, key, key, description.as_deref(), annotation)).collect()
 }
 
 fn setters<'fields>(module: Module<'_>, owner: &str, fields: impl IntoIterator<Item = &'fields Field>) -> Vec<String> {
@@ -262,7 +236,7 @@ fn record(module: Module<'_>, name: &str, documentation: &str, fields: &[Field])
         arguments => ("", Some(constructor("pub fn new", None, arguments, "Self", "Self(Body::default()"))),
     };
     let implementation = block(&format!("impl {name}"), new.into_iter().chain(setters(module, name, fields)));
-    (vec![row(documentation, &format!("{name}{empty}"), [JSON.to_owned()])], implementation.into_iter().collect())
+    (vec![row(documentation, &format!("{name}{empty}"), [])], implementation.into_iter().collect())
 }
 
 fn choice(module: Module<'_>, name: &str, own: &str, cases: &[Case]) -> (Vec<String>, Vec<String>) {
@@ -272,7 +246,7 @@ fn choice(module: Module<'_>, name: &str, own: &str, cases: &[Case]) -> (Vec<Str
     let apart = cases.iter().filter(|case| shared.is_none() && !options(case).is_empty()).filter_map(|case| Some((local(inline(case)?.0), options(case)))).collect_vec();
     let constructors = cases.iter().filter_map(|case| match (case.annotation.word(), inline(case)) {
         (Some(Word { text, description }), _) => Some(format!("{}pub fn {}() -> Self {{ Self(Body::of({text:?})) }}", documentation("", description.as_deref()), variable(text))),
-        (None, Some((record, Declaration { description, body, .. }))) => {
+        (None, Some((record, Declaration { description, body }))) => {
             let result = if apart.iter().any(|(apart, _)| *apart == local(record)) { local(record) } else { "Self" };
             Some(constructor(&format!("pub fn {}", variable(&case.label)), description.as_deref(), &arguments(module, body.fields()?), result, &format!("{result}(Body::default()")))
         }
@@ -296,15 +270,12 @@ fn sources(module: Module<'_>, name: &str, accepted: &[&Case]) -> Vec<String> {
     let (annotations, catalog) = (module.annotations, module.catalog);
     let accepted = accepted.iter().map(|case| (case.label.as_str(), catalog.resolved(&case.annotation))).collect_vec();
     let child = annotations.children().map(|child| (child.parent.handle.as_str(), child.handle())).find(|(_, child)| accepted.iter().any(|(_, value)| catalog.handle(value) == Some(child)));
-    let tag = annotations.builders.iter().flat_map(Builder::parameters).find_map(|parameter| {
-        let Some(Conversion::Linked(tag)) = annotations.conversion(parameter) else { return None };
-        (catalog.accepted(parameter).row()?.declared()? == name).then_some(tag)
-    });
-    let tagged = |source: String| tag.map_or_else(|| source.clone(), |tag| format!("{source} => {tag:?}"));
+    let link = annotations.link(name).map_or_default(|tag| format!(" => {tag:?}"));
+    let tagged = |source: String| format!("{source}{link}");
     let sources = accepted.into_iter().flat_map(|(label, value)| match (&value.0, catalog.target(value)) {
         (Shape::Named(own), Some(Target::Handle)) => match &child {
             Some((parent, child)) if own == parent && label != local(own) => vec![tagged(format!("{} as {}", path(module, own), path(module, child)))],
-            Some((_, child)) if own == child => handles(module, own).into_iter().map(tagged).collect(),
+            Some((_, child)) if own == child => vec![tagged(path(module, own))],
             _ if annotations.built(own).is_some_and(Builder::is_recorded) => handles(module, own).into_iter().map(tagged).collect(),
             _ => handles(module, own),
         },
@@ -350,33 +321,20 @@ fn outputs(module: Module<'_>, given: Option<&Outputs>, taken: &[String]) -> Vec
 
 fn child(module: Module<'_>, own: Child<'_>) -> (Vec<String>, Vec<String>) {
     let (handle, owner) = (own.handle(), path(module, &own.parent.handle));
-    let (name, [named, unnamed]) = (local(&handle), ["Named", "Unnamed"].map(|mark| path(module, mark)));
-    let documentation = documentation("", Some(&own.description(&variable(&own.parent.name()))));
-    let selected = ["str", "String"].map(|key| {
-        let part = format!("{name}<{named}>");
-        format!(
-            "impl {}Selection<{owner}> for {key} {{\n    type Selected = {part};\n\n    fn select(&self, owner: &{owner}) -> {part} {{ {name}(owner.0.child({:?}, self)) }}\n}}",
-            scope(module),
-            own.kind
-        )
-    });
-    let blocks = [
-        block(&format!("impl {name}"), [REQUESTED_ADDRESS.to_owned()]),
-        block(&format!("impl {name}<{named}>"), [ADDRESS.to_owned()]),
-        block(&format!("impl<Name> {name}<Name>"), outputs(module, own.outputs, &[])),
-        block(&format!("impl From<&{owner}> for {name}"), [format!("fn from(owner: &{owner}) -> Self {{ Self(owner.0.only_child({:?}, {:?}, {:?})) }}", own.field, own.kind, own.implied)]),
-        block(&format!("impl From<{owner}> for {name}"), [format!("fn from(owner: {owner}) -> Self {{ (&owner).into() }}")]),
-    ];
-    (vec![row(&documentation, &format!("{name}<Name = {unnamed}>"), [format!("{name}<{named}>")])], blocks.into_iter().flatten().chain(selected).collect())
+    let (name, summary) = (local(&handle), own.description(&variable(&own.parent.name())));
+    let sole = format!("pub(crate) fn sole(owner: &{owner}) -> Self {{ Self(owner.0.only_child({:?}, {:?}, {:?})) }}", own.field, own.kind, own.implied);
+    let selected = format!("{}declaration::parts! {{ {owner}: {name} by {:?} in str, String }}", scope(module), own.kind);
+    let members = outputs(module, own.outputs, &[]).into_iter().chain([sole]);
+    (vec![row(&documentation("", Some(&summary)), &format!("{name} at fixed"), [])], block(&format!("impl {name}"), members).into_iter().chain([selected]).collect())
 }
 
 fn handle(module: Module<'_>, built: &Builder) -> (Vec<String>, Vec<String>) {
-    let (name, builder) = (local(&built.handle), variable(&built.name()));
+    let (name, builder) = (local(&built.case), variable(&built.name()));
     let options = built.parameters().filter(|parameter| !is_argument(built, parameter)).chain(&built.parts).collect_vec();
     let address = match (built.identity(), &built.outputs) {
-        (Some(_), _) => Some(ADDRESS),
-        (None, Some(_)) => Some(REQUESTED_ADDRESS),
-        (None, None) => None,
+        (Some(_), _) => " at fixed",
+        (None, Some(_)) => " at requested",
+        (None, None) => "",
     };
     let groups = options.iter().filter_map(|parameter| parameter.group()).unique().map(|group| format!("crate::{group}! {{}}"));
     let setters = options.iter().filter(|parameter| parameter.group().is_none()).map(|parameter| {
@@ -389,26 +347,26 @@ fn handle(module: Module<'_>, built: &Builder) -> (Vec<String>, Vec<String>) {
     });
     let taken = options.iter().map(|parameter| method(&parameter.key)).collect_vec();
     let own = groups.chain(setters).chain(select);
-    let read = address.map(str::to_owned).into_iter().chain(outputs(module, built.outputs.as_ref(), &taken));
+    let read = outputs(module, built.outputs.as_ref(), &taken).into_iter();
     let is_lent = module.annotations.builders.iter().filter_map(|granted| original(module, granted)).any(|lent| lent.handle == built.handle);
-    let (declared, blocks) = match (module.is_told_by_name(built), is_lent) {
-        (true, _) => (format!("{name}<Name = {}>", path(module, "Named")), vec![block(&format!("impl<Name> {name}<Name>"), read.chain(own))]),
+    let (declared, blocks) = match (module.is_named(built), is_lent) {
+        (true, _) => (format!("{name}<Name = ()>"), vec![block(&format!("impl<Name> {name}<Name>"), read.chain(own))]),
         (false, true) => (format!("{name}<Origin = ()>"), vec![block(&format!("impl {name}"), own), block(&format!("impl<Origin> {name}<Origin>"), read)]),
         (false, false) => (name.to_owned(), vec![block(&format!("impl {name}"), read.chain(own))]),
     };
     let parts = module.annotations.rows(built).flat_map(|rows| match rows.definition {
-        Some(definition) => module.catalog.handles(definition).flat_map(|own| handles(module, own)).collect_vec(),
+        Some(definition) => module.annotations.handles(definition).flat_map(|own| handles(module, own)).collect_vec(),
         None => ["Private", "Public"].map(|level| marked(module, "Setting", level)).to_vec(),
     });
     let parts = parts.unique().join(", ");
     let parts = (!parts.is_empty()).then(|| format!("{}declaration::parts! {{ {name}: {parts} }}", scope(module)));
-    (vec![row("", &format!("{declared} by {builder}"), [])], blocks.into_iter().flatten().chain(parts).collect())
+    (vec![row("", &format!("{declared} by {builder}{address}"), [])], blocks.into_iter().flatten().chain(parts).collect())
 }
 
 // --- [BUILDERS]
 
 fn function(module: Module<'_>, built: &Builder) -> String {
-    let (scope, name, handle) = (scope(module), variable(&built.name()), local(&built.handle));
+    let (scope, name, handle) = (scope(module), variable(&built.name()), local(&built.case));
     let head = format!("#[track_caller]\npub fn {name}");
     let description = built.description.as_deref();
     if built.is_recorded() {
@@ -424,5 +382,5 @@ fn function(module: Module<'_>, built: &Builder) -> String {
         let expression = path(module, "Expression");
         return constructor(&head, description, &arguments, &format!("{expression}{}", level.map_or_default(|level| format!("<{level}>"))), &format!("{expression}{start}"));
     }
-    constructor(&head, description, &arguments, &format!("{handle}{}", if module.is_told_by_name(built) { "<Naming::Form>" } else { "" }), &format!("{handle}{start}"))
+    constructor(&head, description, &arguments, &format!("{handle}{}", if module.is_named(built) { "<Naming::Form>" } else { "" }), &format!("{handle}{start}"))
 }

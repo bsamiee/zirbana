@@ -34,11 +34,11 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    pub(super) async fn deliver(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> {
-        let body = self.encode(payload.clone()).await?;
+    pub(super) async fn deliver(&self, payload: Payload) -> Result<Acceptance, DeliveryError> {
         let mut headers = self.headers.clone();
         let stated = payload.provenance.filter(|_| self.identify_batches).and_then(|provenance| HeaderValue::try_from(serde_json::to_string(&provenance).ok()?).ok());
         headers.extend(stated.map(|stated| (PROVENANCE, stated)));
+        let body = self.encode(payload).await?;
         let (started, limit) = (Instant::now(), self.timeout.unwrap_or(Duration::MAX));
         let attempts = (|| self.attempt(&headers, body.clone())).retry(ExponentialBuilder::default().with_jitter().without_max_times()).adjust(|failure, planned| match failure.disposition() {
             Disposition::Retryable { after } => planned.map(|delay| delay.max(after)).filter(|delay| started.elapsed().saturating_add(*delay) < limit),

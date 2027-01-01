@@ -10,9 +10,9 @@ use crate::errors::{Refusal, Site, contested, divided, grouped, listed, prefixed
 use crate::network::host_bits;
 use crate::provider::{DnsZone, cloudflare};
 use crate::reference::Segment;
-use crate::route::{Addressed, Edge, Entrance, Gateway, Ingress, Route, Target, Translation, Visibility};
+use crate::route::{Addressed, Entrance, Exposure, Gateway, Ingress, Route, Target, Translation};
 use crate::rules::Place;
-use crate::values::View;
+use crate::view::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -23,7 +23,7 @@ pub(super) fn check_hostnames(places: &[Place<'_>]) -> Vec<Refusal> {
 
 pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
     let (site, environment, (routes, unaddressed)) = (view.site(), view.environment, view.addressed());
-    let zones = divided(environment.zones().map(|(at, zone)| (zone.id(), zone, at)), |zone| format!("`{zone}` is one zone, and {} states it differently elsewhere", site.subject));
+    let zones = divided(environment.zones().map(|(at, zone)| (zone.id(), zone, at)), |zone| format!("`{zone}` is one zone, and `{}` states it differently elsewhere", environment.id));
     let stated = site.rows("routes", &environment.routes).flat_map(|(at, route)| route.check(&at, view));
     let unrouted = view.apps().filter(|_| environment.zone.is_some() && environment.routes.is_empty()).flat_map(App::listening).collect::<BTreeSet<_>>();
     let unchosen = (unrouted.len() > 1).then(|| {
@@ -55,11 +55,11 @@ fn check_paths(routes: &[(Site, Addressed)]) -> Vec<Refusal> {
 }
 
 fn check_records(routes: &[(Site, Addressed)]) -> Vec<Refusal> {
-    let published = routes.iter().filter(|(_, routed)| routed.is_published()).map(|(at, routed)| (routed.claim(), (routed.zone.id(), &routed.route.edge), at.clone()));
-    let records = divided(published, |(visibility, hostname)| format!("one DNS record leads to `{hostname}`, and its {visibility} routes state different zones or edges"));
-    let tunnels = routes.iter().filter(|(_, routed)| routed.route.visibility == Visibility::Public).filter_map(|(at, Addressed { zone, route, .. })| {
-        let Edge::Tunnel(cloudflare::Tunnel { credential, origin, options, .. }) = route.edge.as_ref()?;
-        Some((zone.id(), (credential, origin, options), at.key("edge")))
+    let published = routes.iter().filter(|(_, routed)| routed.is_published()).map(|(at, routed)| (routed.claim(), (routed.zone.id(), &routed.route.exposure), at.clone()));
+    let records = divided(published, |(visibility, hostname)| format!("one DNS record leads to `{hostname}`, and its {visibility} routes state different zones or exposures"));
+    let tunnels = routes.iter().filter_map(|(at, Addressed { zone, route, .. })| {
+        let cloudflare::Tunnel { credential, origin, options, .. } = route.tunnel()?;
+        Some((zone.id(), (credential, origin, options), at.key("exposure")))
     });
     let tunnels = divided(tunnels, |zone| format!("one tunnel publishes the routes of `{zone}`, and they state it differently. Only `cache` can differ"));
     iter::chain(records, tunnels).collect()
@@ -82,7 +82,7 @@ fn check_certificates(view: &View<'_>, routes: &[(Site, Addressed)]) -> Vec<Refu
 
 impl Route {
     fn check(&self, at: &Site, view: &View<'_>) -> impl Iterator<Item = Refusal> + use<> {
-        let (Self { target, subdomain, visibility, edge, .. }, zone) = (self, view.environment.route_zone(self));
+        let (Self { target, subdomain, .. }, zone) = (self, view.environment.route_zone(self));
         let unnamed = subdomain.as_ref().filter(|_| *target == Target::Identity && self.is_wildcard());
         let unnamed = unnamed.map(|subdomain| format!("apps know `identity` by one hostname, and `{subdomain}` stands for many. State one name"));
         let unanswered = target.declared().and_then(|address| match address.segments() {
@@ -90,13 +90,10 @@ impl Route {
             [Segment::Container(name)] => view.usable::<Container>(name).and_then(|container| container.port.ok_or_else(|| format!("`{address}` states no `port`"))).err(),
             _ => Some(format!("a route reaches a process, a container or `identity`, and `{address}` is none of them")),
         });
-        let unzoned = zone.is_none().then(|| format!("{target} has no DNS zone to answer under. State `zone` here or in {}", view.site().subject));
-        let untunnelled = edge.as_ref().and(zone).and_then(|zone| match (visibility, zone) {
-            (Visibility::Public, DnsZone::Cloudflare(_)) => None,
-            (Visibility::Public, _) => Some(format!("a tunnel publishes in a Cloudflare zone, and `{}` is at another provider", zone.id())),
-            (Visibility::Private, _) => Some(format!("a tunnel publishes {target}, and its route is private. Leave out one of the two")),
-        });
-        at.faults([(&["subdomain"], unnamed), (&["target"], unanswered), (&["zone"], unzoned), (&["edge"], untunnelled)])
+        let unzoned = zone.is_none().then(|| format!("{target} has no DNS zone to answer under. State `zone` here or in `{}`", view.environment.id));
+        let untunnelled = zone.filter(|zone| self.tunnel().is_some() && !matches!(zone, DnsZone::Cloudflare(_)));
+        let untunnelled = untunnelled.map(|zone| format!("a tunnel publishes in a Cloudflare zone, and `{}` is at another provider", zone.id()));
+        at.faults([(&["subdomain"], unnamed), (&["target"], unanswered), (&["zone"], unzoned), (&["exposure"], untunnelled)])
     }
 }
 
@@ -114,15 +111,17 @@ impl Ingress {
         let clustered = Some(self).filter(|ingress| ingress.is_clustered());
         let unused = [("certificates", certificates.is_some()), ("trustedProxies", !trusted_proxies.is_empty())].into_iter().filter(|(_, is_stated)| clustered.is_some() && *is_stated);
         let unused = unused.map(|(field, _)| at.key(field).refuse("holds for machines, and every entrance here is a gateway, which your team configures in its cluster"));
-        let unanswered = clustered.into_iter().flat_map(|_| routes).filter_map(|(at, Addressed { hostname, route, .. })| match (route.visibility, &route.edge) {
-            (Visibility::Private, _) => Some(at.key("visibility").refuse(format!("a gateway answers public routes, and `{hostname}` is private. Add a machine to `entrances`"))),
-            (Visibility::Public, Some(_)) => Some(at.key("edge").refuse(format!("the tunnel of `{hostname}` ends at a machine, and every entrance is a gateway. Add a machine to `entrances`"))),
-            (Visibility::Public, None) => None,
+        let unanswered = clustered.into_iter().flat_map(|_| routes).filter_map(|(at, Addressed { hostname, route, .. })| {
+            let reason = match route.exposure {
+                Exposure::Public => return None,
+                Exposure::Private => format!("a gateway answers public routes, and `{hostname}` is private. Add a machine to `entrances`"),
+                Exposure::Tunnel(_) => format!("the tunnel of `{hostname}` ends at a machine, and every entrance is a gateway. Add a machine to `entrances`"),
+            };
+            Some(at.key("exposure").refuse(reason))
         });
-        let addressed = |route: &Route| matches!(route, Route { target: Target::Declared(_), edge: None, .. });
-        let timed = routes.iter().find(|(_, Addressed { zone, route, .. })| addressed(route) && !matches!(zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }));
-        let untimed = timed.filter(|_| ttl.is_none());
-        let untimed = untimed.map(|(_, routed)| at.key("ttl").refuse(format!("the provider of `{}` needs a time to live for each DNS record, such as 300", routed.zone.id())));
+        let timed = routes.iter().map(|(_, routed)| routed).filter(|routed| ttl.is_none() && routed.route.target.declared().is_some() && routed.route.tunnel().is_none());
+        let untimed = timed.map(|routed| &routed.zone).find(|zone| !matches!(zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }));
+        let untimed = untimed.map(|zone| at.key("ttl").refuse(format!("the provider of `{}` needs a time to live for each DNS record, such as 300", zone.id())));
         twice.into_iter().chain(ranges).chain(unserved).chain(unused).chain(unanswered).chain(untimed).collect()
     }
 }

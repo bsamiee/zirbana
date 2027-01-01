@@ -2,17 +2,16 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["Cron", "Delivery", "EngineRelease", "PreviewPolicy", "Repository", "delivery"]
+__all__ = ["Cron", "EngineRelease", "PreviewPolicy", "Repository", "delivery"]
 
 
 type Cron = str
 """Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`."""
-
 
 
 class EngineRelease(TypedDict, closed=True):
@@ -22,7 +21,6 @@ class EngineRelease(TypedDict, closed=True):
     """Exact engine version, without the release tag's `v` prefix."""
     run: NotRequired[int]
     """GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets."""
-
 
 
 class PreviewPolicy(TypedDict, closed=True):
@@ -42,12 +40,6 @@ type Repository = str
 """GitHub repository as `<owner>/<name>`."""
 
 
-class Delivery(_values.Declaration):
-    """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
-
-    __slots__ = ()
-
-
 
 def delivery(
     production: zirbana.Environment,
@@ -59,7 +51,7 @@ def delivery(
     preview: PreviewPolicy | None = None,
     repository: Repository | None = None,
     runner: str | None = None,
-) -> Delivery:
+) -> zirbana.Delivery:
     """GitHub delivery settings. By default, use the Git repository's origin and default branch.
 
     Args:
@@ -72,7 +64,7 @@ def delivery(
         runner: GitHub Actions runner label for the workflow.
     """
     return _values.build(
-        Delivery,
+        zirbana.Delivery,
         {
             "production": production,
             "branch": branch,

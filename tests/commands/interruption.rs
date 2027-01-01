@@ -1,5 +1,5 @@
 use core::{assert_matches, pin::pin, time::Duration};
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use futures::FutureExt;
@@ -29,9 +29,13 @@ use super::{Invocation, ProcessFifo, Project, Variant, WITHIN, failure, hurried,
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn asked(docker: &UnixListener) -> io::Result<UnixStream> {
-    let (mut asking, _) = docker.accept().await?;
-    asking.read_u8().await?;
-    Ok(asking)
+    loop {
+        let (mut asking, _) = docker.accept().await?;
+        match asking.read_u8().await {
+            Err(left) if left.kind() == ErrorKind::UnexpectedEof => (),
+            asked => break asked.map(|_| asking),
+        }
+    }
 }
 
 async fn hung_up(mut asking: UnixStream) -> Outcome { Ok(timeout(WITHIN, copy(&mut asking, &mut sink())).await?.map(drop)?) }
@@ -126,7 +130,7 @@ async fn an_interrupted_apply_returns_the_run_to_cancel_and_follow() -> Outcome 
     let ended = report(&project, Action::Follow, &run).await?;
     working.await?;
     assert_eq!([&cancelled, &ended].map(|report| (report.run.id, &report.run.environment)), [(run.id, &run.environment); 2]);
-    assert_matches!((&ended.status, ended.end), (RunState::Cancelled { failure: Some(failure) }, Some(end)) if failure.cancelled && end == ended.cursor, "{ended:?}");
+    assert_matches!((&ended.status, ended.end), (RunState::Cancelled { failure }, Some(end)) if failure.cancelled && end == ended.cursor, "{ended:?}");
     Ok(())
 }
 
@@ -187,7 +191,7 @@ async fn whoever_meets_a_claim_is_led_to_its_holder_and_can_end_it() -> Outcome 
     let told = run(&["apply", "production"]).refused(ExitCode::TempFail).await?;
     let advice = next(&told).ok_or_else(|| format!("no advice in {told}"))?;
     let inspection = at_home(&advice.iter().map(String::as_str).collect_vec()).answer::<Inspection>().await?;
-    assert_matches!(inspection.holders.as_slice(), [holder] if holder.host == "laptop", "{told}");
+    assert_matches!(inspection.holders.as_slice(), [holder] if holder.user == "ann", "{told}");
     for (text, claiming) in [(compiled, &["apply", "production"][..]), (declared().document()?.to_string(), &["state", "adopt", "production", "machine:web"][..])] {
         let told = at_home(&[&[directory.as_str(), "--definition", "-"], claiming].concat()).stdin(input(&text)?).refused(ExitCode::TempFail).await?;
         assert_eq!(next(&told), None, "no advice can read the same input again: {told}");

@@ -33,7 +33,7 @@ tailscale = [
     "dep:zirbana-filesystem",
     "reqwest/form",
 ]
-wireguard = ["dep:base64", "dep:futures", "dep:serde_with", "dep:zirbana-service-manager"]
+wireguard = ["dep:base64", "dep:futures", "dep:zirbana-service-manager"]
 
 [dependencies]
 async-trait.workspace = true

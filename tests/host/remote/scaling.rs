@@ -2,34 +2,26 @@ use core::cell::RefCell;
 use core::error::Error;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::BTreeSet;
-use std::thread::available_parallelism;
 
 use futures::stream::{self, FuturesUnordered};
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
-use jiff::Timestamp;
 use reqwest::Client;
-use serde::Deserialize;
 use serde_json::json;
 use tokio::runtime::Runtime;
 use tokio::time::interval;
 use zirbana::reference::Address;
-use zirbana_accounts_tests::{Objects, Outcome};
+use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{
-    App, BurnRate, Environment, MachineConnection, MachineReference, Named, Place, Process, ProcessHandle, Rate, RatePeriod, Ready, ResourceKind, ScalingTarget, Visibility, app, autoscale,
-    collection, digitalocean, external_zone, image, ingress, instance, machine_pool, objective, place, postgres, queue, receive, requests, route,
+    App, Environment, Exposure, MachineReference, Place, Process, ProcessHandle, Rate, RatePeriod, Ready, ResourceKind, ScalingTarget, app, autoscale, collection, external_zone, image, ingress,
+    instance, place, postgres, queue, receive, route,
 };
 use zirbana_deployment::controller::UnmetDemand;
 use zirbana_deployment::observation::alerts::AlertListReport;
 use zirbana_deployment::observation::cost;
-use zirbana_monitoring::objectives::Availability;
 use zirbana_placement::PlacementConflict;
 
-use super::monitoring::telemetry;
-use crate::support::checkout::with;
 use crate::support::deployment::{Deployment, HOST};
-use crate::support::fixtures::eventually;
 use crate::support::machines::{Machine, copies, private_url};
 use crate::support::programs::{idle, kill_on_stop, unrouted};
 use crate::support::suppliers::DigitalOcean;
@@ -37,22 +29,12 @@ use crate::support::{BUSYBOX, Invocation, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) const REGION: &str = "fra1";
-pub(super) const SIZE: &str = "s-8vcpu-16gb";
-
 const PER_COPY: u32 = 8;
 const PATIENCE: Duration = Duration::from_secs(1);
 const SERVED_PERCENT: u8 = 99;
-const PRICE: f64 = 0.142_86;
-const MONTHLY: f64 = 96.0;
 const MEMBERS: u16 = 3;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct Judged {
-    measured: Availability,
-}
 
 #[derive(Debug)]
 struct Visit {
@@ -107,20 +89,6 @@ impl<'shop> Visitors<'shop> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn processors() -> u16 { available_parallelism().ok().and_then(|count| count.get().try_into().ok()).unwrap_or(1) }
-
-async fn raised(shop: &Deployment) -> Outcome<BTreeSet<String>> {
-    let AlertListReport { machines } = shop.answer(&["alert", "list", "production"]).await?;
-    Ok(machines.into_values().flat_map(|history| history.alerts).map(|occurrence| occurrence.alert.rule).collect())
-}
-
-fn judged(shop: &Deployment) -> Outcome<Judged> {
-    let (target, now) = ((f64::from(SERVED_PERCENT) / 100.0).to_string(), Timestamp::now().to_string());
-    let probe = ["shop", "--name", "shop", "--location", "web", "--namespace", shop.backend.as_ref(), "--environment", "production"];
-    let printed = telemetry(shop, "slo", &[probe.as_slice(), &["--every", "2s", "--window", "1m", "--target", &target, "--until", &now]].concat())?;
-    Ok(zirbana::decoding::read(printed.as_bytes())?)
-}
-
 #[track_caller]
 fn assert_within_limits(moment: &str, visits: &[Visit]) {
     let failed = visits.iter().filter_map(|visit| visit.answer.as_ref().err()).collect_vec();
@@ -130,35 +98,26 @@ fn assert_within_limits(moment: &str, visits: &[Visit]) {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(super) fn price_list(account: &mut Objects) {
-    let hardware = json!({ "vcpus": processors(), "memory": 16_384 });
-    account.publish("droplets", &hardware);
-    account.stock(&format!("sizes/{SIZE}"), &with(hardware, &json!({ "slug": SIZE, "available": true, "regions": [REGION], "disk": 320, "price_hourly": PRICE, "price_monthly": MONTHLY })));
-}
-
 fn till() -> Process {
     const ONE_AT_A_TIME: &str = r#"mkdir -p /www/cgi-bin
         cat /proc/sys/kernel/random/uuid >/www/copy
         printf '#!/bin/sh\nexec 9>/tmp/till\nflock 9\nsleep 0.05\nprintf "Content-Type: text/plain\\r\\n\\r\\n"\ncat ../copy\n' >/www/cgi-bin/index.cgi
         chmod +x /www/cgi-bin/index.cgi
         exec httpd -f -p 8080 -h /www"#;
-    Process::new().entry(["sh", "-c", ONE_AT_A_TIME]).port(8080).cpus(f64::from(2 * processors()) / 5.0).keep(kill_on_stop().ready(Ready::tcp(8080)))
+    Process::new().entry(["sh", "-c", ONE_AT_A_TIME]).port(8080).cpus(f64::from(2 * DigitalOcean::processors()) / 5.0).keep(kill_on_stop().ready(Ready::tcp(8080)))
 }
 
-fn waking(worker: &ProcessHandle<Named>) -> Place { place(worker).replicas(autoscale(0, 1, ScalingTarget::queue_age("1s")).stabilization("3s")) }
+fn waking(worker: &ProcessHandle) -> Place { place(worker).replicas(autoscale(0, 1, ScalingTarget::queue_age("1s")).stabilization("3s")) }
 
-fn production(shop: &Deployment, sell: &ProcessHandle<Named>, post: &App) -> Environment {
+fn production(shop: &Deployment, sell: &ProcessHandle, post: &App) -> Environment {
     let [web] = &shop.machines;
-    let droplet = digitalocean::droplet(SIZE).region(REGION).launch(digitalocean::Launch::new("debian-13-x64"));
-    let burst = machine_pool("burst", droplet, MEMBERS).spend(Rate::new(0.2, "USD", RatePeriod::Hour)).stabilization("5s").connection(MachineConnection::new().user("deploy"));
+    let burst = DigitalOcean::pool("burst", MEMBERS).spend(Rate::new(0.2, "USD", RatePeriod::Hour)).stabilization("5s");
     let office = shop.office_of([MachineReference::from(web), (&burst).into()]);
-    let answered = requests(sell).within(format!("{}s", PATIENCE.as_secs()));
-    let served = objective("shop", answered, f64::from(SERVED_PERCENT) / 100.0, "1m").alerts(BurnRate::new("page", 1.0, "10s", "1m"));
     let scaled = place(sell).replicas(autoscale(1, 8, ScalingTarget::requests(f64::from(PER_COPY))).stabilization("5s"));
     let store = instance(ResourceKind::Postgres, "post").serves(post);
     let places = [scaled, place(&store).on(web), waking(&post.select("stuck")).on(&burst)];
-    let routed = shop.production().instances(store).networks(office).zone(external_zone(HOST)).ingress(ingress(web)).routes(route(sell).visibility(Visibility::Private));
-    routed.place(places).machine_pools(burst).collection(collection().every("2s")).objectives(served)
+    let routed = shop.production().instances(store).networks(office).zone(external_zone(HOST)).ingress(ingress(web)).routes(route(sell).exposure(Exposure::private()));
+    routed.place(places).machine_pools(burst).collection(collection().every("2s"))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -196,10 +155,8 @@ fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and
     const GROWTH: [u32; 3] = [USUAL, 12, 20];
     const FITTING: usize = 4;
     let systems = Runtime::new()?;
-    let mut shop = systems.block_on(async { Deployment::on("peak", ["web"]).await?.with_shared_state().await })?;
-    let key = shop.credentials.get("ZIRBANA_MACHINE_WEB_KEY").cloned().ok_or("the machine has no login")?;
-    shop.author.credentials.extend((1..=MEMBERS).map(|member| (format!("ZIRBANA_MACHINE_BURST_{member}_KEY"), key.clone())));
-    let (shop, supplier) = (&shop, &DigitalOcean::new(&shop, MEMBERS.into(), price_list));
+    let shop = &systems.block_on(async { Deployment::start("peak").await?.with_shared_state().await })?;
+    let supplier = &DigitalOcean::new(shop, MEMBERS.into());
     shop.supplied(supplier.clone(), "DIGITALOCEAN_TOKEN", async |_| {
         let [web] = &shop.machines;
         let (letters, sales) = (queue("letters").keep("3d"), app("shop", image(BUSYBOX)).processes("sell", till()));
@@ -216,15 +173,14 @@ fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and
         let letter = web.query("post_db", "SELECT jobs.send('letters', '1')").await?;
         let lasting = async {
             visitors.served_by(FITTING).await?;
-            eventually(async || Ok(raised(shop).await?.contains("demand-unmet").ok_or("no alert says that copies are missing at the peak")?)).await?;
+            let alerts = async || shop.answer::<AlertListReport>(&["alert", "list", "production"]).await;
+            shop.until(WITHIN, alerts, |report| report.machines.values().flat_map(|history| &history.alerts).any(|occurrence| occurrence.alert.rule == "demand-unmet")).await?;
             Ok::<_, Box<dyn Error>>((copies(&[web], SELL).await?, shop.controllers().await?, costs().await?))
         };
         let ((beside, controllers, paid), peak) = visitors.during(PEAK, lasting).await?;
         assert_within_limits("at the peak", &peak);
-        let judged = judged(shop)?;
-        assert!(judged.measured.available >= PEAK.into(), "the monitor judges the visitors of the peak: {judged:?}");
         assert_eq!((beside, supplier.droplets().len()), (vec![2], 1), "two of the {FITTING} copies that answer run on the rented machine");
-        let price = json!([{ "currency": "USD", "hourly": PRICE, "monthly": MONTHLY }]);
+        let price = json!([{ "currency": "USD", "hourly": DigitalOcean::HOURLY, "monthly": DigitalOcean::MONTHLY }]);
         assert_eq!(paid.total, serde_path_to_error::deserialize::<_, Vec<_>>(price)?, "one machine is what the shop pays for at the peak");
         let UnmetDemand { copies: unmet, .. } = controllers.unmet.get(&SELL.parse::<Address>()?).ok_or_else(|| format!("the controller misses no copy: {controllers:?}"))?;
         let spent = PlacementConflict::Spend { pool: "machine-pool:burst".parse()?, members: 1 };
@@ -242,8 +198,6 @@ fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and
         assert_within_limits("after the peak", &after);
         let rented = [growth, peak, after].iter().flatten().map(|visit| visit.rented).chain([supplier.droplets().len()]).dedup().collect_vec();
         assert_eq!(rented, [0, 1, 0], "one machine was rented once, and given back although one of its programs never started");
-        let raised = raised(shop).await?;
-        assert!(!raised.contains("page"), "the objective of the shop held all along: {raised:?}");
         Ok(())
     })
 }

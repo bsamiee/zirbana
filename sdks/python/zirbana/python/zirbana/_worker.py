@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import partial
 from itertools import count, islice
 import json
@@ -13,27 +14,20 @@ import logging
 from signal import SIGKILL
 import sys
 from traceback import format_exception_only
-from typing import Any, cast, Final, Literal, NamedTuple
-from zirbana.engine import Engine
+from typing import Any, cast, Final
+from zirbana.engine import Engine, EngineError
 lazy from zirbana._protocol import Action, Answer, CancellationReason, Envelope, Failure, Initialize, Operation, Outcome, Request, Response
 lazy from zirbana.operations import JsonValue
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
-SCOPE: Final[ContextVar[Scope | None]] = ContextVar("SCOPE", default=None)
+SCOPE: Final[ContextVar[Call | None]] = ContextVar("SCOPE", default=None)
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
 type Handle = Callable[[Attempt], Awaitable[Outcome]]
 
 # --- [ATTEMPTS]
-
-
-class Scope(NamedTuple):
-    """Attempt whose handler runs, and the step whose effect does."""
-
-    attempt: Attempt
-    within: int | None = None
 
 
 class Attempt:
@@ -56,7 +50,7 @@ class Attempt:
         """Handle the delivery, and settle it once its last call has ended."""
         task, envelope = current_task(), self.envelope
         try:
-            with SCOPE.set(Scope(self)), self.enter():
+            with SCOPE.set(Call(self)), self.enter():
                 outcome = await handle(self)
         except (Exception, BaseExceptionGroup, asyncio.CancelledError) as failure:
             reason = None if isinstance(failure, asyncio.CancelledError) and task.cancelling() else explained(failure)
@@ -88,7 +82,7 @@ class Attempt:
     # --- [CALLS]
 
     @contextmanager
-    def call(self, within: int | None, /) -> Generator[Call]:
+    def call(self, within: int, /) -> Generator[Call]:
         """Give a call its number, keep the attempt open until it ends, and tell the engine how it ended."""
         self.proceed()
         with self.enter():
@@ -159,11 +153,11 @@ class Attempt:
 
 @dataclass(frozen=True, slots=True)
 class Call:
-    """One operation of an attempt, from its opening to its end."""
+    """One operation of an attempt, from its opening to its end, or its handler, whose request is zero."""
 
     attempt: Attempt
-    request: int
-    within: int | None
+    request: int = 0
+    within: int = 0
 
     async def ask(self, action: Action, /) -> Answer:
         """Return the engine's answer about this operation."""
@@ -171,7 +165,7 @@ class Call:
 
     async def open(self, operation: Operation, /) -> Answer:
         """Open the operation inside the step whose effect asks for it."""
-        return await self.ask({"open": {"operation": operation, **present(within=self.within)}})
+        return await self.ask({"open": {"operation": operation, **present(within=self.within or None)}})
 
     def recorded(self, answer: Answer, /) -> JsonValue:
         """Return the value of an answer that ends the operation.
@@ -218,7 +212,7 @@ class Worker:
         """Handle each delivery until the engine has ended and no handler is left.
 
         Raises:
-            RuntimeError: If the engine ended by itself, or wrote what is no line of the protocol.
+            EngineError: If the engine ended by itself, or wrote what is no line of the protocol.
         """
 
         async def stop() -> None:
@@ -234,28 +228,26 @@ class Worker:
                 stopping.cancel()
         finally:
             await self._child.communicate()
-        status, fault = self._child.returncode, ended if isinstance(ended, Exception) else None
-        is_expected = (ended, status) == ("shutdown", 0) or (self._is_killed and status == -SIGKILL)
+        status, fault = await self._child.wait(), ended if isinstance(ended, Exception) else None
+        is_expected = (ended, status) == (True, 0) or (self._is_killed and status == -SIGKILL)
         if fault is not None or not is_expected:
-            raise RuntimeError(f"The worker of {name} exited with status {status}. The engine ended as {ended!r}") from fault
+            raise EngineError(f"The worker of {name}", status) from fault
 
-    async def _read(self, handlers: asyncio.TaskGroup, /) -> Literal["shutdown", "lost"] | Exception:
-        """Hand each line of the engine to its attempt. Return how the engine ended, and end the attempts that are left."""
-        ended: Literal["shutdown", "lost"] = "lost"
+    async def _read(self, handlers: asyncio.TaskGroup, /) -> bool | Exception:
+        """Hand each line of the engine to its attempt, and end the attempts that are left. Return whether the engine confirmed its end, or the line that is none of the protocol."""
         try:
             while (text := await self._reader.readline()).endswith(b"\n"):
                 response = cast("Response", json.loads(text))
                 if response == "shutdown":
-                    ended = "shutdown"
-                    break
+                    return True
                 self._react(response, handlers)
         except ValueError as fault:
             self.kill()
             return fault
         finally:
             for attempt in self._attempts.values():
-                attempt.revoke(ended)
-        return ended
+                attempt.revoke("lost")
+        return False
 
     def _react(self, response: Response, handlers: asyncio.TaskGroup, /) -> None:
         """Start a handler, or answer or cancel one that runs. A line about a settled delivery comes too late."""
@@ -343,8 +335,8 @@ def line(message: object, /) -> bytes:
 
 
 def present(**fields: object) -> Any:
-    """Return the fields that have a value."""
-    return {name: value for name, value in fields.items() if value is not None}
+    """Return the fields that have a value, with a duration as whole microseconds."""
+    return {name: f"{value // timedelta.resolution}us" if isinstance(value, timedelta) else value for name, value in fields.items() if value is not None}
 
 
 def failed(failure: BaseException, /) -> Failure:

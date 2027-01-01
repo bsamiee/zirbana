@@ -20,6 +20,7 @@ internal static class OrderCalls
         using OrdersClient injected = new(own);
         foreach (OrdersClient orders in new[] { read, trusted, injected })
         {
+
             // --- [CALLS]
 
             Order order = await orders.GetOrderAsync(9007199254740993, tag: ["a b", "c&d"], xTrace: 7, session: "a;b");
@@ -41,6 +42,7 @@ internal static class OrderCalls
             Expect.Equal("a%2Fb\ncaption:DÃ©sert\nfiles:one.png:image/png:one\nfiles:files:image/png:two\nsize:application/json:{\"width\":3}", arrived);
             Expect.Equal("text/plain; charset=utf-8 DÃ©sert", await orders.WriteNoteAsync(7, "Désert"));
             Expect.Equal("application/json null", await orders.ChangeNoteAsync(7, null));
+            Expect.Equal("application/json {\"text\":\"fragile\"}", await orders.LabelOrderAsync(body: 7, body2: new() { Text = "fragile" }));
             foreach (string id in new[] { "", ".." }) Expect.Equal("id", (await Expect.FailureAsync<ArgumentException>(() => orders.AddPhotosAsync(id, []))).ParamName);
 
             // --- [FAILURES]
@@ -92,8 +94,6 @@ internal static class OrderCalls
                 await Expect.FailureAsync<UndocumentedAnswerException>(async () => await orders.ExportOrdersAsync(configure: other).CountAsync());
             }
         }
-
-        // --- [TRUST]
 
         using OrdersClient untrusted = new(leased with { Authority = null });
         Expect.Equal(true, (await Expect.FailureAsync<HttpRequestException>(() => untrusted.CancelOrderAsync(7))).InnerException is AuthenticationException);

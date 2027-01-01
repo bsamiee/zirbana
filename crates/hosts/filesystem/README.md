@@ -101,7 +101,7 @@ async fn enter(attempt: &std::path::Path) -> std::io::Result<Option<Lock>> { exi
 
 `DownloadError::kind` says in the words of `std::io::ErrorKind` what a failure asks of you. `HostUnreachable`, `ResourceBusy` and `TimedOut` can succeed later, and `install`, `read` and `fetch` repeat them before they fail. `InvalidData` means that the URL has another file than its digest says.
 
-`install` skips a current installation and verifies a new download before replacing the destination. After an interruption, call it again. It can publish a staged archive when its receipt matches the requested digest and it contains the executable.
+`install` skips a current installation and verifies a new download before replacing the destination. After an interruption, call it again. It removes what the former call had unpacked and begins anew.
 
 - `Artifact::Executable` is one file with mode 755
 - `Artifact::Archive` owns its folder. Keep settings and data elsewhere, because a successful directory exchange replaces the entire folder

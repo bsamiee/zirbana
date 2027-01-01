@@ -10,6 +10,7 @@ use procfs_core::{FromBufRead, ProcResult};
 use serde::{Deserialize, Serialize};
 use serde_with::{VecSkipError, serde_as};
 
+use super::ratio;
 use crate::commands::shell;
 use crate::{errors::MachineError, machine::Machine};
 
@@ -32,15 +33,12 @@ pub struct Filesystem {
 impl Filesystem {
     pub async fn observe(machine: &Machine, path: &Path) -> Result<Self, MachineError> {
         const READ: &str = r#"timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$1" && readlink -f -- "$1" && exec cat /proc/self/mountinfo"#;
-        let reply = machine.text(shell(READ).args([path])).await?;
-        reply
-            .splitn(3, '\n')
-            .collect_array()
-            .and_then(|[sizes, resolved, table]| {
-                let mut mounts = by_path(parse_mounts(table.as_bytes()).ok()?);
-                Self::from_mount_and_stat(Path::new(resolved).ancestors().find_map(|folder| mounts.remove_entry(folder))?, sizes)
-            })
-            .ok_or_else(|| machine.malformed(format!("filesystem at `{}`", path.display()), None))
+        let read = |reply: &str| {
+            let [sizes, resolved, table] = reply.splitn(3, '\n').collect_array()?;
+            let mut mounts = by_path(parse_mounts(table.as_bytes()).ok()?);
+            Self::from_mount_and_stat(Path::new(resolved).ancestors().find_map(|folder| mounts.remove_entry(folder))?, sizes)
+        };
+        machine.parse(&format!("filesystem at `{}`", path.display()), shell(READ).args([path]), read).await
     }
 
     pub async fn local(machine: &Machine) -> Result<Vec<Self>, MachineError> {
@@ -51,6 +49,11 @@ impl Filesystem {
         let sizes = machine.text(shell(SIZES).args(disks.iter().map(|(path, _)| path))).await?;
         let filesystems = iter::zip(disks, sizes.lines()).filter_map(|(disk, sizes)| Self::from_mount_and_stat(disk, sizes)).collect::<Vec<_>>();
         (!filesystems.is_empty()).then_some(filesystems).ok_or_else(|| machine.malformed("filesystem sizes", None))
+    }
+
+    pub fn utilization(&self) -> f64 {
+        let used = self.capacity_bytes.saturating_sub(self.free_bytes);
+        ratio(used, used.saturating_add(self.available_bytes).max(1))
     }
 
     pub const fn writable_bytes(&self) -> u64 { if self.read_only || (self.total_inodes > 0 && self.free_inodes == 0) { 0 } else { self.available_bytes } }

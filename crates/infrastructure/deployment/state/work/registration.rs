@@ -9,7 +9,8 @@ use zirbana::reference::ComputeTarget;
 use zirbana::schedule::{Overlap, Schedule};
 use zirbana_docker::ContainerSpec;
 use zirbana_docker::containers::Provenance;
-use zirbana_service_manager::{Activation, Service, ServiceError, ServiceId, ServiceManager, Trigger};
+use zirbana_service_manager::supervision::Start;
+use zirbana_service_manager::{Service, ServiceError, ServiceId, ServiceManager, Trigger};
 
 use super::workloads::Generation;
 use super::{Infrastructure, Rewrite};
@@ -35,10 +36,11 @@ impl Daemon {
     pub(crate) fn invocation(&self, name: String, limit: Option<Duration>) -> Service {
         let id = ServiceId::new(name, self.service.id.scope);
         let trigger = match self.service.trigger.clone() {
-            Trigger::Continuous { restart, attempts, readiness, watchdog, reload, .. } => Trigger::Continuous { restart, attempts, readiness, watchdog, reload, retain_exit: true },
+            Trigger::Continuous { restart, attempts, readiness, watchdog, reload, .. } =>
+                Trigger::Continuous { restart, attempts, readiness, watchdog, reload, runtime_limit: limit.map(Into::into), retain_exit: true },
             scheduled @ Trigger::Schedule { .. } => scheduled,
         };
-        Service { id, start: Activation::OnRequest, runtime_limit: limit.map(Into::into), trigger, ..self.service.clone() }
+        Service { id, start: Some(Start::Manual), trigger, ..self.service.clone() }
     }
 }
 

@@ -1,4 +1,4 @@
-use core::{num::NonZero, time::Duration};
+use core::{error::Error, num::NonZero, time::Duration};
 use std::io::{self, ErrorKind};
 use std::{borrow::Cow, path::Path};
 
@@ -34,7 +34,7 @@ const SERVICE_ACCOUNT: &str = "/etc/pgbackrest/service-account.json";
 // --- [ARCHIVING]
 
 pub trait StanzaLock {
-    fn stanza(&self) -> &Stanza;
+    fn archiving(&self) -> &Archiving;
 }
 
 #[derive(Debug, Clone)]
@@ -92,11 +92,6 @@ impl Archiving {
         let service_account = if let Service::Google { service_account: Some(key) } = service { key.clone() } else { String::new().into() };
         Ok([(CONFIGURATION, configuration.into()), (AUTHORITY, authority.clone().unwrap_or_default().into()), (SERVICE_ACCOUNT, service_account)])
     }
-
-    pub fn admit(&self, lock: &impl StanzaLock) -> Result<(), PostgresError> {
-        let is_covered = *lock.stanza() == self.stanza;
-        is_covered.ok_or_else(|| PostgresError::refused(format_args!("stanza `{}`", self.stanza), format_args!("cannot change under a lock of stanza `{}`", lock.stanza())))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -115,22 +110,22 @@ impl TryFrom<String> for Stanza {
 
 #[derive(Debug)]
 pub struct LocalLock {
-    stanza: Stanza,
+    archiving: Archiving,
     file: File,
 }
 
 impl LocalLock {
-    pub fn acquire(folder: &Path, stanza: Stanza) -> io::Result<Self> {
-        let file = File::create(folder.join(format!("{stanza}.lock")))?;
+    pub fn acquire(folder: &Path, archiving: Archiving) -> io::Result<Self> {
+        let file = File::create(folder.join(format!("{}.lock", archiving.stanza)))?;
         file.try_lock()?;
-        Ok(Self { stanza, file })
+        Ok(Self { archiving, file })
     }
 
     pub fn release(self) -> io::Result<()> { self.file.unlock() }
 }
 
 impl StanzaLock for LocalLock {
-    fn stanza(&self) -> &Stanza { &self.stanza }
+    fn archiving(&self) -> &Archiving { &self.archiving }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,52 +153,33 @@ impl Policy {
 
 // --- [REPOSITORY]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Repository<Secret = SecretString> {
+#[derive(Debug, Clone)]
+pub struct Repository {
     pub endpoint: Url,
     pub bucket: String,
-    pub service: Service<Secret>,
+    pub service: Service,
     pub path: String,
-    pub authority: Option<String>,
-    pub passphrase: Option<Secret>,
+    pub authority: Option<String> = None,
+    pub passphrase: Option<SecretString> = None,
 }
 
-#[cfg(feature = "accounts")]
 impl Repository {
+    #[cfg(feature = "accounts")]
     pub fn in_bucket(bucket: &Bucket, path: String) -> Result<Self, ProviderError> {
         let Bucket { name, provider, .. } = bucket;
         let endpoint = Url::parse(&bucket.endpoint).map_err(ProviderError::sdk(*provider, "address the bucket"))?;
         let uri_style = if *provider == Provider::Aws && !name.contains('.') { UriStyle::Host } else { UriStyle::Path };
         let service = match (&bucket.service, bucket.login.clone().map_err(|refusal| provider.refuse(name, refusal))?) {
-            (object_store::Service::S3 { region, .. }, Login::AccessKey { id, secret }) =>
-                Service::S3 { region: region.clone(), uri_style, key: Some(AccessKey { id: id.into(), secret, token: None }) },
+            (object_store::Service::S3 { region, .. }, Login::AccessKey { id, secret }) => Service::S3 { region: region.clone(), uri_style, key: Some(AccessKey { id: id.into(), secret, .. }) },
             (object_store::Service::S3 { region, .. }, Login::Machine) => Service::S3 { region: region.clone(), uri_style, key: None },
             (object_store::Service::Azure { account, .. }, Login::Machine) => Service::Azure { account: account.clone(), key: None },
             (object_store::Service::Google(_), Login::ServiceAccount(key)) => Service::Google { service_account: Some(key) },
             (object_store::Service::Google(_), Login::Machine) => Service::Google { service_account: None },
             _ => return Err(provider.refuse(name, Refusal::Unsupported("pgBackRest signs in there in another way"))),
         };
-        Ok(Self { endpoint, bucket: name.clone(), service, path, authority: None, passphrase: None })
+        Ok(Self { endpoint, bucket: name.clone(), service, path, .. })
     }
-}
 
-impl<Secret> Repository<Secret> {
-    pub fn try_map<Resolved, E>(self, mut resolve: impl FnMut(Secret) -> Result<Resolved, E>) -> Result<Repository<Resolved>, E> {
-        let Self { endpoint, bucket, service, path, authority, passphrase } = self;
-        let service = match service {
-            Service::S3 { region, uri_style, key } => {
-                let key = key.map(|AccessKey { id, secret, token }| Ok::<_, E>(AccessKey { id: resolve(id)?, secret: resolve(secret)?, token: token.map(&mut resolve).transpose()? }));
-                Service::S3 { region, uri_style, key: key.transpose()? }
-            }
-            Service::Google { service_account } => Service::Google { service_account: service_account.map(&mut resolve).transpose()? },
-            Service::Azure { account, key } => Service::Azure { account, key: key.map(|AzureKey { kind, secret }| resolve(secret).map(|secret| AzureKey { kind, secret })).transpose()? },
-        };
-        Ok(Repository { endpoint, bucket, service, path, authority, passphrase: passphrase.map(resolve).transpose()? })
-    }
-}
-
-impl Repository {
     fn store_options(&self) -> Result<Vec<(&'static str, Cow<'_, str>)>, PostgresError> {
         let (address, bucket) = (origin(&self.endpoint)?, Cow::from(&self.bucket));
         Ok(match &self.service {
@@ -234,39 +210,34 @@ impl Repository {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
-pub enum Service<Secret = SecretString> {
-    S3 { region: String, uri_style: UriStyle, key: Option<AccessKey<Secret>> },
-    Google { service_account: Option<Secret> },
-    Azure { account: String, key: Option<AzureKey<Secret>> },
+#[derive(Debug, Clone)]
+pub enum Service {
+    S3 { region: String, uri_style: UriStyle, key: Option<AccessKey> },
+    Google { service_account: Option<SecretString> },
+    Azure { account: String, key: Option<AzureKey> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum UriStyle {
     Host,
     Path,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccessKey<Secret = SecretString> {
-    pub id: Secret,
-    pub secret: Secret,
-    pub token: Option<Secret>,
+#[derive(Debug, Clone)]
+pub struct AccessKey {
+    pub id: SecretString,
+    pub secret: SecretString,
+    pub token: Option<SecretString> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AzureKey<Secret = SecretString> {
+#[derive(Debug, Clone)]
+pub struct AzureKey {
     pub kind: AzureKeyKind,
-    pub secret: Secret,
+    pub secret: SecretString,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum AzureKeyKind {
     #[display("shared")]
     Shared,
@@ -282,20 +253,14 @@ pub struct ArchiveError {
     pub stanza: Stanza,
     pub command: &'static str,
     pub fault: Fault,
-    pub source: Diagnostic,
+    pub source: Box<dyn Error + Send + Sync>,
 }
 
 impl ArchiveError {
     pub fn new(stanza: &Stanza, command: &'static str, code: Option<u32>, output: String) -> Self {
-        Self { stanza: stanza.clone(), command, fault: Fault::reported(code, &output), source: Diagnostic(output) }
+        Self { stanza: stanza.clone(), command, fault: Fault::reported(code, &output), source: output.into() }
     }
-
-    pub fn damaged(stanza: &Stanza, command: &'static str, report: String) -> Self { Self { stanza: stanza.clone(), command, fault: Fault::Damaged, source: Diagnostic(report) } }
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct Diagnostic(String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[non_exhaustive]
@@ -310,12 +275,6 @@ pub enum Fault {
     WriterUnreachable,
     #[display("WAL did not arrive in time")]
     WalDelayed,
-    #[display("another segment has the name of this one")]
-    WalDiverged,
-    #[display("it belongs to another cluster")]
-    OtherCluster,
-    #[display("no base backup leads to the target")]
-    NoBaseBackup,
     #[display("what it read is damaged, or encrypted with another passphrase")]
     Damaged,
     #[display("its output states the reason")]
@@ -323,19 +282,14 @@ pub enum Fault {
 }
 
 impl Fault {
-    const ERRORS: [(u32, &str, Self); 16] = [
+    const ERRORS: [(u32, &str, Self); 11] = [
         (26, "ChecksumError", Self::Damaged),
         (28, "FileInvalidError", Self::Damaged),
         (29, "FormatError", Self::Damaged),
         (39, "ProtocolError", Self::StoreRefused),
-        (44, "ArchiveMismatchError", Self::OtherCluster),
-        (45, "ArchiveDuplicateError", Self::WalDiverged),
         (49, "HostConnectError", Self::StoreUnreachable),
         (50, "LockAcquireError", Self::Locked),
-        (51, "BackupMismatchError", Self::OtherCluster),
         (56, "DbConnectError", Self::WriterUnreachable),
-        (58, "DbMismatchError", Self::OtherCluster),
-        (75, "BackupSetInvalidError", Self::NoBaseBackup),
         (82, "ArchiveTimeoutError", Self::WalDelayed),
         (95, "CryptoError", Self::Damaged),
         (101, "ServiceError", Self::StoreUnreachable),
@@ -356,7 +310,7 @@ impl From<Fault> for ErrorKind {
             Fault::Locked | Fault::WalDelayed => Self::ResourceBusy,
             Fault::StoreUnreachable | Fault::WriterUnreachable => Self::HostUnreachable,
             Fault::StoreRefused => Self::PermissionDenied,
-            Fault::WalDiverged | Fault::OtherCluster | Fault::NoBaseBackup | Fault::Damaged | Fault::Other => Self::InvalidInput,
+            Fault::Damaged | Fault::Other => Self::InvalidInput,
         }
     }
 }
@@ -374,7 +328,7 @@ fn origin(endpoint: &Url) -> Result<String, PostgresError> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::archive::{Archive, BackupKind, BaseBackup, Cluster, InvalidSegment, Problem, Segment, Timeline, Writer};
+pub use self::archive::{Archive, BackupKind, BaseBackup, Cluster, Problem, Segment, Timeline, Writer};
 pub use self::intervals::Interval;
 pub use self::reading::Reader;
-pub use self::targets::{Recovery, Target, Unrecoverable, Window};
+pub use self::targets::{Recovery, Target, Unrecoverable};

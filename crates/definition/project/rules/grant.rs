@@ -4,7 +4,7 @@ use crate::errors::{Refusal, Site, repeated};
 use crate::grant::{Access, Grant, KnownSince, offered};
 use crate::overrides::Binding;
 use crate::reference::Segment;
-use crate::values::View;
+use crate::view::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -33,9 +33,9 @@ impl Grant {
     fn unavailable(&self, view: &View<'_>) -> Result<(), String> {
         let from = &self.from;
         let requested = || {
-            let requests = view.apps().flat_map(App::requests).filter(|(app, key, request)| request.address(&app.id, key) == *from);
-            match requests.map(|(app, key, _)| matches!(view.binding(app, key), Some((_, Binding::Granted(_) | Binding::Endpoint(_))))).reduce(|one, other| one || other) {
-                None => Err(format!("no app of {} requests `{from}`", view.site().subject)),
+            let requests = view.apps().flat_map(App::connections).filter(|connection| connection.address() == *from);
+            match requests.map(|connection| matches!(view.binding(connection), Some((_, Binding::Granted(_) | Binding::Endpoint(_))))).reduce(|one, other| one || other) {
+                None => Err(format!("no app of `{}` requests `{from}`", view.environment.id)),
                 Some(true) => Err(format!("`{from}` is bound to an object elsewhere. Whoever owns that object can grant it")),
                 Some(false) => Ok(()),
             }

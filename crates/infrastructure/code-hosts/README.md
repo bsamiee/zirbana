@@ -11,9 +11,9 @@ use zirbana_code_hosts::github::{GitHub, RepositoryName};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = SecretString::from(std::env::var("GITHUB_TOKEN")?);
     let shop = RepositoryName { owner: "acme".to_owned(), name: "shop".to_owned() };
-    let github = GitHub::open(GitHub::client(Some(&token))?, &shop).await?;
+    let github = GitHub::open(Some(token), &shop).await?;
     let head = github.head(github.default_branch()).await?;
-    let checkout = github.checkout(head, Some(&token), &std::env::temp_dir()).await?;
+    let checkout = github.checkout(head, &std::env::temp_dir()).await?;
     let built = Command::new("make").current_dir(checkout.path()).status().await?;
     let is_latest = github.head(github.default_branch()).await? == head;
     println!("built {}: {}, still the latest: {is_latest}", head.id, built.success());
@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Tokens need to read contents and, for `pull` and `merged_pulls`, pull requests. Public repositories work with `None` in `client` and `checkout`, within GitHub's low limit for anonymous requests. `GitHub::client` reaches the server that `GITHUB_API_URL` names, as Actions sets it, and `https://api.github.com` without it. For GitHub Enterprise Server outside Actions, set it to `https://<host>/api/v3`.
+Tokens need to read contents and, for `pull` and `merged_pulls`, pull requests. Public repositories work with `None` in place of the token, within GitHub's low limit for anonymous requests. Requests go to the server that `GITHUB_API_URL` names, as Actions sets it, and `https://api.github.com` without it. For GitHub Enterprise Server outside Actions, set it to `https://<host>/api/v3`.
 
 Each request names version `2026-03-10` of the REST API. `GitHubError::Limited` says until when GitHub takes no further requests. When GitHub names no time, that is one minute later, as its [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit) ask for. `GitHubError::kind` tells a failure that can pass from one that needs another right or input.
 
@@ -31,7 +31,7 @@ Each request names version `2026-03-10` of the REST API. `GitHubError::Limited` 
 
 `Commit { repository: github.id(), id: pull.head.sha }` names the head of a pull request, even for a fork. Building a fork gives its code access to everything your process can reach. To exclude forks and deleted repositories, build only when `head.repository.map(|repo| repo.id) == Some(github.id())`.
 
-`GitHub::merged_pulls` returns the pull requests that brought commits into a branch. Merge queues push a whole group at once, so pass `job.event.commits()` with the commit of the job last. It starts at the newest one, leaves out what a pull request it found already brought, and stops after 100 commits, as a token of Actions has 1,000 requests an hour.
+`GitHub::merged_pulls` returns the pull requests that brought commits into a branch. Merge queues push a whole group at once, so pass `job.commit` with `job.event.commits()` as the earlier ones. It starts at the newest one, leaves out what a pull request it found already brought, and stops after 100 commits, as a token of Actions has 1,000 requests an hour.
 
 `RepositoryName::origin(folder)` reads the owner and name from a local clone of `github.com`, and `RepositoryName::from_address` from the address of a remote.
 
@@ -107,7 +107,7 @@ async fn finish(github: &GitHub, released: Commit, log: &url::Url) -> Result<(),
 }
 ```
 
-Releases can go on after the job that began them, as when one waits for a person. `reopen_deployment(&job.run, commit, "production", reason)` then sets the deployment of that run back to `in_progress`. Call it from a [job behind the first one](#05-workflows), as Actions overwrites what a job says about its own deployment. The call waits up to seven seconds for Actions to end the deployment and returns its ID, or `GitHubError::NotEnded`. Repeating it posts nothing more.
+Releases can go on after the job that began them, as when one waits for a person. To show that, post `DeploymentState::InProgress` with the reason in the same way, for the deployment whose `status.log` is `job.run.url` or an address below it, as the one of run 17 also begins that of run 173. Do it from a [job behind the first one](#05-workflows), as Actions overwrites what a job says about its own deployment. Actions can take some seconds to end that deployment, so read `deployments` again until its `state.is_final()`.
 
 `DeploymentState::Other` holds a state that Actions alone gives, such as `waiting` before a reviewer has answered.
 
@@ -135,10 +135,10 @@ use secrecy::SecretString;
 use zirbana_code_hosts::github::actions::{Context, Event};
 use zirbana_code_hosts::github::{GitHub, GitHubError};
 
-async fn deploy(token: &SecretString) -> Result<(), GitHubError> {
+async fn deploy(token: SecretString) -> Result<(), GitHubError> {
     let Some(job) = Context::current().await? else { return Ok(()) };
-    let github = GitHub::by_id(GitHub::client(Some(token))?, job.commit.repository).await?;
-    let checkout = github.checkout(job.commit, Some(token), &std::env::temp_dir()).await?;
+    let github = GitHub::by_id(Some(token), job.commit.repository).await?;
+    let checkout = github.checkout(job.commit, &std::env::temp_dir()).await?;
     let target = match &job.event {
         Event::PullRequestTarget { number } => format!("preview-{number}"),
         _ => "production".to_owned(),
@@ -170,7 +170,7 @@ With `id-token: write`, `zirbana_accounts::github::Identity::actions()?.token(au
 #![feature(default_field_values)]
 
 use zirbana_code_hosts::github::actions::login::Login;
-use zirbana_code_hosts::github::actions::workflow::{Access, Concurrency, Environment, Expression, Filter, Job, Step, Triggers, Workflow, escape_pattern};
+use zirbana_code_hosts::github::actions::workflow::{Access, Concurrency, Environment, Expression, Job, Step, Trigger, Triggers, Workflow, escape_pattern};
 
 fn main() {
     let login = Login::Aws { role: Expression::variable("AWS_ROLE_ARN"), region: Expression::variable("AWS_REGION"), audience: None };
@@ -192,7 +192,7 @@ fn main() {
         steps: vec![Step { env: [("REASON".to_owned(), reason.embedded())].into(), ..Step::run("./deploy hold production".to_owned()) }],
         ..
     };
-    let on = Triggers { push: Some(Filter { branches: vec![escape_pattern("release/1.2")], .. }), .. };
+    let on = Triggers { push: Some(Trigger { branches: vec![escape_pattern("release/1.2")], .. }), .. };
     let workflow = Workflow { name: "Deploy".to_owned(), on, jobs: [("deploy".to_owned(), deploy), ("hold".to_owned(), hold)].into(), .. };
     print!("{workflow}");
 }
@@ -210,8 +210,9 @@ fn main() {
 - `Expression::context` takes any property, such as `github.event_name`, and `Expression::call` any function, such as `case` or `cancelled`
 - `escape_pattern` turns a branch name into a filter for that branch alone. `Expression::literal` quotes a text for a condition
 - `other` on a workflow, trigger, job or step takes any key without a field here, such as `timeout-minutes`
+- `Dispatch` gives a manual start its `inputs`, each text, a number, a yes or no, an environment or one of its `options`
 
-`Toolchain` in `github::actions::toolchain` installs a language on the runner. `Toolchain::Node { version: Expression::literal("27") }.steps()` gives the steps, with Corepack for the package manager of the project. `Bun`, `Uv`, `DotNet` and `Rust` stand beside it. None restores a cache, as a job with credentials would then run what another job had stored. Actions are pinned by commit, and the name of a step says which release that is.
+`github::actions::toolchain` has the steps that install a language on the runner. `toolchain::node(&Expression::literal("27"))` also adds Corepack, for the package manager of the project. `bun`, `uv`, `dot_net` and `rust` stand beside it. None restores a cache, as a job with credentials would then run what another job had stored. Actions are pinned by commit, and the name of a step says which release that is.
 
 `Login` signs in through OpenID Connect and needs `id-token: write`. Its step is skipped while the role, provider or identity is empty, so one workflow can serve repositories that configure different suppliers.
 

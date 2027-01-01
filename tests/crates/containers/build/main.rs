@@ -29,5 +29,14 @@ async fn shell(folder: &Path, script: &str, arguments: &[&str]) -> io::Result<St
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
+async fn wrote(folder: &Path, files: impl IntoIterator<Item = (impl AsRef<Path>, impl AsRef<[u8]>)>) -> io::Result<()> {
+    for (path, bytes) in files {
+        let file = folder.join(path);
+        fs_err::tokio::create_dir_all(file.with_file_name("")).await?;
+        fs_err::tokio::write(file, bytes).await?;
+    }
+    Ok(())
+}
+
 async fn unasked(_: Evaluation<'_>) -> Result<Vec<u8>, BuildError> { Ok(Vec::new()) }
 async fn capture(folder: &Path, image: &Image) -> Result<Capture, BuildError> { WorkingTree::read(folder, None).await?.capture(image, unasked).await }

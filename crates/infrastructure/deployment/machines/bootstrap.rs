@@ -1,7 +1,7 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use core::time::Duration;
+use std::collections::BTreeSet;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use futures::future::join;
@@ -11,12 +11,14 @@ use nonempty_collections::NEVec;
 use oci_spec::image::{Arch, Os};
 use tokio::task;
 use zirbana::names::Name;
+use zirbana_docker::Docker;
 use zirbana_filesystem::{entries, existing};
 use zirbana_machine::Machine;
 use zirbana_machine::facts::Platform;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::{Logs, Period, Scope};
-use zirbana_service_manager::{InstalledService, Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing, Trigger};
+use zirbana_service_manager::supervision::{Logs, Manager, Period, Scope};
+use zirbana_service_manager::{InstalledService, Service, ServiceError, ServiceId, ServiceManager, Timing, Trigger};
+use zirbana_ssh::Client;
 
 use super::daemons::{manager, service_name};
 use crate::DeploymentError;
@@ -52,8 +54,8 @@ impl Installation {
 
 #[derive(Debug, Default)]
 pub struct EngineFiles {
-    pub engines: BTreeMap<String, PathBuf>,
-    pub current: Option<PathBuf>,
+    pub versions: BTreeSet<String>,
+    pub current: Option<String>,
     pub services: Vec<InstalledService>,
 }
 
@@ -61,20 +63,20 @@ impl EngineFiles {
     async fn observe(home: EngineHome<'_>) -> Result<Self, NEVec<ServiceError>> {
         let supervised = home.services();
         let (listed, installed) = join(entries(home.path(Location::Engines)), supervised.installed(RESOURCE_PREFIX, home.scope())).await;
-        let folders = listed.map_err(ServiceError::from)?.into_iter().filter(|(path, metadata)| metadata.is_dir() && path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
-        let engines = folders.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), home.path(Location::Engine { version })))).collect::<BTreeMap<_, _>>();
-        let current = fs_err::read_link(home.path(Location::CurrentVersion)).ok().and_then(|version| engines.get(version.to_str()?).cloned());
-        Ok(Self { engines, current, services: installed? })
+        let folders = listed.map_err(ServiceError::from)?.into_iter().filter(|(_, metadata)| metadata.is_dir());
+        let versions = folders.filter_map(|(path, _)| path.file_name()?.to_str().filter(|name| !name.starts_with('.')).map(str::to_owned)).collect::<BTreeSet<_>>();
+        let current = fs_err::read_link(home.path(Location::CurrentVersion)).ok().and_then(|version| versions.get(version.to_str()?).cloned());
+        Ok(Self { versions, current, services: installed? })
     }
 
     pub fn unused(&self, home: EngineHome<'_>) -> BTreeSet<String> {
-        let Self { engines, current, services } = self;
+        let Self { versions, current, services } = self;
         let is_readable = services.iter().all(|service| service.command.is_some());
         let words = services.iter().filter_map(|service| service.command.as_ref()).flatten().map(Path::new).collect::<BTreeSet<_>>();
         let uses_current = words.contains(engine_path(home).as_path());
-        let selected = current.as_deref().filter(|_| uses_current);
-        let is_known = is_readable && (!uses_current || selected.is_some());
-        engines.iter().filter(|(_, engine)| is_known && !words.contains(engine.as_path()) && selected != Some(engine.as_path())).map(|(version, _)| version.clone()).collect()
+        let is_known = is_readable && (!uses_current || current.is_some());
+        let is_used = |version: &String| uses_current && current.as_ref() == Some(version) || words.contains(home.path(Location::Engine { version }).as_path());
+        versions.iter().filter(|&version| is_known && !is_used(version)).cloned().collect()
     }
 }
 
@@ -94,7 +96,7 @@ pub fn timer(home: EngineHome<'_>, manager: Manager) -> Result<Service, ServiceE
         arguments: iter::once("prune".to_owned()).chain(selection).collect(),
         while_exists: Some(engine),
         after: matches!((home, manager), (EngineHome::System, Manager::Systemd)).then(|| DOCKER.to_owned()).into_iter().collect(),
-        trigger: Trigger::Schedule { schedule: Schedule { timing: Timing::Interval(INTERVAL), within: INTERVAL.into() }, .. },
+        trigger: Trigger::Schedule { timing: Timing::Interval(INTERVAL), within: INTERVAL.into(), .. },
         background: true,
         ..
     })
@@ -121,6 +123,17 @@ pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Resu
 
 pub(crate) async fn while_locked<T>(machine: &Machine, home: EngineHome<'_>, work: impl Future<Output = Result<T, DeploymentError>>) -> Result<T, DeploymentError> {
     machine.with_privilege(home.scope().into()).while_locked(&home.path(Location::InstallLock), work).await?
+}
+
+pub(crate) async fn prepare_docker(client: Client, within: Duration) -> Result<Client, DeploymentError> {
+    let machine = Machine::from(client.clone());
+    let answers = async || Docker::connect(machine.clone().into())?.daemon().await;
+    if answers().await.is_ok() {
+        return Ok(client);
+    }
+    let receipt = EngineHome::System.path(Location::DockerReceipt);
+    let prepared = while_locked(&machine, EngineHome::System, async { Ok(zirbana_docker::Host::prepare(machine.clone(), &receipt, within).await?) }).await?;
+    Ok(prepared.client().cloned().unwrap_or(client))
 }
 
 pub(crate) async fn install(services: &ServiceManager, release: &Release, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {

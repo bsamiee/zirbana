@@ -1,4 +1,4 @@
-use core::{future::ready, iter};
+use core::{fmt, future::ready, iter};
 use std::collections::BTreeMap;
 use std::error::Report;
 
@@ -8,37 +8,46 @@ use itertools::Itertools;
 use jiff::{Span, Timestamp, ToSpan, tz::TimeZone};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Address;
 use zirbana::resource::postgres::Structure;
 use zirbana_placement::services::DatabaseShare;
 use zirbana_postgres::Server;
 use zirbana_postgres::installation::LOCK_TIMEOUT;
-use zirbana_postgres::maintenance::{self, Action, Policy, Remainder, Repacking, Step};
+use zirbana_postgres::maintenance::{self, Action, OutdatedIndexes, Policy, Remainder, Repacking, Step};
 use zirbana_postgres::partitions::Partitioning;
 use zirbana_state::Scope;
 
 use crate::DeploymentError;
-use crate::continuity::recovery;
-use crate::operator::Operator;
-use crate::state::Snapshot;
-use crate::state::record::Engine;
+use crate::errors::failure::report;
+use crate::operator::{Context, Operator};
 use crate::state::work::continuity::Database;
 use crate::state::work::databases::{Maintenance, Share};
+use crate::state::{Basis, Snapshot, claimed};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[report]
+pub struct Rebuilt {
+    databases: BTreeMap<String, OutdatedIndexes>,
+}
+
+impl fmt::Display for Rebuilt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.databases.is_empty().then(|| writeln!(f, "Every index is newer than the last update of its extension")).transpose()?;
+        self.databases.iter().try_for_each(|(database, indexes)| writeln!(f, "{database} rebuilt {indexes}"))
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DATABASES]
 
 impl Snapshot {
-    pub(super) fn owned_databases(&self) -> impl Iterator<Item = (Database, &Address)> {
-        let servers = self.services.instances.iter().filter(|(name, held)| self.hosted_server(&held.address(name).child(Segment::Runtime)).is_none());
-        let owned = servers.filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|ownership| matches!(ownership.engine, Engine::Postgres(_)))?)));
-        owned.flat_map(|(instance, ownership)| ownership.shares.iter().map(move |(name, owner)| (Database { instance: instance.clone(), name: name.clone() }, owner)))
-    }
+    fn owned_databases(&self) -> impl Iterator<Item = (Database, &Address)> { self.services.databases().filter(|(database, _)| !self.is_hosted(&database.instance)) }
 
     fn settled_database(&self, owner: &Address) -> Option<&Share> {
         let record = self.record(owner).filter(|record| record.open().is_none())?;
-        record.work_of::<Share>().filter(|_| !recovery::paused(self).contains(owner))
+        record.work_of::<Share>().filter(|_| !self.paused_by_restore().contains(owner))
     }
 }
 
@@ -55,19 +64,14 @@ impl Operator<'_> {
 impl Operator<'_> {
     pub(crate) async fn advance_partitions(&self) -> Result<(), DeploymentError> {
         let state = self.state().await?;
-        let paused = recovery::paused(&state);
-        let structured = state.owned_databases().filter_map(|(database, owner)| {
-            let structure = state.work_of::<Share>(owner)?.structure()?;
-            (!state.is_stopped() && !paused.contains(owner)).then_some((database.instance, [(database.name, owner, structure)]))
-        });
-        let advancing = stream::iter(grouped::<_, _, Vec<_>>(structured)).map(async |(instance, databases)| {
-            let serving = self.serve((&state).into(), &instance, async |target| {
-                let server = target.postgres()?;
-                let advancing = stream::iter(databases)
-                    .map(async |(name, owner, structure): (String, &Address, &Structure)| advance(&server, &name, structure, async |_, _| true).await.map_err(|failure| failure.at(owner.clone())));
-                DeploymentError::collected::<_, ()>(advancing.buffer_unordered(server.concurrency.get()).collect::<Vec<_>>().await)
-            });
-            serving.await.err().filter(|failure| self.is_in_service(&state, &instance) || !failure.class().is_transient())
+        let paused = state.paused_by_restore();
+        let serving = state.owned_databases().filter(|(_, owner)| !state.is_stopped() && !paused.contains(*owner));
+        let structured = serving.filter_map(|(database, owner)| Some((database, owner, state.work_of::<Share>(owner)?.structure()?)));
+        let structured = structured.collect::<Vec<_>>();
+        let advancing = stream::iter(structured).map(async |(Database { instance, name }, owner, structure)| {
+            let advancing = self.serve((&state).into(), &instance, async |target| advance(&*target.postgres()?, &name, structure, async |_, _| true).await);
+            let failure = advancing.await.err().filter(|failure| self.is_in_service(&state, &instance) || !failure.class().is_transient());
+            failure.map(|failure| failure.at(owner.clone()))
         });
         DeploymentError::all(advancing.buffer_unordered(self.run.parallel.get()).filter_map(ready).collect::<Vec<_>>().await)
     }
@@ -91,9 +95,9 @@ impl Operator<'_> {
     pub(crate) async fn maintain_databases(&self) -> Result<(), DeploymentError> {
         let (state, now) = (self.state().await?, Timestamp::now());
         let owned = state.owned_databases().map(|(database, owner)| (owner, database)).collect::<BTreeMap<_, _>>();
-        let former = state.maintenance.keys().filter(|owner| !owned.contains_key(owner)).cloned().collect::<Vec<_>>();
+        let former = state.maintenance.keys().filter(|owner| !owned.contains_key(owner)).map(|owner| (owner.clone(), None)).collect::<BTreeMap<_, _>>();
         if !former.is_empty() {
-            self.record_maintenance(former.into_iter().map(|owner| (owner, None)).collect()).await?;
+            self.record_maintenance(former).await?;
         }
         let opened = self.window_opened(now);
         let due = owned.into_iter().map(|(owner, database)| (state.maintenance.get(owner), owner, database));
@@ -148,10 +152,8 @@ impl Operator<'_> {
         let scope = Scope::write(maintained.keys().map(Address::operation));
         let recording = self.claimed(scope, "record the maintenance of databases", async |claimed| {
             let recording = claimed.claim.update(|draft| {
-                maintained.into_iter().for_each(|(owner, maintenance)| match maintenance {
-                    Some(maintenance) => drop(draft.maintenance.insert(owner, maintenance)),
-                    None => drop(draft.maintenance.remove(&owner)),
-                })
+                draft.maintenance.retain(|owner, _| !maintained.contains_key(owner));
+                draft.maintenance.extend(maintained.into_iter().filter_map(|(owner, maintenance)| Some((owner, maintenance?))));
             });
             Ok(recording.await?)
         });
@@ -171,4 +173,42 @@ impl Maintenance {
     }
 
     fn is_due(&self, opened: Option<Timestamp>, now: Timestamp) -> bool { self.due <= now || opened.is_some_and(|opened| self.at < opened) }
+}
+
+// --- [INDEXES]
+
+impl Context<'_> {
+    pub async fn rebuild_indexes(&self, selected: Option<&Database>) -> Result<(Rebuilt, Vec<DeploymentError>), DeploymentError> {
+        let (state, name) = (self.state().await?, self.name());
+        let databases = state.owned_databases().filter(|(database, _)| selected.is_none_or(|selected| selected == database));
+        let databases = databases.map(|(database, owner)| (database, owner.clone())).collect::<BTreeMap<_, _>>();
+        if let Some(database) = selected.filter(|_| databases.is_empty()) {
+            return Err(DeploymentError::refused(database, "no machine of the environment runs a managed PostgreSQL database of this name"));
+        }
+        let servers = databases.keys().map(|database| claimed(&state.services.address(&database.instance)));
+        let basis = Basis::of(&state, Scope::write(databases.values()).reading(servers))?;
+        let rebuilding = self.reviewed(basis.scope.clone(), format!("reindex {name}"), async |review| {
+            let held = review.state();
+            basis.require(&held, name)?;
+            let claimed = review.accept().await?;
+            let work = stream::iter(&databases).then(async |(database, owner)| {
+                let rebuilding = self.serve((&*held).into(), &database.instance, async |target| {
+                    let server = target.postgres()?;
+                    let Some(outdated) = server.outdated_indexes(&database.name, &[]).await? else { return Ok(None) };
+                    let names = outdated.indexes.iter().map(|index| index.name.clone()).collect::<Vec<_>>();
+                    claimed.claim.require_current().await?;
+                    server.rebuild_indexes(&database.name, &names).await?;
+                    Ok(Some((database.to_string(), outdated)))
+                });
+                rebuilding.await.map_err(|error| error.at(owner.clone())).transpose()
+            });
+            let mut rebuilding = Box::pin(work.filter_map(ready)).take_until(Box::pin(self.run.interrupted()));
+            let outcomes = rebuilding.by_ref().collect::<Vec<_>>().await;
+            let interrupted = rebuilding.take_result().map(|cancel| Err(self.run.ended(cancel)));
+            let (databases, failures): (BTreeMap<_, _>, Vec<_>) = outcomes.into_iter().chain(interrupted).partition_result();
+            let failures = if databases.is_empty() { DeploymentError::all(failures).map(|()| Vec::new())? } else { failures };
+            Ok((Rebuilt { databases }, failures))
+        });
+        rebuilding.await
+    }
 }

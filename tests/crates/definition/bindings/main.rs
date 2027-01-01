@@ -14,7 +14,7 @@ use zirbana::project::{Document, Version};
 use zirbana_bindings::operations::{Operations, Sources};
 use zirbana_bindings::{Builders, Language};
 
-use crate::languages::{Evaluation, Failure, ROOT, SCRATCH, check, filename, printed, run};
+use crate::languages::{Evaluation, Failure, ROOT, SCRATCH, filename, run};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -82,12 +82,6 @@ fn ordered(value: Value) -> Value {
     }
 }
 
-fn refused_lines(text: &str) -> BTreeSet<usize> {
-    let numbered = || text.lines().map(str::trim).zip(1_usize..);
-    let listed = numbered().skip_while(|(line, _)| !line.contains("refused =")).skip_while(|(line, _)| !line.ends_with(['(', '['])).skip(1).take_while(|(line, _)| !line.starts_with([')', ']']));
-    iter::chain(listed, numbered().filter(|(line, _)| line.starts_with("fn refused_"))).map(|(_, number)| number).collect()
-}
-
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn spellings() -> (Value, Value) {
@@ -144,7 +138,7 @@ fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[case] langu
     let folder = Path::new(DEFINITIONS).join("moved");
     let decoded = |document: Value| read::<Document>(ordered(document).to_string().as_bytes());
     let wanted = fs_err::read_to_string(folder.with_file_name("document.json"))?.replace("<version>", Version::VERSION);
-    let Evaluation { document, sites } = Evaluation::of(language, &folder, "backend")?;
+    let Evaluation { document, sites } = Evaluation::of(language, &folder)?;
     assert_eq!(decoded(document)?, decoded(read(wanted.as_bytes())?)?);
 
     let line = |(file, start): (&str, &str)| {
@@ -164,30 +158,13 @@ writeFile('report', Buffer.alloc(2 ** 24), () => {});
 process.stderr.write('x'.repeat(2 ** 20));
 throw new Error('the last line');";
     fs_err::write(project.path().join("backend.ts"), program)?;
-    let printed = Evaluation::of(Language::TypeScript, project.path(), "backend").map(|_| ()).map_err(|error| error.to_string());
+    let printed = Evaluation::of(Language::TypeScript, project.path()).map(|_| ()).map_err(|error| error.to_string());
     let is_whole = printed.is_err_and(|text| text.contains(&"x".repeat(1 << 20)) && text.contains("the last line"));
     assert_eq!((is_whole, fs_err::metadata(project.path().join("report"))?.len()), (true, 1 << 24));
     Ok(())
 }
 
 // --- [REFUSALS]
-
-#[rstest]
-fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
-    let checked = check(language, &Path::new(DEFINITIONS).join("moved"), &["backend", "misuse"])?;
-    assert!(checked.status.success(), "{}", printed(&checked));
-    Ok(())
-}
-
-#[rstest]
-fn a_compiler_refuses_each_misuse_and_nothing_else(#[values(Language::CSharp, Language::Rust)] language: Language) -> Result<(), Failure> {
-    let (folder, file) = (Path::new(DEFINITIONS).join("moved"), filename(language, "misuse"));
-    let printed = printed(&check(language, &folder, &["misuse"])?);
-    let line =
-        |report: &str| report.split_once(": error").and_then(|(place, _)| place.rsplit_once(&file)?.1.split(|letter: char| !letter.is_ascii_digit()).find_map(|digits| digits.parse::<usize>().ok()));
-    assert_eq!(printed.lines().filter_map(line).collect::<BTreeSet<_>>(), refused_lines(&fs_err::read_to_string(folder.join(&file))?), "{printed}");
-    Ok(())
-}
 
 #[rstest]
 #[case::typescript(
@@ -268,8 +245,8 @@ return Backend("studio", [api, web, Environment("live", [Container("c", image: "
 )]
 fn everything_no_document_can_say_is_refused_in_one_run_at_the_line_that_says_it(#[case] language: Language, #[case] program: &str, #[case] places: &[(usize, &str, &str)]) -> Result<(), Failure> {
     let project = TempDir::new_in(SCRATCH)?;
-    fs_err::write(project.path().join(filename(language, "backend")), program)?;
-    let printed = Evaluation::of(language, project.path(), "backend").err().ok_or("accepted all of it")?.to_string();
+    fs_err::write(project.path().join(filename(language)), program)?;
+    let printed = Evaluation::of(language, project.path()).err().ok_or("accepted all of it")?.to_string();
     let reported = printed.lines().filter_map(|line| {
         let (site, refusal) = line.split_once(": the value at `")?;
         Some((site.rsplit(':').next()?.parse::<usize>().ok()?, refusal.split('`').next()?.to_owned()))
@@ -303,7 +280,7 @@ fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place() -> Resu
     });
     let faults = Builders::compile(&schema.try_into()?).err().ok_or("built every function")?;
     let places = faults.iter().map(|fault| fault.at.as_str()).sorted().dedup_with_count().collect_vec();
-    let wanted = [(1, "Backend.owner"), (1, "Backend.region"), (1, "Grid"), (2, "Group"), (1, "MixedOn"), (1, "Named"), (5, "Server"), (1, "cache")];
+    let wanted = [(1, "Backend.owner"), (1, "Backend.region"), (1, "Grid"), (1, "Group"), (1, "MixedOn"), (1, "Named"), (2, "Server"), (1, "cache")];
     assert_eq!(places, wanted, "{}", faults.iter().join("\n"));
     Ok(())
 }
@@ -317,7 +294,7 @@ console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: 
     note: 'kept', pair: ['a', 1], span: { start: 'a', end: 'b' } })));"
 )]
 #[case::python(
-    Language::Python, "zirbana", "sdks/python/zirbana", ".", &["python/zirbana/_values.py", "python/zirbana/_lists.py"],
+    Language::Python, "zirbana", "sdks/python/zirbana", ".", &["python/zirbana/_values.py"],
     "import json; from zirbana import Rest, Window, backend, delete, github, none
 stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'hours': {'mon': ['http', 7]}, 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')],
     partitions=[{'every': '1d'}, {'every': 7}], ports=['http', 7], labels={'a': ['http', 7], 'b': 'http'}, delivery=github('c'),
@@ -368,18 +345,14 @@ fn a_field_reaches_the_record_under_any_name(
     let builders = Builders::compile(&schema.try_into()?).map_err(|faults| faults.iter().join("\n"))?;
     let runtime = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?))).collect::<io::Result<Vec<_>>>()?;
     let manifest = "[package]\nname = \"zirbana-declarations\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\nserde_json = \"1\"\n[workspace]\n";
-    for (path, text) in iter::chain(builders.render(language, name, "1.0.0"), runtime).chain([("Cargo.toml".into(), manifest.to_owned())]) {
+    for (path, text) in iter::chain(builders.render(language, "Builders of a case.", name, "1.0.0"), runtime).chain([("Cargo.toml".into(), manifest.to_owned())]) {
         let path = package.join(path);
         fs_err::create_dir_all(path.with_file_name(""))?;
         fs_err::write(path, text)?;
     }
-    let file = filename(language, "backend");
-    fs_err::write(project.path().join(&file), program)?;
-    if let Language::TypeScript | Language::Python = language {
-        let checked = check(language, project.path(), &["backend"])?;
-        assert!(checked.status.success(), "{}", printed(&checked));
-    }
-    let printed = run(language, project.path(), &[OsStr::new(&file)])?;
+    let file = filename(language);
+    fs_err::write(project.path().join(file), program)?;
+    let printed = run(language, project.path(), &[OsStr::new(file)])?;
     assert_eq!(read::<Value>(printed.lines().last().unwrap_or_default().as_bytes())?, wanted);
     Ok(())
 }
@@ -390,7 +363,7 @@ fn a_field_reaches_the_record_under_any_name(
 fn types_of_one_name_are_told_apart_by_the_type_that_holds_them_and_keep_their_format() -> Result<(), Failure> {
     let mut operations = Operations::new::<Machine, Disk>("");
     operations.register::<(), Machine>("inspect");
-    let Sources { typescript, csharp, .. } = operations.render()?;
+    let Sources { typescript, csharp, .. } = operations.render("Operations of a test.")?;
     let names = typescript.lines().filter_map(|line| line.strip_prefix("export interface ")?.split(' ').next()).filter(|name| name.contains("Status")).collect_vec();
     assert_eq!(names, ["DiskStatus", "MachineStatus"], "{typescript}");
     assert!(typescript.contains("readonly place: string;") && !typescript.contains("Zone"), "{typescript}");

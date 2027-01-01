@@ -17,14 +17,18 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_provisioning::resources::{Resource, Resources};
 use zirbana_state::exchange;
 
+use self::certificates::OrderProgress;
+use self::continuity::{CompletedRestore, RestoreStage};
 use self::databases::{Message, Share};
 use self::machines::UnitSecrets;
 use self::observed::Observed;
 use self::registration::Registration;
+use self::rotation::PhaseProgress;
 use self::steps::operation_timeout;
 use self::workloads::{Containers, Generation};
 use super::release::{Contents, RolloutStage, Running};
 use super::{is_operating, is_released};
+use crate::DeploymentError;
 use crate::definition::disclosure::disclosed;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -59,12 +63,14 @@ macro_rules! Rewrite {
 }
 
 macro_rules! stored {
-    attr(stage $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis enum $name:ident { $($cases:tt)* } } => {
+    attr(stage $(= $first:ident)? $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis enum $name:ident { $($cases:tt)* } } => {
         $crate::state::work::stored! { @enum (strum::IntoStaticStr $(, $derive)*) #[strum(serialize_all = "camelCase", const_into_str)] $(#[$attr])* $vis enum $name { $($cases)* } }
 
         impl $name {
             pub(crate) const fn stage(&self) -> &'static str { self.into_str() }
         }
+
+        $(impl Default for $name { fn default() -> Self { Self::$first } })?
     };
     attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis enum $($shape:tt)* } => { $crate::state::work::stored! { @enum ($($derive),*) $(#[$attr])* $vis enum $($shape)* } };
     attr(flattened $(, $derive:path)*) { $($shape:tt)* } => { $crate::state::work::stored! { @struct [] ($($derive),*) $($shape)* } };
@@ -125,7 +131,8 @@ macro_rules! kinds {
         fn $write(part: $part) -> $union { $union::$case(part) }
     };
     (@table $($case:ident($work:path $({ $($requirement:ident),+ })?) => ($interruption:ident, $data:ident) $({
-        $(by: $supplier:ident,)? $(receipt: $receipt:ty,)? $(exclusion: $exclusion:path,)? $(effect: $effect:path,)? $(supplied: $details:ty,)? $(outputs: $outputs:ty,)? $(secrets: $secrets:ty,)?
+        $(receipt: $receipt:ty,)? $(exclusion: $exclusion:path,)? $(effect: $effect:path,)?
+        $(supplied: $details:ty,)? $(outputs: $outputs:ty,)? $(secrets: $secrets:ty,)?
     })?,)+) => {
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite, derive_more::From)]
         #[serde(rename_all = "camelCase")]
@@ -133,11 +140,6 @@ macro_rules! kinds {
             #[default]
             None,
             $($case($work),)+
-        }
-
-        #[derive(Clone, Copy)]
-        pub(crate) enum SupplierKind {
-            $($($(${ignore($supplier)} $case,)? $(${ignore($details)} $case,)?)?)+
         }
 
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Rewrite, derive_more::From, derive_more::TryInto)]
@@ -174,13 +176,6 @@ macro_rules! kinds {
                 match self {
                     Self::None => (Interruption::None, DataEffect::Retained),
                     $(Self::$case(_) => (Interruption::$interruption, DataEffect::$data),)+
-                }
-            }
-
-            pub(crate) const fn at_supplier(&self) -> Option<SupplierKind> {
-                match self {
-                    $($($(Self::$case(_) => ${ignore($supplier)} Some(SupplierKind::$case),)? $(Self::$case(_) => ${ignore($details)} Some(SupplierKind::$case),)?)?)+
-                    _ => None,
                 }
             }
 
@@ -261,12 +256,12 @@ kinds! {
 
     Machine(machines::MachineOrder) => (Service, Retained) { supplied: () },
     Login(machines::HostKey) => (Service, Retained),
-    Retirement(zirbana::machine::Retirement) => (Service, Retained) { by: Supplier, outputs: Option<ObjectReference> },
+    Retirement(zirbana::machine::Retirement) => (Service, Retained) { outputs: Option<ObjectReference> },
     Runtime(machines::Runtime) => (Unknown, Retained) { outputs: Option<String> },
     Daemon(machines::Daemon { on, credentials, imports }) => (Service, Retained) { outputs: machines::Unit, secrets: UnitSecrets },
     Duty(duties::Duty) => (Service, Retained) { outputs: machines::Unit, secrets: UnitSecrets },
 
-    Cluster(clusters::Cluster) => (None, None) { by: Supplier, outputs: clusters::ClusterDetails, secrets: clusters::ClusterIdentity },
+    Cluster(clusters::Cluster) => (None, None) { outputs: clusters::ClusterDetails, secrets: clusters::ClusterIdentity },
 
     MachineOperation(lifecycle::MachineOperation) => (None, Retained) { receipt: lifecycle::MachineStage },
     Takeover(failover::Takeover) => (Service, Retained) { receipt: failover::TakeoverStage },
@@ -274,8 +269,8 @@ kinds! {
     Disk(storage::Disk) => (None, None) { supplied: storage::DiskDetails },
     Filesystem(storage::Filesystem { on }) => (None, Retained) { outputs: storage::MountedDisk },
     Volume(storage::Volume { on }) => (None, Retained),
-    Attachment(storage::Attachment { on }) => (None, Retained) { by: Supplier, outputs: storage::AttachedServer },
-    Detachment(storage::Detachment) => (None, Retained) { by: Supplier, receipt: storage::DetachmentStage },
+    Attachment(storage::Attachment { on }) => (None, Retained) { outputs: storage::AttachedServer },
+    Detachment(storage::Detachment) => (None, Retained) { receipt: storage::DetachmentStage },
     Snapshot(storage::Snapshot) => (None, Copied) { supplied: () },
     Image(storage::Image) => (None, Copied) { supplied: () },
     Address(storage::ReservedAddress) => (None, None) { supplied: Option<core::net::IpAddr> },
@@ -289,24 +284,22 @@ kinds! {
 
     Network(networks::NetworkPart) => (None, Retained) { supplied: networks::NetworkDetails },
     Membership(meshes::MembershipRequest) => (Connections, None) { receipt: meshes::MembershipStage, outputs: meshes::JoinedMesh },
-    Mesh(meshes::MeshConfiguration) => (None, None) { outputs: BTreeMap<Id<{ Kind::Machine }>, meshes::MeshHost> },
+    Mesh(meshes::MeshConfiguration) => (None, None) { outputs: BTreeMap<Id<{ Kind::Machine }>, zirbana_reachability::networks::Host<Address>> },
     Zone(zirbana::provider::DnsZone) => (None, Retained) { supplied: () },
     Tunnel(routes::Tunnel) => (None, Retained) { supplied: () },
-    Account(certificates::AuthorityAccount) => (None, None) { by: Supplier, outputs: String, secrets: zirbana_certificates::acme::AccountKey },
-    Certificate(certificates::CertificateRequest) => (None, None) { receipt: certificates::OrderProgress, outputs: certificates::IssuedCertificate, secrets: certificates::KeyMaterial },
+    Account(certificates::AuthorityAccount) => (None, None) { outputs: String, secrets: zirbana_certificates::acme::AccountKey },
+    Certificate(certificates::CertificateRequest) => (None, None) { receipt: OrderProgress, outputs: certificates::IssuedCertificate, secrets: certificates::KeyMaterial },
     Ingress(routes::Proxy) => (None, Retained),
     Routes(routes::Routes) => (Connections, None),
     Route(routes::Announcement) => (None, Retained) { receipt: routes::HostnameRecords, outputs: routes::HostnameRecords },
     ZoneMove(zones::ZoneMove) => (None, Retained) { receipt: zones::ZoneMoveStage, effect: zones::ZoneMoveStage::effect, outputs: zones::ZoneMoveStage },
 
-    Rotation(rotation::Rotation) => (None, Retained) {
-        receipt: rotation::PhaseProgress, exclusion: rotation::PhaseProgress::exclusion, secrets: rotation::ReplacedCredentials
-    },
+    Rotation(rotation::Rotation) => (None, Retained) { receipt: PhaseProgress, exclusion: PhaseProgress::exclusion, secrets: rotation::ReplacedCredentials },
 
     Copying(continuity::Copying) => (None, Copied),
     Load(continuity::Load) => (None, Retained) { receipt: continuity::LoadStage, effect: continuity::LoadStage::effect },
     Restoration(continuity::Restoration) => (None, Retained) {
-        receipt: continuity::RestoreStage, exclusion: continuity::RestoreStage::exclusion, effect: continuity::RestoreStage::effect, outputs: continuity::CompletedRestore
+        receipt: RestoreStage, exclusion: RestoreStage::exclusion, effect: RestoreStage::effect, outputs: CompletedRestore
     },
 
     Parts(sessions::Parts) => (Service, Retained),
@@ -356,6 +349,7 @@ pub struct Infrastructure;
 
 impl Resources for Infrastructure {
     type Address = Address;
+    type Error = DeploymentError;
     type Observed = Observed;
     type Outputs = Outputs;
     type Receipt = Receipt;
@@ -383,6 +377,7 @@ zirbana::Rewrite! {
     ObjectReference,
     exchange::Receipt,
     secrecy::SecretString,
+    zirbana::reference::Renames,
     zirbana_accounts::Identity,
     zirbana_certificates::Trust,
     zirbana_compute::fencing::Evidence,
@@ -432,6 +427,11 @@ impl super::Snapshot {
     pub(crate) fn secrets<K: Resource<Infrastructure>>(&self, address: &Address) -> Option<&K::Secrets> { self.record(address)?.secrets_of::<K>() }
     pub(crate) fn stands_on(&self, address: &Address, machine: &Id<{ Kind::Machine }>) -> bool { self.work(address).is_some_and(|work| work.machines().any(|on| on == machine)) }
     pub(crate) fn works<K: Resource<Infrastructure>>(&self) -> impl Iterator<Item = (&Address, &K)> { self.records.iter().filter_map(|(address, record)| Some((address, record.work_of::<K>()?))) }
+
+    pub(crate) fn open_works<K: Resource<Infrastructure>>(&self) -> impl Iterator<Item = (&Address, &Request<Infrastructure>, &K)> {
+        self.records.iter().chain(&self.operations).filter_map(|(address, record)| record.open().and_then(|request| Some((address, request, request.work_of::<K>()?))))
+    }
+
     pub(crate) fn change(&self, address: Address, action: Action, work: Work) -> Change<Infrastructure> { Change::over(self.record(&address), address, action, work) }
 
     pub(super) fn entry(&mut self, address: &Address) -> Entry<'_, Address, Record<Infrastructure>> {

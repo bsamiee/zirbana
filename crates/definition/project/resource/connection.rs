@@ -2,50 +2,110 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use heck::ToLowerCamelCase;
+use itertools::Itertools;
 use percent_encoding::percent_decode_str;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use url::Url;
 
-use crate::errors::grouped;
+use crate::app::App;
+use crate::errors::{Site, grouped};
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, VariableName};
-use crate::reference::{Kind, Segment};
-use crate::resource::queue::Queue;
+use crate::reference::{Address, Kind, ResourceOptions, Segment};
+use crate::resource::bucket::Bucket;
+use crate::resource::postgres::Postgres;
+use crate::resource::queue::{Queue, Receive, Received};
+use crate::resource::stream::Stream;
 use crate::resource::{Identity, Request};
 use crate::schema::{Annotation, Outputs};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Connection<'app> {
-    pub kind: ServiceKind,
-    pub interface: Interface,
-    pub variable: VariableName,
-    pub fields: Vec<Field>,
+    pub app: &'app App,
+    pub key: &'app Key,
     pub request: &'app Request,
 }
 
-impl<'app> Connection<'app> {
-    pub(crate) fn new(key: &Key, request: &'app Request, client: Client) -> Self {
-        let (interface, variable) = (Interface::new(request, client), VariableName::from(key));
-        let fields = interface
-            .properties()
-            .iter()
-            .filter_map(|&property| {
-                let encoding = interface.attributes(property).encoding;
-                (encoding.is_public() || client == Client::Confidential).then(|| Field { property, variable: variable.suffixed(property), encoding })
-            })
-            .collect();
-        Self { kind: interface.kind(), interface, variable, fields, request }
+impl Connection<'_> {
+    pub fn is_queue(self) -> bool { ServiceKind::from(self.request) == ServiceKind::Queue }
+    pub fn sends(self) -> bool { self.request.capabilities() == [Capability::Sender] }
+    pub fn receives(self) -> bool { self.request.capabilities().contains(&Capability::Receiver) }
+
+    pub fn address(self) -> Address {
+        match self.request {
+            Request::Bucket(Bucket { name: Some(name), .. }) => Segment::Bucket(name.into()).into(),
+            Request::Queue(Queue { name: Some(name), .. }) | Request::Receive(Receive { queue: Received { name, .. }, .. }) => Segment::Queue(name.into()).into(),
+            Request::Process(reference) => reference.into(),
+            request => Address::from(&self.app.id).join(request.segment(self.key)),
+        }
+    }
+
+    pub fn owner(self) -> Address { if self.is_queue() { Address::from(&self.app.id).child(Segment::Queue(self.key.into())) } else { self.address() } }
+    pub fn principal(self) -> Address { self.database().filter(|_| self.is_queue()).map_or_else(|| self.owner(), Self::address) }
+    pub fn source(self) -> Address { self.database().filter(|_| self.sends()).unwrap_or(self).address() }
+    pub fn database(self) -> Option<Self> { self.message_database().ok()? }
+
+    pub fn interface(self) -> Interface {
+        match (Interface::from(self.request), self.app.source.audience()) {
+            (Interface::IdentityConfidentialClient, Audience::Browser) => Interface::IdentityPublicClient,
+            (interface, Audience::Browser | Audience::Server) => interface,
+        }
+    }
+
+    pub fn fields(self) -> impl Iterator<Item = Field> {
+        let variable = VariableName::from(self.key);
+        let fields = self.app.source.audience().fields(self.interface());
+        fields.map(move |(property, Attributes { encoding, .. })| Field { property, variable: variable.suffixed(property), encoding })
+    }
+
+    pub fn fixture(self) -> Request {
+        let stored = || self.database().map(|database| database.key.clone());
+        match self.request.clone().managed(ResourceOptions { .. }) {
+            Request::Postgres(postgres) => Postgres { structure: self.app.structure(&postgres), queries: None, copies: None, ..postgres }.into(),
+            Request::Queue(queue) => Queue { database: stored(), ..queue }.into(),
+            Request::Receive(receive) => Receive { database: stored(), ..receive }.into(),
+            Request::Stream(stream) => Stream { database: stored(), ..stream }.into(),
+            request @ (Request::Bucket(_) | Request::Cache(_) | Request::Kv(_) | Request::Identity(_) | Request::Process(_)) => request,
+        }
+    }
+
+    pub(crate) fn site(self) -> Site { Site::from(&self.app.id).keys(&["resources", self.key.as_ref()]) }
+
+    pub(crate) fn message_database(self) -> Result<Option<Self>, String> {
+        let databases = self.app.connections().filter(|connection| matches!(connection.request, Request::Postgres(_))).collect_vec();
+        match (self.request.messages().map(|(_, stated)| stated), databases.as_slice()) {
+            (Some(Some(stated)), _) =>
+                databases.iter().find(|database| database.key == stated).map(|&database| Some(database)).ok_or_else(|| format!("`{}` has no PostgreSQL request `{stated}`", self.app.id)),
+            (Some(None), &[only]) => Ok(Some(only)),
+            (Some(None), several @ [_, _, ..]) if !matches!(self.request, Request::Stream(_)) =>
+                Err(format!("the app has more than one database. State {}", several.iter().map(|database| format!("`{}`", database.key)).join(" or "))),
+            (Some(None) | None, _) => Ok(None),
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Client {
-    Public,
-    Confidential,
+pub enum Audience {
+    Browser,
+    Server,
+}
+
+impl Audience {
+    pub const fn capabilities(self, interface: Interface) -> &'static [Capability] {
+        match self {
+            Self::Browser => &[],
+            Self::Server => interface.capabilities(),
+        }
+    }
+
+    pub fn fields(self, interface: Interface) -> impl Iterator<Item = (Property, Attributes)> {
+        let fields = interface.properties().iter().map(move |&property| (property, interface.attributes(property)));
+        fields.filter(move |(_, attributes)| self == Self::Server || attributes.encoding.is_public())
+    }
 }
 
 #[derive(Debug)]
@@ -225,21 +285,22 @@ impl Interface {
             Self::Endpoint => Facts { kind: ServiceKind::Process, description: "Process of an app that runs for a test.", properties: &[Host, Port, Url, Tls, Authority, PublicUrl], .. },
         }
     }
+}
 
-    pub(super) const fn new(request: &Request, client: Client) -> Self {
-        match (request, client) {
-            (Request::Postgres(_), _) => Self::RelationalDatabase,
-            (Request::Bucket(_), _) => Self::ObjectStorage,
-            (Request::Cache(_), _) => Self::Cache,
-            (Request::Kv(_), _) => Self::KeyValue,
-            (Request::Queue(Queue { name: None, .. }), _) => Self::Queue,
-            (Request::Queue(_), _) => Self::QueueSender,
-            (Request::Receive(_), _) => Self::QueueReceiver,
-            (Request::Stream(_), _) => Self::Stream,
-            (Request::Identity(Identity { callback: None }), _) => Self::Identity,
-            (Request::Identity(_), Client::Public) => Self::IdentityPublicClient,
-            (Request::Identity(_), Client::Confidential) => Self::IdentityConfidentialClient,
-            (Request::Process(_), _) => Self::Process,
+impl From<&Request> for Interface {
+    fn from(value: &Request) -> Self {
+        match value {
+            Request::Postgres(_) => Self::RelationalDatabase,
+            Request::Bucket(_) => Self::ObjectStorage,
+            Request::Cache(_) => Self::Cache,
+            Request::Kv(_) => Self::KeyValue,
+            Request::Queue(Queue { name: None, .. }) => Self::Queue,
+            Request::Queue(_) => Self::QueueSender,
+            Request::Receive(_) => Self::QueueReceiver,
+            Request::Stream(_) => Self::Stream,
+            Request::Identity(Identity { callback: None }) => Self::Identity,
+            Request::Identity(_) => Self::IdentityConfidentialClient,
+            Request::Process(_) => Self::Process,
         }
     }
 }

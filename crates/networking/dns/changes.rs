@@ -1,7 +1,7 @@
 use core::{cmp::Ordering, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::{Either, EitherOrBoth, Itertools};
 use uuid::Uuid;
@@ -11,8 +11,8 @@ use crate::capabilities::{Capabilities, RequestLimits, Unsupported};
 use crate::errors::DnsError;
 use crate::name_servers::Answer;
 use crate::propagation::{Expectation, Propagation};
-use crate::publications::{Ownership, Publication, Stage};
-use crate::records::{RecordKey, RecordSet, Ttl};
+use crate::publications::{Ownership, Publication};
+use crate::records::{RecordKey, RecordSet, Ttl, presentation::PresentationFormat};
 use crate::zones::{Record, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -52,22 +52,31 @@ pub struct Write<'plan> {
 // --- [COMPARISON]
 
 impl ZoneClient {
-    pub async fn record_sets(&self, records: &[RecordSet]) -> Result<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>, DnsError> {
+    pub async fn values(&self, records: &[RecordSet]) -> Result<BTreeMap<RecordKey, Result<BTreeMap<String, Ttl>, DnsError>>, DnsError> {
         if self.provider.is_none() {
-            return self.served_record_sets(records).await;
+            let proofs = self.propagation(records.iter().cloned().map(Expectation::Published).collect()).await?;
+            return Ok(iter::zip(records, &proofs).map(|(set, proof)| (set.key().clone(), served_values(set, proof))).collect());
         }
         let requested = records.iter().map(RecordSet::key).cloned().collect::<BTreeSet<_>>();
         let rows = self.records(Some(&requested)).await?;
         let read = |key: RecordKey| {
             let sets = rows.iter().filter(|row| row.observed.key == key).map(|row| row.observed.set()).collect::<Result<Vec<_>, _>>();
-            (key, sets.map(RecordSet::by_ttl))
+            (key, sets.map(RecordSet::by_value))
         };
         Ok(rows.iter().map(|row| row.observed.key.clone()).chain(requested).map(read).collect())
     }
 
-    pub async fn changes(&self, publication: &Publication) -> Result<Vec<RecordChange>, DnsError> { self.compared(&self.opened(publication.clone())?).await }
+    pub async fn changes(&self, publication: &Publication) -> Result<Vec<RecordChange>, DnsError> {
+        self.check_publication(publication)?;
+        Ok(self.compared(publication).await?.concat())
+    }
 
-    pub(crate) async fn compared(&self, publication: &Publication) -> Result<Vec<RecordChange>, DnsError> {
+    pub(crate) async fn compared(&self, publication: &Publication) -> Result<Vec<Vec<RecordChange>>, DnsError> {
+        let publication = &if self.beside.is_some() { publication.clone().copied() } else { publication.clone() };
+        join_all(self.copies().map(|zone| zone.compare(publication))).await.into_iter().collect()
+    }
+
+    async fn compare(&self, publication: &Publication) -> Result<Vec<RecordChange>, DnsError> {
         let publication = &self.written(publication.clone());
         let repeated = publication.records.iter().map(RecordSet::key).duplicates().next();
         repeated.map_or(Ok(()), |key| Err(DnsError::refused(key, "it occurs more than once")))?;
@@ -77,8 +86,9 @@ impl ZoneClient {
         }
         let keys = publication.sets().into_iter().map(RecordSet::key).cloned().collect::<BTreeSet<_>>();
         let (capabilities, rows) = (self.capabilities(), self.records(Some(&keys)).await?);
-        check_conflicts(&capabilities, &self.zone.observed.apex()?, publication, &keys, &rows)?;
-        keys.into_iter().filter_map(|key| changed(publication, &capabilities, key, &rows).transpose()).collect()
+        let changes = keys.into_iter().filter_map(|key| changed(publication, &capabilities, key, &rows).transpose()).collect::<Result<Vec<_>, _>>()?;
+        check_conflicts(&capabilities, &self.zone.observed.apex()?, publication, &changes, &rows)?;
+        Ok(changes)
     }
 
     pub(crate) fn unsupported(&self, capabilities: &Capabilities, changes: &[RecordChange]) -> Vec<DnsError> {
@@ -88,23 +98,19 @@ impl ZoneClient {
         let oversized = oversized.filter_map(|writes| writes.iter().map(|write| write.key).min().map(|key| DnsError::unsupported(key)(Unsupported::Request)));
         single.chain(oversized).collect()
     }
+}
 
-    async fn served_record_sets(&self, records: &[RecordSet]) -> Result<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>, DnsError> {
-        let proofs = self.propagation(records.iter().cloned().map(Expectation::Published).collect()).await?;
-        let read = |proof: &Propagation, records: &RecordSet| {
-            let key = records.key();
-            match proof.answers.agreed() {
-                _ if proof.is_proven() => Ok(vec![records.clone()]),
-                Ok(Answer::Served { ttl, values }) => {
-                    let ttl = records.ttl().seconds().map_or(Ttl::Automatic, |_| Ttl::Seconds(*ttl));
-                    Ok(vec![RecordSet::new(key.name.clone(), ttl, values.iter().cloned())?])
-                }
-                Ok(Answer::Absent(_)) => Ok(Vec::new()),
-                Ok(answer @ (Answer::Flattened { .. } | Answer::Unusable(_) | Answer::Silent(_))) => Err(DnsError::protocol(format_args!("read {key}"))(answer.to_string())),
-                Err(reason) => Err(DnsError::protocol(format_args!("read {key}"))(reason)),
-            }
-        };
-        Ok(proofs.iter().zip(records).map(|(proof, records)| (records.key().clone(), read(proof, records))).collect())
+fn served_values(set: &RecordSet, proof: &Propagation) -> Result<BTreeMap<String, Ttl>, DnsError> {
+    let unread = DnsError::protocol(format!("read {}", set.key()));
+    match proof.answers.agreed() {
+        _ if proof.is_proven() => Ok(RecordSet::by_value([set])),
+        Ok(Answer::Served { ttl, values }) => {
+            let ttl = set.ttl().seconds().map_or(Ttl::Automatic, |_| Ttl::Seconds(*ttl));
+            Ok(values.iter().map(|value| (PresentationFormat::ZONE.write(value), ttl)).collect())
+        }
+        Ok(Answer::Absent | Answer::Delegated(_)) => Ok(BTreeMap::new()),
+        Ok(answer @ Answer::Unusable(_)) => Err(unread(answer.to_string())),
+        Err(reason) => Err(unread(reason)),
     }
 }
 
@@ -113,8 +119,8 @@ fn changed(publication: &Publication, capabilities: &Capabilities, key: RecordKe
     let shares_sets = shares_values && !capabilities.separate_records;
     let names_us = capabilities.names_owner(key.kind) && !shares_sets;
     let identity = |(ttl, value)| (if shares_values { Ttl::Automatic } else { ttl }, value);
-    let known = [Some(&publication.records), publication.attempted.as_ref(), Some(&publication.former)];
-    let [desired, sent, former] = known.map(|sets| sets.into_iter().flatten().filter(|set| *set.key() == key).flat_map(RecordSet::rows).map(identity).collect::<BTreeSet<_>>());
+    let known = [publication.records.iter().collect_vec(), publication.sent().collect(), publication.former.iter().collect()];
+    let [desired, sent, former] = known.map(|sets| sets.into_iter().filter(|set| *set.key() == key).flat_map(RecordSet::rows).map(identity).collect::<BTreeSet<_>>());
     let is_own = |row: &Observation<Record>, value: &(Ttl, &RData)| match row.owner {
         Some(_) if row.is_owned_by(publication.owner) => [&desired, &sent, &former].iter().any(|known| known.contains(value)),
         Some(_) if !shares_sets => false,
@@ -128,7 +134,7 @@ fn changed(publication: &Publication, capabilities: &Capabilities, key: RecordKe
         !others.is_disjoint(&desired)
     } else {
         let is_whole = publication.former.iter().any(|set| *set.key() == key && set.rows().all(|value| own.contains(&value)));
-        let is_edited = publication.attempted.is_none() && own != desired && !own.is_empty() && !desired.is_empty() && !is_whole;
+        let is_edited = !publication.is_outstanding() && own != desired && !own.is_empty() && !desired.is_empty() && !is_whole;
         let is_known = |(_, value): &(Ttl, &RData)| iter::chain(&desired, &sent).chain(&former).any(|(_, known)| known == value);
         is_edited || !(others.is_empty() || capabilities.separate_records && desired.is_empty() && !others.iter().any(is_known))
     };
@@ -142,9 +148,11 @@ fn changed(publication: &Publication, capabilities: &Capabilities, key: RecordKe
     Ok(Some(RecordChange { key, previous, desired: whole }))
 }
 
-fn check_conflicts(capabilities: &Capabilities, apex: &Name, publication: &Publication, keys: &BTreeSet<RecordKey>, rows: &[Observation<Record>]) -> Result<(), DnsError> {
+fn check_conflicts(capabilities: &Capabilities, apex: &Name, publication: &Publication, changes: &[RecordChange], rows: &[Observation<Record>]) -> Result<(), DnsError> {
     let desired = publication.records.iter().map(|set| (set.key(), Some(set)));
-    let others = rows.iter().map(|row| (&row.observed.key, row.observed.content.set())).filter(|(key, _)| !keys.contains(*key));
+    let is_desired = |row: &Observation<Record>| publication.records.iter().any(|set| *set.key() == row.observed.key);
+    let is_withdrawn = |row: &Observation<Record>| changes.iter().any(|change| change.desired.is_none() && change.previous.contains(row));
+    let others = rows.iter().filter(|row| !is_desired(row) && !is_withdrawn(row)).map(|row| (&row.observed.key, row.observed.content.set()));
     let excludes = |(alias, set): (&RecordKey, Option<&RecordSet>), other: &RecordKey| {
         let is_flattened = capabilities.flattens_cnames && alias.name == *apex || set.is_some_and(RecordSet::is_proxied);
         alias.kind == RecordType::CNAME && other.kind != RecordType::CNAME && (!is_flattened || other.kind.is_ip_addr())
@@ -181,30 +189,7 @@ impl ZoneClient {
         match failures.into_iter().flatten().min_by_key(DnsError::is_rejected) {
             None => Ok(accepted.into_iter().flatten().collect()),
             Some(failure) if accepted.iter().all(Vec::is_empty) => Err(failure),
-            Some(failure) => Err(DnsError::Partial { completed: Vec::new(), source: Box::new(failure) }),
-        }
-    }
-
-    pub(crate) async fn write(&self, publication: &Publication) -> Result<Option<Operation>, DnsError> {
-        let changes = self.compared(publication).await?;
-        if changes.is_empty() || publication.stage == Stage::Unsent {
-            return Ok(changes.is_empty().then(Operation::default));
-        }
-        let failure = match self.send(&changes, Some(publication.owner)).await {
-            Ok(operation) => return Ok(Some(operation)),
-            Err(failure) => failure,
-        };
-        match (self.compared(publication).await, failure) {
-            (Ok(left), _) if left.is_empty() => Ok(Some(Operation::default())),
-            (Ok(left), failure) if left == changes => Err(failure),
-            (Ok(_), failure) if failure.is_rejected() => Ok(None),
-            (Ok(left), failure) => {
-                let completed = changes.iter().map(|change| &change.key).filter(|key| !left.iter().any(|open| open.key == **key)).cloned().collect();
-                let source = if let DnsError::Partial { source, .. } = failure { source } else { Box::new(failure) };
-                Err(DnsError::Partial { completed, source })
-            }
-            (Err(refusal @ DnsError::Refused { .. }), failure) if failure.is_rejected() => Err(refusal),
-            (Err(_), failure) => Err(failure),
+            Some(failure) => Err(DnsError::Partial { source: Box::new(failure) }),
         }
     }
 }
@@ -239,14 +224,14 @@ fn by_name<'plan>(changes: &'plan [RecordChange], capabilities: &Capabilities) -
     ordered.sorted_unstable_by(|(left, _), (right, _)| left.cmp(right)).map(|(_, writes)| writes).collect()
 }
 
-fn batches(mut names: Vec<Vec<Write<'_>>>, limits: RequestLimits) -> Vec<Vec<Write<'_>>> {
-    let batches = iter::from_fn(|| {
-        let fitting = names.iter().scan(limits, |left, writes| {
-            *left = left.after(writes)?;
-            Some(())
-        });
-        let count = fitting.count().max(1);
-        (!names.is_empty()).then(|| names.drain(..count).flatten().collect())
+fn batches(names: Vec<Vec<Write<'_>>>, limits: RequestLimits) -> Vec<Vec<Write<'_>>> {
+    let measured = names.into_iter().map(|writes| (limits.after(&writes).unwrap_or(limits), writes));
+    let batches = measured.coalesce(|(left, mut batch), (alone, writes)| match left.after(&writes) {
+        Some(left) => {
+            batch.extend(writes);
+            Ok((left, batch))
+        }
+        None => Err(((left, batch), (alone, writes))),
     });
-    batches.collect()
+    batches.map(|(_, batch)| batch).collect()
 }

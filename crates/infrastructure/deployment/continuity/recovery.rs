@@ -1,8 +1,7 @@
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
@@ -16,6 +15,8 @@ use zirbana_backup::Selection;
 use zirbana_docker::ProjectClient;
 use zirbana_managed_databases::servers::Point;
 use zirbana_placement::placement::Intent;
+use zirbana_postgres::backup::VerifiedRestore;
+use zirbana_postgres::docker::{RecoveredLogins, RecoveryEnd};
 use zirbana_postgres::pgbackrest::Target;
 use zirbana_provisioning::errors::{ChangeError, Fault, StepError};
 use zirbana_provisioning::execution::Step;
@@ -26,14 +27,16 @@ use zirbana_provisioning::record::{Record, Request, State};
 use zirbana_provisioning::resources::Resource;
 use zirbana_state::Scope;
 
-use self::data::RestorePoint;
-use super::writers::{self, Writers, writers_for};
-use super::{Archives, lost_machine};
+use self::data::{RestorePoint, Restored};
+use self::hosted::Restorable;
+use super::Archives;
+use super::writers::{Writers, writers_for};
 use crate::changes::execution::Executor;
+use crate::errors::failure::report;
 use crate::operator::{Claimed, Operator, Review};
 use crate::releases::Applied;
 use crate::state::work::Infrastructure;
-use crate::state::work::continuity::{CompletedRestore, Data, Database, FormerData, Pause, RecoveryStage, Restoration, RestoreOutcome, RestoreScope, RestoreStage, Selector, Write};
+use crate::state::work::continuity::{CompletedRestore, Data, Database, FormerData, Pause, Restoration, RestoreOutcome, RestoreScope, RestoreStage, Selector, Write};
 use crate::state::{Snapshot, claimed, environment_scope};
 use crate::{DeploymentError, FailureClass};
 
@@ -43,7 +46,7 @@ pub mod data;
 mod exchange;
 pub mod hosted;
 pub(super) mod queues;
-pub(super) mod server;
+mod server;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,93 +60,57 @@ pub enum RestoreSelection {
     Backup { instance: Name, id: String },
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum Restore {
+#[report(derive_more::Display)]
+#[serde(tag = "kind", content = "value")]
+#[schemars(rename = "RestoreReport")]
+pub enum RestorePlan {
     Data(Box<Restoration>),
     Hosted(Box<hosted::Restoration>),
+    Withdrawal(Withdrawal),
+    HostedWithdrawal(hosted::Withdrawal),
+    HostedBackups(Restorable),
 }
 
-impl Restore {
-    pub const fn environment(&self) -> &Name { self.origin().1 }
-
-    pub async fn apply(self, operator: &Operator<'_>) -> Result<Restored, DeploymentError> {
-        let (backend, environment) = self.origin();
-        operator.require_own(backend, environment)?;
-        match self {
-            Self::Data(plan) => {
-                Archives::at(operator, &operator.state().await?, &plan.store)?;
-                let restored = operator.carry_out(&plan, true).await?;
-                operator.follow_recoverability().await;
-                Ok(restored)
-            }
-            Self::Hosted(plan) => Box::pin(plan.apply(operator)).await,
-        }
-    }
-
-    const fn origin(&self) -> (&Name, &Name) {
-        match self {
-            Self::Data(plan) => (&plan.backend.0, &plan.environment.0),
-            Self::Hosted(plan) => (&plan.backend, &plan.environment),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[report]
+#[serde(deny_unknown_fields)]
 #[schemars(rename = "RestoreWithdrawal")]
 pub struct Withdrawal {
     pub id: Uuid,
-    pub backend: Name,
     pub environment: Name,
-    pub remains: Remains,
+    pub outcomes: Vec<DataOutcome>,
 }
 
 impl Withdrawal {
     pub async fn apply(self, operator: &Operator<'_>) -> Result<Restored, DeploymentError> {
-        operator.require_own(&self.backend, &self.environment)?;
-        match &self.remains {
-            Remains::Data { .. } => operator.give_up(self.id).await,
-            Remains::Hosted { instance, source, .. } => {
-                operator.give_up_replacement(instance, &self).await?;
-                Ok(Restored { result: RestoreResult::Withdrawn { instance: instance.clone(), server: source.clone() }, .. })
-            }
+        operator.require_planned(&self.environment)?;
+        let (Self { id, environment, .. }, state) = (self, operator.state().await?);
+        let order = &address(id);
+        let open = Open::<Restoration>::at(&state, order).ok_or_else(|| DeploymentError::refused(&environment, format_args!("restore {id} is no longer open. Preview giving it up again")))?;
+        if open.stage.finishes_alone()
+            && open.work.unclaimed(&open.stage, &state).is_none()
+            && let Err(failure) = Box::pin(operator.turn(open.work, false, &async || ())).await
+        {
+            tracing::warn!(error = %failure, "the restore cannot end on its own, so what fails is left out now");
         }
+        if Open::<Restoration>::at(&operator.state().await?, order).is_some() {
+            let withdrawing = async |claimed: &Claimed<'_>| claimed.record_withdrawal::<Restoration>(order, "an operator gave it up".to_owned()).await;
+            operator.claimed(backup_scope(), format!("backup restore {environment} --withdraw"), withdrawing).await?;
+        }
+        Box::pin(operator.carry_out(open.work, false)).await
     }
 }
 
 impl fmt::Display for Withdrawal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { id, environment, remains, .. } = self;
-        match remains {
-            Remains::Data { outcomes } => {
-                writeln!(out, "Give up restore {id} in {environment}. Afterwards:")?;
-                outcomes.iter().try_for_each(|entry| entry.fmt(out))
-            }
-            Remains::Hosted { instance, point, source, replacements } => {
-                writeln!(out, "Give up the restore of {instance} of {environment} to {point}\n  {source} goes on serving {instance}")?;
-                if replacements.is_empty() {
-                    writeln!(out, "  Delete the replacement, if its supplier made one")
-                } else {
-                    writeln!(out, "  Delete {} at its supplier", replacements.iter().format(", "))
-                }
-            }
-        }
+        writeln!(out, "Give up restore {} in {}. Afterwards:", self.id, self.environment)?;
+        self.outcomes.iter().try_for_each(|entry| entry.fmt(out))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
-pub enum Remains {
-    Data { outcomes: Vec<DataOutcome> },
-    Hosted { instance: Name, point: Point, source: String, replacements: BTreeSet<String> },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[report(PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FormerContents {
     pub id: Uuid,
-    pub backend: Name,
     pub environment: Name,
     #[schemars(with = "String")]
     pub keep_until: Timestamp,
@@ -152,14 +119,14 @@ pub struct FormerContents {
 
 impl FormerContents {
     pub async fn apply(self, operator: &Operator<'_>) -> Result<Forgotten, DeploymentError> {
-        operator.require_own(&self.backend, &self.environment)?;
+        operator.require_planned(&self.environment)?;
         let forgetting = operator.reviewed(environment_scope(), format!("backup forget {} {}", self.environment, self.id), async |review| {
             let state = review.state();
             let address = address(self.id);
             if state.record(&address).is_some_and(|record| record.removed().is_some()) {
                 return Ok(());
             }
-            let (_, work, result) = completed(&state).find(|(_, work, _)| work.id == self.id).ok_or_else(|| DeploymentError::refused(self.id, "has no retained former data"))?;
+            let (_, work, result) = state.completed_restores().find(|(_, work, _)| work.id == self.id).ok_or_else(|| DeploymentError::refused(self.id, "has no retained former data"))?;
             (work.former(result) == self).ok_or_else(|| DeploymentError::refused(self.id, "the plan names other former data than the restore kept. Plan its removal again"))?;
             (Timestamp::now() >= self.keep_until).ok_or_else(|| DeploymentError::refused(self.id, format_args!("keeps its former data until {}", self.keep_until)))?;
             let claimed = review.accept().await?;
@@ -185,63 +152,23 @@ impl fmt::Display for FormerContents {
 
 // --- [REPORTS]
 
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Restored {
-    #[serde(flatten)]
-    pub result: RestoreResult,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub applied: Option<Applied> = None,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unstarted: Vec<DeploymentError> = Vec::new(),
-}
-
-impl Restored {
-    pub fn into_failures(self) -> Vec<DeploymentError> { iter::chain(self.result.missed(), self.unsettled()).collect() }
-
-    fn unsettled(self) -> impl Iterator<Item = DeploymentError> { self.applied.into_iter().flat_map(|applied| applied.outcome.into_errors()).chain(self.unstarted) }
-}
-
-impl fmt::Display for Restored {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}", self.result)?;
-        self.applied.iter().try_for_each(|applied| write!(out, "{applied}"))?;
-        self.unstarted.iter().try_for_each(|failure| writeln!(out, "  Does not run again yet: {failure}"))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum RestoreResult {
-    Data(Box<data::Restored>),
-    Hosted(Box<hosted::Restored>),
-    #[display("Gave up the restore of {instance}. It stays on {server}\n")]
-    Withdrawn {
-        instance: Name,
-        server: String,
-    },
-}
-
-impl RestoreResult {
-    fn missed(&self) -> Vec<DeploymentError> { if let Self::Data(restored) = self { restored.missed().collect() } else { Vec::new() } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "WithdrawnData")]
+#[report]
+#[serde(deny_unknown_fields)]
 pub struct DataOutcome {
     pub data: Data,
     pub on: ComputeTarget,
     pub owners: BTreeSet<Address>,
     pub outcome: RestoreOutcome,
+    pub verified: Option<VerifiedRestore> = None,
+    pub reached: Option<RecoveryEnd> = None,
+    pub logins: Option<RecoveredLogins> = None,
 }
 
 impl fmt::Display for DataOutcome {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { writeln!(out, "  {} on {} {}", self.data, self.on, self.outcome) }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Forgotten {
     pub environment: Name,
     pub id: Uuid,
@@ -283,15 +210,15 @@ pub(super) struct Open<'state, Work: Resource<Infrastructure>> {
     stage: Work::Receipt,
 }
 
-impl<'state, Work: Resource<Infrastructure, Receipt: RecoveryStage>> Open<'state, Work> {
+impl<'state, Work: Resource<Infrastructure, Receipt: Default + Stage<Infrastructure>>> Open<'state, Work> {
     pub(super) fn of(state: &'state Snapshot) -> Option<Self> { Self::all(state).next() }
+    fn at(state: &'state Snapshot, address: &Address) -> Option<Self> { Self::all(state).find(|open| open.address == address) }
 
     fn all(state: &'state Snapshot) -> impl Iterator<Item = Self> {
-        state.records.iter().filter_map(|(address, record)| {
-            let request = record.open()?;
-            let (work, stage) = (request.work_of::<Work>()?, request.receipt_of::<Work>().cloned().unwrap_or(Work::Receipt::FIRST));
-            let withdrawn = request.withdrawal().and_then(|withdrawal| stage.clone().withdrawn(withdrawal));
-            Some(Self { address, request, work, stage: withdrawn.unwrap_or(stage) })
+        state.open_works::<Work>().map(|(address, request, work)| {
+            let stage = request.receipt_of::<Work>().cloned().unwrap_or_default();
+            let undoing = request.withdrawal().map(|withdrawal| stage.clone().undo(request, Cause::Withdrawn(withdrawal)));
+            Self { address, request, work, stage: if let Some(Undo::Stage(undoing)) = undoing { undoing } else { stage } }
         })
     }
 }
@@ -302,30 +229,14 @@ impl<'state> Open<'state, Restoration> {
 
 // --- [CUTOVER]
 
-struct Machines<'held> {
+pub(super) struct Cutover<'held> {
     claimed: Claimed<'held>,
     state: &'held Snapshot,
-    engines: BTreeMap<&'held Name, OnceCell<ProjectClient>>,
-}
-
-impl<'held> Machines<'held> {
-    fn new(claimed: Claimed<'held>, state: &'held Snapshot) -> Self {
-        let machines = state.declared.as_deref().into_iter().chain([claimed.environment]).flat_map(|environment| &environment.machines);
-        Self { claimed, state, engines: machines.map(|machine| (machine.id.name(), OnceCell::new())).collect() }
-    }
-
-    async fn docker(&self, machine: &Name) -> Result<&ProjectClient, DeploymentError> {
-        let engine = self.engines.get(machine).ok_or_else(|| DeploymentError::refused(machine, "is neither declared nor recorded"))?;
-        engine.get_or_try_init(async || self.claimed.docker_on(machine, self.state).await).await
-    }
-}
-
-pub(super) struct Cutover<'held> {
     work: &'held Restoration,
     placement: &'held Intent,
     writers: Writers,
-    machines: Machines<'held>,
-    archives: OnceLock<Archives<'held>>,
+    archives: Archives<'held>,
+    engines: BTreeMap<&'held Name, OnceCell<ProjectClient>>,
     reviewed: OnceCell<()>,
     paused: OnceCell<Pause>,
 }
@@ -333,28 +244,33 @@ pub(super) struct Cutover<'held> {
 impl<'held> Cutover<'held> {
     fn new(claimed: Claimed<'held>, state: &'held Snapshot, placement: &'held Intent, work: &'held Restoration) -> Self {
         let writers = Writers::for_data(state, &placement.dependencies, &work.owners(), work.duties());
-        Self { work, placement, writers, machines: Machines::new(claimed, state), archives: OnceLock::new(), reviewed: OnceCell::new(), paused: OnceCell::new() }
+        let archives = Archives::resuming(&claimed, state, &work.store);
+        let machines = state.declared.as_deref().into_iter().chain([claimed.environment]).flat_map(|environment| &environment.machines);
+        let engines = machines.map(|machine| (machine.id.name(), OnceCell::new())).collect();
+        Self { claimed, state, work, placement, writers, archives, engines, reviewed: OnceCell::new(), paused: OnceCell::new() }
     }
 
-    fn archives(&self) -> &Archives<'held> { self.archives.get_or_init(|| Archives::resuming(&self.machines.claimed, self.machines.state, &self.work.store)) }
-    fn waiting(&self) -> BTreeSet<Address> { writers::waiting(&self.machines.claimed.state(), &self.placement.dependencies).into_keys().collect() }
+    async fn docker(&self, machine: &Name) -> Result<&ProjectClient, DeploymentError> {
+        let engine = self.engines.get(machine).ok_or_else(|| DeploymentError::refused(machine, "is neither declared nor recorded"))?;
+        engine.get_or_try_init(async || self.claimed.docker_on(machine, self.state).await).await
+    }
 
-    async fn pause(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, pause: &Pause, stage: impl FnOnce(Pause) -> RestoreStage) -> Result<Pause, DeploymentError> {
+    async fn pause(&self, step: &mut Step<'_, Infrastructure>, pause: &Pause, stage: impl FnOnce(Pause) -> RestoreStage) -> Result<Pause, DeploymentError> {
         let pausing = async || {
-            let writers = step.bounded(self.machines.claimed.observe_writers(&self.writers, pause.writers.clone())).await??;
+            let writers = step.bounded(self.claimed.observe_writers(&self.writers, pause.writers.clone())).await??;
             let paused = Pause { writers, deploys: self.deploys() };
             if paused != *pause {
                 step.submit(stage(paused.clone())).await?;
             }
-            step.bounded(self.machines.claimed.stop_writers(&paused.writers)).await??;
+            step.bounded(self.claimed.stop_writers(&paused.writers)).await??;
             Ok::<_, DeploymentError>(paused)
         };
         self.paused.get_or_try_init(pausing).await.cloned()
     }
 
     async fn finished(&self) {
-        let engines = self.machines.engines.values().filter_map(OnceCell::get).map(|docker| docker.finished());
-        tokio::join!(OptionFuture::from(self.archives.get().map(Archives::finished)), join_all(engines));
+        let engines = self.engines.values().filter_map(OnceCell::get).map(|docker| docker.finished());
+        tokio::join!(self.archives.finished(), join_all(engines));
     }
 }
 
@@ -366,15 +282,15 @@ fn backup_scope() -> Scope { Scope::write([Address::from(Segment::Backup)]) }
 // --- [PLANS]
 
 impl Operator<'_> {
-    pub async fn restore(&self, selection: RestoreSelection, keep_until: Option<Timestamp>, unsent: BTreeSet<String>) -> Result<Restore, DeploymentError> {
+    pub async fn restore(&self, selection: RestoreSelection, keep_until: Option<Timestamp>, unsent: BTreeSet<String>) -> Result<RestorePlan, DeploymentError> {
         let state = &self.state().await?;
         let hosted = async |instance: Name, point: Point| {
             let plan = self.run.bounded(async || self.restore_hosted(state, &instance, point, unsent.clone()).await).await?;
             let unkept = || DeploymentError::refused(&instance, "runs at a supplier, which keeps the former server by itself. Leave out `--keep-until`");
-            keep_until.is_none().ok_or_else(unkept).map(|()| Restore::Hosted(Box::new(plan)))
+            keep_until.is_none().ok_or_else(unkept).map(|()| RestorePlan::Hosted(Box::new(plan)))
         };
         let (scope, point) = match selection {
-            RestoreSelection::Pending if lost_machine::Awaited::of(state).is_empty() => (RestoreScope::Databases, RestorePoint::Archive(Selection::Latest)),
+            RestoreSelection::Pending if !state.awaits_archives() => (RestoreScope::Databases, RestorePoint::Archive(Selection::Latest)),
             RestoreSelection::Pending => (RestoreScope::MachineRecovery, RestorePoint::Archive(Selection::Latest)),
             RestoreSelection::Data { data, point } => (RestoreScope::Selected(data.stored(state)?), point),
             RestoreSelection::Backup { instance, id } => return hosted(instance, Point::Backup(id)).await,
@@ -388,28 +304,38 @@ impl Operator<'_> {
                 return Err(DeploymentError::refused(instance, reason));
             }
         };
-        Box::pin(self.restore_data(state, scope, point, keep_until, unsent)).await.map(|plan| Restore::Data(Box::new(plan)))
+        Box::pin(self.restore_data(state, scope, point, keep_until, unsent)).await.map(|plan| RestorePlan::Data(Box::new(plan)))
     }
 
-    pub async fn withdrawal(&self, instance: Option<&Name>) -> Result<Withdrawal, DeploymentError> {
+    pub async fn withdrawal(&self, instance: Option<&Name>) -> Result<RestorePlan, DeploymentError> {
         let state = self.state().await?;
         let open = Open::<Restoration>::of(&state).filter(|open| instance.is_none_or(|instance| open.work.scope == RestoreScope::Server(instance.clone().into())));
-        let (id, remains) = match (open, instance) {
-            (Some(open), _) => (open.work.id, open.remains(&state)),
-            (None, Some(instance)) => hosted::remains(&state, instance)?,
-            (None, None) => return Err(DeploymentError::refused(self.name(), "has no open restore of archives to give up. Name a hosted service to give up its restore")),
-        };
-        Ok(Withdrawal { id, backend: self.document.backend.clone(), environment: self.name().clone(), remains })
+        match (open, instance) {
+            (Some(open), _) => Ok(RestorePlan::Withdrawal(Withdrawal { id: open.work.id, environment: self.name().clone(), outcomes: open.work.outcomes(&open.stage.writes(open.work, &state)) })),
+            (None, Some(instance)) => self.hosted_withdrawal(&state, instance).map(RestorePlan::HostedWithdrawal),
+            (None, None) => Err(DeploymentError::refused(self.name(), "has no open restore of archives to give up. Name a hosted service to give up its restore")),
+        }
     }
 
     pub async fn former_data(&self, id: Uuid) -> Result<FormerContents, DeploymentError> {
         let state = self.state().await?;
-        let former = former(&state).find(|former| former.id == id).ok_or_else(|| DeploymentError::refused(id, "has no retained former data"))?;
+        let former = state.completed_restores().find_map(|(_, work, completed)| (work.id == id).then(|| work.former(completed)));
+        let former = former.ok_or_else(|| DeploymentError::refused(id, "has no retained former data"))?;
         (!former.retained.is_empty()).then_some(former).ok_or_else(|| DeploymentError::refused(id, "its former data is in archives, which expire on their own"))
     }
 }
 
 // --- [EXECUTION]
+
+impl Restoration {
+    pub async fn apply(self, operator: &Operator<'_>) -> Result<Restored, DeploymentError> {
+        operator.require_planned(&self.environment)?;
+        Archives::at(operator, &operator.state().await?, &self.store)?;
+        let restored = operator.carry_out(&self, true).await?;
+        operator.follow_recoverability().await;
+        Ok(restored)
+    }
+}
 
 impl Operator<'_> {
     async fn carry_out(&self, work: &Restoration, is_requested: bool) -> Result<Restored, DeploymentError> {
@@ -423,17 +349,17 @@ impl Operator<'_> {
                 Ok(Advanced { ended: None, applied, failed: failure }) => (begins, failed, activated) = (false, failed.or(failure), activated.or(applied)),
                 Ok(Advanced { ended: Some(CompletedRestore { writes, withdrawn: Some(reason), .. }), .. }) if is_requested && writes.is_empty() =>
                     break Err(failed.unwrap_or_else(|| DeploymentError::refused(work.title(), reason))),
-                Ok(Advanced { ended: Some(completed), applied, .. }) => break Ok((RestoreResult::Data(Box::new(data::Restored::new(work, completed))), activated.or(applied))),
+                Ok(Advanced { ended: Some(completed), applied, .. }) => break Ok((completed, activated.or(applied))),
                 Err(failure) => break Err(if let Some(first) = failed { first.cleanup(failure) } else { failure }),
             }
         };
         restart().await;
         let unstarted = restarted.into_inner().unwrap_or_default();
         match ended {
-            Ok((result, applied)) => {
+            Ok((completed, applied)) => {
                 let waiting = applied.iter().filter_map(|applied| applied.outcome.withheld().next()).map(|_| DeploymentError::unresolved("restored app activation"));
                 let unstarted = iter::chain(unstarted, waiting).collect();
-                Ok(Restored { result, applied, unstarted })
+                Ok(Restored { applied, unstarted, ..Restored::new(work, completed) })
             }
             Err(failure) => DeploymentError::cleaned(Err(failure), DeploymentError::all(unstarted)),
         }
@@ -445,7 +371,8 @@ impl Operator<'_> {
         if let ended @ Some(_) = ended(work, seen, begins)? {
             return Ok(Advanced { ended, .. });
         }
-        let stage = Open::<Restoration>::of(&state).filter(|open| open.work.id == work.id).map_or(RestoreStage::FIRST, |open| open.stage);
+        let open = Open::<Restoration>::at(&state, &address);
+        let stage = open.as_ref().map_or_default(|open| open.stage.clone());
         let Some(server) = work.unclaimed(&stage, &state) else {
             return self.overlapping(self.scope(work, &stage, &state), command, async |review| Box::pin(self.advance(work, seen, review)).await).await;
         };
@@ -453,9 +380,9 @@ impl Operator<'_> {
             restart().await;
         }
         let (next, failed) = match server.advance(self, &state, &stage).await {
-            Err(failure) if failure.class() != FailureClass::Retry && !self.run.is_interrupted() => match stage.clone().undo(Cause::Failed(&failure)) {
-                Undo::Stage(undoing) => (Next::Stage(undoing), Some(failure)),
-                Undo::Nothing | Undo::Irreversible => return Err(failure),
+            Err(failure) if failure.class() != FailureClass::Retry && !self.run.is_interrupted() => match open.map(|open| open.stage.undo(open.request, Cause::Failed(&failure))) {
+                Some(Undo::Stage(undoing)) => (Next::Stage(undoing), Some(failure)),
+                Some(Undo::Nothing | Undo::Irreversible) | None => return Err(failure),
             },
             next => (next?, None),
         };
@@ -486,13 +413,13 @@ impl Operator<'_> {
             review.accept().await?;
             let change = Change { conflict: Conflict::Amend, within: None, ..state.change(address.clone(), Action::Run, work.clone().into()) };
             let performing = Executor { claimed: claimed.context(), .. }.perform(change, async |step| {
-                let command = async |step: &mut Step<'_, Infrastructure, DeploymentError>, stage: RestoreStage| {
+                let command = async |step: &mut Step<'_, Infrastructure>, stage: RestoreStage| {
                     if is_due(&stage, &claimed.state()) {
                         return Box::pin(cutover.perform(step, stage)).await;
                     }
                     Ok(Next::Wait { stage, until: Until::NextRun, reason: "its next part needs another claim, or none".to_owned() })
                 };
-                Ok(Outputs::of::<Restoration>(step.proceed(RestoreStage::FIRST, command, RecoveryStage::undo).await?))
+                Ok(Outputs::of::<Restoration>(step.proceed(RestoreStage::default(), command).await?))
             });
             let performed = performing.await;
             match (Open::<Restoration>::of(&claimed.state()).map(|open| open.stage), performed) {
@@ -514,6 +441,9 @@ impl Operator<'_> {
 
     async fn restart(&self, work: &Restoration) -> Vec<DeploymentError> {
         let restarting = async || {
+            if self.run.is_interrupted() {
+                return Ok(Vec::new());
+            }
             let state = self.state().await?;
             let Some(record) = state.record(&address(work.id)) else { return Ok(Vec::new()) };
             let dependencies = state.intent(self)?.dependencies;
@@ -521,13 +451,13 @@ impl Operator<'_> {
             let owners = writers_for(&state, &dependencies, &work.owners()).into_keys().filter(|owner| !deploying.contains(owner)).collect();
             self.settle_apps(&owners).await
         };
-        let restarted = OptionFuture::from((!self.run.is_interrupted()).then(|| Box::pin(restarting()))).await;
-        restarted.map_or_default(|started| started.unwrap_or_else(|failure| vec![failure]))
+        Box::pin(restarting()).await.unwrap_or_else(|failure| vec![failure])
     }
 
     fn scope(&self, work: &Restoration, stage: &RestoreStage, state: &Snapshot) -> Scope {
         if !stage.has_paused() && !matches!(stage, RestoreStage::Activating { .. }) {
-            return backup_scope().reading(work.reads(state).iter().map(claimed));
+            let read = work.entries.iter().filter_map(|entry| entry.data.server(state).or_else(|| entry.data.owner().cloned()));
+            return backup_scope().reading(read.map(|address| claimed(&address)));
         }
         let operated = work.operates(stage, state);
         if operated.is_empty() {
@@ -573,42 +503,20 @@ impl Operator<'_> {
     pub(crate) async fn withdraw_restores(&self, machine: &Machine) -> Result<(), DeploymentError> {
         let state = self.state().await?;
         let Some(open) = Open::on(machine, &state) else { return Ok(()) };
-        let leaving = (!state.target(machine).accepts_work()).then(|| {
-            self.claimed(backup_scope(), format!("end the restore on {}", machine.id), async |claimed| {
-                let state = claimed.state();
-                let Some(open) = Open::on(machine, &state).filter(|_| !state.target(machine).accepts_work()) else { return Ok(()) };
-                if !open.stage.finishes_alone() {
-                    return claimed.record_withdrawal::<Restoration>(open.address, format!("{} leaves service, and it holds data of the restore", machine.id)).await;
-                }
-                let without = |stage: RestoreStage| Ok::<_, Fault>(open.work.without(&stage, &machine.id, &state).unwrap_or(stage));
-                let revised = claimed.claim.record(open.address, |record| record.revise(without)).await?;
-                revised.map_err(|fault| DeploymentError::refused(open.address, format_args!("cannot go on without {}, as {fault}", machine.id)))
-            })
-        });
-        OptionFuture::from(leaving).await.transpose()?;
+        let leaving = async |claimed: &Claimed<'_>| {
+            let state = claimed.state();
+            let Some(open) = Open::on(machine, &state).filter(|_| !state.target(machine).accepts_work()) else { return Ok(()) };
+            if !open.stage.finishes_alone() {
+                return claimed.record_withdrawal::<Restoration>(open.address, format!("{} leaves service, and it holds data of the restore", machine.id)).await;
+            }
+            let without = |stage: RestoreStage| Ok::<_, Fault>(open.work.without(&stage, &machine.id, &state).unwrap_or(stage));
+            let revised = claimed.claim.record(open.address, |record| record.revise(without)).await?;
+            revised.map_err(|fault| DeploymentError::refused(open.address, format_args!("cannot go on without {}, as {fault}", machine.id)))
+        };
+        if !state.target(machine).accepts_work() {
+            self.claimed(backup_scope(), format!("end the restore on {}", machine.id), leaving).await?;
+        }
         Err(DeploymentError::waiting(format_args!("{} on it ends first", open.work.title())))
-    }
-
-    async fn give_up(&self, id: Uuid) -> Result<Restored, DeploymentError> {
-        let state = self.state().await?;
-        let open = Open::<Restoration>::of(&state)
-            .filter(|open| open.work.id == id)
-            .ok_or_else(|| DeploymentError::refused(self.name(), format_args!("restore {id} is no longer open. Preview giving it up again")))?;
-        if open.stage.finishes_alone()
-            && open.work.unclaimed(&open.stage, &state).is_none()
-            && let Err(failure) = Box::pin(self.turn(open.work, false, &async || ())).await
-        {
-            tracing::warn!(error = %failure, "the restore cannot end on its own, so what fails is left out now");
-        }
-        if Open::<Restoration>::of(&self.state().await?).is_some_and(|open| open.work.id == id) {
-            self.withdraw_restore(id, "an operator gave it up".to_owned()).await?;
-        }
-        Box::pin(self.carry_out(open.work, false)).await
-    }
-
-    async fn withdraw_restore(&self, id: Uuid, reason: String) -> Result<(), DeploymentError> {
-        let withdrawing = async |claimed: &Claimed<'_>| claimed.record_withdrawal::<Restoration>(&address(id), reason).await;
-        self.claimed(backup_scope(), format!("backup restore {} --withdraw", self.name()), withdrawing).await
     }
 
     async fn finish_restore(&self, is_due: impl Fn(&RestoreStage) -> bool) -> Result<(), DeploymentError> {
@@ -616,25 +524,22 @@ impl Operator<'_> {
         let Some(open) = Open::<Restoration>::of(&state).filter(|open| open.stage.finishes_alone() && is_due(&open.stage)) else { return Ok(()) };
         let restored = match Box::pin(self.carry_out(open.work, false)).await {
             Ok(restored) => restored,
-            Err(failure) if self.run.is_interrupted() => return Err(failure),
+            Err(failure) if self.run.is_interrupted() || Open::<Restoration>::of(&self.state().await?).is_some_and(|open| is_due(&open.stage)) => return Err(failure),
             Err(failure) => {
-                let is_held = Open::<Restoration>::of(&self.state().await?).is_some_and(|open| is_due(&open.stage));
-                (!is_held).ok_or_else(|| failure.clone())?;
                 tracing::warn!(error = %failure, "a restore lets its programs run again, and the next run removes what it left on its machines");
                 return Ok(());
             }
         };
-        restored.result.missed().into_iter().for_each(|missed| tracing::warn!(error = %missed, "a restore ended without all of its data"));
+        restored.missed().for_each(|missed| tracing::warn!(error = %missed, "a restore ended without all of its data"));
         DeploymentError::all(restored.unsettled())
     }
 }
 
 impl Claimed<'_> {
     async fn record_withdrawal<Work>(&self, address: &Address, reason: String) -> Result<(), DeploymentError>
-    where Work: Resource<Infrastructure, Receipt: Stage<Infrastructure> + RecoveryStage> {
-        let is_open = Open::<Work>::all(&self.state()).any(|open| open.address == address);
-        is_open.ok_or_else(|| DeploymentError::refused(address, "has ended meanwhile, so there is nothing left to give up"))?;
-        let withdrawn = self.claim.record(address, |record| record.withdraw(reason, <Work::Receipt as RecoveryStage>::undo::<DeploymentError>)).await?;
+    where Work: Resource<Infrastructure, Receipt: Default + Stage<Infrastructure>> {
+        Open::<Work>::at(&self.state(), address).is_some().ok_or_else(|| DeploymentError::refused(address, "has ended meanwhile, so there is nothing left to give up"))?;
+        let withdrawn = self.claim.record(address, |record| record.withdraw::<Work::Receipt>(reason)).await?;
         withdrawn.map_err(|fault| DeploymentError::refused(address, format_args!("cannot be given up, as {fault}")))
     }
 }
@@ -660,43 +565,47 @@ fn enter(record: &mut Record<Infrastructure>, next: Next<RestoreStage, Completed
 
 // --- [QUESTIONS]
 
-pub(crate) fn is_open(state: &Snapshot, restore: Uuid) -> bool { state.open(&address(restore)).is_some() }
-pub(crate) fn paused(state: &Snapshot) -> BTreeSet<Address> { Open::<Restoration>::of(state).filter(|open| open.stage.has_paused()).map_or_default(|open| open.work.owners()) }
+impl Snapshot {
+    pub(crate) fn paused_by_restore(&self) -> BTreeSet<Address> { Open::<Restoration>::of(self).filter(|open| open.stage.has_paused()).map_or_default(|open| open.work.owners()) }
 
-pub(crate) fn unrelayed(state: &Snapshot) -> BTreeSet<Database> {
-    let left = completed(state).flat_map(|(ended, _, completed)| completed.unrelayed.iter().filter(move |database| !data::is_restored_since(state, ended, |data| data.holds(database))));
-    left.cloned().chain(lost_machine::Awaited::of(state).databases(state)).collect()
+    pub(crate) fn unrelayed(&self) -> BTreeSet<Database> {
+        let left = self.completed_restores().flat_map(|(ended, _, completed)| completed.unrelayed.iter().filter(move |database| !self.is_restored_since(ended, |data| data.holds(database))));
+        left.cloned().chain(self.awaited_databases()).collect()
+    }
+
+    pub(crate) fn retentions(&self) -> BTreeMap<Address, Retention> {
+        let now = Timestamp::now();
+        let former = self
+            .completed_restores()
+            .filter(|(_, work, _)| work.keep_until > now)
+            .flat_map(|(_, work, completed)| work.replaced(completed).filter_map(move |entry| Some((entry.data.instance()?, Retention::Former(work.keep_until)))));
+        let restoring = Open::<Restoration>::of(self).into_iter().flat_map(|open| &open.work.entries).collect::<Vec<_>>();
+        let open = restoring.iter().filter_map(|entry| Some((entry.data.instance()?, Retention::Restoring)));
+        let servers = former.chain(open).flat_map(|(instance, retention)| {
+            let storage = self.service_volumes(instance).flat_map(|volume| iter::once(volume.owner()).chain(volume.filesystem()));
+            iter::once(self.services.address(instance)).chain(storage).map(move |address| (address, retention))
+        });
+        let owned = restoring.iter().filter_map(|entry| entry.data.owner()).map(|owner| (owner.clone(), Retention::Restoring));
+        let sources = hosted::sources(self).into_iter().map(|server| (server, Retention::Source));
+        let lost = self.awaited_archives().flat_map(|(_, awaited)| &awaited.owners).map(|owner| (owner.clone(), Retention::Lost));
+        servers.chain(owned).chain(sources).chain(lost).into_grouping_map().max().into_iter().collect()
+    }
+
+    pub(super) fn is_restored_since(&self, since: Timestamp, is_same: impl Fn(&Data) -> bool) -> bool {
+        self.completed_restores().any(|(ended, work, completed)| ended > since && work.with(&completed.writes, RestoreOutcome::Restored).any(|(_, entry)| is_same(&entry.data)))
+    }
+
+    fn completed_restores(&self) -> impl Iterator<Item = (Timestamp, &Restoration, &CompletedRestore)> {
+        self.records.values().filter_map(|record| Some((record.current.as_ref()?.ended()?, record.work_of::<Restoration>()?, record.outputs_of::<Restoration>()?)))
+    }
 }
 
-pub(crate) fn retaining(state: &Snapshot) -> BTreeMap<Address, Retention> {
-    let (now, awaited) = (Timestamp::now(), lost_machine::Awaited::of(state));
-    let former = former(state).filter(|former| former.keep_until > now);
-    let former = former.flat_map(|former| former.retained.into_iter().filter_map(move |data| Some((data.data.instance()?.clone(), Retention::Former(former.keep_until)))));
-    let restoring = Open::<Restoration>::of(state).into_iter().flat_map(|open| &open.work.entries).collect::<Vec<_>>();
-    let open = restoring.iter().filter_map(|entry| Some((entry.data.instance()?.clone(), Retention::Restoring)));
-    let servers = former.chain(open).flat_map(|(instance, retention)| {
-        let storage = state.service_volumes(&instance).flat_map(|volume| iter::once(volume.owner()).chain(volume.filesystem()));
-        iter::once(state.services.address(&instance)).chain(storage).map(move |address| (address, retention)).collect::<Vec<_>>()
-    });
-    let owned = restoring.iter().filter_map(|entry| entry.data.owner()).map(|owner| (owner.clone(), Retention::Restoring));
-    let sources = hosted::sources(state).into_iter().map(|server| (server, Retention::Source));
-    let lost = awaited.owners().map(|owner| (owner.clone(), Retention::Lost));
-    servers.chain(owned).chain(sources).chain(lost).into_grouping_map().max().into_iter().collect()
+impl Data {
+    pub(super) fn require_settled(&self, state: &Snapshot) -> Result<(), DeploymentError> {
+        let is_unsettled = |(work, left): &(&Restoration, BTreeMap<usize, Write>)| work.with(left, RestoreOutcome::Unreached).any(|(_, entry)| entry.data == *self);
+        let unsettled = self.machine(state).ok().and_then(|machine| exchange::unsettled(state, state, machine).find(is_unsettled));
+        unsettled.map_or(Ok(()), |(Restoration { id, .. }, _)| {
+            Err(DeploymentError::refused(self, format_args!("was out of reach when restore {id} ended. Archive it once its machine is back in service, which settles the contents it has")))
+        })
+    }
 }
-
-pub(super) fn require_settled(state: &Snapshot, data: &Data) -> Result<(), DeploymentError> {
-    let is_unsettled = |(work, left): &(&Restoration, BTreeMap<usize, Write>)| work.with(left, RestoreOutcome::Unreached).any(|(_, entry)| entry.data == *data);
-    let unsettled = data.machine(state).ok().and_then(|machine| exchange::unsettled(state, state, machine).find(is_unsettled));
-    unsettled.map_or(Ok(()), |(Restoration { id, .. }, _)| {
-        Err(DeploymentError::refused(data, format_args!("was out of reach when restore {id} ended. Archive it once its machine is back in service, which settles the contents it has")))
-    })
-}
-
-fn completed(state: &Snapshot) -> impl Iterator<Item = (Timestamp, &Restoration, &CompletedRestore)> {
-    state.records.values().filter_map(|record| {
-        let request = record.current.as_ref()?;
-        Some((request.ended()?, request.work_of::<Restoration>()?, request.outputs_of::<Restoration>()?))
-    })
-}
-
-fn former(state: &Snapshot) -> impl Iterator<Item = FormerContents> { completed(state).map(|(_, work, completed)| work.former(completed)) }

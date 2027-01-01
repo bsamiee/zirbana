@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{Either, Itertools, chain};
+use itertools::chain;
 use uuid::Uuid;
 use zirbana::grant::Access;
 use zirbana::names::Name;
@@ -9,14 +9,14 @@ use zirbana::reference::{Address, EnvironmentAddress, Id, Kind};
 use zirbana_certificates::acme::AccountKey;
 use zirbana_mesh_networks::Membership;
 use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::roles::{self, ClientLogin, ValidLogins};
+use zirbana_postgres::roles::{self, ValidLogin, ValidLogins};
 use zirbana_provisioning::outputs::Secret;
+use zirbana_provisioning::procedure::Stage;
 
 use super::{Infrastructure, stored};
 use crate::DeploymentError;
-use crate::machines::connections::ManagedKey;
 use crate::state::grants::{self, Content};
-use crate::state::logins::{Credential, Direction, Phase};
+use crate::state::logins::{Credential, Direction, ManagedKey, Phase};
 use crate::state::record::Instance;
 use crate::state::{Snapshot, environment_address};
 
@@ -56,6 +56,8 @@ impl PhaseProgress {
     }
 }
 
+impl Stage<Infrastructure> for PhaseProgress {}
+
 #[stored(Default)]
 pub struct ReplacedCredentials {
     pub(crate) machines: BTreeMap<Id<{ Kind::Machine }>, Keys> = BTreeMap::new(),
@@ -90,13 +92,12 @@ zirbana::Rewrite! { Infrastructure: AccountKey }
 
 impl Snapshot {
     pub fn valid_logins<'state>(&'state self, instance: &'state Name) -> Result<ValidLogins<'state>, DeploymentError> {
-        let (stored, (roles, clients)) = (self.services.stored(instance)?, self.valid_clients(instance)?);
+        let (stored, logins) = (self.services.stored(instance)?, self.valid_clients(instance)?);
         let (former, members) = (stored.instance.administrator.as_ref().and_then(|login| login.other()?.try_as_password_ref()), stored.instance.member_logins.as_ref());
         Ok(ValidLogins {
             administrator: stored.administrator()?.into(),
             former_administrator: former.map(roles::Login::from),
-            roles,
-            clients,
+            logins,
             services: members.iter().flat_map(|members| members.services()).collect(),
         })
     }
@@ -107,11 +108,12 @@ impl Snapshot {
         is_retiring && open.and_then(|request| request.secrets_of::<Rotation>()).is_some_and(|replaced| replaced.account_key.is_some())
     }
 
-    pub(crate) fn valid_clients<'state>(&'state self, instance: &'state Name) -> Result<(Vec<roles::Login<'state>>, Vec<ClientLogin<'state>>), DeploymentError> {
+    pub(crate) fn valid_clients<'state>(&'state self, instance: &'state Name) -> Result<Vec<ValidLogin<'state>>, DeploymentError> {
         let open = self.services.stored(instance)?.instance.logins.iter().filter(|(_, login)| !login.is_revoked);
-        let own = open.flat_map(|(role, login)| login.valid().filter_map(Credential::try_as_password_ref).map(move |valid| (role.as_str(), roles::Login::from(valid))));
-        let (roles, clients): (Vec<_>, Vec<_>) =
-            own.partition_map(|(role, login)| if login.user == role { Either::Left(login) } else { Either::Right(ClientLogin { login, principal: Cow::Borrowed(role), acts_as_principal: true }) });
+        let own = open.flat_map(|(role, login)| {
+            let valid = login.valid().filter_map(Credential::try_as_password_ref);
+            valid.map(move |valid| ValidLogin { login: valid.into(), principal: (valid.user != *role).then_some(Cow::Borrowed(role.as_str())), .. })
+        });
 
         let lent = self.lent_logins(instance).flat_map(|(object, lease, lent)| {
             let (Content::Database(_), Some(grants::Credential::Database { login, reader, .. })) = (&object.content, &lent.credential) else { return Vec::new() };
@@ -121,11 +123,11 @@ impl Snapshot {
                 Access::Write => editor,
             };
             chain!([(login, principal)], reader.as_ref().map(|reader| (reader, viewer)))
-                .map(|(login, principal)| ClientLogin { login: login.into(), principal: principal.into(), acts_as_principal: false })
+                .map(|(login, principal)| ValidLogin { login: login.into(), principal: Some(principal.into()), acts_as_principal: false })
                 .collect()
         });
 
-        Ok((roles, clients.into_iter().chain(lent).collect()))
+        Ok(own.chain(lent).collect())
     }
 
     pub(crate) fn replace_credentials(&mut self, ReplacedCredentials { machines, .. }: &ReplacedCredentials, phase: Phase) {

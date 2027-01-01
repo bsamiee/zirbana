@@ -7,7 +7,7 @@ use zirbana::quantities::Cpus;
 use zirbana::reference::{Id, Kind, RecordedName};
 use zirbana_k3s::configuration::{NodeName, Reserved};
 use zirbana_k3s::snapshots::{Recovery, Snapshot};
-use zirbana_placement::scheduling;
+use zirbana_placement::inventory::Compute;
 use zirbana_provisioning::outputs::Secret;
 
 use super::{Infrastructure, stored};
@@ -23,7 +23,7 @@ pub struct Cluster {
 }
 
 impl Cluster {
-    pub(crate) fn new(declared: &zirbana::cluster::Cluster, placed: &BTreeMap<Id<{ Kind::Machine }>, scheduling::Reserved>, policy: Option<&Backups>) -> Self {
+    pub(crate) fn new(declared: &zirbana::cluster::Cluster, placed: &BTreeMap<Id<{ Kind::Machine }>, Compute>, policy: Option<&Backups>) -> Self {
         let members = declared.members().filter_map(|member| Some((member.clone(), reserved(placed.get(member)?))));
         let saved = policy.filter(|_| declared.k3s().is_some());
         Self {
@@ -66,6 +66,4 @@ pub struct ClusterIdentity {
 
 zirbana::Rewrite! { Infrastructure: NodeName, Recovery, Reserved, Snapshot }
 
-pub(crate) fn reserved(scheduling::Reserved { compute, .. }: &scheduling::Reserved) -> Reserved {
-    Reserved { memory: compute.memory.map(|size| size.0), millicpus: compute.cpus.map(Cpus::thousandths) }
-}
+pub(crate) fn reserved(compute: &Compute) -> Reserved { Reserved { memory: compute.memory.map(|size| size.0), millicpus: compute.cpus.map(Cpus::thousandths) } }

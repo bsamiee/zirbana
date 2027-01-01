@@ -46,16 +46,11 @@ impl Assignment {
 
 #[stored]
 pub struct MonitorSettings {
-    pub collecting: Option<CollectionSettings> = None,
-    pub alerting: Option<Fingerprint> = None,
-}
-
-#[stored]
-pub struct CollectionSettings {
-    pub collection: Collection,
+    pub collection: Option<Collection> = None,
     pub telemetry: Option<Telemetry> = None,
     pub credentials: Option<Fingerprint> = None,
     pub prometheus: Vec<Scrape> = Vec::new(),
+    pub alerting: Option<Fingerprint> = None,
 }
 
 // --- [ARCHIVES]

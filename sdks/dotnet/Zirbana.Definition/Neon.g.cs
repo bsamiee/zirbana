@@ -26,12 +26,6 @@ public sealed class NeonSuspendTimeout : Choice
     public static implicit operator NeonSuspendTimeout(string value) => new((object)value);
 }
 
-/// <summary>PostgreSQL in a Neon project of its own. Its compute follows the load and suspends while nobody uses it. New servers run PostgreSQL 18 unless the instance states <c>major</c>, take queues and streams from PostgreSQL 19, and require databases without schema files. A database with queues or streams keeps its compute running.</summary>
-public sealed partial class NeonPostgres : Declaration
-{
-    internal NeonPostgres(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Neon
 {
@@ -42,6 +36,6 @@ public static class Neon
     /// <param name="credential">Credential variable prefix for Neon.</param>
     /// <param name="organization">Neon organization ID. Omit it when the API key reaches exactly one organization.</param>
     /// <param name="suspendTimeout">Time without use after which compute suspends, or <c>never</c>. The next connection starts it again. Omit to leave the setting of the server as it is, which for a new one is the default of your Neon plan.</param>
-    public static NeonPostgres Postgres(string region, NeonAutoscaling size, IEnumerable<Admission>? admits = null, string? credential = null, string? organization = null, NeonSuspendTimeout? suspendTimeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static HostedService Postgres(string region, NeonAutoscaling size, IEnumerable<Admission>? admits = null, string? credential = null, string? organization = null, NeonSuspendTimeout? suspendTimeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Neon.Postgres", new(sourceFilePath, sourceLineNumber)) { Tag = "neon.postgres", Fields = [("region", region), ("size", size), ("admits", admits), ("credential", credential), ("organization", organization), ("suspendTimeout", suspendTimeout)] });
 }

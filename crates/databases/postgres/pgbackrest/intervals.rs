@@ -2,70 +2,41 @@ use core::{iter, ops::RangeInclusive};
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::archive::{Archive, BaseBackup, Cluster, Segment, Timeline, Writer};
-use crate::replication::Lsn;
+use crate::replication::{Lsn, Position};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Interval<'archive> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "RecoverableInterval"))]
+#[serde(rename_all = "camelCase")]
+#[display("timeline {timeline} of cluster {system} from {from} through {until}")]
+pub struct Interval {
     pub system: u64,
     pub timeline: u32,
     pub followed: u32,
-    pub instants: RangeInclusive<Timestamp>,
-    pub positions: RangeInclusive<Lsn>,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub from: Timestamp,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub until: Timestamp,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub start: Lsn,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub end: Lsn,
     pub is_current: bool,
-    pub backups: Vec<&'archive BaseBackup>,
-}
-
-#[derive(Clone, Copy)]
-struct End<'archive> {
-    timeline: u32,
-    position: Lsn,
-    contents: &'archive Timeline,
-}
-
-struct Line<'archive> {
-    timeline: u32,
-    contents: &'archive Timeline,
-    wal: &'archive RangeInclusive<u64>,
-    backups: Vec<&'archive BaseBackup>,
-    end: End<'archive>,
-    is_current: bool,
-}
-
-impl<'archive> Line<'archive> {
-    const fn last(&self) -> Segment { Segment { timeline: self.timeline, number: *self.wal.end() } }
-    fn inherited(&self) -> Option<&'archive BaseBackup> { self.backups.iter().copied().rfind(|backup| backup.position.timeline != self.timeline) }
-
-    fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> + use<> {
-        let fork = self.contents.fork().filter(|(_, fork)| self.inherited().is_some() && self.contents.began.is_none() && !self.contents.through.contains_key(fork));
-        let End { timeline, position, contents } = self.end;
-        iter::chain(fork.map(|(_, fork)| (self.timeline, fork)), (!contents.through.contains_key(&position)).then_some((timeline, position)))
-    }
-
-    fn interval(self, system: u64) -> Option<Interval<'archive>> {
-        let (earliest, newest, last) = (*self.backups.first()?, *self.backups.last()?, self.last());
-        let from = self.inherited().map_or(earliest.completed, |inherited| self.contents.began.unwrap_or(inherited.completed).max(earliest.completed));
-        let start = self.contents.fork().map_or(earliest.position.lsn, |(_, fork)| earliest.position.lsn.max(fork));
-        let own = self.contents.through.range(Segment { number: *self.wal.start(), ..last }.start()..=last.end()).next_back().map(|(_, through)| through);
-        let End { timeline: followed, position, contents } = self.end;
-        let until = own.max(contents.through.get(&position)).copied().unwrap_or(newest.completed);
-        let end = if followed == self.timeline { last.start() } else { position };
-        Some(Interval { system, timeline: self.timeline, followed, instants: from..=until.max(from), positions: start..=end.max(start), is_current: self.is_current, backups: self.backups })
-    }
+    pub backups: Vec<BaseBackup>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Archive {
-    pub fn intervals(&self) -> impl Iterator<Item = Interval<'_>> { self.with_writer().flat_map(|(cluster, writer)| cluster.lines(writer).filter_map(move |line| line.interval(cluster.system))) }
+    pub fn intervals(&self) -> impl Iterator<Item = Interval> { self.with_writer().flat_map(|(cluster, writer)| cluster.intervals(writer).map(|(interval, _)| interval)) }
 }
 
 impl Cluster {
-    pub(super) fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> { self.lines(None).flat_map(|line| line.undated()).unique() }
+    pub(super) fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> { self.intervals(None).flat_map(|(_, undated)| undated).unique() }
 
     pub(super) fn segments_before(&self, timeline: u32, position: Lsn) -> impl Iterator<Item = Segment> {
         let forks = self.timelines.get(&timeline).and_then(|contents| contents.forks.as_ref());
@@ -77,38 +48,50 @@ impl Cluster {
         numbers.filter_map(move |number| path.iter().copied().find(|&timeline| self.segments(timeline, number).is_some()).map(|timeline| Segment { timeline, number }))
     }
 
-    fn lines(&self, writer: Option<Writer>) -> impl Iterator<Item = Line<'_>> {
+    fn intervals(&self, writer: Option<Writer>) -> impl Iterator<Item = (Interval, Vec<(u32, Lsn)>)> {
         let stretches = self.timelines.iter().flat_map(|(&timeline, contents)| contents.wal.iter().map(move |wal| (timeline, contents, wal)));
         stretches.filter_map(move |(timeline, contents, wal)| {
-            let backups = self.backups.iter().filter(|backup| self.leads(backup, timeline, wal)).collect_vec();
+            let replayable = self.unbroken_from(contents, *wal.start())..=*wal.end();
+            let is_before_fork = |Position { timeline, lsn, .. }: Position| contents.forks.as_ref().and_then(|forks| forks.get(&timeline)).is_some_and(|fork| lsn <= *fork);
+            let leads = |backup: &&BaseBackup| {
+                let is_replayable = replayable.contains(&backup.first.number) && replayable.contains(&backup.last.number);
+                !backup.is_damaged && is_replayable && (backup.position.timeline == timeline || is_before_fork(backup.position))
+            };
+            let backups = self.backups.iter().filter(leads).cloned().collect_vec();
+            let (earliest, newest) = (backups.first()?, backups.last()?);
+
+            let (first, last) = (Segment { timeline, number: *wal.start() }, Segment { timeline, number: *wal.end() });
             let is_current = contents.wal.last() == Some(wal) && writer.is_some_and(|writer| writer.timeline == timeline && writer.reaches(self).is_some());
-            let own = End { timeline, position: Segment { timeline, number: *wal.end() }.end(), contents };
-            let end = self.successor(timeline, wal).filter(|_| !is_current).unwrap_or(own);
-            (!backups.is_empty()).then_some(Line { timeline, contents, wal, backups, end, is_current })
+            let (followed, reached) = self.successor(timeline, wal).filter(|_| !is_current).unwrap_or((timeline, last.end()));
+            let through = self.timelines.get(&followed).and_then(|followed| followed.through.get(&reached)).copied();
+            let fork = contents.fork().map(|(_, fork)| fork);
+            let inherited = backups.iter().rfind(|backup| backup.position.timeline != timeline);
+            let undated_fork = fork.filter(|fork| inherited.is_some() && contents.began.is_none() && !contents.through.contains_key(fork));
+            let undated = iter::chain(undated_fork.map(|fork| (timeline, fork)), through.is_none().then_some((followed, reached))).collect();
+
+            let from = inherited.map_or(earliest.completed, |inherited| contents.began.unwrap_or(inherited.completed).max(earliest.completed));
+            let own = contents.through.range(first.start()..=last.end()).next_back().map(|(_, &through)| through);
+            let until = own.max(through).unwrap_or(newest.completed).max(from);
+            let start = fork.map_or(earliest.position.lsn, |fork| earliest.position.lsn.max(fork));
+            let end = if followed == timeline { last.start() } else { reached }.max(start);
+            Some((Interval { system: self.system, timeline, followed, from, until, start, end, is_current, backups }, undated))
         })
     }
 
-    fn leads(&self, backup: &BaseBackup, timeline: u32, wal: &RangeInclusive<u64>) -> bool {
-        let forks = self.timelines.get(&timeline).and_then(|contents| contents.forks.as_ref());
-        let is_connected = match forks.and_then(|forks| Some((forks, forks.get(&backup.position.timeline)?))) {
-            _ if backup.position.timeline == timeline => wal.contains(&backup.first.number) && wal.contains(&backup.last.number),
-            Some((forks, fork)) => {
-                let path = forks.range(backup.position.timeline..).map(|(&ancestor, &fork)| (ancestor, Segment::number_of(fork))).collect_vec();
-                let entries = iter::chain([backup.first.number], path.iter().map(|&(_, entry)| entry)).collect_vec();
-                let is_whole = iter::zip(&entries, &path).all(|(&first, &(ancestor, fork))| first >= fork || self.segments(ancestor, first).is_some_and(|wal| wal.contains(&(fork - 1))));
-                backup.position.lsn <= *fork && is_whole && entries.last().is_some_and(|entry| wal.contains(entry))
-            }
-            None => false,
-        };
-        is_connected && !backup.is_damaged
+    fn unbroken_from(&self, contents: &Timeline, first: u64) -> u64 {
+        let forks = contents.forks.iter().flatten().rev().map(|(&ancestor, &fork)| (ancestor, Segment::number_of(fork)));
+        forks.fold(first, |first, (ancestor, entry)| {
+            let before = self.segments(ancestor, entry.saturating_sub(1)).filter(|_| first <= entry);
+            before.map_or(first, |wal| first.min(*wal.start()))
+        })
     }
 
-    fn successor(&self, timeline: u32, wal: &RangeInclusive<u64>) -> Option<End<'_>> {
+    fn successor(&self, timeline: u32, wal: &RangeInclusive<u64>) -> Option<(u32, Lsn)> {
         let successors = self.timelines.iter().filter_map(|(&child, contents)| {
             let (parent, fork) = contents.fork()?;
             let entry = Segment::number_of(fork);
-            (parent == timeline && wal.end() + 1 == entry && self.segments(child, entry).is_some()).then_some(End { timeline: child, position: fork, contents })
+            (parent == timeline && wal.end() + 1 == entry && self.segments(child, entry).is_some()).then_some((child, fork))
         });
-        successors.max_by_key(|successor| successor.position)
+        successors.max_by_key(|&(_, fork)| fork)
     }
 }

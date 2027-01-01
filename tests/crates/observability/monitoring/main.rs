@@ -192,7 +192,7 @@ impl Site {
 
     fn peers(&self) -> Peers<'_> {
         let origin = ServiceIdentity::new(PROBE.namespace, PROBE.environment, "monitor");
-        Peers { telemetry: &self.telemetry, origin, destinations: &[], definitions: &[SHOP], probes: &[], receivers: &[], wait: Duration::ZERO }
+        Peers { telemetry: &self.telemetry, origin, definitions: &[SHOP], probes: &[], receivers: &[], wait: Duration::ZERO }
     }
 }
 
@@ -215,8 +215,8 @@ impl Monitor<'_> {
             let second = *second;
             match event {
                 Event::Reading(state) => {
-                    let evaluated = evaluation("availability", [alert("availability", "cart", *state)]);
-                    self.store.observe(WEB, &evaluated, at(second), slice::from_ref(&self.site.receiver)).await?;
+                    let evaluated = evaluation(WEB, second, "availability", [alert("availability", "cart", *state)]);
+                    self.store.observe(&evaluated, slice::from_ref(&self.site.receiver)).await?;
                 }
                 Event::Acknowledgement =>
                     for open in self.occurrences(true).await? {
@@ -232,7 +232,7 @@ impl Monitor<'_> {
         Ok(())
     }
 
-    async fn deliver(&self, second: i64) -> Result<DeliveryReport, StoreError> { self.store.deliver_to(SHOP, slice::from_ref(&self.site.receiver), at(second)).await }
+    async fn deliver(&self, second: i64) -> Result<DeliveryReport, StoreError> { self.store.deliver_to(SHOP, &self.site.receiver, at(second)).await }
     async fn occurrences(&self, active: bool) -> Result<Vec<Occurrence>, StoreError> { Ok(self.store.history(active, None, NonZero::<u32>::MAX, Timestamp::MIN).await?.alerts) }
 }
 
@@ -265,6 +265,6 @@ fn subject(name: &str) -> BTreeMap<String, String> { [("location", "external"), 
 fn alert(rule: &str, name: &str, state: AlertState) -> Alert<()> { Alert { rule: rule.to_owned(), subject: subject(name), state, severity: Severity::Warning, since: None, evidence: () } }
 fn silence(created: i64, until: i64) -> Silence { Silence { definition: SHOP.to_owned(), rule: None, subject: BTreeMap::new(), until: at(until), created: at(created), reason: None } }
 
-fn evaluation<Evidence>(rule: &str, alerts: impl IntoIterator<Item = Alert<Evidence>>) -> Evaluation<Evidence> {
-    Evaluation { rules: [rule.to_owned()].into(), alerts: alerts.into_iter().collect(), coverage: Coverage::default() }
+fn evaluation<Evidence>(definition: &str, second: i64, rule: &str, alerts: impl IntoIterator<Item = Alert<Evidence>>) -> Evaluation<Evidence> {
+    Evaluation { definition: definition.to_owned(), through: at(second), rules: [rule.to_owned()].into(), alerts: alerts.into_iter().collect(), coverage: Coverage::default() }
 }

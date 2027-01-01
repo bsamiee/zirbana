@@ -50,7 +50,13 @@ fn a_total_costs_the_sum_of_its_parts_over_any_period(#[strategy = [costs(), cos
 }
 
 #[property_test]
-fn a_limit_pays_for_as_many_pieces_as_cost_that_much(#[strategy = costs()] piece: Cost, #[strategy = 1_u64..1_000] count: u64, #[strategy = sample::select(&PERIODS)] per: Period) {
+fn a_limit_pays_for_as_many_pieces_as_cost_that_much(
+    #[strategy = costs()] piece: Cost,
+    #[strategy = amounts()] cap: Decimal,
+    #[strategy = 1_u64..1_000] count: u64,
+    #[strategy = sample::select(&PERIODS)] per: Period,
+) {
+    let piece = piece.capped(cap);
     let limit = dollars(piece.times(count.into()).over(per), per);
     prop_assert_eq!(piece.count_within(limit), Some(count), "{} in {:?}", piece, limit);
     prop_assert_eq!(piece.times(Decimal::from(count) + Decimal::ONE).count_within(limit), Some(0));
@@ -65,17 +71,17 @@ fn a_limit_pays_for_as_many_pieces_as_cost_that_much(#[strategy = costs()] piece
 #[case::nothing("-1", Month, 0)]
 fn a_droplet_fits_a_limit_on_whole_months_at_its_monthly_cap_alone(#[case] limit: &str, #[case] per: Period, #[case] want: u64) -> Outcome {
     let (droplet, limit) = (Cost::from(dollars("0.14286".parse()?, Hour)).capped(96.into()), dollars(limit.parse()?, per));
-    assert_eq!((droplet.count_within(limit), droplet.count_within(Rate { currency: "EUR".parse()?, ..limit })), (Some(want), None), "{droplet} in {limit:?}");
+    assert_eq!(droplet.count_within(limit), Some(want), "{droplet} in {limit:?}");
     Ok(())
 }
 
 #[test]
 fn a_total_has_one_cost_for_each_currency_and_none_for_what_is_free_beside_it() -> Outcome {
-    let euros = Cost::from(Rate { currency: "EUR".parse()?, ..dollars(Decimal::TEN, Month) });
-    let (server, free) = (Cost::from(dollars(8.into(), Month)), Cost::from(dollars(Decimal::ZERO, Hour)));
+    let limit = Rate { currency: "EUR".parse()?, ..dollars(Decimal::TEN, Month) };
+    let (euros, server, free) = (Cost::from(limit), Cost::from(dollars(8.into(), Month)), Cost::from(dollars(Decimal::ZERO, Hour)));
     assert_eq!(Cost::totals([server, euros, free, server]), [euros, server.times(2.into())]);
     assert_eq!([Cost::totals([free, euros]), Cost::totals([free, free]), Cost::totals([])], [vec![euros], vec![free], vec![]]);
-    assert_eq!(free.count_within(dollars(Decimal::ONE, Month)), Some(u64::MAX), "nothing limits what is free");
+    assert_eq!((free.count_within(limit), server.count_within(limit), free.count_within(dollars(Decimal::ONE, Month))), (None, None, Some(u64::MAX)), "nothing limits what is free");
     Ok(())
 }
 

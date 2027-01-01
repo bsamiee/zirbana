@@ -5,18 +5,18 @@ use itertools::Itertools;
 use nonempty_collections::{nebts, nev};
 use rstest::rstest;
 use serde_json::json;
-use zirbana::Document;
 use zirbana::errors::Site;
 use zirbana::hosting::ComputeTargets;
 use zirbana::machine::{Reach, ServerConnection};
-use zirbana::reference::{Address, Collision, Definition, Rewrite};
+use zirbana::reference::{Address, Collision, Definition, Rewrite, Rewriter};
+use zirbana::resource::connection::Connection;
 use zirbana::route::Issuance;
-use zirbana::values::View;
+use zirbana::{Document, View};
 use zirbana_declarations::{
-    Acme, App, Bake, Binding, Capacity, Challenge, Container, Environment, ExternalEndpoint, ExternalEndpointFields, Ingress, Machine, MachineConnection, Postgres, PostgresLimits, Process,
-    ReleaseLimits, Rollout, Route, RouteTarget, ScalingTarget, SchemaAuthority, Unnamed, Visibility, Zone, acme, app, autoscale, aws, azure, backend, bucket, cache, cloudflare, cluster, container,
-    digitalocean, entrance, environment, external_zone, files, gateway, google, identity, ingress, kubernetes, kv, local, machine, machine_pool, node, objective, override_, place, postgres, probe,
-    queue, receive, requests, route, ssh, stream, subnet, volume, vpc,
+    Acme, App, Bake, Binding, Capacity, Challenge, Container, Environment, Exposure, ExternalEndpoint, ExternalEndpointFields, Ingress, Machine, MachineConnection, Postgres, PostgresLimits, Process,
+    ReleaseLimits, Rollout, Route, RouteTarget, ScalingTarget, SchemaAuthority, Unnamed, Zone, acme, app, autoscale, aws, azure, backend, bucket, cache, cloudflare, cluster, container, digitalocean,
+    entrance, environment, external_zone, files, gateway, google, granted, identity, ingress, kubernetes, kv, local, machine, machine_pool, node, objective, override_, place, postgres, probe, queue,
+    receive, requests, route, ssh, stream, subnet, volume, vpc,
 };
 use zirbana_project_tests::document;
 
@@ -29,7 +29,7 @@ fn web() -> Machine { machine("web", ssh("web.internal")) }
 fn spare() -> Machine { machine("spare", ssh("spare.internal")) }
 fn search() -> Container { container("search", "busybox:1.37.0").port(7700) }
 fn open() -> Route { route(search()) }
-fn private() -> Route { open().visibility(Visibility::Private) }
+fn private() -> Route { open().exposure(Exposure::private()) }
 fn of_a_customer(route: Route) -> Route { route.zone(external_zone("customer.example")) }
 fn proven() -> Acme { acme("ops@example.com") }
 fn certified() -> Ingress { ingress(web()).certificates(proven()) }
@@ -95,7 +95,7 @@ fn a_zone_leads(#[case] ports: &[u16], #[case] change: fn(Environment) -> Enviro
 
 #[rstest]
 #[case::no_route(external_zone("example.com"), vec![], &["zone:example.com"])]
-#[case::one_of_two_routes_is_public(external_zone("example.com"), vec![route(RouteTarget::identity()), route(RouteTarget::identity()).visibility(Visibility::Private)], &["zone:example.com"])]
+#[case::one_of_two_routes_is_public(external_zone("example.com"), vec![route(RouteTarget::identity()), route(RouteTarget::identity()).exposure(Exposure::private())], &["zone:example.com"])]
 #[case::a_private_hostname_in_a_zone_of_somebody_else(external_zone("example.com"), vec![private()], &[])]
 #[case::a_private_hostname_has_its_records_at_the_provider(cloudflare::zone("example.com"), vec![private(), of_a_customer(open())], &["zone:customer.example", "zone:example.com"])]
 fn served_zones_hold_a_public_hostname_or_the_records_of_a_private_one(#[case] zone: impl Into<Zone>, #[case] routes: Vec<Route>, #[case] want: &[&str]) -> Result<(), Box<dyn Error>> {
@@ -109,11 +109,11 @@ fn served_zones_hold_a_public_hostname_or_the_records_of_a_private_one(#[case] z
 #[rstest]
 #[case::a_name(certified(), vec![open()], &[("example.com", "http")])]
 #[case::a_name_beside_a_wildcard(certified(), vec![open(), open().subdomain("*")], &[("*.example.com", "zone:example.com"), ("example.com", "zone:example.com")])]
-#[case::a_name_beside_the_wildcard_of_a_tunnel(certified(), vec![open(), open().subdomain("*").edge(cloudflare::tunnel())], &[("example.com", "http")])]
+#[case::a_name_beside_the_wildcard_of_a_tunnel(certified(), vec![open(), open().subdomain("*").exposure(cloudflare::tunnel())], &[("example.com", "http")])]
 #[case::a_customer_beside_a_wildcard(certified(), vec![open().subdomain("*"), of_a_customer(open())], &[("*.example.com", "zone:example.com"), ("customer.example", "http")])]
 #[case::several_entrances(ingress([web(), spare()]).certificates(proven()), vec![open(), of_a_customer(open())], &[("customer.example", "zone:example.com"), ("example.com", "zone:example.com")])]
 #[case::a_gateway_beside_a_machine(ingress((web(), gateway(cluster("main", kubernetes()), "public", "https"))).certificates(proven()), vec![open()], &[("example.com", "zone:example.com")])]
-#[case::a_tunnel(certified(), vec![open().edge(cloudflare::tunnel())], &[])]
+#[case::a_tunnel(certified(), vec![open().exposure(cloudflare::tunnel())], &[])]
 #[case::a_stated_zone(
     ingress(web()).certificates(proven().challenge(cloudflare::zone("example.net"))), vec![open(), of_a_customer(open())],
     &[("customer.example", "zone:example.net"), ("example.com", "zone:example.com")]
@@ -180,7 +180,7 @@ fn a_renamed_pool_keeps_its_members_when_its_definition_is_compiled_again() -> R
         machines.map(|machine| (machine.id.to_string(), machine.options.aliases.iter().join(", "))).collect_vec()
     };
     assert_eq!(members(&once), [1, 2].map(|number| (format!("machine:burst-{number}"), format!("machine:spare-{number}"))));
-    assert_eq!(members(&once.clone().compile()?.into_document()), members(&once));
+    assert_eq!(members(&once.clone().compile()?), members(&once));
     Ok(())
 }
 
@@ -288,7 +288,8 @@ fn messages_use_the_named_database_or_the_only_database() -> io::Result<()> {
     let two = app("two", node("two")).resources("db", postgres()).resources("other", &other).resources("log", stream());
     let two = two.resources("got", receive(&jobs).database(&other)).resources("kept", stream().database(&other));
     let document = document(&backend("studio").apps((one, two)))?;
-    let published = document.apps.iter().flat_map(|app| app.resources.keys().filter_map(move |key| Some((app.id.name().as_ref(), key.as_ref(), app.publishing_database(key)?.as_ref()))));
+    let published = document.apps.iter().flat_map(zirbana::App::connections);
+    let published = published.filter_map(|connection| Some((connection.app.id.name().as_ref(), connection.key.as_ref(), connection.database()?.key.as_ref())));
     assert_eq!(published.collect_vec(), [("one", "log", "db"), ("one", "sent", "db"), ("two", "got", "other"), ("two", "kept", "other")]);
     Ok(())
 }
@@ -298,7 +299,7 @@ fn file_servers_receive_only_public_identity_urls() -> io::Result<()> {
     let site = app("site", files("site")).resources("db", postgres()).resources("files", bucket(Unnamed)).resources("cache", cache()).resources("kv", kv());
     let site = site.resources("log", stream()).resources("jobs", queue(Unnamed)).resources("login", identity().callback("/login")).resources("api", identity());
     let document = document(&backend("studio").apps(site))?;
-    let variables = document.apps.iter().flat_map(zirbana::App::connections).flat_map(|(_, connection)| connection.fields).map(|field| field.variable.to_string());
+    let variables = document.apps.iter().flat_map(zirbana::App::connections).flat_map(Connection::fields).map(|field| field.variable.to_string());
     let sensitive = variables.filter(|name| ["PASSWORD", "SECRET", "_URL"].iter().any(|word| name.contains(word))).collect_vec();
     assert_eq!(sensitive, ["ZIRBANA_API_DISCOVERY_URL", "ZIRBANA_API_JWKS_URL", "ZIRBANA_LOGIN_DISCOVERY_URL", "ZIRBANA_LOGIN_JWKS_URL"]);
     Ok(())
@@ -323,7 +324,8 @@ fn a_recorded_address_follows_each_rename_above_it_also_to_another_owner(#[case]
     let document = document(&backend("studio").apps(apps).environments(live))?;
     let renames = View::new(&document, document.environments.first().ok_or("the environment")?).renames();
     let recorded = former.parse()?;
-    assert_eq!((renames.current(&recorded).to_string().as_str(), renames.changes_owner(&recorded)), (current, is_passed));
+    let (is_changed, _) = renames.apply(|renaming| renaming.changes_owner(&recorded))?;
+    assert_eq!((renames.current(&recorded).to_string().as_str(), is_changed), (current, is_passed));
     Ok(())
 }
 
@@ -356,7 +358,7 @@ fn diagnostics_point_to_the_declaration_or_its_enclosing_scope(#[case] within: O
 #[case::made_by_somebody_on_its_own_server(demanding(), Binding::existing("ledger"), None, &["extensions", "limits.tempFiles", "limits.unusedSpace", "settings", "structure"])]
 #[case::taken_over(demanding(), Binding::adopt("ledger"), None, &[])]
 #[case::lent_by_another_environment(
-    demanding(), Binding::granted("ledger/production/app:api/database:db"),
+    demanding(), granted::database("ledger/production/app:api/database:db").into(),
     Some("ledger/production"), &["extensions", "limits.tempFiles", "limits.unusedSpace", "maxStaleness", "settings", "structure"]
 )]
 #[case::read_elsewhere(

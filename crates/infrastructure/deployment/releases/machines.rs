@@ -2,37 +2,49 @@ use core::future::ready;
 use core::iter;
 use core::mem::take;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::stream::{self, Stream, StreamExt};
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
+use nonempty_collections::NEBTreeSet;
 use uuid::Uuid;
+use zirbana::hosting::{ComputeTargets, ServiceKind};
 use zirbana::machine::Machine;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind};
-use zirbana_placement::services::reverse_proxy;
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, Producer, Segment};
+use zirbana_compute::fencing::Halted;
+use zirbana_compute::health::Health;
+use zirbana_monitoring::contact::{Contact, Silence, StoreTime, losses};
+use zirbana_placement::resources::Resources;
+use zirbana_placement::services::{Instance, reverse_proxy};
 use zirbana_provisioning::errors::{ChangeError, Fault, StepError};
-use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::procedure::{Awaited, Cause, Withdrawal};
+use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason, Wait};
+use zirbana_provisioning::procedure::{Awaited, Withdrawal};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Partition, Scope};
 
 use self::stages::Lifecycle;
 use crate::DeploymentError;
 use crate::changes::execution::Executor;
-use crate::host::{boxed, take_turns};
-use crate::observation::ticks;
+use crate::changes::observation::ResourceObservation;
+use crate::host::{boxed, each, take_turns};
+use crate::machines::hosts::Provision;
+use crate::observation::{Contacts, ticks};
 use crate::operator::{Claimed, Operator};
+use crate::plan::Planner;
+use crate::plan::graph::Planning;
+use crate::releases::Unfinished;
 use crate::state::Snapshot;
+use crate::state::availability::{Availability, Confirmation};
 use crate::state::volumes::VolumeEntry;
-use crate::state::work::lifecycle::{Downtime, MachineAddition, MachineChange, MachineLoss, MachineOperation, MachineStage, OpenOperation};
+use crate::state::work::lifecycle::{ChangeKind, Downtime, MachineAddition, MachineChange, MachineLoss, MachineOperation, MachineStage, OpenOperation};
+use crate::state::work::machines::MachineOrder;
+use crate::state::work::observed::Observed;
 use crate::state::work::steps::operation_timeout;
 use crate::state::work::{Infrastructure, Work};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod losses;
-mod replacements;
-pub(crate) mod resizes;
 mod stages;
 pub mod updates;
 
@@ -97,19 +109,64 @@ pub(crate) fn requests(partition: &Partition, machines: &[Machine]) -> impl Stre
     let (partition, scope) = (partition.clone(), Scope::default().reading(machines.iter().map(operation)));
     let reading = partition.changes(&scope, POLL).then(move |_| {
         let (partition, scope) = (partition.clone(), scope.clone());
-        async move { partition.read::<Address, Snapshot>(&scope).await.map_or_default(|read| requested(&Snapshot::from(&read))) }
+        async move {
+            let state = partition.read::<Address, Snapshot>(&scope).await.map_or_default(|read| Snapshot::from(&read));
+            let requested = state.operations.values().filter_map(Record::open).filter(|request| request.withdrawal().is_some() || request.receipt.is_none());
+            requested.map(|request| (request.id, request.withdrawal().is_some())).collect::<BTreeSet<_>>()
+        }
     });
     let beginning = reading.scan(BTreeSet::new(), |known, requested| {
         let is_new = !requested.is_subset(known);
         *known = requested;
-        ready(Some(is_new))
+        ready(Some(is_new.then_some(())))
     });
-    beginning.filter(|is_new| ready(*is_new)).map(drop)
+    beginning.filter_map(ready)
 }
 
-fn requested(state: &Snapshot) -> BTreeSet<(Uuid, bool)> {
-    let open = state.operations.values().filter_map(Record::open);
-    open.filter(|request| request.withdrawal().is_some() || request.receipt.is_none()).map(|request| (request.id, request.withdrawal().is_some())).collect()
+// --- [LOSSES]
+
+impl Operator<'_> {
+    async fn losses(&self, state: &Snapshot) -> Result<BTreeMap<Id<{ Kind::Machine }>, MachineLoss>, DeploymentError> {
+        let Some(recovery) = self.environment.recovery.automatic().filter(|_| !state.is_stopped()) else { return Ok(BTreeMap::new()) };
+        let Contacts { roster, machines: mut contacts, routes } = self.contacts().await?;
+        let now = roster.at;
+        let is_serving = |machine: &Id<{ Kind::Machine }>| routes.iter().any(|(route, contact)| matches!(contact, Contact::Reachable { .. }) && Address::from(machine).contains(route));
+        let missed = self.environment.machines.iter().filter_map(|machine| {
+            let (target, downtime) = (state.target(machine), state.machine_operation(machine.id.name()).map_or(Downtime::Unplanned, |open| open.stage.downtime()));
+            let contact = match (contacts.remove(&machine.id)?, downtime) {
+                (Contact::Reachable { .. }, _) | (_, Downtime::Indefinite) | (Contact::Unknown { .. }, Downtime::Limited) => return None,
+                (Contact::Silent(silence), Downtime::Limited) if !is_overdue(machine, silence.since.0, now.0) => return None,
+                (Contact::Silent(silence), _) => Contact::Silent(Silence { since: target.returning_since().map_or(silence.since, |returned| silence.since.max(StoreTime(returned))), ..silence }),
+                (unknown @ Contact::Unknown { .. }, Downtime::Unplanned) => unknown,
+            };
+            target.retains_work().then_some((machine, contact))
+        });
+        let confirming = each(missed.collect::<Vec<_>>(), self.run.parallel, async |(machine, contact)| {
+            let confirmed = self.confirmed_loss(state, machine).await.inspect_err(|error| tracing::warn!(machine = %machine.id, %error, "the supplier of a silent machine did not say how it is"));
+            (&machine.id, contact, confirmed.unwrap_or_default())
+        });
+        let (confirmed, silent): (Vec<_>, Vec<_>) = confirming.await.into_iter().partition_map(|(machine, contact, reason)| match reason {
+            Some(reason) => Either::Left((machine.clone(), MachineLoss { since: now.0, confirmation: Confirmation::Supplier { reason }, .. })),
+            None => Either::Right((machine, contact)),
+        });
+        let observed = losses(silent.iter().map(|(machine, contact)| (*machine, contact)), is_serving, recovery.after.into(), now).filter_map(|(machine, verdict)| {
+            let Silence { since, observers, of } = verdict.inspect_err(|doubt| tracing::info!(%machine, %doubt, "a silent machine is not taken for lost")).ok()?;
+            Some((machine.clone(), MachineLoss { since: since.0, confirmation: Confirmation::Observers { observers, of }, .. }))
+        });
+        Ok(observed.chain(confirmed).collect())
+    }
+
+    pub(crate) async fn confirmed_loss(&self, state: &Snapshot, machine: &Machine) -> Result<Option<String>, DeploymentError> {
+        let Some(server) = state.server(&machine.id) else { return Ok(None) };
+        let account = self.accounts.compute(state.capacity(machine), Some(&server.identity.id)).await?;
+        Ok(match Halted::read(account.machines(), server).await? {
+            Ok(halted) => Some(halted.to_string()),
+            Err(running) => match account.health(&running).await?.host {
+                Health::Impaired { reason, .. } => Some(reason.unwrap_or_else(|| format!("the host of server {} is impaired", server.identity.id))),
+                Health::Unreported | Health::Undetermined | Health::Healthy => None,
+            },
+        })
+    }
 }
 
 // --- [CHANGES]
@@ -144,9 +201,9 @@ impl Operator<'_> {
             let state = self.state().await?;
             if let MachineRequest::Begun(begun) = request {
                 let begun = state.record(&own).and_then(|record| record.requests().find(|request| request.id == *begun));
-                match begun.ok_or_else(|| DeploymentError::refused(&machine.id, "went over to another change meanwhile. `zirbana machine status` shows it"))? {
-                    open if open.is_open() => (),
-                    ended => return ended.rejection().map_or(Ok(()), |reason| Err(DeploymentError::refused(&machine.id, format_args!("does not change: {reason}")))),
+                let begun = begun.ok_or_else(|| DeploymentError::refused(&machine.id, "went over to another change meanwhile. `zirbana machine status` shows it"))?;
+                if !begun.is_open() {
+                    return begun.rejection().map_or(Ok(()), |reason| Err(DeploymentError::refused(&machine.id, format_args!("does not change: {reason}"))));
                 }
             }
             let scope = self.change_scope(&state, machine, request);
@@ -186,11 +243,107 @@ impl Claimed<'_> {
         *request = self.enter(machine, take(request)).await?;
         let state = self.state();
         let Some(open) = state.machine_operation(machine.id.name()) else { return Ok(()) };
-        let keeps_claim = *open.operation == MachineOperation::Addition(MachineAddition::Build);
-        let patience = (patience.is_zero() || !keeps_claim).then_some(patience);
-        let lifecycle = Lifecycle { claimed: *self, machine };
+        let keeps_claim = !patience.is_zero() && *open.operation == MachineOperation::Addition(MachineAddition::Build);
+        let (lifecycle, patience) = (Lifecycle { claimed: *self, machine, operation: open.operation }, (!keeps_claim).then_some(patience));
         Executor { claimed: self.context(), patience, .. }.perform(open.request.resumed(operation(machine)), async |step| boxed(|| lifecycle.advance(step)).await).await.map(drop)
     }
+}
+
+// --- [RESIZES]
+
+impl Planning<'_> {
+    pub(crate) fn resizing(&self) -> impl Iterator<Item = (Address, ResourceObservation)> {
+        self.environment.machines.iter().filter(|machine| self.is_resized_in_service(machine)).filter_map(|machine| {
+            let address = Address::from(&machine.id);
+            let (observation, alone) = (self.inventory.observations.get(&address)?.clone(), self.served_alone(machine));
+            let interruption = if alone.is_empty() { Interruption::Connections } else { Interruption::Service };
+            Some((address, ResourceObservation { effects: Some((interruption, DataEffect::Retained)), observed: Some(Observed::Serving { alone }), ..observation }))
+        })
+    }
+
+    fn is_resized_in_service(&self, machine: &Machine) -> bool {
+        let address = Address::from(&machine.id);
+        let is_resized = self.inventory.machines.get(machine.id.name()).is_some_and(|seen| seen.provision == Some(Provision::Resize) && seen.host.is_some());
+        let is_settled = self.state.record(&address).is_some_and(|record| record.current.is_some() && record.open().is_none());
+        let is_serving = matches!(self.state.target(machine).availability, Availability::Active | Availability::Cordoned { cause: ChangeKind::Resize, .. });
+        let is_only_one = self.environment.machines.iter().all(|other| other.id == machine.id);
+        self.review.restates() && is_resized && is_settled && is_serving && !is_only_one && self.state.work(&address.child(Segment::Runtime)).is_some()
+    }
+
+    fn served_alone(&self, machine: &Machine) -> BTreeSet<Address> {
+        let Resources { containers, daemons, instances, volumes } = &self.placement.resources;
+        let on = &machine.id;
+        let has_others = self.environment.machines.iter().any(|other| other.id != *on && self.state.target(other).accepts_work());
+        let holds = |volume: &Id<{ Kind::Volume }>| volumes.iter().any(|held| held.id == *volume && held.on.machines().any(|place| place == on));
+        let alone = Some(ComputeTargets::Machines(NEBTreeSet::new(on.clone().into())));
+        let is_bound = |process: &Address| self.environment.place.iter().any(|rule| rule.on == alone && rule.workload.declared() == Some(process));
+        let processes = self.placement.processes.iter().filter(|run| !run.trigger.is_task() && run.on.machines().eq([on]));
+        let processes = processes.filter(|run| !has_others || run.mounts.values().any(holds) || is_bound(&(&run.process).into())).map(|run| Address::from(&run.process));
+        let servers = instances.iter().filter(|instance| instance.category != ServiceKind::ReverseProxy && instance.hosting.machines().eq([on])).map(Instance::address);
+        let containers = containers.iter().filter(|container| container.on == *on).map(|container| Address::from(&container.id));
+        let daemons = daemons.iter().filter(|daemon| daemon.on == *on).map(|daemon| Address::from(&daemon.id));
+        let filesystems = self.connectivity.served_disks().filter(|(_, disk)| disk.on == *on).map(|(filesystem, _)| Address::from(&filesystem.id));
+        let routes = self.placement.routes.iter().filter(|_| self.state.is_only_entrance(on)).map(|routed| Address::from(Segment::Route(routed.hostname.clone())));
+        processes.chain(servers).chain(containers).chain(daemons).chain(filesystems).chain(routes).collect()
+    }
+}
+
+impl Planner<'_> {
+    pub(crate) async fn resize_machines(&self, serving: &BTreeSet<Address>, unfinished: &mut BTreeMap<Address, Unfinished>) -> Result<(), DeploymentError> {
+        if !self.is_whole() {
+            return Ok(());
+        }
+        let state = self.state().await?;
+        let is_open = |machine: &Machine| state.machine_operation(machine.id.name()).is_some_and(|open| *open.operation == MachineOperation::Change(MachineChange::Resize));
+        let due = self.environment.machines.iter().map(|machine| (machine, Address::from(&machine.id))).filter(|(machine, address)| is_open(machine) || serving.contains(address));
+        for (machine, address) in due.sorted_by_key(|(machine, _)| !is_open(machine)) {
+            let request = if serving.contains(&address) { MachineChange::Resize.into() } else { MachineRequest::Continuation };
+            let unready = unfinished.keys().filter(|address| address.root().try_as_machine_ref().is_some()).map(Address::owner);
+            let unready = unready.map(|machine| (Producer::from(machine), Wait::Success)).collect::<BTreeMap<_, _>>();
+            let resized = if unready.is_empty() { self.resize_machine(machine, request).await.map_err(Unfinished::Failed) } else { Err(Unfinished::Withheld(unready)) };
+            if let Err(left) = resized {
+                unfinished.entry(address).or_insert(left);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Operator<'_> {
+    async fn resize_machine(&self, machine: &Machine, request: MachineRequest) -> Result<(), DeploymentError> {
+        let state = self.state().await?;
+        disturbed(&state, &self.environment.machines, Some(&machine.id)).map_or(Ok(()), |other| {
+            Err(DeploymentError::refused(&machine.id, format_args!("keeps its size for now, as {} is out of service and one machine leaves at a time. Apply again once that one is back", other.id)))
+        })?;
+        self.change_machine(machine, request).await?;
+        let state = self.state().await?;
+        let refusal = rejected_order(&state, &machine.id).and_then(Request::rejection).map(|refusal| format!(", as its supplier refused the new one: {refusal}"));
+        let is_sized = refusal.is_none() && state.work_of::<MachineOrder>(&Address::from(&machine.id)).is_some_and(|order| order.capacity == machine.capacity);
+        is_sized.ok_or_else(|| DeploymentError::refused(&machine.id, format_args!("is in service again with its former size{}", refusal.unwrap_or_default())))
+    }
+}
+
+pub(crate) fn resized_in_service(graph: &Graph<Infrastructure>) -> BTreeSet<Address> {
+    graph.changes().filter(|change| matches!(change.observed, Some(Observed::Serving { .. }))).map(|change| change.address.clone()).collect()
+}
+
+pub(crate) fn without_resizes(graph: &Graph<Infrastructure>, state: &Snapshot, machines: &BTreeSet<Address>) -> Result<Graph<Infrastructure>, DeploymentError> {
+    let changes = graph.iter().cloned().map(|change| match state.work(&change.address).filter(|_| machines.contains(&change.address)) {
+        Some(recorded) => Change { action: Action::Keep, reason: Reason::Standing, work: recorded.clone(), observed: None, interruption: Interruption::None, ..change },
+        None => change,
+    });
+    Ok(Graph::new(changes, [])?)
+}
+
+pub(crate) fn is_resize_refused(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> bool {
+    let begun = state.open(&Address::from(machine).operation()).map(|change| change.at);
+    let ended = rejected_order(state, machine).and_then(Request::ended);
+    begun.zip(ended).is_some_and(|(begun, ended)| begun <= ended)
+}
+
+fn rejected_order<'state>(state: &'state Snapshot, machine: &Id<{ Kind::Machine }>) -> Option<&'state Request<Infrastructure>> {
+    let record = state.record(&Address::from(machine)).filter(|record| record.current.is_some())?;
+    record.latest.as_ref().filter(|order| order.action == Action::Update && order.rejection().is_some())
 }
 
 // --- [RECORDS]
@@ -230,8 +383,8 @@ fn begin(record: &mut Record<Infrastructure>, machine: &Machine, requested: Mach
 }
 
 fn withdraw(record: &mut Record<Infrastructure>, machine: &Machine, reason: String) -> Result<MachineRequest, DeploymentError> {
-    let open = OpenOperation::of(record).map(|open| open.operation).filter(|operation| !matches!(operation, MachineOperation::Loss(_))).cloned();
-    let withdrawn = open.map_or(Ok(()), |operation| record.withdraw(reason, |stage: MachineStage, cause: Cause<'_, DeploymentError>| stage.undo(&operation, cause)));
+    let is_withdrawn = OpenOperation::of(record).is_some_and(|open| !matches!(open.operation, MachineOperation::Loss(_)));
+    let withdrawn = if is_withdrawn { record.withdraw::<MachineStage>(reason) } else { Ok(()) };
     record.current.iter_mut().chain(&mut record.latest).for_each(|request| {
         if let Work::MachineOperation(MachineOperation::Loss(loss)) = &mut request.work {
             loss.resumes = None;
@@ -242,11 +395,8 @@ fn withdraw(record: &mut Record<Infrastructure>, machine: &Machine, reason: Stri
 
 fn pause(open: OpenOperation<'_>, failure: &DeploymentError) -> Option<Duration> {
     let is_timed = failure.awaited().is_some() && open.request.waiting().is_some_and(|waiting| waiting.awaited == Awaited::After);
-    match failure.holder() {
-        Some(_) => Some(PAUSE),
-        None if is_timed && open.stage.downtime() == Downtime::Limited => Some(Duration::ZERO),
-        None => is_timed.then_some(PAUSE),
-    }
+    let (is_held, is_short) = (failure.is_held(), open.stage.downtime() == Downtime::Limited);
+    (is_held || is_timed).then_some(if is_short && !is_held { Duration::ZERO } else { PAUSE })
 }
 
 fn operation(machine: &Machine) -> Address { Address::from(&machine.id).operation() }

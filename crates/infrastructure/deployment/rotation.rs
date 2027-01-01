@@ -2,48 +2,46 @@ use core::borrow::Borrow;
 use core::fmt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use futures::future::OptionFuture;
 use itertools::{Either, Itertools, chain};
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedName, Segment};
-use zirbana_provisioning::graph::{Action, waiting};
+use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedName};
+use zirbana_accounts::http;
+use zirbana_certificates::acme::{Account, AccountKey};
+use zirbana_provisioning::graph::{Action, Interruption};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Open, Record, Request, State};
-use zirbana_rollouts::copies::Versions;
 use zirbana_ssh::SshError;
 
 use self::services::RotatingServer;
-use crate::DeploymentError;
-use crate::continuity::recovery::hosted::unfinished;
+use crate::errors::failure::report;
 use crate::errors::refused;
 use crate::host::{boxed, each};
 use crate::machines::aliases::Aliases;
 use crate::network::certificates::account_address;
 use crate::operator::{Claimed, Operator};
-use crate::plan::{Extent, Proposal, Review};
-use crate::releases::rollouts::OpenRollout;
+use crate::plan::Proposal;
 use crate::services::credentials::Change;
 use crate::state::availability::Availability;
 use crate::state::logins::{Direction, Phase};
 use crate::state::record::Instance;
 use crate::state::work::rotation::{Keys, PhaseProgress, ReplacedCredentials, Rotation};
+use crate::state::work::servers::RestoredServer;
 use crate::state::work::steps::StepKind;
 use crate::state::work::{Infrastructure, Receipt, Secrets, Work};
 use crate::state::{Claim, Snapshot, environment_address, environment_scope};
+use crate::{Classified, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod authority;
 mod consumers;
 mod meshes;
-mod plan;
 mod services;
 mod ssh;
 
@@ -53,12 +51,24 @@ struct Selection<'run> {
     operator: &'run Operator<'run>,
     state: &'run Snapshot,
     requested: &'run BTreeSet<Address>,
-    silent: BTreeSet<Id<{ Kind::Machine }>> = BTreeSet::new(),
+    silent: BTreeMap<Id<{ Kind::Machine }>, String> = BTreeMap::new(),
 }
 
 impl Selection<'_> {
     fn includes(&self, address: &Address) -> bool { self.requested.is_empty() || self.requested.iter().any(|wanted| wanted.contains(address)) }
-    fn exemption(&self, machine: &Id<{ Kind::Machine }>) -> Option<String> { exemption(self.state, machine).or_else(|| self.silent.contains(machine).then(|| keeps("silent"))) }
+    fn exemption(&self, machine: &Id<{ Kind::Machine }>) -> Option<String> { exemption(self.state, machine).or_else(|| self.silent.get(machine).cloned()) }
+
+    async fn account_key(&self) -> Result<(Option<AccountKey>, Option<(Address, String)>), DeploymentError> {
+        let address = account_address();
+        let Some((_, credentials)) = self.state.authority_account().filter(|_| self.includes(&address)) else { return Ok((None, None)) };
+        if self.state.open(&address).is_some() {
+            return Ok((None, Some((address, "its last change is not finished, which the next `apply` does".to_owned()))));
+        }
+        Ok(match Account::open(http::client()?, credentials).await {
+            Ok(_) => (Some(AccountKey::generate()?), None),
+            Err(error) => (None, Some((address, format!("its certificate authority does not answer: {}", Report::new(error))))),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -68,8 +78,7 @@ pub struct Requested {
     pub interrupt: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
 #[schemars(rename = "RotationCourse")]
 pub enum Course {
     Renew(BTreeSet<Address>),
@@ -80,8 +89,8 @@ impl Default for Course {
     fn default() -> Self { Self::Renew(BTreeSet::new()) }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[report(Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Rotated {
     pub environment: Name,
     pub id: Uuid,
@@ -116,6 +125,88 @@ impl fmt::Display for Rotated {
     }
 }
 
+#[report(Clone)]
+pub struct Plan {
+    pub environment: Name,
+    pub id: Option<Uuid>,
+    pub phase: Phase,
+    pub addresses: BTreeSet<Address>,
+    pub programs: BTreeMap<Address, Interruption> = BTreeMap::new(),
+    pub machines: BTreeSet<Address> = BTreeSet::new(),
+    pub pending: BTreeSet<PendingWork> = BTreeSet::new(),
+    pub unsupported: BTreeMap<Address, String>,
+    pub retained: BTreeSet<Address>,
+    pub refusals: BTreeMap<Address, String> = BTreeMap::new(),
+}
+
+impl Plan {
+    async fn new(operator: &Operator<'_>, recorded: &Snapshot, rotation: &OpenRotation, interrupt: bool) -> Result<Self, DeploymentError> {
+        let (OpenRotation { id, work, progress, recorded_phase, .. }, named) = (rotation, operator.environment);
+        let mut state = recorded.clone();
+        rotation.clone().place(&mut state);
+        let administered = state.rotating_servers().filter(|server| server.renews_administrator() && server.instance.member_logins.is_some());
+        let plan = Self {
+            environment: operator.name().clone(),
+            id: recorded_phase.map(|_| *id),
+            phase: progress.phase,
+            addresses: progress.addresses.clone(),
+            unsupported: Selection { operator, state: &state, requested: &work.requested, .. }.supplied().chain(progress.unsupported.clone()).collect(),
+            retained: administered.map(|server| server.address()).collect(),
+            ..
+        };
+        match progress.phase {
+            Phase::Retiring | Phase::Complete | Phase::Withdrawing | Phase::Withdrawn => Ok(plan),
+            Phase::Issuing | Phase::Moving | Phase::Returning => {
+                let mut expected = state.clone();
+                let issuing = expected.services.instances.values_mut().filter(|_| progress.phase == Phase::Issuing);
+                issuing.flat_map(Instance::rotating_mut).for_each(|login| login.generation = Some(*id));
+                let releasing = rotation.release(operator, &expected, async |proposal: Proposal<'_>| proposal.plan.resolved());
+                let released = Box::pin(releasing).await?;
+                let programs = released.iter().flat_map(consumers::programs).map(|(address, interruption)| (address.clone(), interruption)).collect::<BTreeMap<_, _>>();
+                let is_apart = |work: &PendingWork| !matches!(work, PendingWork::Copies(process) if programs.contains_key(&Address::from(process)));
+                let pending = rotation.pending(operator, &expected).await?.into_iter().filter(is_apart).collect();
+                let may_stop = |address: &Address| interrupt || progress.interrupted.contains(address);
+                Ok(Self {
+                    programs,
+                    machines: rotation.supervised(operator, &state).map(Address::from).collect(),
+                    pending,
+                    refusals: released.iter().flat_map(|report| consumers::refusals(report, named, may_stop)).chain(rotation.rolling(&state)).collect(),
+                    ..plan
+                })
+            }
+        }
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = DeploymentError> { self.refusals.iter().map(|(address, reason)| refused(address, reason.as_str())) }
+
+    fn interrupted(&self) -> impl Iterator<Item = Address> { self.programs.iter().filter(|(_, interruption)| **interruption == Interruption::Service).map(|(address, _)| address.clone()) }
+}
+
+impl fmt::Display for Plan {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.id {
+            None => writeln!(out, "Rotation of {}", self.environment),
+            Some(id) => writeln!(out, "Rotation {id} of {} {}", self.environment, self.phase.summary()),
+        }?;
+        let change = |address: &Address| match (StepKind::of(address), self.phase.direction()) {
+            (Some(StepKind::Membership(..)), Direction::Forward) => "gets a new key, and its connections stay",
+            (Some(StepKind::Account), Direction::Forward) => "gets a new key at its certificate authority",
+            (Some(StepKind::Membership(..) | StepKind::Account), Direction::Back) => "keeps its former key",
+            (_, Direction::Forward) => "gets a new login",
+            (_, Direction::Back) => "keeps its former login",
+        };
+        self.addresses.iter().try_for_each(|address| writeln!(out, "  {address} {}", change(address)))?;
+        self.programs.iter().try_for_each(|(address, interruption)| match interruption {
+            Interruption::Service => writeln!(out, "  {address} stops, then starts with that login"),
+            Interruption::None | Interruption::Queries | Interruption::Connections | Interruption::Unknown => writeln!(out, "  {address} is replaced and gets that login"),
+        })?;
+        self.machines.iter().try_for_each(|address| writeln!(out, "  {address} restarts its relay and monitor with that login"))?;
+        self.pending.iter().try_for_each(|work| writeln!(out, "  {work}, and no login ends before that"))?;
+        self.retained.iter().try_for_each(|address| writeln!(out, "  {address} keeps the logins of its standbys and routers, which do not rotate yet"))?;
+        self.unsupported.iter().try_for_each(|(address, reason)| writeln!(out, "  {address} cannot rotate because {reason}"))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct OpenRotation {
     id: Uuid,
@@ -144,11 +235,7 @@ impl OpenRotation {
         let mut record = state.records.remove(&address).unwrap_or_default();
         let (basis, open) = (record.basis(), record.latest.take_if(|request| request.is_open()));
         let request = open.unwrap_or_else(|| Request { id, at: Timestamp::now(), action: Action::Run, work: Work::Rotation(work), basis, .. });
-        for (name, Instance { administrator, logins, .. }) in renewed {
-            if let Some(held) = state.services.instances.get_mut(&name) {
-                (held.administrator, held.logins) = (administrator, logins);
-            }
-        }
+        state.services.instances.extend(renewed);
         state.replace_credentials(&credentials, progress.phase);
         let open = Open { secrets: Some(Secrets::Rotation(credentials)), .. };
         record.latest = Some(Request { receipt: Some(Receipt::Rotation(progress)), state: State::Open(open), ..request });
@@ -156,12 +243,6 @@ impl OpenRotation {
             record.complete(Outputs::default());
         }
         state.settle(&address, record);
-    }
-
-    fn settled(&self, state: &Snapshot) -> Snapshot {
-        let mut state = state.clone();
-        self.clone().place(&mut state);
-        state
     }
 
     async fn revise(claim: &Claim, revision: impl FnOnce(&mut Snapshot, &mut Self)) -> Result<Self, DeploymentError> {
@@ -190,33 +271,26 @@ impl OpenRotation {
                 Err(refused(format!("rotation {} of other addresses is open. Repeat `rotate {environment}` without addresses to continue it", open.id))),
             (Some(open), Course::Renew(_)) => Ok(open),
             (Some(open), Course::Withdraw) => {
-                let id = open.id;
-                open.withdrawn(operator, state).ok_or_else(|| refused(format!("rotation {id} has started to end the former logins. Finish it with `rotate {environment} --apply`")))
+                let (phase, moved) = match open.progress.phase {
+                    Phase::Issuing => (Phase::Withdrawing, state.rotating_servers().flat_map(|server| server.hosts(operator.environment)).cloned().collect()),
+                    Phase::Moving => (Phase::Returning, BTreeSet::new()),
+                    Phase::Returning | Phase::Withdrawing | Phase::Withdrawn => return Ok(open),
+                    Phase::Retiring | Phase::Complete => return Err(refused(format!("rotation {} has started to end the former logins. Finish it with `rotate {environment} --apply`", open.id))),
+                };
+                Ok(Self { progress: PhaseProgress { phase, interrupted: BTreeSet::new(), moved, ..open.progress }, ..open })
             }
         }
     }
 
-    fn withdrawn(self, operator: &Operator<'_>, state: &Snapshot) -> Option<Self> {
-        let (phase, moved) = match self.progress.phase {
-            Phase::Issuing => (Phase::Withdrawing, state.rotating_servers().flat_map(|server| server.hosts(operator.environment)).cloned().collect()),
-            Phase::Moving => (Phase::Returning, BTreeSet::new()),
-            Phase::Returning | Phase::Withdrawing | Phase::Withdrawn => return Some(self),
-            Phase::Retiring | Phase::Complete => return None,
-        };
-        Some(Self { progress: PhaseProgress { phase, interrupted: BTreeSet::new(), moved, ..self.progress }, ..self })
-    }
-
     async fn begin(operator: &Operator<'_>, state: &Snapshot, requested: &BTreeSet<Address>) -> Result<Self, DeploymentError> {
-        permit(rolling(state, |_| true))?;
+        permit(consumers::rolling(state, |_| true))?;
         let selection = Selection { operator, state, requested, .. };
         let replaced = state.replaced().filter(|machine| selection.includes(machine));
         permit(replaced.map(|machine| (machine, "gets a new server, which knows its present login. Rotate that once the replacement has ended")))?;
-        let refused = |reason: &str| DeploymentError::refused(operator.name(), reason.to_owned());
-        state.releases.pending().is_none().ok_or_else(|| refused("finish the pending release before starting a credential rotation"))?;
+        state.releases.pending().is_none().ok_or_else(|| DeploymentError::refused(operator.name(), "finish the pending release before starting a credential rotation"))?;
         state.require_idle(operator.name(), None)?;
-        unfinished(state)
-            .is_none()
-            .ok_or_else(|| refused("finish the open restore of a hosted database server with `apply`, or give it up with `backup restore --withdraw`, before starting a credential rotation"))?;
+        let restoring = state.open_works::<RestoredServer>();
+        permit(restoring.map(|(server, ..)| (server, "has an open restore. Finish it with `apply`, or give it up with `backup restore --withdraw`, before starting a credential rotation")))?;
         operator.run.bounded(async || Self::prepare(selection).await).await
     }
 
@@ -225,17 +299,15 @@ impl OpenRotation {
         let selection = Selection { silent, ..selection };
         let (meshes, unconnected) = selection.memberships().await;
         let (account_key, unanswered) = selection.account_key().await?;
-        let (lent, unreached) = lent(selection.state, |address| selection.includes(address), |machine| selection.exemption(machine));
+        let (lent, unreached) = lent(selection.state, |address| selection.includes(address), |_, machine| selection.exemption(machine));
         let id = Uuid::new_v4();
         let (renewed, programs, unmanaged) = selection.services(id).await?;
         let work = Rotation { requested: selection.requested.clone(), programs, lent };
         let credentials = ReplacedCredentials { machines, meshes, account_key };
         let (addresses, unsupported) = (affected(renewed.values(), &credentials, &work), chain!(foreign, unconnected, unanswered, unreached, unmanaged).collect::<BTreeMap<_, _>>());
-        let missing = work.requested.iter().filter(|requested| {
-            let is_server = matches!(requested.segments(), [Segment::Instance(_)]) && renewed.iter().any(|(name, held)| **requested == held.address(name));
-            !is_server && !work.programs.contains(*requested) && addresses.iter().chain(unsupported.keys()).all(|address| !requested.contains(address))
-        });
-        permit(missing.map(|address| (address, "matches no resource with recorded credentials")))?;
+        let servers = renewed.iter().map(|(name, held)| held.address(name)).collect::<Vec<_>>();
+        let is_known = |requested: &&Address| chain!(&addresses, unsupported.keys(), &work.programs, &servers).any(|address| requested.contains(address));
+        permit(work.requested.iter().filter(|requested| !is_known(requested)).map(|address| (address, "matches no resource with recorded credentials")))?;
         let phase = if addresses.is_empty() { Phase::Complete } else { Phase::Issuing };
         Ok(Self { id, work, progress: PhaseProgress { phase, addresses, unsupported, .. }, credentials, renewed, .. })
     }
@@ -262,10 +334,9 @@ impl OpenRotation {
                     }
                 }
                 Phase::Retiring => {
-                    let keyed = boxed(|| authority::change_key(claimed, rotation.credentials.account_key.as_ref())).await;
+                    let keyed = boxed(|| rotation.change_account_key(claimed)).await;
                     boxed(|| rotation.change(claimed, Change::Issue)).await?;
-                    let current = claimed.state();
-                    let (objects, unreached) = lent(&current, |object| rotation.work.lent.contains(object), |machine| exemption(&current, machine));
+                    let (objects, unreached) = lent(&claimed.state(), |object| rotation.work.lent.contains(object), exemption);
                     let (consumers, failures) = boxed(|| claimed.renew_logins(&objects, rotation.id)).await?;
                     let renewing = Self::revise(claim, |_, rotation| {
                         rotation.progress.consumers = consumers;
@@ -276,7 +347,7 @@ impl OpenRotation {
                     boxed(|| rotation.move_consumers(claimed)).await?;
                     let rotation = rotation.keep_shared(claimed).await?;
                     boxed(|| rotation.change(claimed, Change::End)).await?;
-                    boxed(|| meshes::change_keys(claimed, &rotation.credentials.meshes)).await?;
+                    boxed(|| rotation.change_mesh_keys(claimed)).await?;
                     keyed?;
                 }
                 Phase::Withdrawing => {
@@ -303,48 +374,67 @@ impl OpenRotation {
     }
 
     fn enter(&mut self, next: Phase, operator: &Operator<'_>, state: &mut Snapshot) {
-        let Self { progress, credentials: ReplacedCredentials { machines, meshes, account_key }, .. } = self;
+        let Self { progress, credentials, .. } = self;
         if !next.is_open() {
-            meshes.clear();
-            *account_key = None;
             let is_awaited = |server: &RotatingServer<'_>| server.instance.keeps_data() && server.writer().is_some_and(|machine| operator.awaits(machine, state));
             let ended = state.rotating_servers().filter(|server| !is_awaited(server)).map(|server| server.name.clone()).collect::<Vec<_>>();
             ended.iter().for_each(|server| state.settle_rotation(server));
-            machines.retain(|machine, keys| operator.awaits(machine, state) && keys.are_of(state.hosts.get(machine)));
-            progress.awaited = state.rotating_servers().filter_map(RotatingServer::writer).chain(machines.keys()).cloned().collect();
+            let machines = credentials.machines.extract_if(.., |machine, keys| operator.awaits(machine, state) && keys.are_of(state.hosts.get(machine))).collect();
+            *credentials = ReplacedCredentials { machines, .. };
+            progress.awaited = state.rotating_servers().filter_map(RotatingServer::writer).chain(credentials.machines.keys()).cloned().collect();
         }
         progress.phase = if progress.awaited.is_empty() { next } else { progress.phase };
     }
 
     // --- [CREDENTIALS]
 
-    fn keys(&self, operator: &Operator<'_>, state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, &Keys> {
-        self.credentials.machines.iter().filter(|(machine, keys)| operator.serves(machine, state) && keys.are_of(state.hosts.get(*machine))).collect()
+    fn keys(&self, operator: &Operator<'_>, state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Keys)> {
+        self.credentials.machines.iter().filter(move |(machine, keys)| operator.serves(machine, state) && keys.are_of(state.hosts.get(*machine)))
     }
 
     async fn change(&self, claimed: &Claimed<'_>, change: Change) -> Result<(), DeploymentError> {
         let (state, phase) = (claimed.state(), self.progress.phase);
-        let is_whole = change != Change::Issue || phase == Phase::Issuing;
-        let keys = if is_whole { self.keys(claimed, &state) } else { BTreeMap::new() };
-        let servers = state.rotating_servers().filter(|server| is_whole || state.replication(server.name).is_some()).map(|server| (server.writer(), server));
-        let servers = servers.filter(|(on, _)| on.is_none_or(|machine| claimed.serves(machine, &state))).into_group_map();
-        let places = keys.keys().map(|machine| Some(*machine)).chain(servers.keys().copied()).collect::<BTreeSet<_>>();
-        let changing = each(places, claimed.run.parallel, async |on| {
-            if let Some((machine, keys)) = on.and_then(|machine| keys.get_key_value(machine)) {
-                claimed.run.bounded(async || keys.change(claimed, &state, claimed.require(*machine)?, (change, phase.direction())).await).await?;
-            }
-            for server in servers.get(&on).into_iter().flatten() {
-                server.change(claimed, on, change, phase.direction()).await?;
-            }
-            Ok::<_, DeploymentError>(())
+        let is_whole = change == Change::End || phase == Phase::Issuing;
+        let servers = state.rotating_servers().filter(|server| is_whole || state.replication(server.name).is_some());
+        let servers = servers.filter(|server| server.writer().is_none_or(|machine| claimed.serves(machine, &state)));
+        let subjects = self.keys(claimed, &state).filter(|_| is_whole).map(Either::Left).chain(servers.map(Either::Right));
+        let changing = each(subjects, claimed.run.parallel, async |subject| match subject {
+            Either::Left((machine, keys)) => claimed.run.bounded(async || keys.change(claimed, &state, claimed.require(machine)?, (change, phase.direction())).await).await,
+            Either::Right(server) => server.change(claimed, change, phase.direction()).await,
         });
         DeploymentError::collected(changing.await)
     }
 
+    async fn change_account_key(&self, claimed: &Claimed<'_>) -> Result<(), DeploymentError> {
+        let (Some(next), address) = (&self.credentials.account_key, account_address()) else { return Ok(()) };
+        let former = claimed.state().authority_account().map(|(_, credentials)| credentials).filter(|credentials| credentials.key != *next);
+        let replacing = async || {
+            let Some(former) = former else { return Ok(None) };
+            claimed.claim.admit().await?;
+            let client = http::client()?;
+            Ok::<_, DeploymentError>(async { Account::open(client, former).await?.replace_key(next).await }.await.err())
+        };
+        let kept = match claimed.run.bounded(replacing).await? {
+            Some(error) if error.class().is_transient() => return Err(DeploymentError::from(error).during("give the account at the certificate authority its next key").at(address)),
+            refusal => refusal.map(|error| format!("its certificate authority refuses the new key, and the former one stays: {}", Report::new(error))),
+        };
+        let revising = Self::revise(claimed.claim, |state, rotation| {
+            rotation.credentials.account_key = None;
+            match kept {
+                Some(reason) => {
+                    rotation.progress.addresses.remove(&address);
+                    rotation.progress.unsupported.insert(address, reason);
+                }
+                None => state.records.get_mut(&address).and_then(Record::outputs_mut).into_iter().for_each(|outputs| outputs.secrets = Secrets::Account(next.clone())),
+            }
+        });
+        revising.await.map(drop)
+    }
+
     async fn keep_shared(&self, claimed: &Claimed<'_>) -> Result<Self, DeploymentError> {
         let state = claimed.state();
-        let ending = self.keys(claimed, &state);
-        let reading = ending.first_key_value().map(|_| claimed.run.bounded(async || Aliases::read(claimed, &state).await));
+        let ending = self.keys(claimed, &state).collect::<Vec<_>>();
+        let reading = ending.first().map(|_| claimed.run.bounded(async || Aliases::read(claimed, &state).await));
         let aliases = OptionFuture::from(reading).await.transpose()?;
         let shared = aliases.iter().flat_map(|aliases| ending.iter().filter_map(move |(machine, keys)| Some(((*machine).clone(), aliases.sharing(machine.name(), Some(&keys.successor.user))?))));
         let shared = shared.collect::<BTreeMap<_, _>>();
@@ -353,57 +443,6 @@ impl OpenRotation {
             rotation.progress.unsupported.extend(shared.iter().map(|(machine, reason)| (Address::from(machine), format!("the former key remains authorized because {reason}"))));
         });
         revising.await
-    }
-
-    // --- [PROGRAMS]
-
-    fn rolling(&self, state: &Snapshot) -> impl Iterator<Item = (Address, String)> {
-        rolling(state, |app| {
-            let (_, Versions { candidate, stable }) = state.versions(app);
-            self.work.programs.contains(&Address::from(app)) && candidate.map(|version| version.contents.identity) != stable.map(|version| version.contents.identity)
-        })
-    }
-
-    async fn release<T>(
-        &self,
-        operator: &Operator<'_>,
-        state: &Snapshot,
-        expected: Option<&Snapshot>,
-        work: impl AsyncFnOnce(Proposal<'_>) -> Result<T, DeploymentError>,
-    ) -> Result<Option<T>, DeploymentError> {
-        let hosts = self.supervised(operator, state).map(|host| Address::from(StepKind::Daemons(host.name())));
-        let roots = hosts.chain(self.work.programs.iter().cloned()).collect::<BTreeSet<_>>();
-        if roots.is_empty() {
-            return Ok(None);
-        }
-        let intended = operator.restored(state)?;
-        work(operator.plan(&intended, Review { extent: Extent::Rotation(&roots, expected), .. }).await?).await.map(Some)
-    }
-
-    async fn move_programs(&self, claimed: &Claimed<'_>) -> Result<(), DeploymentError> {
-        let state = claimed.state();
-        let released = |program: &Address| if program.kind() == Kind::App { program.child(Segment::Release) } else { program.clone() };
-        let programs = self.work.programs.iter().map(released).collect::<Vec<_>>();
-        let outstanding = |state: &Snapshot| {
-            let outstanding = programs.iter().filter_map(|address| match state.work(address) {
-                None => Some((address, "its credential change has no recorded release")),
-                Some(work) if state.rotates_from(work.requirements().credentials) => Some((address, "its recorded workload still needs the replacement credential")),
-                Some(_) => None,
-            });
-            permit(outstanding)
-        };
-        if state.releases.pending().is_none() && self.supervised(claimed, &state).next().is_none() && outstanding(&state).is_ok() {
-            return Ok(());
-        }
-        permit(self.rolling(&state))?;
-        let releasing = self.release(claimed, &state, None, async |proposal: Proposal<'_>| {
-            permit(plan::refusals(&proposal.plan, claimed.environment, |address| self.progress.interrupted.contains(address)))?;
-            proposal.apply_claimed(claimed).await
-        });
-        let Some(applied) = Box::pin(releasing).await? else { return Ok(()) };
-        let withheld = applied.outcome.withheld().map(|(address, needs)| refused(address, waiting(needs))).collect::<Vec<_>>();
-        DeploymentError::all(applied.outcome.into_errors().chain(withheld))?;
-        outstanding(&claimed.state())
     }
 }
 
@@ -419,20 +458,16 @@ impl Operator<'_> {
     }
 
     pub async fn rotate(&self, mut requested: Requested) -> Result<(Rotated, Option<DeploymentError>), DeploymentError> {
-        let (rotated, failure) = loop {
-            let command = format!("rotate {}", self.name());
-            let (rotated, advanced) = self.claimed(environment_scope(), command, async |claimed| boxed(|| attempt(claimed, &requested)).await).await?;
-            let waited = match advanced {
-                Ok(()) if rotated.phase.is_open() => boxed(|| self.await_pending()).await,
-                ended => break (rotated, ended.err()),
-            };
-            match waited {
-                Ok(()) => requested = Requested { id: Some(rotated.id), ..Requested::default() },
-                Err(error) => break (rotated, Some(error)),
+        let command = format!("rotate {}", self.name());
+        loop {
+            let (rotated, advanced) = self.claimed(environment_scope(), &command, async |claimed| boxed(|| attempt(claimed, &requested)).await).await?;
+            let is_waiting = advanced.is_ok() && rotated.phase.is_open();
+            let waited = if is_waiting { boxed(|| self.await_pending()).await } else { advanced };
+            if !is_waiting || waited.is_err() {
+                return Ok((rotated, waited.err()));
             }
-        };
-        rotated.unsupported.iter().for_each(|(address, reason)| tracing::warn!(%address, %reason, "credential rotation requires its supplier"));
-        Ok((rotated, failure))
+            requested = Requested { id: Some(rotated.id), ..Requested::default() };
+        }
     }
 
     fn serves(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool {
@@ -447,22 +482,17 @@ fn permit(refusals: impl IntoIterator<Item = (impl Borrow<Address>, impl fmt::Di
 }
 
 fn keeps(condition: impl fmt::Display) -> String { format!("its machine is {condition}, so it keeps its former credentials. Rotate it again once that machine is in service") }
-fn is_silent(error: &DeploymentError) -> bool { error.find::<SshError>().is_some_and(SshError::is_retryable) }
+fn silence(error: &DeploymentError) -> Option<String> { error.find::<SshError>().filter(|error| error.is_retryable()).map(|error| keeps(format_args!("silent ({})", Report::new(error)))) }
 fn exemption(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Option<String> { Some(state.target(machine.name()).availability).filter(Availability::is_out_of_service).map(keeps) }
 
-fn lent(state: &Snapshot, includes: impl Fn(&Address) -> bool, exemption: impl Fn(&Id<{ Kind::Machine }>) -> Option<String>) -> (BTreeSet<Address>, BTreeMap<Address, String>) {
-    let issued = state.grants.iter().filter(|(_, grant)| grant.leases().any(|(.., lease)| !lease.logins.is_empty()));
-    let served = issued.filter_map(|(object, _)| Some((object, state.services.home(object)?.0)));
-    served.filter(|(object, instance)| includes(object) || includes(&state.services.address(instance))).partition_map(|(object, instance)| match state.writing_machine(instance).and_then(&exemption) {
+fn lent(state: &Snapshot, includes: impl Fn(&Address) -> bool, exemption: impl Fn(&Snapshot, &Id<{ Kind::Machine }>) -> Option<String>) -> (BTreeSet<Address>, BTreeMap<Address, String>) {
+    let issued = state.grants.leases().filter(|(.., lease)| !lease.logins.is_empty());
+    let served = issued.filter_map(|(object, ..)| Some((object, state.services.home(object)?.0)));
+    let kept = |instance: &Name| exemption(state, state.writing_machine(instance)?);
+    served.filter(|(object, instance)| includes(object) || includes(&state.services.address(instance))).partition_map(|(object, instance)| match kept(instance) {
         Some(reason) => Either::Right((object.clone(), reason)),
         None => Either::Left(object.clone()),
     })
-}
-
-fn rolling(state: &Snapshot, concerns: impl Fn(&Id<{ Kind::App }>) -> bool) -> impl Iterator<Item = (Address, String)> {
-    let advice = "Let it complete, pass its step with `release continue`, or take it back with `release abort`, and rotate again";
-    let concerned = state.rollouts().filter(move |(app, ..)| concerns(app));
-    concerned.map(move |(app, request, stage)| (Address::from(&app), format!("still changes its version, and new logins would send it back: {}. {advice}", OpenRollout::new(request, stage))))
 }
 
 fn affected<'held>(instances: impl IntoIterator<Item = &'held Instance>, ReplacedCredentials { machines, meshes, account_key }: &ReplacedCredentials, work: &Rotation) -> BTreeSet<Address> {
@@ -502,4 +532,3 @@ async fn attempt(claimed: &Claimed<'_>, requested: &Requested) -> Result<(Rotate
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use consumers::PendingWork;
-pub use plan::Plan;

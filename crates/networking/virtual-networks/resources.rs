@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zirbana_accounts::{Comparison, Condition, Difference, Identity, Observation, Refusal, SyncStatus};
 
 use crate::topology::NetworkSpec;
@@ -66,6 +67,19 @@ pub struct NetworkCapabilities {
     pub separates_parts: bool = false,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FirewallEffects {
+    pub denies_unlisted: bool = false,
+    pub ends_connections: bool = true,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Egress {
+    pub needs_exit: bool = true,
+    pub routes_into_subnets: bool = true,
+    pub translates_public_addresses: bool = false,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6Ranges {
     External,
@@ -88,19 +102,6 @@ pub enum ExplicitRoutes {
     Machines,
     NatGateways,
     All,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FirewallEffects {
-    pub denies_unlisted: bool = false,
-    pub ends_connections: bool = true,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Egress {
-    pub needs_exit: bool = true,
-    pub reaches_subnets: bool = true,
-    pub takes_public_addresses: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,26 +127,6 @@ pub struct Network {
     pub default: bool,
 }
 
-impl Network {
-    pub fn covers(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, ranges: NetworkRanges) -> bool { self.address_space(prefixes, ipv6, ranges).status() == SyncStatus::Synced }
-
-    fn address_space(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, ranges: NetworkRanges) -> Comparison {
-        let is_assigned = |range: &IpNet| ipv6 && range.addr().is_ipv6();
-        let is_kept = self.prefixes.iter().all(|range| is_assigned(range) || prefixes.iter().any(|wanted| wanted.contains(range)));
-        let is_ranged = match ranges {
-            NetworkRanges::Declared => prefixes.is_subset(&self.prefixes),
-            NetworkRanges::Single => !self.prefixes.is_empty(),
-            NetworkRanges::OfSubnets => self.prefixes.iter().all(is_assigned),
-        };
-        let shrinks = (!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink"));
-        let rows = [
-            (!is_kept || !is_ranged).then(|| (Difference::new("prefixes", prefixes, &self.prefixes), shrinks)),
-            (ipv6 && !self.prefixes.iter().any(is_assigned)).then(|| (Difference::new("ipv6", true, false), None)),
-        ];
-        compared(false, rows)
-    }
-}
-
 impl zirbana_accounts::Resource for Network {
     type Request<'input> = &'input NetworkSpec;
     type Change<'input> = &'input NetworkSpec;
@@ -153,8 +134,22 @@ impl zirbana_accounts::Resource for Network {
 
     const KIND: &'static str = "network";
 
-    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, NetworkCapabilities { ranges, .. }: NetworkCapabilities) -> Comparison {
-        Comparison { is_changing: !found.is_ready(), ..found.observed.address_space(&wanted.prefixes, wanted.ipv6, ranges) }
+    fn compare(found: &Observation<Self>, NetworkSpec { prefixes, ipv6, .. }: &&NetworkSpec, NetworkCapabilities { ranges, .. }: NetworkCapabilities) -> Comparison {
+        let held = &found.observed.prefixes;
+        let is_declared = |range: &IpNet| prefixes.iter().any(|declared| declared.contains(range));
+        let own = held.iter().filter(|range| range.addr().is_ipv4() || is_declared(range)).collect::<BTreeSet<_>>();
+        let (is_kept, is_numbered) = (own.iter().all(|range| is_declared(range)), held.iter().any(|range| range.addr().is_ipv6() && (*ipv6 || !is_declared(range))));
+        let is_ranged = match ranges {
+            NetworkRanges::Declared => prefixes.is_subset(held),
+            NetworkRanges::Single => !held.is_empty(),
+            NetworkRanges::OfSubnets => true,
+        };
+        let shrinks = |is_wider: bool| is_wider.then_some(Refusal::Unsupported("its address ranges can grow and not shrink"));
+        let rows = [
+            (!is_kept || !is_ranged).then(|| (Difference::new("prefixes", prefixes, &own), shrinks(!is_kept))),
+            (*ipv6 != is_numbered).then(|| (Difference::new("ipv6", ipv6, is_numbered), shrinks(is_numbered))),
+        ];
+        compared(!found.is_ready(), rows)
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.default) }
@@ -317,8 +312,6 @@ pub struct Placement {
     pub network: String,
     #[serde(default)]
     pub subnet: Option<String>,
-    #[serde(default)]
-    pub default_gateway: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -335,7 +328,7 @@ impl TimeoutSeconds {
 
 // --- [ROUTES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RouteTable {
     pub network: String,
     pub subnets: BTreeSet<String>,
@@ -372,17 +365,21 @@ impl zirbana_accounts::Resource for RouteTable {
 
     fn compare(found: &Observation<Self>, request: &RouteTableRequest<'_>, (): ()) -> Comparison {
         let table = &found.observed;
-        let desired = || request.routes.iter().filter_map(|(destination, next_hop)| Some((destination, next_hop.as_ref()?))).collect::<Vec<_>>();
-        let rows = [
-            (!table.subnets.contains(request.subnet)).then(|| (Difference::new("subnets", [request.subnet], &table.subnets), None)),
-            table.changes(request).next().map(|_| (Difference::new("routes", desired(), &table.routes), None)),
-        ];
-        compared(!found.is_ready(), rows)
+        let subnets = (!table.subnets.contains(request.subnet)).then(|| Difference::new("subnets", [request.subnet], &table.subnets));
+        let routes = table.changes(request).map(|change| {
+            let (destination, desired, current) = match change {
+                RouteChange::Write { destination, next_hop, .. } => (destination, Some(next_hop), table.at(destination).filter(|route| route.ready)),
+                RouteChange::Delete(route) => (route.destination, None, Some(route)),
+            };
+            Difference::new(format!("routes.{destination}"), desired, current.and_then(|route| route.next_hop.as_ref()))
+        });
+        Comparison { refusal: None, is_changing: !found.is_ready(), differences: subnets.into_iter().chain(routes).collect() }
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RouteTableRequest<'input> {
+    pub owner: Uuid,
     pub network: &'input str,
     pub subnet: &'input str,
     pub routes: BTreeMap<IpNet, Option<NextHop>>,
@@ -398,7 +395,7 @@ impl RouteTableRequest<'_> {
 pub struct Machine {
     pub identity: Identity,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<uuid::Uuid>,
+    pub owner: Option<Uuid>,
     pub zone: Option<String>,
 }
 
@@ -471,13 +468,7 @@ fn compared(is_changing: bool, rows: impl IntoIterator<Item = Option<(Difference
     Comparison { refusal: refusals.into_iter().flatten().next(), is_changing, differences }
 }
 
-const fn removal(condition: &Condition, is_over: bool) -> SyncStatus {
-    match condition {
-        _ if is_over => SyncStatus::Synced,
-        Condition::Leaving => SyncStatus::Progressing,
-        Condition::Ready | Condition::Pending | Condition::Failed(_) => SyncStatus::OutOfSync,
-    }
-}
+const fn removal(condition: &Condition, is_over: bool) -> SyncStatus { if is_over { SyncStatus::Synced } else { condition.removal() } }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

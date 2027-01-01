@@ -24,9 +24,9 @@ internal sealed record Call(string Builder, Site? Site) : IFields
 {
     public string? Tag { get; init; }
 
-    public string? Reference { get; init; }
-
     public (string Key, object? Value)[] Fields { get; init; } = [];
+
+    public object? this[string key] => Array.Find(Fields, field => field.Key == key).Value;
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => Fields;
 }
@@ -38,9 +38,15 @@ internal sealed class Owned
     public IEnumerable Rows { get; }
 
     public static Owned? Of<T>(Dictionary<string, T>? rows) =>
-        rows is null ? null : new(rows.ToDictionary(static row => row.Key, static row => Choice.Unwrap(row.Value), StringComparer.Ordinal));
+        rows is null ? null : new(rows.ToDictionary(static row => row.Key, static row => Declared(row.Value), StringComparer.Ordinal));
 
-    public static Owned? Of<T>(IEnumerable<T>? rows) => rows is null ? null : new(rows.Select(static row => Choice.Unwrap(row)).ToArray());
+    public static Owned? Of<T>(IEnumerable<T>? rows) => rows is null ? null : new(rows.Select(static row => Declared(row)).ToArray());
+
+    private static object? Declared(object? value) => Choice.Unwrap(value) switch
+    {
+        Setting setting => setting.Producer,
+        var row => row,
+    };
 }
 
 // --- [CHOICES]
@@ -94,42 +100,12 @@ public static class OneOrMany
     public static OneOrMany<T> Create<T>(ReadOnlySpan<T> items) where T : notnull => new(items.ToArray());
 }
 
-// --- [PARTS]
-
-public abstract class Part
-{
-    private readonly string _field;
-    private readonly bool _isSingle;
-    private readonly Declaration _value;
-
-    private protected Part(string field, Declaration value, bool isSingle) => (_field, _value, _isSingle) = (field, value, isSingle);
-
-    internal static IEnumerable<(string Key, object? Value)> Fields(string builder, IEnumerable<Part>? parts) =>
-        (parts ?? []).GroupBy(static part => part._field, StringComparer.Ordinal).Select(group => (group.Key, group.ToArray() switch
-        {
-            [{ _isSingle: true } only] => (object?)only._value,
-            [{ _isSingle: true } first, ..] => throw new ArgumentException($"{builder}() takes one {first._value.Call.Builder}"),
-            var listed => Owned.Of(listed.Select(static part => part._value)),
-        }));
-}
-
 // --- [DECLARATIONS]
-
-internal interface IProducer
-{
-    string Name { get; }
-
-    string? Address { get; }
-
-    string? Segment { get; }
-
-    IProducer At(string address);
-}
 
 internal interface IRecorded;
 
 [StackTraceHidden]
-public abstract class Declaration : IProducer
+public abstract class Declaration
 {
     private string? _address;
 
@@ -137,26 +113,17 @@ public abstract class Declaration : IProducer
 
     internal Call Call { get; }
 
-    internal string? Reference => Call.Reference ?? _address;
+    internal string? Reference => Identity ?? (Segment is { } segment && Call["name"] is string name ? $"{segment}:{name}" : _address);
 
     internal virtual string? Segment => null;
 
     internal virtual Declaration Sole => this;
 
-    string IProducer.Name => ToString();
+    internal string? Address => _address ?? Identity;
 
-    string? IProducer.Address => _address ?? (Call.Tag is null ? Call.Reference : null);
-
-    string? IProducer.Segment => Segment;
+    private string? Identity => Call.Tag is null ? Call["id"] as string : null;
 
     public sealed override string ToString() => Reference ?? $"{Call.Builder}(...)";
-
-    IProducer IProducer.At(string address)
-    {
-        Declaration selected = (Declaration)MemberwiseClone();
-        selected._address = address;
-        return selected;
-    }
 
     // --- [ROWS]
 
@@ -176,19 +143,41 @@ public abstract class Declaration : IProducer
 
     private protected PrivateExpression PrivateField(string name) => new(Field(name));
 
-    private protected T Select<T>(T producer) where T : class, IProducer => Keys(producer) switch
+    private protected T Select<T>(T part) where T : Declaration => Keys(part) switch
     {
-        [var key] => (T)producer.At($"{Reference}/{producer.Segment}:{key}"),
-        var keys => throw new ArgumentException($"{this} declares {producer.Name} {Under(keys, "Declare one for each key")}"),
+        [var key] => (T)part.At($"{Reference}/{part.Segment}:{key}"),
+        var keys => throw new ArgumentException($"{this} declares {part} {Under(keys, "Declare one for each key")}"),
     };
+
+    private Declaration At(string address)
+    {
+        Declaration selected = (Declaration)MemberwiseClone();
+        selected._address = address;
+        return selected;
+    }
+
+    private protected IReadOnlyDictionary<string, T> Children<T>(string field, string kind, string implied, Func<Call, T> create)
+    {
+        IEnumerable<string> names = Call[field] is IDictionary { Count: > 0 } rows ? rows.Keys.Cast<string>() : [implied];
+        return names.ToDictionary(static name => name, name => create(new(kind, null) { Fields = [("id", $"{Identity}/{kind}:{name}")] }), StringComparer.Ordinal);
+    }
 
     private protected T Only<T>(string field, IReadOnlyDictionary<string, T> children) =>
         children.Count == 1 ? children.Values.Single() : throw new ArgumentException($"{this} has several {field}. Choose {string.Join(" or ", children.Keys)}");
 
     // --- [CONVERSIONS]
 
-    internal static Dictionary<string, T> Children<T>(string parent, string kind, string implied, IReadOnlyCollection<string>? names, Func<Call, T> create) =>
-        (names is { Count: > 0 } ? names : [implied]).ToDictionary(static name => name, name => create(new(kind, null) { Reference = $"{parent}/{kind}:{name}" }), StringComparer.Ordinal);
+    internal static IEnumerable<(string Key, object? Value)> Parts(string builder, IEnumerable<object>? parts, params (string Field, Type Kind, bool IsSingle)[] fields)
+    {
+        ILookup<Type, object> given = (parts ?? []).ToLookup(static part => part.GetType());
+        return fields.Select(field => (field.Field, given[field.Kind].ToArray() switch
+        {
+            [] => (object?)null,
+            [var only] when field.IsSingle => only,
+            [Declaration first, ..] when field.IsSingle => throw new ArgumentException($"{builder}() takes one {first.Call.Builder}"),
+            var listed => Owned.Of(listed),
+        }));
+    }
 
     internal static object? SoleOf(object? value) => Choice.Unwrap(value) is Declaration declaration ? declaration.Sole : Choice.Unwrap(value);
 

@@ -48,18 +48,11 @@ pub async fn observe<'keys>(machine: &Machine, owner: &str, keys: impl IntoItera
 pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str, String>) -> Result<bool, MachineError> {
     const WRITE: &str = r#"
         write() {
-            column=$1
-            shift
-            while test "$#" -gt 0; do
-                eval "value=\$$column"
-                printf '%s\n' "$value" 2>/dev/null >"$1" || { refusal="$1 does not take \`$value\`"; return 1; }
-                shift 3
+            printf %s "$1" | while IFS== read -r path value; do
+                printf '%s\n' "$value" 2>/dev/null >"$path" || { echo "$path does not take \`$value\`" >&2; exit 1; }
             done
         }
-        write 2 "$@" && exit
-        printf '%s\n' "$refusal" >&2
-        write 3 "$@"
-        exit 1"#;
+        write "$1" || { write "$2"; exit 1; }"#;
     let (root, profile, observation) = (machine.root(), profile_path(owner), observe(machine, owner, settings.keys().copied()).await?);
     match settings.keys().filter(|key| !observation.live.contains_key(*key)).collect::<Vec<_>>().as_slice() {
         [] => (),
@@ -70,16 +63,13 @@ pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str,
     if let Some((key, (other, value))) = contradiction {
         return Err(machine.failed(format!("keep {key} in `{}`, as `{}` sets it to `{value}`", profile.display(), other.display()), None));
     }
-    let outdated =
-        settings.iter().filter_map(|(key, desired)| observation.live.get(key).filter(|former| **former != normalized(desired)).map(|former| [kernel_path(key), desired.clone(), former.clone()]));
-    let changes = outdated.flatten().collect::<Vec<_>>();
+    let outdated = settings.iter().filter_map(|(key, desired)| {
+        let (path, former) = (kernel_path(key), observation.live.get(key).filter(|former| **former != normalized(desired))?);
+        Some((format!("{path}={desired}\n"), format!("{path}={former}\n")))
+    });
+    let (changes, former): (Vec<_>, Vec<_>) = outdated.unzip();
     let content = self::profile(settings).map_or(Content::Absent, |bytes| Content::file(bytes, 0o644));
-    let writing = async {
-        match changes.as_slice() {
-            [] => Ok(()),
-            changes => root.exec(detached(WRITE).args(changes)).await.map(drop),
-        }
-    };
+    let writing = async { if changes.is_empty() { Ok(()) } else { root.exec(detached(WRITE).args([changes.concat(), former.concat()])).await.map(drop) } };
     let (placed, ()) = root.configure([(profile, content)], writing).await?;
     Ok(!changes.is_empty() || !placed.is_empty())
 }

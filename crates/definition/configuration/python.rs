@@ -1,6 +1,5 @@
 use core::iter;
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
 
 use genco::lang::python;
 use genco::quote;
@@ -8,11 +7,11 @@ use genco::tokens::quoted;
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use itertools::Itertools;
 use strum::VariantArray;
-use zirbana::resource::connection::{Encoding, Interface};
+use zirbana::resource::connection::{Audience, Encoding, Interface};
 use zirbana_bindings::format_source;
 use zirbana_bindings::python::{Spelling, blocks, documentation, identifier, union};
 
-use crate::access::{Access, Audience, Entry, Fixtures, Form, LIBRARY, Library, WHOLE, request_words, unions};
+use crate::access::{Access, Entry, Fixtures, Form, LIBRARY, Library, MessageType, WHOLE, request_words, unions};
 use crate::reader::{Files, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -43,25 +42,16 @@ struct Names {
 impl Names {
     fn connection(&self, name: &str) -> python::Tokens { quote!($(python::import(self.connections, name))) }
 
-    fn setting(&self, encoding: Encoding) -> python::Tokens {
-        match encoding {
-            Encoding::Secret | Encoding::Port => self.connection(scalar(encoding)),
-            Encoding::Text | Encoding::Integer | Encoding::Flag => class(scalar(encoding), &self.members),
-        }
-    }
-
-    fn record(&self, interface: Interface, message: Option<&str>) -> python::Tokens {
+    fn record(&self, interface: Interface, message: Option<&MessageType>) -> python::Tokens {
         let record = self.connection(&interface.to_string());
-        match message {
-            Some(message) => quote!($record[$(python::import(".messages", message))]),
-            None => record,
-        }
+        quote!($record$(message.map(|message| -> python::Tokens { quote!([$(python::import(".messages", message.name.as_str()))]) })))
     }
 
     fn entry(&self, entry: &Entry<'_>) -> python::Tokens {
         match &entry.form {
-            Form::Setting(encoding) => self.setting(*encoding),
-            Form::Connection(connection) => self.record(connection.interface, connection.message.as_ref().map(|message| message.name.as_str())),
+            Form::Setting(encoding @ (Encoding::Secret | Encoding::Port)) => self.connection(scalar(*encoding)),
+            Form::Setting(encoding @ (Encoding::Text | Encoding::Integer | Encoding::Flag)) => class(scalar(*encoding), &self.members),
+            Form::Connection { interface, message, .. } => self.record(*interface, message.as_ref()),
         }
     }
 }
@@ -70,14 +60,10 @@ impl Names {
 
 // --- [FILES]
 
-fn render(file: &Path, access: &Access<'_>) -> Files {
-    let connections = (access.library == Library::Embedded).then(|| connections(&access.heading("Connections"), &access.interfaces(), access.audience, iter::empty()));
-    let messages = access.messages.declared().map(|types| module(access, "Messages", &blocks(SPELLING.declarations(types))));
-    let queries = access.queries.map(|queries| queries::render(access, queries)).transpose()?;
-    let clients = access.clients.as_ref().map(|clients| clients::render(&file.with_file_name("clients"), access, clients)).transpose()?;
-    let beside = iter::chain(connections.map(|text| ("connections.py", text)), messages.map(|text| ("messages.py", text))).chain(queries.into_iter().flatten());
-    let beside = beside.map(|(name, text)| (file.with_file_name(name), text));
-    Ok(iter::once((file.to_owned(), reader(access))).chain(beside).chain(clients.into_iter().flatten()).collect())
+fn render(access: &Access<'_>) -> Vec<Files> {
+    let connections = (access.library == Library::Embedded).then(|| access.beside("connections.py", connections(&access.heading("Connections"), &access.interfaces(), access.audience, iter::empty())));
+    let messages = access.messages.declared().map(|types| access.beside("messages.py", module(access, "Messages", &blocks(SPELLING.declarations(types)))));
+    access.files(reader(access), [connections, messages], queries::render, clients::render)
 }
 
 fn library() -> String {
@@ -165,11 +151,10 @@ fn reader(access: &Access<'_>) -> String {
     };
     let input = &quote!(values: $(python::import("collections.abc", "Mapping"))[str, str] | None = None, /);
     let entries = &access.entries.iter().map(|entry| (identifier(entry.key.as_ref()), names.entry(entry), entry)).collect_vec();
-    let schemas = access.entries.iter().filter_map(|entry| Some((entry.variable.as_ref(), &entry.connection()?.message.as_ref()?.schema)));
     let loads = &python::import("json", "loads");
     let tokens: python::Tokens = quote! {
         $("\n")_PROGRAM = $(names.connection("Program"))($(quoted(access.app.as_ref())), {
-            $(for (variable, schema) in schemas => $(quoted(variable)): $loads($(raw_text(&schema.to_string()))),$['\r'])
+            $(for (entry, message) in access.message_types() => $(quoted(entry.variable.as_ref())): $loads($(raw_text(&message.schema.to_string()))),$['\r'])
         })
         $("\n\n")@$(python::import("dataclasses", "dataclass"))(frozen=True, slots=True, kw_only=True)
         class Resources:
@@ -190,10 +175,7 @@ fn reader(access: &Access<'_>) -> String {
 
 fn fixtures(access: &Access<'_>, names: &Names, Fixtures { local, processes }: &Fixtures<'_>) -> python::Tokens {
     let (fixture, loads) = (&names.connection("Fixture"), &python::import("json", "loads"));
-    let leases = access.leases().map(|(entry, connection, lease)| {
-        let record = names.record(lease.interface, connection.message.as_ref().map(|message| message.name.as_str()));
-        (identifier(entry.key.as_ref()), entry, record, raw_text(&lease.request))
-    });
+    let leases = access.leases().map(|(entry, interface, message, request)| (identifier(entry.key.as_ref()), entry, names.record(interface, message), raw_text(request)));
     let leases = &leases.collect_vec();
     let processes = processes.iter().map(|(name, interface)| {
         let record = interface.map_or_else(|| "Unconnected".to_owned(), |interface| interface.to_string());

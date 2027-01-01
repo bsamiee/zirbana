@@ -8,7 +8,7 @@ Use the words of the capability or protocol, and one word for a concept in the R
 - Qualify an ambiguous name with what the caller needs (`RecordSet`, `RecordKey`). The module path provides the rest
 - Name a capability with a specific noun in place of `Manager`, `Helper` or `Info`
 - Use verbs for operations, and `is` or `has` for predicates (`RecordSet::is_proxied`)
-- Use one name across implementations. Distinguish operations with different effects, as `Supplier` does with `create` and `recover`
+- Use one name across implementations. Distinguish operations with different effects, as `Supplier` does with `remove` and `release`
 - Keep the spelling of a provider at the wire and SDK boundary. Public operations across providers use the terms of the shared contract
 - Use field terms for packages and directories. The product name belongs in the package identifier or executable name alone
 - Name a file for its primary declaration or the concept its declarations share

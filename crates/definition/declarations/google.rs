@@ -8,7 +8,7 @@ use crate::declaration::Body;
 
 crate::declaration::types! {
     /// Image and network of a Compute Engine instance to create.
-    Launch from serde_json::Value;
+    Launch;
     /// Region or zone that keeps the files of a Filestore instance.
     Location;
     Compute by compute;
@@ -17,7 +17,7 @@ crate::declaration::types! {
     Vpc by vpc;
     SecretManager by secret_manager;
     Storage by storage;
-    Dns by dns;
+    Dns by dns at fixed;
 }
 
 impl Launch {
@@ -86,8 +86,6 @@ impl Storage {
 }
 
 impl Dns {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", credential)) }

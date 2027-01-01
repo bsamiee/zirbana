@@ -39,7 +39,12 @@ impl Part {
     pub(crate) async fn write(self, root: &Partition, value: Option<u8>) -> Result<(), StateFailure> {
         match (self, value) {
             (Self::Partition(path), Some(value)) => claim(&descendant(root, path)).await?.during(async |claim| record(claim, value).await).await,
-            (Self::Partition(path), None) => claim(&descendant(root, path)).await?.reset().await,
+            (Self::Partition(path), None) => {
+                let (place, former) = (descendant(root, path), descendant(root, path).location().await?);
+                claim(&place).await?.reset().await?;
+                assert_ne!(place.location().await?, former, "a plan from before the reset of {place} would fit");
+                Ok(())
+            }
             (Self::Document(path), Some(value)) => document(root, path).write(&text(value)).await,
             (Self::Document(path), None) => document(root, path).remove().await,
         }

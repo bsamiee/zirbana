@@ -94,7 +94,7 @@ fn an_address_is_assigned_unless_another_writer_takes_the_interface_over_meanwhi
         let subscription = &azure()?;
         let (addresses, machine): (&dyn Supplier<Address>, _) = (subscription, found::<Machine>(subscription, "web").await?);
         let place = Placement { machine: &machine, interface: None };
-        let sent = addresses.change(&owned(&found(addresses, "front").await?), &attachments::Change::Attach { to: place, .. }, Uuid::new_v4()).await;
+        let sent = addresses.change(&owned(&found(addresses, "front").await?), &attachments::Change::Attach { to: place, .. }, Uuid::new_v4(), addresses.limits().step).await;
         let card = subscription.client.find::<Resource<NetworkInterface>>(&subscription.url(NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
         let assigned = card.properties.ip_configurations.first().and_then(|address| address.properties.public_ip_address.as_ref()?.id.as_deref());
         assert_eq!(assigned.map(str::to_ascii_lowercase).as_deref().zip(card.tag("team")), is_ours.then_some((FRONT, "billing")), "the address and the tag of the other writer: {sent:?}");

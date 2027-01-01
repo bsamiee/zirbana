@@ -45,10 +45,9 @@ async fn statistics_report_usage_while_running_and_exit_state_until_removal() ->
     let shop = Shop::open("statistics")?;
     let id = shop.install(&on(shop.echoing("web"), HostConfig { memory: Some(64 << 20), ..HostConfig::default() })).await?;
     let mut usage = pin!(shop.usage(&id, Duration::from_secs(2)));
-    let first = usage.next().await.ok_or("the samples ended")?.sample?.ok_or("Docker sent no sample")?;
-    let ContainerUsage { container, sample } = shop.statistics(&id, Some(&first), Instant::now() + ENDING).await;
-    let later = sample?.ok_or("Docker took no sample of a running container")?;
-    let limit = container?.memory_limit_bytes;
+    let first = usage.next().await.ok_or("the samples ended")?.sample.0?.ok_or("Docker sent no sample")?;
+    let running = shop.statistics(&id, Some(&first), Instant::now() + ENDING).await;
+    let (limit, later) = (running.container.0?.memory_limit_bytes, running.sample.0?.ok_or("Docker took no sample of a running container")?);
     assert!(later.time > first.time && later.cores.is_some_and(|cores| cores.since == first.time && cores.total >= 0.0), "cores between {first:?} and {later:?}");
     assert!(later.memory.is_some_and(|memory| memory.used_bytes > 0 && Some(memory.used_bytes) < limit) && later.tasks == Some(1) && later.networks.is_some_and(|held| held.len() == 1), "{limit:?}");
     let memory = shop.memory(&id).await?.ok_or("Docker measured no memory")?;
@@ -58,10 +57,10 @@ async fn statistics_report_usage_while_running_and_exit_state_until_removal() ->
     shop.stop(&id).await?;
     assert!(!is_running().await?, "{id} was stopped");
     let ended = shop.statistics(&id, Some(&first), Instant::now() + ENDING).await;
-    assert_matches!((ended.sample, ended.container), (Ok(None), Ok(held)) if held.exit.is_some() && held.finished.is_some());
+    assert_matches!((ended.sample.0, ended.container.0), (Ok(None), Ok(held)) if held.exit.is_some() && held.finished.is_some());
     shop.remove(&id).await?;
     assert_eq!(shop.memory(&id).await?, None, "{id} was removed");
-    let gone = shop.statistics(&id, None, Instant::now() + ENDING).await;
-    assert_matches!((gone.sample, gone.container), (Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })), Err(DockerError::Missing { .. })));
+    let ContainerUsage { container, sample } = shop.statistics(&id, None, Instant::now() + ENDING).await;
+    assert_matches!((sample.0, container.0), (Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })), Err(DockerError::Missing { .. })));
     Ok(())
 }

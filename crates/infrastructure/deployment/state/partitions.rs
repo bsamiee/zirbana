@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use zirbana::reference::{Address, Id, Kind, RecordedName, Rewrite};
+use uuid::Uuid;
+use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedName, Rewrite};
+use zirbana_state::exchange::{Lease, Ledger};
 
+use super::grants::Backends;
 use super::record::{Instance, Record};
 use super::releases::Releases;
 use super::volumes::{VolumeKey, Volumes};
@@ -29,6 +32,10 @@ where for<'id> Address: From<&'id Self>
 
 impl<V> Located<V> for VolumeKey {
     fn address(&self, _: &V) -> Address { self.into() }
+}
+
+impl Located<Lease<Backends>> for (Address, Uuid, EnvironmentAddress) {
+    fn address(&self, _: &Lease<Backends>) -> Address { self.0.clone() }
 }
 
 impl Located<Instance> for RecordedName {
@@ -66,7 +73,7 @@ impl<T: Ord> Partitioned for BTreeSet<T> {
 }
 
 macro_rules! entries_of {
-    ($($holder:ident { $($entries:tt),+ })+) => {$(
+    ($($holder:ty { $($entries:tt),+ })+) => {$(
         impl Partitioned for $holder {
             fn parts(self) -> impl Iterator<Item = (Address, Self)> {
                 gen move { $(for (address, entries) in self.$entries.parts() { yield (address, filled(|part: &mut Self| part.$entries = entries)); })+ }
@@ -82,6 +89,7 @@ macro_rules! entries_of {
 }
 
 entries_of! {
+    Ledger<Backends> { leases }
     Record { instances }
     Releases { 0 }
     Volumes { stored, moves }
@@ -150,6 +158,10 @@ macro_rules! partitioned {
 
         impl $crate::definition::disclosure::Disclose for $name {
             fn disclosed(self) -> Self { Self { $($($field: $crate::state::partitions::$report(self.$field),)?)+ ..Self::default() } }
+        }
+
+        impl From<$name> for $crate::definition::disclosure::Withheld<$name> {
+            fn from(state: $name) -> Self { $crate::definition::disclosure::Disclose::withheld(state) }
         }
     };
 }

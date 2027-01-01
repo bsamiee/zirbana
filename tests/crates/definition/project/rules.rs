@@ -17,7 +17,7 @@ fn compilation_reports_all_refusals_and_related_declarations_at_their_source_lin
     marked: &str,
 ) -> Result<(), Box<dyn Error>> {
     let (stated, places) = Places::read(marked)?;
-    let Err(DocumentError::Rules { document, refusals }) = Document::decode(stated.to_string().as_bytes())?.compile() else { return Err("no rule violations".into()) };
+    let Err(DocumentError { document, refusals }) = Document::decode(stated.to_string().as_bytes())?.compile() else { return Err("no rule violations".into()) };
     let located = places.map()?.locate(&document, None, refusals);
     let refused = located.iter().filter_map(|found| places.found(found.position.as_ref())).sorted_unstable().collect_vec();
     let related = located.iter().flat_map(|found| &found.related).sorted_unstable().dedup().filter_map(|position| places.found(Some(position))).sorted_unstable().collect_vec();

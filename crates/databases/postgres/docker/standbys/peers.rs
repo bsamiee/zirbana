@@ -1,14 +1,13 @@
-use core::mem;
 use std::{collections::BTreeMap, io};
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use sqlx::{ConnectOptions, PgConnection};
 use tokio::time::timeout;
-use url::Host;
 use zirbana_docker::DockerError;
-use zirbana_machine::{Endpoint, Forward, Machine};
+use zirbana_machine::{Endpoint, Forward};
 
+use super::ReplicatedServer;
 use crate::connection::Connection;
 use crate::errors::PostgresError;
 use crate::replication::{Address, DataDirectory, Member, MemberName, Membership, Mode, Verdict};
@@ -18,7 +17,7 @@ use crate::statistics::Sample;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-pub struct WriterLocks(BTreeMap<MemberName, Held>);
+pub(super) struct WriterLocks(BTreeMap<MemberName, Held>);
 
 #[derive(Debug)]
 struct Held {
@@ -28,47 +27,37 @@ struct Held {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Membership {
-    pub(super) async fn judge(&self, from: &Machine, data: &DataDirectory, locks: &mut WriterLocks) -> (Verdict, BTreeMap<MemberName, Result<Member, PostgresError>>) {
-        let former = mem::take(locks);
-        let (held, answers) = match (data.mode, data.is_running) {
-            (Mode::Writing, _) | (Mode::Waiting, false) => self.hold(from, former).await,
-            (Mode::Waiting, true) | (Mode::Following | Mode::Diverged, _) => (WriterLocks::default(), self.ask(from).await),
-        };
+impl ReplicatedServer<'_> {
+    pub(super) async fn judge(&self, data: &DataDirectory, locked: Mode, former: WriterLocks) -> (Verdict, BTreeMap<MemberName, Result<Member, PostgresError>>, WriterLocks) {
+        let (held, answers) = if data.mode == locked { self.hold(former).await } else { (WriterLocks::default(), self.ask().await) };
         let verdict = data.judge(&answers);
-        *locks = if verdict.mode() == Mode::Writing { held } else { WriterLocks::default() };
-        (verdict, answers)
+        let locks = if verdict.mode() == Mode::Writing { held } else { WriterLocks::default() };
+        (verdict, answers, locks)
     }
 
-    pub(super) async fn ask(&self, from: &Machine) -> BTreeMap<MemberName, Result<Member, PostgresError>> {
-        let asking = self.others.iter().map(async |(name, address)| {
-            let answer = self.reach(from, address, async |connection| Member::observe(connection).await).await;
+    pub(super) async fn ask(&self) -> BTreeMap<MemberName, Result<Member, PostgresError>> {
+        let asking = self.membership.others.iter().map(async |(name, address)| {
+            let answer = self.reach(address, async |connection| Member::observe(connection).await).await;
             (name.clone(), answer.and_then(|member| identified(name, member)))
         });
         join_all(asking).await.into_iter().collect()
     }
 
-    pub(super) async fn reserve_wal(&self, from: &Machine, source: &MemberName) -> Result<(), PostgresError> {
-        self.reach(from, self.address(source)?, async |connection| {
+    pub(super) async fn reserve_wal(&self, source: &MemberName) -> Result<(), PostgresError> {
+        let Membership { name, .. } = self.membership;
+        self.reach(self.membership.address(source)?, async |connection| {
             let dropping = sqlx::query("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1::text AND invalidation_reason IS NOT NULL");
-            dropping.bind(self.name.to_string()).execute(&mut *connection).await?;
+            dropping.bind(name.to_string()).execute(&mut *connection).await?;
             let creating = sqlx::query("SELECT pg_create_physical_replication_slot($1::text::name, true) WHERE NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1::text)");
-            Ok(creating.bind(self.name.to_string()).execute(connection).await.map(drop)?)
+            Ok(creating.bind(name.to_string()).execute(connection).await.map(drop)?)
         })
         .await
     }
 
-    pub(super) fn conninfo_of(&self, member: &MemberName) -> Result<String, PostgresError> { Ok(self.parameters(&[self.address(member)?], "any", None)) }
-
-    pub(super) fn sender(&self, member: &MemberName) -> Option<String> {
-        let address = self.others.get(member)?;
-        Some(format!("{}:{}", unbracketed(&address.host), self.connection(address).reached_port()))
-    }
-
-    async fn hold(&self, from: &Machine, WriterLocks(mut sessions): WriterLocks) -> (WriterLocks, BTreeMap<MemberName, Result<Member, PostgresError>>) {
-        let others = self.others.iter().map(|(name, address)| (name, address, sessions.remove(name))).collect_vec();
+    async fn hold(&self, WriterLocks(mut sessions): WriterLocks) -> (WriterLocks, BTreeMap<MemberName, Result<Member, PostgresError>>) {
+        let others = self.membership.others.iter().map(|(name, address)| (name, address, sessions.remove(name))).collect_vec();
         let holding = others.into_iter().map(async |(name, address, session)| {
-            let held = self.within_silence(self.hold_member(from, name, address, session)).await;
+            let held = self.within_silence(self.hold_member(name, address, session)).await;
             let (session, answer) = held.map_or_else(|failure| (None, Err(failure)), |(session, member)| (Some(session), Ok(member)));
             (session.map(|session| (name.clone(), session)), (name.clone(), answer))
         });
@@ -76,12 +65,12 @@ impl Membership {
         (WriterLocks(sessions.into_iter().flatten().collect()), answers)
     }
 
-    async fn hold_member(&self, from: &Machine, name: &MemberName, address: &Address, held: Option<Held>) -> Result<(Held, Member), PostgresError> {
+    async fn hold_member(&self, name: &MemberName, address: &Address, held: Option<Held>) -> Result<(Held, Member), PostgresError> {
         const HOLD: &str = "SELECT pg_try_advisory_lock(hashtextextended('writer', 0))";
         let mut held = match held {
             Some(held) => held,
             None => {
-                let (connection, way) = self.reached(from, address).await?;
+                let (connection, way) = self.reached(address).await?;
                 Held { session: connection.options()?.options([("idle_session_timeout", "0")]).connect().await?, _way: way }
             }
         };
@@ -90,28 +79,33 @@ impl Membership {
         Ok((held, Member { is_held: member.is_held || !is_own, ..member }))
     }
 
-    async fn reached<'member>(&'member self, from: &Machine, address: &'member Address) -> Result<(Connection<'member>, Option<Forward>), PostgresError> {
-        let connection = self.connection(address);
-        let endpoint = match (connection.address, connection.host) {
-            (Some(resolved), _) => Endpoint::Tcp(resolved),
-            (None, Host::Ipv4(host)) => Endpoint::Tcp((*host, connection.port.get()).into()),
-            (None, Host::Ipv6(host)) => Endpoint::Tcp((*host, connection.port.get()).into()),
-            (None, Host::Domain(host)) => Endpoint::Named { host: host.clone(), port: connection.port.get() },
-        };
+    async fn reached<'member>(&'member self, address: &'member Address) -> Result<(Connection<'member>, Option<Forward>), PostgresError> {
+        let (from, connection) = (&self.container.docker.host().machine, self.membership.connection(address));
+        let endpoint = connection.address.map_or_else(|| Endpoint::Named { host: unbracketed(connection.host), port: connection.port.get() }, Endpoint::Tcp);
         let way = OptionFuture::from((!from.is_local()).then(|| from.forward(endpoint))).await.transpose().map_err(DockerError::from)?;
         Ok((Connection { address: way.as_ref().map_or(connection.address, |way| Some(way.address)), ..connection }, way))
     }
 
-    async fn reach<T>(&self, from: &Machine, address: &Address, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+    async fn reach<T>(&self, address: &Address, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let reaching = async {
-            let (connection, _way) = self.reached(from, address).await?;
+            let (connection, _way) = self.reached(address).await?;
             connection.with_session(run).await
         };
         self.within_silence(reaching).await
     }
 
     async fn within_silence<T>(&self, answering: impl Future<Output = Result<T, PostgresError>>) -> Result<T, PostgresError> {
-        timeout(self.silence, Box::pin(answering)).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {:?}", self.silence)).into()))
+        let silence = self.membership.silence;
+        timeout(silence, Box::pin(answering)).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {silence:?}")).into()))
+    }
+}
+
+impl Membership {
+    pub(super) fn conninfo_of(&self, member: &MemberName) -> Result<String, PostgresError> { Ok(self.parameters(&[self.address(member)?], "any", None)) }
+
+    pub(super) fn sender(&self, member: &MemberName) -> Option<String> {
+        let address = self.others.get(member)?;
+        Some(format!("{}:{}", unbracketed(&address.host), self.connection(address).reached_port()))
     }
 
     fn address(&self, member: &MemberName) -> Result<&Address, PostgresError> {

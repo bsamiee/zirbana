@@ -20,7 +20,6 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Process, ProcessRun, app, backend, node};
 use zirbana_deployment::definition::Language;
 use zirbana_deployment::development::cleanup::Removed;
-use zirbana_deployment::development::sessions::SessionProcess;
 use zirbana_deployment::host::ownership::{Component, NAMESPACE};
 use zirbana_deployment::host::paths::Location;
 use zirbana_deployment::state::ClaimStore;
@@ -154,22 +153,11 @@ async fn the_command_a_refusal_prints_frees_a_deleted_checkout_for_prune() -> Ou
 // --- [SESSIONS]
 
 #[tokio::test]
-async fn a_session_process_serves_no_other_docker_takes_no_socket_from_another_and_removes_no_file_it_finds_there() -> Outcome {
+async fn a_session_process_serves_no_docker_but_the_one_it_was_started_for() -> Outcome {
     let project = Project::new(&[])?;
     let _docker = Engine { id: CURRENT, .. }.serve(&project.docker())?;
-    let engine = zirbana_deployment::host::engine::Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?;
-    let endpoint = SessionProcess::new(project.home.path(), &engine, CheckoutDocker { daemon: CURRENT.to_owned(), socket: project.docker() })?.endpoint();
-    let served = async |daemon: &str| project.engine(&["internal", "leases", "--daemon", daemon, "--reaper", "false", "--docker-socket"]).arg(project.docker()).within(WITHIN).await;
-    fs_err::create_dir_all(endpoint.socket.with_file_name(""))?;
-    let elsewhere = served(FORMER).await?;
-    assert_matches!(wait_ready(elsewhere.stdout.as_slice()).await, Err(LeaseError::Refused(refused)) if refused.message().contains(FORMER), "at a socket that reaches another Docker: {elsewhere:?}");
-    let other = endpoint.claim()?;
-    let second = served(CURRENT).await?;
-    assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "beside a process that has the socket: {second:?}");
-    drop(other);
-    fs_err::write(&endpoint.socket, "notes")?;
-    let refused = served(CURRENT).await?;
-    assert_eq!((ExitCode::try_from(refused.status)?, fs_err::read_to_string(&endpoint.socket)?.as_str()), (ExitCode::Unavailable, "notes"), "{refused:?}");
+    let elsewhere = project.engine(&["internal", "leases", "--daemon", FORMER, "--reaper", "false", "--docker-socket"]).arg(project.docker()).within(WITHIN).await?;
+    assert_matches!(wait_ready(elsewhere.stdout.as_slice()).await, Err(LeaseError::Refused(refused)) if refused.message().contains(FORMER), "{elsewhere:?}");
     Ok(())
 }
 

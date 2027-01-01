@@ -22,5 +22,5 @@ pub mod zones;
 
 pub use changes::{RecordChange, Write};
 pub use errors::DnsError;
-pub use publications::{Cached, Convergence, Ownership, Progress, Publication, Stage};
+pub use publications::{Cached, Ownership, Progress, Publication, Stage};
 pub use zones::{ZoneClient, ZoneProvider};

@@ -5,7 +5,7 @@ use std::io;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use russh::Channel;
-use russh::client::{Config, Msg};
+use russh::client::{ChannelOpenHandle, Config, Msg};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional, copy_buf, join, sink};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::io::simplex;
@@ -16,7 +16,7 @@ use crate::client::{Client, Connection};
 use crate::endpoint::Endpoint;
 use crate::errors::SshError;
 use crate::sessions::relay;
-use crate::transport::{CancellableStream, IncomingConnection, RemoteListener};
+use crate::transport::{CancellableStream, RemoteListener};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +44,7 @@ impl Forward {
 pub struct Listener {
     listening: Forward,
     client: Client,
-    connections: mpsc::UnboundedReceiver<IncomingConnection>,
+    connections: mpsc::UnboundedReceiver<(Channel<Msg>, ChannelOpenHandle)>,
 }
 
 impl Listener {
@@ -88,7 +88,7 @@ impl Client {
         opening.await.map_err(io::Error::from)?
     }
 
-    async fn accept(&self, IncomingConnection { channel, reply }: IncomingConnection) -> impl AsyncRead + AsyncWrite + Send + Unpin + use<> {
+    async fn accept(&self, (channel, reply): (Channel<Msg>, ChannelOpenHandle)) -> impl AsyncRead + AsyncWrite + Send + Unpin + use<> {
         let stream = self.stream(channel);
         reply.accept().await;
         stream

@@ -13,13 +13,10 @@ use zirbana_configuration::{Inputs, SourceTree};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let document = Document::decode(&std::fs::read("document.json")?)?;
-    let tree = SourceTree { root: Path::new("."), .. };
-    let mut files = Vec::new();
-    for (app, reader) in tree.locate(&document.apps, |_, _| None).await? {
-        let rendered = reader?.render(&document, app, Inputs { .. }).map_err(|refusals| refusals.first().clone())?;
-        files.extend(rendered.into_iter().map(|(path, text)| (app.id.name(), path, text)));
-    }
-    let written = tree.write(&document.apps, files).await?;
+    let tree = SourceTree { root: Path::new("."), document: &document, .. };
+    let readers = tree.locate(&document.apps).await?;
+    let files = tree.render(readers, Inputs { .. }).await?;
+    let written = tree.write(files).await?;
     written.files.iter().for_each(|path| println!("{}", path.display()));
     Ok(())
 }
@@ -29,7 +26,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## [01]-[SOURCES]
 
-`locate` returns each app's result in input order. `SourceTree::bound` limits concurrent app discovery and compiler processes. Apps with an existing image or Dockerfile read environment variables directly and have no generated file.
+`SourceTree::document` is the whole definition, also when you read or write some of its apps. What the other apps declare decides the files of an app that calls them.
+
+`locate` returns each app's result in input order, and `render` takes them as they are. `RenderErrors` then holds every refusal of all apps, each with the address it concerns. `SourceTree::bound` limits concurrent app discovery, compilers and generators of one call. Apps with an existing image or Dockerfile read environment variables directly and have no generated file.
 
 Each project answers for itself, in the form its own tools use:
 
@@ -42,7 +41,7 @@ Each project answers for itself, in the form its own tools use:
 
 `ProjectError` names the `path` at fault, with a `reason` for people and a `kind` for programs. `InvalidInput` asks the author for a change, such as in a project that leaves the generated file out. `Other` is a tool that is missing or gave no answer.
 
-For a C# app with a private project SDK, supply its build secrets through the second argument to `locate`, a function of the app and the ID of a secret. MSBuild receives each as an environment variable of that ID. A missing value affects only the app that requests it.
+For a C# app with a private project SDK, supply its build secrets through `SourceTree::secret`, such as `Some(&|_, id| std::env::var(id.to_string()).ok())`. MSBuild receives each as an environment variable of that ID. A missing value affects only the app that requests it.
 
 These programs have to be installed:
 - Node 26 or later and TypeScript 7.1 or later, for Node apps with a `tsconfig.json` or `jsconfig.json`
@@ -67,7 +66,7 @@ These programs have to be installed:
 
 Other files can stand beside the reader, for its [connection types](#031-connection_types) and [messages](#04-messages). They move and go with it. `write` adds a `.gitignore` beside them. Switching between JavaScript and TypeScript in one folder keeps that rule. Delete it to commit the reader. Regeneration preserves that choice.
 
-Git ignores the folder of the record too, except for a `Cargo.lock`, which belongs in the repository. Pass every app of the definition with the files you write now. A recorded file goes when its app disappears, switches to a Dockerfile or existing image, or moves its file elsewhere. Files of the other apps stay.
+Git ignores the folder of the record too, except for a `Cargo.lock`, which belongs in the repository. Files of the apps you leave out of a call stay. A recorded file goes when its app disappears from the definition, switches to a Dockerfile or existing image, or moves its file elsewhere.
 
 `Written::removed` lists the files that went. `Written::kept` also lists a folder that stays because it holds other files. The record forgets both. Runs that write in one `root` at once wait for each other.
 
@@ -214,13 +213,13 @@ Unknown cases keep their whole content, so a worker can store them or pass them 
 
 ## [05]-[SQL_QUERIES]
 
-Give `Reader::render` the SQL statements of a server app in `Inputs::queries`, each with its [description](../../databases/postgres/README.md#061-statement_description) from PostgreSQL. It then also writes a file with a typed function for each, grouped by resource. The functions are for [Postgres.js, Psycopg, Npgsql or `sqlx`](../../../docs/design/postgresql.md#07-named_queries). It returns every `RenderError` of the statements together: repeated columns, names that become one, types `sqlx` cannot read with the features of the app, and an app without `sqlx`.
+Give `SourceTree::render` the SQL statements of server apps in `Inputs::queries`, each with its app, its database and its [description](../../databases/postgres/README.md#061-statement_description) from PostgreSQL. It then also writes a file with a typed function for each, grouped by resource. The functions are for [Postgres.js, Psycopg, Npgsql or `sqlx`](../../../docs/design/postgresql.md#07-named_queries). A `RenderError` of the statements tells of repeated columns, names that become one, types `sqlx` cannot read with the features of the app, or an app without `sqlx`.
 
 ## [06]-[LANGUAGES]
 
 `Reader` is where a file goes and in which `Language`. What it contains is computed once from the definition: resources, settings, processes, messages and queries, with what a test can lease of them. Each language has one `Layout`, which states its file names and the function that turns this description into files. Queries go through one `Driver` per language, which says how a PostgreSQL type is sent and read.
 
-Calls of a described process are decided once too, in `openapi`: the arguments with their types, what a call accepts, and each answer and event as a case with its name, key and description. Languages state how they spell these, and which type bytes have in each place.
+Calls of a described process are decided once too, in `openapi`. Everything a caller sends is a parameter with its place: path, query, header, cookie, field of a form, or body. Each answer and each event is a case with its name, key and description. Languages state how they spell these, and which type bytes have in each place.
 
 - New kinds of resources are an `Interface` of the [project model](../project/README.md). All languages write their connection from there
 - Code that is equal for all apps stands in whole files, such as `typescript/reading.js`. Languages copy them unchanged and add what differs
@@ -229,18 +228,18 @@ Calls of a described process are decided once too, in `openapi`: the arguments w
 
 ## [07]-[DESCRIPTIONS]
 
-`SourceTree::interfaces` reads what the processes of an app answer, from the `api` they declare: an OpenAPI document with the files it refers to, or a folder of `.proto` files. Each `Interface` has a digest that changes with its calls. `refresh_interfaces` runs the declared `print` commands and returns each document whose content changed. It takes the `Variables` of a process from you, with the names of those you cannot supply, for the message of a command that fails.
+`SourceTree::interfaces` reads what the processes you select answer, from the `api` they declare: an OpenAPI document with the files it refers to, or a folder of `.proto` files. Each `Interface` has a digest that changes with its calls. `refresh_interfaces` runs the declared `print` commands and returns each document whose content changed. It takes the `Variables` of a process from you, with the names of those you cannot supply, for the message of a command that fails. A process for which you return `None` keeps its document.
 
 `Interface::omissions` lists what the clients of a process lack. Each `Omission` has its file and JSON pointer, a `reason` for people, and the operation that is missing because of it.
 
 ```rust
 use std::path::Path;
 
-use zirbana::app::App;
+use zirbana::project::Document;
 use zirbana_configuration::{ProjectError, SourceTree};
 
-async fn report(root: &Path, apps: &[App]) -> Result<(), ProjectError> {
-    for (process, interface) in (SourceTree { root, .. }).interfaces(apps).await {
+async fn report(root: &Path, document: &Document) -> Result<(), ProjectError> {
+    for (process, interface) in (SourceTree { root, document, .. }).interfaces(|_| true).await {
         interface?.omissions().iter().for_each(|omission| eprintln!("{process}: {omission}"));
     }
     Ok(())
@@ -249,23 +248,7 @@ async fn report(root: &Path, apps: &[App]) -> Result<(), ProjectError> {
 
 ### [07.1]-[CLIENTS]
 
-Give `Reader::render` the interfaces in `Inputs::interfaces`, each with the address of its process. It writes a [typed client](../../../docs/design/definition.md#063-typed_clients) for each process that the app requests. gRPC also takes `Inputs::stubs`, which `SourceTree::stubs` gets from the generators of the apps. Its last argument answers with a build secret of a C# app, as in `locate`, for a private feed of packages.
-
-```rust
-use zirbana::app::App;
-use zirbana::project::Document;
-use zirbana_configuration::{Inputs, ProjectError, Reader, SourceTree};
-
-async fn write(tree: &SourceTree<'_>, document: &Document, app: &App, reader: &Reader) -> Result<(), Box<dyn std::error::Error>> {
-    let read = tree.interfaces(&document.apps).await.into_iter();
-    let interfaces = read.map(|(process, interface)| Ok((process, interface?))).collect::<Result<Vec<_>, ProjectError>>()?;
-    let generated = tree.stubs(&[(app, reader)], &interfaces, |_, _| None).await.into_iter();
-    let stubs = generated.map(|(_, process, files)| files.map(|files| (process, files))).collect::<Result<Vec<_>, _>>()?;
-    let files = reader.render(document, app, Inputs { interfaces: &interfaces, stubs: &stubs, .. }).map_err(|refusals| refusals.first().clone())?;
-    tree.write(&document.apps, files.into_iter().map(|(path, text)| (app.id.name(), path, text))).await?;
-    Ok(())
-}
-```
+`SourceTree::render` writes a [typed client](../../../docs/design/definition.md#063-typed_clients) for each described process that an app requests. It reads their interfaces itself, unless you hand it the answer of `interfaces` in `Inputs::interfaces`. For gRPC, it runs the generators of the app first. An interface that could not be read and a generator that fails are each a `RenderError::Project`, beside what else the run refuses.
 
 `Reader::features` holds what a client may use: the packages of the app, and `allowImportingTsExtensions` when files may import each other with `.ts`, as in every JavaScript app. `locate` fills it. `RenderError::MissingDependency` names a package that is not there.
 
@@ -292,10 +275,10 @@ pub async fn note(orders: &Client, id: i64, tags: &[String]) -> Result<Option<St
 | [INDEX] | [DESCRIPTION]                  | [RUST]                                                               |
 | :-----: | :----------------------------- | :------------------------------------------------------------------- |
 |  [01]   | Value in the path, body        | Argument, as `Option` when the body can be absent                    |
-|  [02]   | Other parameters               | `GetOrder<'_>`, with `Default` when none is required                 |
+|  [02]   | Other parameters, form fields  | `GetOrder<'_>`, with `Default` when none is required                 |
 |  [03]   | Optional list                  | Slice, which is not sent when empty                                  |
-|  [04]   | Form with files                | `AddPhotosForm<'_>`, whose files are `reqwest::multipart::Part`      |
-|  [05]   | URL-encoded form               | `SignInForm<'_>`, with bytes for a binary field                      |
+|  [04]   | File of a form                 | `reqwest::multipart::Part`                                           |
+|  [05]   | Binary field, URL-encoded form | `&[u8]`                                                              |
 |  [06]   | One successful answer          | Type of its content, `()` without one, `reqwest::Response` for bytes |
 |  [07]   | More successful answers        | `CreateOrderAnswer`, with a case per status                          |
 |  [08]   | Documented failure             | `CallError::Documented(status, failure)`, a case per status          |
@@ -373,7 +356,7 @@ from shop.app_resources.clients.orders import CreateOrderAccepted, CreateOrderCr
 with OrdersClient(headers={"Authorization": "Bearer amber"}) as orders:
     match orders.create_order(body={"state": "open"}):
         case CreateOrderCreated(body=order):
-            orders.add_photos(id=str(order["id"]), body={"files": [File(BytesIO(b"..."), "front.png")]})
+            orders.add_photos(id=str(order["id"]), files=[File(BytesIO(b"..."), "front.png")])
         case CreateOrderAccepted(body=job):
             print(job["job"])
 ```
@@ -382,7 +365,7 @@ with OrdersClient(headers={"Authorization": "Bearer amber"}) as orders:
 | :-----: | :----------------------------- | :---------------------------------------------------------------------------- |
 |  [01]   | Parameter, body                | Keyword, `None` by default when it can be absent                              |
 |  [02]   | Absent body that can be `null` | Keyword you leave out, as `None` sends `null`                                 |
-|  [03]   | Form                           | `TypedDict` such as `AddPhotosForm`, whose files are `File`                   |
+|  [03]   | Field of a form                | Keyword, with `File` for a file                                               |
 |  [04]   | Bytes to send                  | `bytes`, a file opened for reading them, or an iterable of pieces             |
 |  [05]   | One successful answer          | Its content, `None` without one                                               |
 |  [06]   | More successful answers        | Class for each status, such as `CreateOrderCreated`, with `status` and `body` |
@@ -462,7 +445,7 @@ export const note = async (id: bigint, signal: AbortSignal): Promise<string | un
 | [INDEX] | [DESCRIPTION]           | [TYPESCRIPT]                                                                         |
 | :-----: | :---------------------- | :----------------------------------------------------------------------------------- |
 |  [01]   | Parameter, body         | Field of the input. The body is `body`                                               |
-|  [02]   | Form                    | Record such as `AddPhotosForm`, whose files are `File`, `Blob` or `Uint8Array`       |
+|  [02]   | Field of a form         | Field of the input, with `File`, `Blob` or `Uint8Array` for a file                   |
 |  [03]   | One successful answer   | Promise of its content, `void` without one, `Uint8Array` for bytes                   |
 |  [04]   | More successful answers | `Answer<201, Order>` or `Answer<202, Job>`, told apart by `status`                   |
 |  [05]   | Documented failure      | Error that `isOrdersFailure` recognizes. `operation` and `status` decide its `body`  |

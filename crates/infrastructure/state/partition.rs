@@ -93,8 +93,8 @@ impl Partition {
 
     pub async fn inspect<A: Address, V: Value>(&self) -> Result<Inspection<A, V>, StateFailure> {
         Ok(match self.load(self.current().await?, |_| true).await? {
-            Some(Loaded { head, state, .. }) => {
-                let claims = head.claims.into_iter().map(|record| (record.holder, record.scope)).collect();
+            Some((head, _, state)) => {
+                let claims = head.live().map(|record| (record.holder.clone(), record.scope.clone())).collect();
                 Inspection { state, claims, readers: head.vault.and_then(|vault| vault.readers) }
             }
             None => Inspection { state: Snapshot::default(), claims: Vec::new(), readers: None },
@@ -103,26 +103,25 @@ impl Partition {
 
     pub async fn read<A: Address, V: Value>(&self, scope: &Scope) -> Result<Snapshot<A, V>, StateFailure> {
         let loaded = self.load(self.current().await?, |record| scope.conflict(&record.scope).is_some()).await?;
-        Ok(loaded.map_or_default(|loaded| loaded.state.within(scope)))
+        Ok(loaded.map_or_default(|(.., state)| state.within(scope)))
     }
 
-    pub(crate) async fn load<A: Address, V: Value>(&self, mut head: Option<Head>, is_included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
+    pub(crate) async fn load<A: Address, V: Value>(&self, mut head: Option<Head>, is_included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<(Head, Seal, Snapshot<A, V>)>, StateFailure> {
         while let Some(current) = head {
             let seal = Seal::of(current.vault.as_ref(), self.key.as_deref())?;
-            let claimed = current.claims.iter().filter(|record| is_included(record)).map(|record| (record.id, record.compacted));
-            let logs = claimed.chain(current.ended.iter().map(|(&claim, &compacted)| (claim, compacted))).collect::<Vec<_>>();
-            if let Some(lists) = self.lists(&current, &seal, &logs).await? {
+            if let Some(lists) = self.lists(&current, &seal, |record| record.has_ended || is_included(record)).await? {
                 let state = self.decode(lists).await?;
-                return Ok(Some(Loaded { head: current, seal, state }));
+                return Ok(Some((current, seal, state)));
             }
             head = self.current().await?;
         }
         Ok(None)
     }
 
-    pub(crate) async fn lists(&self, head: &Head, seal: &Seal, logs: &[(Uuid, usize)]) -> Result<Option<Vec<(Path, Vec<u8>)>>, StateFailure> {
+    pub(crate) async fn lists(&self, head: &Head, seal: &Seal, is_included: impl Fn(&ClaimRecord) -> bool) -> Result<Option<Vec<(Path, Vec<u8>)>>, StateFailure> {
+        let logs = head.claims.iter().filter(|record| is_included(record)).collect::<Vec<_>>();
         let listed = if logs.is_empty() { Vec::new() } else { self.store.list(&self.folder(CLAIMS)).await? };
-        let entries = logs.iter().flat_map(|&(claim, compacted)| (compacted + 1..=self.last_entry(claim, &listed)).map(move |position| self.entry(claim, position)));
+        let entries = logs.iter().flat_map(|record| (record.compacted + 1..=self.last_entry(record.id, &listed)).map(move |position| self.entry(record.id, position)));
         let reading = stream::iter(self.saved(head).into_iter().chain(entries)).map(async |path| {
             let stored = self.store.read(&path).await?;
             let list = stored.map(|stored| if stored.bytes == CLOSED { Ok(Self::EMPTY.to_vec()) } else { seal.open(&path, &stored.bytes) }).transpose()?;
@@ -132,7 +131,7 @@ impl Partition {
         if lists.is_some() && logs.is_empty() {
             return Ok(lists);
         }
-        let names = |current: &Head| current.contents == head.contents && logs.iter().all(|(claim, _)| current.logs().any(|(known, _)| known == *claim));
+        let names = |current: &Head| current.contents == head.contents && logs.iter().all(|record| current.claims.iter().any(|known| known.id == record.id));
         let is_current = self.read_head().await?.is_some_and(|current| names(&current));
         (lists.is_some() || !is_current).ok_or_else(|| StateFailure::altered(format_args!("a record that `{}` of {} names", self.folder(HEAD), self.store)))?;
         Ok(lists.filter(|_| is_current))
@@ -157,7 +156,7 @@ impl Partition {
         if head.contents.is_some() {
             return Ok(false);
         }
-        let lists = self.lists(head, &Seal::of(head.vault.as_ref(), self.key.as_deref())?, &head.logs().collect::<Vec<_>>()).await?;
+        let lists = self.lists(head, &Seal::of(head.vault.as_ref(), self.key.as_deref())?, |_| true).await?;
         Ok(lists.is_some_and(|lists| lists.iter().all(|(_, list)| list == Self::EMPTY)))
     }
 
@@ -238,13 +237,6 @@ pub struct Inspection<A, V> {
     pub state: Snapshot<A, V>,
     pub claims: Vec<(Holder, Scope)>,
     pub readers: Option<Readers>,
-}
-
-#[derive(Debug)]
-pub(crate) struct Loaded<A, V> {
-    pub head: Head,
-    pub seal: Seal,
-    pub state: Snapshot<A, V>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

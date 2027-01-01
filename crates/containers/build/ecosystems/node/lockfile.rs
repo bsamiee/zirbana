@@ -7,8 +7,9 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_with::{As, FromInto, MapSkipError, PickFirst, Same};
 
+use super::Workspace;
 use super::package_manager::PackageManager;
-use crate::ecosystems::{EcosystemError, Marker, Project, closure, join, join_within};
+use crate::ecosystems::{EcosystemError, Project, closure, join, join_within};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -21,14 +22,10 @@ mod yarn;
 
 // --- [DEPENDENCIES]
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Group {
     Production,
     Development,
-}
-
-impl Group {
-    pub(super) const ALL: [Self; 2] = [Self::Production, Self::Development];
 }
 
 #[derive(Default, Deserialize)]
@@ -69,73 +66,43 @@ impl Groups {
 
 // --- [PACKAGES]
 
-pub(super) enum Package {
-    Member { folder: String, name: Option<String> },
-    Linked(String),
-    Copied(String),
-    Packed(String),
-    Remote,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Member,
+    Linked,
+    Copied,
+    Packed,
+    Registry,
+}
+
+pub(super) struct Package {
+    pub(super) source: Source,
+    pub(super) path: String,
+    pub(super) name: Option<String> = None,
+    dependencies: Vec<(Group, String)> = Vec::new(),
 }
 
 impl Package {
-    pub(super) fn member(&self) -> Option<&str> { if let Self::Member { folder, .. } = self { Some(folder) } else { None } }
-    pub(super) fn name(&self) -> Option<&str> { if let Self::Member { name, .. } = self { name.as_deref() } else { None } }
+    pub(super) fn member(&self) -> Option<&str> { (self.source == Source::Member).then_some(&*self.path) }
+    pub(super) fn folder(&self) -> Option<&str> { matches!(self.source, Source::Member | Source::Linked | Source::Copied).then_some(&*self.path) }
 
-    pub(super) fn folder(&self) -> Option<&str> {
-        match self {
-            Self::Member { folder, .. } | Self::Linked(folder) | Self::Copied(folder) => Some(folder),
-            Self::Packed(_) | Self::Remote => None,
-        }
-    }
-
-    pub(super) fn path(&self) -> Option<&str> { if let Self::Packed(path) = self { Some(path) } else { self.folder() } }
+    fn requires(&self, installed: Group) -> impl Iterator<Item = &String> { self.dependencies.iter().filter(move |(group, _)| *group <= installed).map(|(_, key)| key) }
 }
 
-struct Entry {
-    package: Package,
-    dependencies: Vec<(Group, String)>,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Entry {
-    fn requires(&self, groups: &[Group]) -> impl Iterator<Item = &String> { self.dependencies.iter().filter(|(group, _)| groups.contains(group)).map(|(_, key)| key) }
-}
+// --- [DEPENDENCIES]
 
-// --- [LOCKFILES]
+impl Workspace<'_> {
+    pub(super) fn name(&self, folder: &str) -> Option<&str> { self.packages.get(self.members.get(folder)?)?.name.as_deref() }
 
-pub(super) struct Lockfile {
-    pub(super) manager: PackageManager,
-    pub(super) release: Option<String>,
-    pub(super) root: Option<String>,
-    application: String,
-    entries: BTreeMap<String, Entry>,
-    members: BTreeMap<String, String>,
-}
-
-impl Lockfile {
-    pub(super) fn read(project: &Project<'_>, include_root: bool, lock: &Marker<'_, PackageManager>) -> Result<Self, EcosystemError> {
-        let Project { path, root, .. } = project;
-        let (release, entries) = match lock.tool {
-            PackageManager::Pnpm => pnpm::read(root, lock)?,
-            PackageManager::Bun => (None, bun::read(root, lock)?),
-            PackageManager::Yarn => (None, yarn::read(project, lock)?),
-            PackageManager::Npm => (None, npm::read(root, lock)?),
-        };
-        let members = entries.iter().filter_map(|(key, entry)| Some((entry.package.member()?.to_owned(), key.clone()))).collect::<BTreeMap<_, _>>();
-        let application = members.get(path).cloned().ok_or_else(|| project.unlisted())?;
-        let is_installed = root != path && members.contains_key(root) && (include_root || lock.tool != PackageManager::Pnpm);
-        Ok(Self { manager: lock.tool, release, root: is_installed.then(|| root.clone()), application, entries, members })
-    }
-
-    pub(super) fn members(&self) -> impl Iterator<Item = &str> { self.members.keys().map(String::as_str) }
-    pub(super) fn name(&self, folder: &str) -> Option<&str> { self.entries.get(self.members.get(folder)?)?.package.name() }
-
-    pub(super) fn reached(&self, groups: &[Group]) -> Vec<&Package> {
-        let root = self.root.as_ref().and_then(|root| self.entries.get(self.members.get(root)?));
-        self.closure(iter::once(&self.application).chain(root.into_iter().flat_map(|root| root.requires(groups))), groups)
+    pub(super) fn reached(&self, installed: Group) -> Vec<&Package> {
+        let root = self.root.as_ref().and_then(|root| self.packages.get(self.members.get(root)?));
+        self.closure(self.members.get(&self.project.path).into_iter().chain(root.into_iter().flat_map(|root| root.requires(installed))), installed)
     }
 
     pub(super) fn levels<'member>(&self, members: &BTreeSet<&'member str>) -> BTreeMap<usize, Vec<&'member str>> {
-        let needs = |key| self.closure(iter::once(key), &Group::ALL).into_iter().filter_map(|package| members.get(package.member()?).copied()).collect::<BTreeSet<_>>();
+        let needs = |key| self.closure(iter::once(key), Group::Development).into_iter().filter_map(|package| members.get(package.member()?).copied()).collect::<BTreeSet<_>>();
         let libraries = members.iter().filter_map(|&member| Some((member, needs(self.members.get(member)?))));
         libraries.sorted_by_key(|(_, needs)| needs.len()).fold(BTreeMap::<_, Vec<_>>::new(), |mut levels, (member, needs)| {
             let level = levels.iter().rfind(|(_, built)| built.iter().any(|library| needs.contains(library))).map_or(0, |(level, _)| level + 1);
@@ -144,18 +111,26 @@ impl Lockfile {
         })
     }
 
-    fn closure<'lock>(&'lock self, start: impl Iterator<Item = &'lock String>, groups: &[Group]) -> Vec<&'lock Package> {
+    fn closure<'lock>(&'lock self, start: impl Iterator<Item = &'lock String>, installed: Group) -> Vec<&'lock Package> {
         let required = |key: &'lock String| {
-            let entry = self.entries.get(key);
-            let original = entry.and_then(|entry| if let Package::Copied(folder) = &entry.package { self.members.get(folder) } else { None });
-            entry.into_iter().flat_map(|entry| entry.requires(groups)).chain(original).collect::<Vec<_>>()
+            let package = self.packages.get(key);
+            let original = package.filter(|package| package.source == Source::Copied).and_then(|package| self.members.get(&package.path));
+            package.into_iter().flat_map(|package| package.requires(installed)).chain(original).collect::<Vec<_>>()
         };
-        let Ok(reached) = closure(start, |&key| Ok::<_, !>(required(key)), Vec::clone);
-        reached.into_keys().filter_map(|key| Some(&self.entries.get(key)?.package)).collect()
+        closure(start, |&key| required(key), Vec::clone).into_keys().filter_map(|key| self.packages.get(key)).filter(|package| package.source != Source::Registry).collect()
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [LOCKFILES]
+
+pub(super) fn read(project: &Project<'_>, manager: PackageManager) -> Result<(Option<String>, BTreeMap<String, Package>), EcosystemError> {
+    Ok(match manager {
+        PackageManager::Pnpm => pnpm::read(project)?,
+        PackageManager::Bun => (None, bun::read(project)?),
+        PackageManager::Yarn => (None, yarn::read(project)?),
+        PackageManager::Npm => (None, npm::read(project)?),
+    })
+}
 
 fn located(from: &str, path: &str) -> String { join_within(from, path).unwrap_or_else(|_| join(from, path)) }
 

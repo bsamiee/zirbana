@@ -114,16 +114,13 @@ impl Machine {
     }
 
     pub async fn ssh_connection(&self) -> Result<Option<(SocketAddr, SocketAddr)>, MachineError> {
-        let connection = self.with_privilege(Privilege::User).exec(shell(r#"printf '%s' "$SSH_CONNECTION""#)).await?;
-        let read = || {
-            let [source, source_port, target, target_port] = str::from_utf8(&connection).ok()?.split_ascii_whitespace().next_chunk().ok()?;
-            let socket = |address: &str, port: &str| Some(SocketAddr::new(address.parse::<IpAddr>().ok()?.to_canonical(), port.parse().ok()?));
-            Some((socket(source, source_port)?, socket(target, target_port)?))
+        let socket = |address: &str, port: &str| Some(SocketAddr::new(address.parse::<IpAddr>().ok()?.to_canonical(), port.parse().ok()?));
+        let read = |connection: &str| match *connection.split_ascii_whitespace().collect::<Vec<_>>() {
+            [] if self.is_local() => Some(None),
+            [source, source_port, target, target_port] => Some(Some((socket(source, source_port)?, socket(target, target_port)?))),
+            _ => None,
         };
-        match connection.as_slice() {
-            [] if self.is_local() => Ok(None),
-            _ => read().map(Some).ok_or_else(|| self.malformed("SSH connection addresses", None)),
-        }
+        self.with_privilege(Privilege::User).parse("SSH connection addresses", shell(r#"printf '%s' "$SSH_CONNECTION""#), read).await
     }
 
     pub async fn find_programs(&self, folders: &OsStr, programs: impl IntoIterator<Item: AsRef<str>>) -> Result<BTreeMap<String, PathBuf>, MachineError> {
@@ -133,21 +130,15 @@ impl Machine {
             set -f
             runs() { test -x "$1" || { test "$by" = root && test -n "$(find -L "$1" -prune \( -perm -100 -o -perm -010 -o -perm -001 \) 2>/dev/null)"; }; }
             for program do
-                path=
                 for folder in $folders; do
                     case $folder in /*) ;; *) folder=$PWD/$folder;; esac
-                    test ! -f "$folder/$program" || ! runs "$folder/$program" || { path=$folder/$program; break; }
+                    test ! -f "$folder/$program" || ! runs "$folder/$program" || { printf '%s\0' "$program" "$folder/$program"; break; }
                 done
-                printf '%s\0' "$path"
             done"#;
-        let names = programs.into_iter().map(|name| name.as_ref().to_owned()).collect::<Vec<_>>();
-        let by = match self.privilege {
-            Privilege::User => "login",
-            Privilege::Root => "root",
-        };
         let searcher = if self.is_local() { &Self::LOCAL } else { self };
-        let paths = searcher.records::<1>("program search", shell(SEARCH).args([OsStr::new(by), folders]).args(&names)).await?;
-        Ok(iter::zip(names, paths).filter(|(_, [path])| !path.is_empty()).map(|(name, [path])| (name, OsString::from_vec(path).into())).collect())
+        let search = shell(SEARCH).args([OsStr::new(&self.privilege.to_string()), folders]).args(programs.into_iter().map(|name| name.as_ref().to_owned()));
+        let found = searcher.records::<2>("program search", search).await?;
+        Ok(found.into_iter().map(|[name, path]| (String::from_utf8_lossy_owned(name), OsString::from_vec(path).into())).collect())
     }
 }
 
@@ -180,6 +171,11 @@ impl Machine {
         })
     }
 
+    pub async fn parse<T>(&self, subject: &str, command: impl IntoIterator<Item: AsRef<OsStr>>, read: impl FnOnce(&str) -> Option<T>) -> Result<T, MachineError> {
+        let reply = self.text(command).await?;
+        read(&reply).ok_or_else(|| self.malformed(subject, None))
+    }
+
     pub fn decode<T: DeserializeOwned>(&self, subject: &str, bytes: &[u8]) -> Result<T, MachineError> {
         let mut reader = serde_json::Deserializer::from_slice(bytes);
         let decoded = serde_path_to_error::deserialize(&mut reader).map_err(|source| self.malformed(subject, Some(source.into())))?;
@@ -198,15 +194,9 @@ impl Machine {
     }
 
     pub fn split_records<'reply, const N: usize>(&self, subject: &str, reply: &'reply [u8]) -> Result<Vec<[&'reply [u8]; N]>, MachineError> {
-        let fields = match reply {
-            [] => Vec::new(),
-            [fields @ .., 0] => fields.split(|&byte| byte == 0).collect(),
-            _ => return Err(self.malformed(subject, None)),
-        };
-        match fields.as_chunks() {
-            (records, []) => Ok(records.to_vec()),
-            _ => Err(self.malformed(subject, None)),
-        }
+        let fields = reply.split_inclusive(|&byte| byte == 0).map(|field| field.strip_suffix(b"\0")).collect::<Option<Vec<_>>>();
+        let records = fields.as_ref().map(|fields| fields.as_chunks::<N>()).filter(|(_, rest)| rest.is_empty()).map(|(records, _)| records.to_vec());
+        records.ok_or_else(|| self.malformed(subject, None))
     }
 }
 

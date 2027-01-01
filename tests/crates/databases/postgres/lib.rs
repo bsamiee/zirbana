@@ -195,8 +195,9 @@ impl Drop for Database {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OwnServer {
+    pub name: &'static str,
     pub port: NonZero<u16>,
     pub password: SecretString,
     pub docker: ProjectClient,
@@ -214,7 +215,7 @@ impl OwnServer {
         let project = Project::new(NAMESPACE, unique("own"));
         own(None, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
         let [port] = unused_ports()?;
-        let mut server = Self { port, password: "zirbana\"trial".into(), docker: engine(&project)?, configuration };
+        let mut server = Self { name: NAME, port, password: "zirbana\"trial".into(), docker: engine(&project)?, configuration };
         loop {
             match Box::pin(server.server().run(&server.configuration)).await {
                 Err(PostgresError::Docker(taken)) if taken.allocated_port().is_some() => [server.port] = unused_ports()?,
@@ -223,22 +224,22 @@ impl OwnServer {
         }
     }
 
-    pub fn container(&self) -> String { self.docker.project.container_name(NAME) }
+    pub fn container(&self) -> String { self.docker.project.container_name(self.name) }
     pub fn configured(&self, settings: &BTreeMap<String, String>) -> Configuration { Configuration { settings: settings.clone(), ..self.configuration.clone() } }
 
     pub const fn server(&self) -> Instance<'_> {
         let administrator = zirbana_postgres::Connection { port: self.port, password: &self.password, .. };
         let server = Server { administrator, hosting: Hosting::SelfHosted, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. };
-        Container { docker: &self.docker, name: NAME, .. }.server(server)
+        Container { docker: &self.docker, name: self.name, .. }.server(server)
     }
 
     pub fn beside<'own>(&'own self, name: &'own str) -> io::Result<Pooler<'own>> { unused_ports().map(|[port]| Container { docker: &self.docker, name, .. }.pooler(port, &self.password)) }
 
     pub async fn pool(&self, pooler: &Pooler<'_>, databases: &[&str], limits: PoolerLimits, client_tls: Option<ServerTls>) -> Result<(), Box<dyn Error>> {
-        let logins = self.server().login_secrets(&limits.users.keys().map(String::as_str).collect::<Vec<_>>()).await?;
+        let logins = self.server().login_secrets(limits.users.keys()).await?;
         let routes = Routes::fixed(databases.iter().copied(), &url::Host::Domain(NAME.to_owned()), PORT);
         let configuration = PoolerConfiguration { client_tls, logins, limits, routes, .. };
-        pooler.run(&configuration, pooler.spec(self.configuration.image.clone())?, const { Duration::from_mins(1) }).await?;
+        pooler.run(&configuration, pooler.spec(self.configuration.image.clone()), const { Duration::from_mins(1) }).await?;
         Ok(())
     }
 
@@ -260,7 +261,8 @@ impl OwnServer {
     }
 
     pub async fn until(&self, database: &str, condition: &str) -> Result<(), Box<dyn Error>> {
-        eventually(async || Ok(self.value::<bool>(database, &format!("SELECT {condition}")).await?.ok_or(condition))).await
+        let question = format!("SELECT {condition}");
+        eventually(async || Ok(self.value::<bool>(database, &question).await.map_err(|failure| failure.to_string()).and_then(|holds| holds.ok_or_else(|| question.clone())))).await
     }
 }
 

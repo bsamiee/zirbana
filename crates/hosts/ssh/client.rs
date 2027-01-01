@@ -98,7 +98,7 @@ impl Client {
             Ok::<_, SshError>((handle, started.elapsed()))
         });
         let (handle, login_time) = timeout(config.timeout, signing_in).await.map_err(|elapsed| config.unreached(elapsed.into()))??;
-        let host_key = transport.host_key()?;
+        let host_key = transport.host_key.get().cloned().ok_or(russh::Error::UnknownKey)?;
         let session_slots = Arc::new(Semaphore::new(config.max_sessions.get().min(Semaphore::MAX_PERMITS)));
         drop(abandoned.disarm());
         let config = ClientConfig { trust: config.trust.clone().succeeding(host_key.clone().into()), ..config.clone() };

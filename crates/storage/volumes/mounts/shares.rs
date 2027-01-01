@@ -41,7 +41,7 @@ impl Export {
     }
 
     pub(super) fn service(&self) -> Option<UnitName> {
-        let handshake = self.transport.encryption().map(|_| UnitName::new("tlshd", UnitType::Service));
+        let handshake = self.transport.encryption().map(|_| handshake::daemon());
         self.tunnel().map(|tunnel| tunnel.unit().name()).or(handshake)
     }
 
@@ -72,10 +72,10 @@ impl Export {
         match (&self.transport, identity) {
             (Transport::Plain { .. }, _) => Ok(()),
             (Transport::Rpc { authentication: Authentication::Mutual, .. }, None) => Err(refused(machine, path, MountRefusal::Unidentified)),
-            (Transport::Rpc { authentication: Authentication::Server, authority }, _) => Ok(handshake::trust(machine, owner, authority.as_deref(), within).await?),
+            (Transport::Rpc { authentication: Authentication::Server, authority }, _) => handshake::trust(machine, owner, authority.as_deref(), within).await,
             (Transport::Rpc { authentication: Authentication::Mutual, authority }, Some(Identity { certificate, authorities })) => {
                 let identity = Identity { certificate: certificate.clone(), authorities: iter::chain([authorities], authority).join("\n") };
-                Ok(handshake::reconcile(machine, Role::Client, [(owner, Some(&identity))], within).await?)
+                handshake::reconcile(machine, Role::Client, [(owner, Some(&identity))], within).await
             }
             (Transport::Tunnel(server), _) => {
                 machine.ensure_program("stunnel", tunnel, within).await?;
@@ -87,7 +87,7 @@ impl Export {
     pub(super) async fn release(&self, machine: &Machine, owner: Uuid, within: Duration) -> Result<(), VolumeError> {
         match &self.transport {
             Transport::Plain { .. } => Ok(()),
-            Transport::Rpc { .. } => Ok(handshake::reconcile(machine, Role::Client, [(owner, None)], within).await?),
+            Transport::Rpc { .. } => handshake::reconcile(machine, Role::Client, [(owner, None)], within).await,
             Transport::Tunnel(tunnel) => tunnel.close(machine).await,
         }
     }

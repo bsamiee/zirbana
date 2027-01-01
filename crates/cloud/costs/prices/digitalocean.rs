@@ -1,4 +1,7 @@
+use core::future::ready;
+
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -61,7 +64,7 @@ impl PriceList for Team {
     fn cache(&self) -> &Cache { &self.client.cache }
 
     async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
-        let skus = self.client.list::<Sku>(["catalog", "product-groups", query.service, "skus"], [("page_size", "100")]).await?;
-        Ok(skus.into_iter().map(Product::from).filter(|product| query.selects(product)).collect())
+        let skus = self.client.rows::<Sku>(["catalog", "product-groups", query.service, "skus"], [("page_size", "100")]);
+        skus.map_ok(Product::from).try_filter(|product| ready(query.selects(product))).try_collect().await
     }
 }

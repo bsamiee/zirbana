@@ -1,28 +1,24 @@
-use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use itertools::Either;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{Error, IgnoredAny, MapAccess};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_untagged::UntaggedEnumVisitor;
+use serde::{Deserialize, Serialize};
 use serde_with::FromInto;
-use zirbana_service_manager::supervision::{Attempts, Limits, Logs, Restart, Scope, ServiceReload, Start, Stop};
+use zirbana_service_manager::supervision::{Attempts, Limits, Logs, Restart, Scope, Start};
 
-use crate::app::process::{Live, Probed, Ready, Trigger};
-use crate::decoding::{Peeked, entries};
-use crate::errors::{InvalidValue, prefixed};
+use crate::app::process::{Lifecycle, Trigger};
+use crate::decoding::entries;
+use crate::errors::InvalidValue;
 use crate::file::{DaemonPath, FileContent, ProgramFile};
 use crate::literal;
-use crate::names::{Name, UserName, text};
+use crate::names::{Name, UserName, VariableName, text};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Address, Id, Kind, ProgramReference, Segment};
 use crate::schedule::Schedule;
 use crate::schema::{builder, record, words};
-use crate::values::{ProgramEnvironment, View};
+use crate::values::Expression;
+use crate::view::View;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,13 +37,13 @@ pub struct Daemon<S = Option<Scope>, O = ()> {
     #[schemars(description = "Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there.")]
     #[schemars(with = "Vec<String>", length(min = 1))]
     pub command: CommandLine,
-    #[schemars(description = "Executable source. Defaults to a program already installed on the host.")]
-    pub binary: Binary = Binary::Present,
+    #[schemars(description = "Executable to upload, by its path relative to the project. It gets the name the command starts with. Omit for a program already installed on the host.")]
+    pub binary: Option<PathBuf> = None,
     #[schemars(description = "Service manager scope. Defaults to the user scope locally and system scope in named environments.")]
     pub scope: S,
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
     #[serde(deserialize_with = "entries", skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: ProgramEnvironment = BTreeMap::new(),
+    pub env: BTreeMap<VariableName, Expression> = BTreeMap::new(),
     #[schemars(description = "Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change.")]
     #[schemars(with = "BTreeMap<DaemonPath, FileContent>")]
     #[serde_as(deserialize_as = "BTreeMap<_, FromInto<FileContent>>")]
@@ -65,9 +61,19 @@ pub struct Daemon<S = Option<Scope>, O = ()> {
     pub after: BTreeSet<Address> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
     pub logs: Option<Logs<Size>> = None,
-    #[schemars(description = "Startup, restart, readiness, liveness and shutdown settings.")]
+    #[schemars(description = "When it starts. Defaults to `automatic`, which is at login for user daemons and at boot for system daemons.")]
+    pub start: Start = Start::Automatic,
+    #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
+    pub restart: Option<Restart> = None,
+    #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
+    pub attempts: Attempts = Attempts::Unlimited,
+    #[schemars(description = "What the daemon tells systemd with `sd_notify`, in place of a probe in `keep.ready`.")]
+    pub notify: Option<Notify> = None,
+    #[schemars(description = "Longest time between two `WATCHDOG=1` messages of the daemon to systemd, which restarts it after a longer silence.")]
+    pub watchdog: Option<Duration> = None,
+    #[schemars(description = "Readiness, liveness and shutdown settings.")]
     #[serde(default)]
-    pub keep: Supervision,
+    pub keep: Lifecycle,
     #[schemars(description = "Run the command to completion on a calendar instead of running as a continuous service.")]
     pub schedule: Option<Schedule> = None,
     #[schemars(description = "Time a scheduled command may run before it is stopped.")]
@@ -78,97 +84,20 @@ pub struct Daemon<S = Option<Scope>, O = ()> {
 
 impl<S, O> Daemon<S, O> {
     pub fn trigger(&self) -> Trigger { self.schedule.clone().map_or(Trigger::Continuous, Trigger::Schedule) }
+    pub fn restart(&self) -> Restart { self.restart.unwrap_or(if self.schedule.is_some() { Restart::Never } else { Restart::OnFailure }) }
 }
 
 impl Daemon {
-    pub fn new(id: Id<{ Kind::Daemon }>, command: CommandLine) -> Self { Self { id, command, scope: None, keep: Supervision::default(), on: (), .. } }
-
-    pub fn supervision(&self) -> Supervision {
-        let (start, restart) = match self.schedule {
-            Some(_) => (Start::Manual, Restart::Never),
-            None => (self.keep.start, self.keep.restart.unwrap_or(Restart::OnFailure)),
-        };
-        Supervision { start, restart: Some(restart), ..self.keep.clone() }
-    }
-
     pub(crate) fn scope_in(&self, view: &View<'_>) -> Scope { self.scope.unwrap_or(if view.environment.is_local() { Scope::User } else { Scope::System }) }
 }
 
-// --- [SUPERVISION]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display, crate::Rewrite)]
-#[serde(rename_all = "lowercase")]
-pub enum Readiness {
-    #[schemars(description = "The daemon notifies systemd when it is ready.")]
-    #[display("ready after notification")]
-    Notify,
-    #[serde(untagged)]
-    Probe(Probed<Ready>),
-}
-
-impl<'de> Deserialize<'de> for Readiness {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("`notify` or one readiness probe")
-            .string(|word| (word == "notify").then_some(Self::Notify).ok_or_else(|| Error::unknown_variant(word, &["notify"])))
-            .map(|probe| probe.deserialize().map(Self::Probe))
-            .deserialize(deserializer)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::Display, crate::Rewrite)]
-#[serde(rename_all = "lowercase")]
-pub enum Liveness {
-    #[schemars(description = "Longest time between two `WATCHDOG=1` messages of the daemon to systemd, which restarts it after a longer silence.")]
-    #[display("restart after {_0} without a notification")]
-    Notify(Duration),
-    #[serde(untagged)]
-    Probe(Probed<Live>),
-}
-
-impl<'de> Deserialize<'de> for Liveness {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("`notify` with its time, or one liveness probe")
-            .map(|mut rest| match rest.next_key::<String>()? {
-                Some(word) if word == "notify" => {
-                    let silence = rest.next_value()?;
-                    rest.next_key::<IgnoredAny>()?.map_or(Ok(Self::Notify(silence)), |_| Err(Error::custom("`notify` states its time alone, with no probe beside it")))
-                }
-                first => Probed::deserialize(MapAccessDeserializer::new(Peeked { first, rest })).map(Self::Probe),
-            })
-            .deserialize(deserializer)
-    }
-}
-
-#[record(Default)]
-#[schemars(description = "Startup, restart, readiness, liveness and shutdown settings for a daemon.")]
-pub struct Supervision {
-    #[schemars(description = "When it starts. Defaults to `automatic`, which is at login for user daemons and at boot for system daemons.")]
-    pub start: Start = Start::Automatic,
-    #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
-    pub restart: Option<Restart> = None,
-    #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
-    pub attempts: Attempts = Attempts::Unlimited,
-    #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
-    pub ready: Option<Readiness> = None,
-    #[schemars(description = "How its machine tells that the daemon hangs, and restarts it: a probe that has passed before, or the time after which systemd misses its notification. \
-        Ask the program alone, as a probe that asks a database restarts the daemon when the database is down. Local runs do not probe.")]
-    pub live: Option<Liveness> = None,
-    #[schemars(description = "How the daemon takes up a file whose `change` is `reload`. By default it gets the signal `HUP`. `notify` needs `ready` to be `notify` as well.")]
-    pub reload: Option<ServiceReload> = None,
-    #[schemars(description = "Shutdown signal and grace period.")]
-    pub stop: Stop<Duration>,
-}
-
-impl fmt::Display for Supervision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { start, restart, attempts, ready, live, stop: Stop { signal, within }, .. } = self;
-        let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
-        let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
-        let (restart, limit) = (prefixed(", restart ", *restart), prefixed(" with at most ", limit));
-        write!(f, "start {start}{restart}{limit}, {ready}{}{}, stop within {within}", prefixed(", ", live.as_ref()), prefixed(", stop with ", *signal))
-    }
+#[words]
+#[schemars(description = "Which messages of a daemon systemd waits for.")]
+pub enum Notify {
+    #[schemars(description = "`READY=1` once the daemon has started.")]
+    Ready,
+    #[schemars(description = "`READY=1` once it has started, and again after each reload, which systemd asks for with a signal.")]
+    Reload,
 }
 
 // --- [DUTIES]
@@ -198,15 +127,6 @@ impl From<HostDuty> for Segment {
 
 // --- [EXECUTABLES]
 
-#[record]
-#[schemars(description = "Source of the daemon executable.")]
-pub enum Binary {
-    #[schemars(description = "Use an executable already installed on the host.")]
-    Present,
-    #[schemars(description = "Upload an executable from a path relative to the project. It gets the name the daemon's command starts with.", transform = builder(&["file"]))]
-    File(PathBuf),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, crate::Rewrite)]
 #[serde(try_from = "NEVec<String>", into = "NEVec<String>")]
 pub struct CommandLine {
@@ -219,7 +139,7 @@ impl TryFrom<NEVec<String>> for CommandLine {
 
     fn try_from(value: NEVec<String>) -> Result<Self, Self::Error> {
         let (program, arguments) = value.into_nonempty_iter().next();
-        Ok(Self { program: Program::try_new(program)?, arguments: arguments.collect() })
+        Ok(Self { program: program.parse()?, arguments: arguments.collect() })
     }
 }
 

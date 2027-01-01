@@ -4,8 +4,6 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::FutureExt;
-use futures::future::LocalBoxFuture;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::json;
@@ -13,7 +11,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
 use zirbana_postgres::databases::{Acquisition, Contents, Refusal, Subject};
 use zirbana_postgres::installation::{ADMINISTRATOR, RoleNames};
-use zirbana_postgres::roles::{Client, ClientLogin, IssuedLogin, Login, LoginSpec, OpenTransactions, Principal, RoleUse, Service, ServiceLogin, ValidLogins};
+use zirbana_postgres::roles::{Client, IssuedLogin, Login, LoginSpec, OpenTransactions, Principal, RoleUse, Service, ValidLogin, ValidLogins};
 use zirbana_postgres::schema::Desired;
 use zirbana_postgres::{Demand, PostgresError, Server, ServerSpec};
 use zirbana_postgres_tests::{OwnServer, PASSWORD, SharedServer, both, login, sqlstate, until};
@@ -54,11 +52,6 @@ RESET ROLE; CREATE ROLE SHOP_write LOGIN; COMMENT ON ROLE SHOP_write IS '{"owner
 SET ROLE FORMER; GRANT SELECT ON "Sales".sale, note TO analyst_of_SHOP"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-enum FirstRun {
-    CutAtEachAnswer,
-    Beside(fn(&Takeover) -> LocalBoxFuture<'_, Result<(), Box<dyn Error>>>),
-}
 
 struct Former {
     administrator: Administrator = Administrator::Superuser,
@@ -265,7 +258,7 @@ CREATE TABLE archive.note (body text);
     app.reconcile(app.with(&Folder::new(OBJECTS))).await?;
     let mut serving = ServerSpec {
         issued: vec![app.issued(successor)],
-        logins: vec![LoginSpec { role: sender, direct_connections: 1, pooled_clients: BTreeMap::new(), .. }],
+        logins: vec![LoginSpec { role: sender, .. }],
         clients: vec![app.client(editing, viewing)],
         ..app.server_spec(app.creating(Contents { schema: Some(Desired::Unchanged), ..app.contents() }))
     };
@@ -452,11 +445,11 @@ async fn a_promoted_server_admits_the_valid_logins_and_those_somebody_made_by_ha
     own.execute(ADMINISTRATOR, &["CREATE DATABASE shop", "CREATE ROLE writer; CREATE ROLE reader; CREATE ROLE visitor LOGIN PASSWORD 'visitor'"]).await?;
     let [first, second, by_hand] = ["first", "second", "visitor"].map(SecretString::from);
     let of = |user, password| Login { user, password };
-    let client = |user, principal: &'static str| ClientLogin { login: of(user, &first), principal: principal.into(), acts_as_principal: principal == "writer" };
+    let role = |user, password| ValidLogin { login: of(user, password), .. };
+    let client = |user, principal: &'static str| ValidLogin { principal: Some(principal.into()), acts_as_principal: principal == "writer", ..role(user, &first) };
     let before = ValidLogins {
         administrator: of(ADMINISTRATOR, &own.password),
-        roles: vec![of("writer", &first), of("reader", &first), of("archivist", &first)],
-        clients: vec![client("app", "writer"), client("guest", "viewer")],
+        logins: vec![role("writer", &first), role("reader", &first), role("archivist", &first), client("app", "writer"), client("guest", "viewer")],
         ..
     };
     let incomplete = server.restore_logins(&before).await.map_err(|failure| failure.to_string());
@@ -466,9 +459,8 @@ async fn a_promoted_server_admits_the_valid_logins_and_those_somebody_made_by_ha
     own.execute(ADMINISTRATOR, &["CREATE ROLE viewer"]).await?;
     let after = ValidLogins {
         administrator: of("operator", &second),
-        roles: vec![of("writer", &second)],
-        clients: vec![client("guest", "viewer")],
-        services: vec![ServiceLogin { service: Service::Replication, login: of("follower", &first) }, ServiceLogin { service: Service::Routing, login: of("router", &second) }],
+        logins: vec![role("writer", &second), client("guest", "viewer")],
+        services: vec![(Service::Replication, of("follower", &first)), (Service::Routing, of("router", &second))],
         ..
     };
     for ended in [&["app", "reader"][..], &[]] {
@@ -509,7 +501,7 @@ async fn a_database_cut_off_at_any_answer_is_finished_by_its_repeat_and_gone_aft
         assert_eq!(app.drop_databases().await?, [""; 0], "after the drop, {point}");
         Ok::<_, Box<dyn Error>>(())
     });
-    swept.await.map_err(|broken| broken.to_string())?;
+    swept.await?;
     Ok(())
 }
 
@@ -562,6 +554,7 @@ async fn a_request_that_meets_what_is_not_ours_names_it_changes_nothing_and_goes
     let refusal = match request(&app).await {
         Ok(()) => None,
         Err(PostgresError::Refused { subject, .. }) => Some((subject, Vec::new())),
+        Err(PostgresError::Refusal { subject, reason: Refusal::Unowned }) => Some((subject.to_string(), Vec::new())),
         Err(PostgresError::Refusal { reason: Refusal::ForeignRole { role, uses }, .. }) => Some((format!("role `{role}`"), uses)),
         Err(failure) => return Err(failure.into()),
     };
@@ -577,27 +570,28 @@ async fn a_request_that_meets_what_is_not_ours_names_it_changes_nothing_and_goes
 // --- [TAKEOVER]
 
 #[rstest]
-#[case::of_a_program_named_as_our_writer(Former { role: "SHOP", .. }, FirstRun::CutAtEachAnswer)]
-#[case::of_a_program_named_as_our_owner(Former { role: "SHOP_owner", .. }, FirstRun::CutAtEachAnswer)]
-#[case::of_a_program_named_as_our_group(Former { role: "SHOP_write", .. }, FirstRun::CutAtEachAnswer)]
-#[case::of_another_app_of_ours(Former { is_app: true, role: "SHOP", staying: &["SHOP_read"], .. }, FirstRun::CutAtEachAnswer)]
-#[case::with_a_right_another_role_gave_at_a_supplier(
-    Former { administrator: Administrator::Supplied, objects: GIVEN_BY_ANOTHER, others: &["other_of_SHOP"], .. },
-    FirstRun::CutAtEachAnswer
-)]
-#[case::beside_a_transaction_of_an_owner(Former { role: "SHOP_owner", .. }, FirstRun::Beside(|takeover| takeover.beside_an_open_transaction().boxed_local()))]
-#[case::beside_a_transaction_of_a_group(Former { role: "SHOP_write", .. }, FirstRun::Beside(|takeover| takeover.beside_an_open_transaction().boxed_local()))]
-#[case::in_a_deadlock_with_the_program(Former { .. }, FirstRun::Beside(|takeover| takeover.in_a_deadlock().boxed_local()))]
-#[case::with_objects_of_every_kind(Former { objects: EVERY_KIND, .. }, FirstRun::Beside(|takeover| takeover.with_its_mappings().boxed_local()))]
-#[case::shared_with_others(Former { objects: SHARED, staying: &["SHOP_write"], .. }, FirstRun::Beside(|takeover| takeover.with_its_guests().boxed_local()))]
+#[case::of_a_program_named_as_our_writer(Former { role: "SHOP", .. })]
+#[case::of_a_program_named_as_our_owner(Former { role: "SHOP_owner", .. })]
+#[case::of_a_program_named_as_our_group(Former { role: "SHOP_write", .. })]
+#[case::of_another_app_of_ours(Former { is_app: true, role: "SHOP", staying: &["SHOP_read"], .. })]
+#[case::with_a_right_another_role_gave_at_a_supplier(Former { administrator: Administrator::Supplied, objects: GIVEN_BY_ANOTHER, others: &["other_of_SHOP"], .. })]
 #[tokio::test]
-async fn a_database_is_taken_over_whole_and_leaves_its_former_owner_nothing_whatever_disturbs_the_first_run(#[case] former: Former, #[case] first_run: FirstRun) -> Result<(), Box<dyn Error>> {
+async fn a_database_is_taken_over_whole_and_leaves_its_former_owner_nothing_wherever_its_first_run_was_cut(#[case] former: Former) -> Result<(), Box<dyn Error>> {
     let server = SharedServer::of_this_run()?;
-    match first_run {
-        FirstRun::Beside(disturbance) => Box::pin(former.is_replaced(&server, &Failpoint::off(), disturbance)).await,
-        FirstRun::CutAtEachAnswer => {
-            let swept = sweep(Fault::CrashAfter, 12, async |point| Box::pin(former.is_replaced(&server, point, async |takeover: &Takeover| takeover.cut(point).await)).await);
-            Ok(swept.await.map_err(|broken| broken.to_string())?)
-        }
-    }
+    let swept = sweep(Fault::CrashAfter, 12, async |point| Box::pin(former.is_replaced(&server, point, async |takeover: &Takeover| takeover.cut(point).await)).await);
+    Ok(swept.await?)
+}
+
+#[rstest]
+#[case::beside_a_transaction_of_an_owner(Former { role: "SHOP_owner", .. }, Takeover::beside_an_open_transaction)]
+#[case::beside_a_transaction_of_a_group(Former { role: "SHOP_write", .. }, Takeover::beside_an_open_transaction)]
+#[case::in_a_deadlock_with_the_program(Former { .. }, Takeover::in_a_deadlock)]
+#[case::with_objects_of_every_kind(Former { objects: EVERY_KIND, .. }, Takeover::with_its_mappings)]
+#[case::shared_with_others(Former { objects: SHARED, staying: &["SHOP_write"], .. }, Takeover::with_its_guests)]
+#[tokio::test]
+async fn a_database_is_taken_over_whole_and_leaves_its_former_owner_nothing_whatever_disturbs_the_first_run(
+    #[case] former: Former,
+    #[case] first_run: impl AsyncFn(&Takeover) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    Box::pin(former.is_replaced(&SharedServer::of_this_run()?, &Failpoint::off(), first_run)).await
 }

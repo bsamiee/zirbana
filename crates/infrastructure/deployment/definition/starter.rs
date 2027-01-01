@@ -11,56 +11,70 @@ use clap::ValueEnum;
 use heck::ToKebabCase;
 use itertools::{Either, Itertools};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use tempfile::Builder;
 use tokio::task::spawn_blocking;
-use zirbana::machine::Ssh;
-use zirbana::names::{Domain, Name};
+use zirbana::names::{self, Domain, Folder, Name, UserName};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::{Application, Candidate, Content, Dockerfile, Ecosystem, WorkingTree};
 use zirbana_filesystem::existing;
 
 use super::Language;
 use crate::DeploymentError;
+use crate::errors::failure::report;
 use crate::host::{Host, Run};
+use crate::requests::describe;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub struct Choices<'folder> {
-    pub name: Option<Name> = None,
-    pub language: Option<Language> = None,
-    pub app: Option<&'folder Path> = None,
-    pub port: Option<NonZero<u16>> = None,
-    pub remote: Option<Remote> = None,
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
+pub struct Choices {
+    #[arg(long, help = "Backend name, using the directory name when omitted")]
+    pub name: Option<Name>,
+    #[arg(long, value_enum, help = "Definition language, using the one that all discovered projects share when omitted")]
+    pub language: Option<Language>,
+    #[arg(long, help = "Select an app by its project folder or manifest path within the directory")]
+    pub app: Option<Folder>,
+    #[arg(long, help = "Listening port of the only selected app")]
+    pub port: Option<NonZero<u16>>,
+    #[command(flatten)]
+    #[schemars(description = "The machine to deploy to")]
+    pub remote: Option<DeploymentServer>,
 }
 
-#[derive(Debug)]
-pub struct Remote {
-    pub ssh: Ssh,
-    pub environment: Id<{ Kind::Environment }>,
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(transform = describe::<Self>)]
+pub struct DeploymentServer {
+    #[arg(long, required = false, help = "SSH hostname or IP address of the deployment machine")]
+    pub host: names::Host,
+    #[arg(long, requires = "host", help = "SSH login user of the deployment machine")]
+    pub user: Option<UserName>,
+    #[arg(long, requires = "host", help = "SSH port of the deployment machine")]
+    pub ssh_port: Option<NonZero<u16>>,
+    #[arg(long, requires = "host", help = "Environment name, using production when omitted")]
+    pub environment: Option<Name>,
+    #[arg(long, requires = "host", help = "Public HTTP hostname whose DNS record you manage")]
     pub domain: Option<Domain>,
 }
 
-impl Remote {
-    fn server(&self) -> Call {
-        let Ssh { host, user, port } = &self.ssh;
-        let options = iter::chain([("host", Term::text(host))], user.as_ref().map(|user| ("user", Term::text(user)))).chain(port.map(|port| ("port", Term::Number(port))));
-        let access = Call { builder: "ssh", options: options.collect(), .. };
+impl DeploymentServer {
+    fn machine(&self) -> Call {
+        let options = iter::chain(self.user.as_ref().map(|user| ("user", Term::text(user))), self.ssh_port.map(|port| ("port", Term::Number(port))));
+        let access = Call { builder: "ssh", keys: vec![Term::text(&self.host)], options: options.collect(), .. };
         Call { builder: "machine", keys: vec![Term::text("server"), Term::Call(access)], .. }
     }
 
-    fn environment(&self) -> Call {
+    fn environment(&self, id: &Id<{ Kind::Environment }>) -> Call {
         let ingress = self.domain.as_ref().map(|_| Term::Call(Call { builder: "ingress", declared: vec![Term::Server], .. }));
         let zone = self.domain.as_ref().map(|domain| ("zone", Term::Call(Call { builder: "external_zone", keys: vec![Term::text(domain)], .. })));
         let declared = iter::chain([Term::Server], ingress).collect();
-        Call { builder: "environment", keys: vec![Term::text(self.environment.name())], declared, options: zone.into_iter().collect() }
+        Call { builder: "environment", keys: vec![Term::text(id.name())], declared, options: zone.into_iter().collect() }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Installation {
     pub file: PathBuf,
     pub excluded: BTreeSet<PathBuf>,
@@ -106,14 +120,7 @@ impl Call {
     }
 
     fn app(id: &Name, Candidate { content, entry }: &Candidate, port: Option<NonZero<u16>>) -> Self {
-        let (builder, path, binary) = match content {
-            Content::Application(Application { ecosystem: Ecosystem::Node { folder, .. }, .. }) => ("node", folder, None),
-            Content::Application(Application { ecosystem: Ecosystem::Python { folder }, .. }) => ("python", folder, None),
-            Content::Application(Application { ecosystem: Ecosystem::Rust { folder, binary }, .. }) => ("rust", folder, binary.as_ref()),
-            Content::Application(Application { ecosystem: Ecosystem::Dotnet { project }, .. }) => ("dotnet", project, None),
-            Content::Dockerfile(Dockerfile { path, .. }) => ("dockerfile", path, None),
-            Content::Files(folder) => ("files", folder, None),
-        };
+        let (_, builder, path, binary) = source(content);
         let source = Self { builder, keys: vec![Term::text(format_args!("./{}", path.display()))], options: binary.map(|binary| ("bin", Term::text(binary))).into_iter().collect(), .. };
         let entry = entry.as_ref().map(|entry| ("entry", Term::Words(entry.iter().cloned().collect())));
         let web = iter::chain(entry, port.map(|port| ("port", Term::Number(port)))).collect_vec();
@@ -188,15 +195,16 @@ pub(super) struct Parts {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host {
-    pub async fn initialize(&self, run: &Run, Choices { name, language, app, port, remote }: Choices<'_>) -> Result<Installation, DeploymentError> {
+    pub async fn initialize(&self, run: &Run, Choices { name, language, app, port, remote }: Choices) -> Result<Installation, DeploymentError> {
         let root = &self.root;
         let refused = |reason: String| DeploymentError::refused(root.display(), reason);
         let is_public = remote.as_ref().is_some_and(|remote| remote.domain.is_some());
         (port.is_some() || !is_public).ok_or_else(|| DeploymentError::refused("port", "state the port the app listens on, as `domain` leads visitors there"))?;
+        let environment = remote.as_ref().map(|server| Id::parse_name(server.environment.as_ref().map_or("production", AsRef::as_ref))).transpose()?;
         let discovering = async || {
             let directory = root.clone();
             let folder = spawn_blocking(move || vacant(directory)).await.map_err(io::Error::from)??;
-            Ok::<_, DeploymentError>((folder, WorkingTree::read(root, None).await?.discover(app).await?))
+            Ok::<_, DeploymentError>((folder, WorkingTree::read(root, None).await?.discover(app.as_deref()).await?))
         };
         let (folder, projects) = run.bounded(discovering).await?;
         let (found, skipped): (Vec<_>, BTreeMap<_, _>) = projects.into_iter().partition_map(|(path, candidate)| match candidate {
@@ -206,7 +214,7 @@ impl Host {
         match found.as_slice() {
             [] => {
                 let faults = skipped.iter().format_with("\n", |(path, error), out| out(&format_args!("  {}: {error}", path.display())));
-                let location = app.map_or_default(|path| format!(" at `{}`", path.display()));
+                let location = app.as_ref().map_or_default(|path| format!(" at `{}`", path.display()));
                 return Err(refused(format!(
                     "found no runnable project{location}. Supply a project with a start command and lockfile, a Dockerfile, or `--app public` for a separate folder with index.html\n{faults}"
                 )));
@@ -214,7 +222,7 @@ impl Host {
             [_, _, ..] if port.is_some() => return Err(refused("choose one app with `app` before stating its port".to_owned())),
             [_, ..] => (),
         }
-        let language = language.unwrap_or_else(|| found.iter().map(|(_, candidate)| Language::of(&candidate.content)).all_equal_value().unwrap_or(Language::TypeScript));
+        let language = language.unwrap_or_else(|| found.iter().map(|(_, candidate)| source(&candidate.content).0).all_equal_value().unwrap_or(Language::TypeScript));
         let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default()), Ok)?;
         let mut sources = BTreeMap::<Name, PathBuf>::new();
         let apps = found.into_iter().map(|(path, candidate)| {
@@ -223,7 +231,7 @@ impl Host {
                 Content::Dockerfile(_) | Content::Files(_) => None,
             };
             let base = project_name(project.or_else(|| path.parent().and_then(filename)).unwrap_or(backend.as_ref()))?;
-            let numbered = (2..).filter_map(|index| Name::try_new(format!("{base}-{index}")).or_else(|_| Name::try_new(format!("app-{index}"))).ok());
+            let numbered = (2..).filter_map(|index| format!("{base}-{index}").parse::<Name>().or_else(|_| format!("app-{index}").parse()).ok());
             let id = iter::chain([base.clone()], numbered).take(sources.len() + 1).find(|id| !sources.contains_key(id));
             let id = id.ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))?;
             let app = Call::app(&id, &candidate, port);
@@ -231,24 +239,36 @@ impl Host {
             Ok::<_, DeploymentError>(app)
         });
         let apps = apps.collect::<Result<_, _>>()?;
-        let starter = Starter { backend: backend.clone(), apps, server: remote.as_ref().map(Remote::server), environment: remote.as_ref().map(Remote::environment) };
+        let declared = remote.as_ref().zip(environment.as_ref()).map(|(server, id)| server.environment(id));
+        let starter = Starter { backend: backend.clone(), apps, server: remote.as_ref().map(DeploymentServer::machine), environment: declared };
         let writing = spawn_blocking(move || {
             let excluded = (language.runtime().exclude)(folder.path())?;
             write(&folder, language, &(language.runtime().starter)(&starter, folder.path())).map(|file| (file, excluded))
         });
         let (file, excluded) = writing.await.map_err(io::Error::from)??;
-        let (environment, domain) = remote.map(|Remote { environment, domain, .. }| (environment.name().clone(), domain)).unzip();
-        Ok(Installation { file, excluded, backend, apps: sources, skipped, environment, domain: domain.flatten() })
+        let (environment, domain) = (environment.map(|id| id.name().clone()), remote.and_then(|server| server.domain));
+        Ok(Installation { file, excluded, backend, apps: sources, skipped, environment, domain })
     }
 }
 
 pub(super) fn quoted(text: impl AsRef<str>) -> String { Value::from(text.as_ref()).to_string() }
 
+fn source(content: &Content) -> (Language, &'static str, &Path, Option<&String>) {
+    match content {
+        Content::Application(Application { ecosystem: Ecosystem::Node { folder, .. }, .. }) => (Language::TypeScript, "node", folder, None),
+        Content::Application(Application { ecosystem: Ecosystem::Python { folder }, .. }) => (Language::Python, "python", folder, None),
+        Content::Application(Application { ecosystem: Ecosystem::Rust { folder, binary }, .. }) => (Language::Rust, "rust", folder, binary.as_ref()),
+        Content::Application(Application { ecosystem: Ecosystem::Dotnet { project }, .. }) => (Language::CSharp, "dotnet", project, None),
+        Content::Dockerfile(Dockerfile { path, .. }) => (Language::TypeScript, "dockerfile", path, None),
+        Content::Files(folder) => (Language::TypeScript, "files", folder, None),
+    }
+}
+
 fn filename(path: &Path) -> Option<&str> { path.file_name().and_then(OsStr::to_str) }
 
 fn project_name(text: &str) -> Result<Name, DeploymentError> {
     let name = text.rsplit('/').next().unwrap_or_default().to_kebab_case();
-    Name::try_new(name).or_else(|_| Name::derived(&zirbana::literal!(Name, "app"), text, None)).map_err(DeploymentError::from)
+    name.parse::<Name>().or_else(|_| Name::derived(&zirbana::literal!(Name, "app"), text, None)).map_err(DeploymentError::from)
 }
 
 fn vacant(root: PathBuf) -> Result<fs_err::File, DeploymentError> {

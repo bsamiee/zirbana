@@ -5,19 +5,19 @@ use std::io::ErrorKind;
 
 use k8s_openapi::api::core::v1::Service;
 use rstest::rstest;
+use zirbana_faults::Fault;
 use zirbana_kubernetes::program::Program;
-use zirbana_kubernetes::services::{Backend, Origin, StableService};
 use zirbana_kubernetes::tasks::Dispatch;
-use zirbana_kubernetes::traffic::Traffic;
+use zirbana_kubernetes::traffic::{Backend, Origin, StableService, Traffic};
 use zirbana_kubernetes::{KubernetesError, Namespace};
-use zirbana_kubernetes_tests::{PORT, SharedCluster, before_first_change, deadline, project, start, wait_for};
+use zirbana_kubernetes_tests::{PORT, SharedCluster, behind, deadline, project, start, wait_for};
 
 use crate::host::{claim, prepare, supervise};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::namespace(async |home: &Namespace, _: &Program| home.cluster.namespace(format!("{}-own", home.name), home.owner.clone()).create(deadline()).await)]
+#[case::namespace(async |home: &Namespace, _: &Program| home.cluster.namespace(format!("{}-own", home.name), home.owner.clone()).create(deadline()).await.map(drop))]
 #[case::claim(async |home: &Namespace, _: &Program| home.provide(&claim()).await.map(drop))]
 #[case::task(async |home: &Namespace, program: &Program| prepare(home, program).await.map(drop))]
 #[case::version(async |home: &Namespace, program: &Program| {
@@ -31,12 +31,13 @@ use crate::host::{claim, prepare, supervise};
 #[tokio::test]
 async fn what_two_projects_create_at_once_belongs_to_the_first(#[case] create: impl AsyncFn(&Namespace, &Program) -> Result<(), KubernetesError>) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (shared, ours) = SharedCluster::with_namespace("creation").await?;
-    let theirs = ours.cluster.namespace(&ours.name, project("billing")?);
+    let theirs = ours.cluster.namespace(&ours.name, project("billing"));
     let program = shared.web("r1");
 
-    let (late, first) = before_first_change(&ours, async |late| create(&late, &program).await, async || create(&theirs, &program).await).await;
+    let point = Fault::DelayedRequest.at(0);
+    let (late, first) = point.preempt(create(&behind(&ours, &point), &program), create(&theirs, &program)).await;
     first?;
-    assert_matches!(late.map_err(|failure| failure.kind()), Err(ErrorKind::ResourceBusy | ErrorKind::AlreadyExists));
+    assert_matches!(late.map(|late| late.map_err(|failure| failure.kind())), Some(Err(ErrorKind::ResourceBusy | ErrorKind::AlreadyExists)));
     assert_matches!(create(&ours, &program).await, Err(KubernetesError::Foreign { .. }));
     Ok(create(&theirs, &program).await?)
 }
@@ -44,8 +45,8 @@ async fn what_two_projects_create_at_once_belongs_to_the_first(#[case] create: i
 #[tokio::test]
 async fn a_namespace_ends_with_all_of_its_owner_and_with_nothing_of_others() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (shared, ours) = SharedCluster::with_namespace("neighbors").await?;
-    assert_eq!(ours.observe().await?.and_then(|status| status.owner), Some(project("shop")?));
-    let theirs = ours.cluster.namespace(&ours.name, project("billing")?);
+    assert_eq!(ours.observe().await?.and_then(|status| status.owner), Some(project("shop")));
+    let theirs = ours.cluster.namespace(&ours.name, project("billing"));
     let version = theirs.version("api", "r1");
     start(&version, version.workload(&shared.web("r1")), 1).await?;
     let uid = theirs.provide(&claim()).await?.uid;

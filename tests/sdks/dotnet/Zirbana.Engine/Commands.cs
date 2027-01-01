@@ -69,7 +69,7 @@ internal static class Commands
             {
                 await engine.InvokeAsync(operation, input, new Needs());
             }
-            catch (OperationException error) when (error.Follow is { } follow)
+            catch (EngineException error) when (error.Follow is { } follow)
             {
                 return follow;
             }
@@ -87,7 +87,7 @@ internal static class Commands
                 { Result: ApplyReportReceipt { Value: var run } }) return 1;
             Console.WriteLine(JsonSerializer.Serialize(new { answered = true, id = run.Id, environment = run.Environment }));
         }
-        catch (OperationCanceledException error) when (error.InnerException is OperationException { Follow: { } run })
+        catch (OperationCanceledException error) when (error.InnerException is EngineException { Follow: { } run })
         {
             Console.WriteLine(JsonSerializer.Serialize(new { answered = false, id = run.Id, environment = run.Environment }));
         }
@@ -124,7 +124,7 @@ internal static class Commands
         Unrecognized progress = new();
         if (await engine.InvokeAsync(Requests.QueueDead, new() { Address = "queue:receipts" }, progress) is not OperationResultCompleted<QueueReport<IReadOnlyDictionary<string, DeadLetter>>>
             { Result.Databases: [{ Result: { Count: 1 } letters }] }) return 1;
-        if (await engine.InvokeAsync(Requests.Exec, new() { Program = "app:shop", Command = ["true"] }) is not OperationResultCompleted<Execution> { Result.Stdout.Value: JsonElement captured }) return 1;
+        if (await engine.InvokeAsync(Requests.Exec, new() { Program = "app:shop", Command = ["true"] }) is not OperationResultCompleted<Execution> { Result.Stdout: JsonElement captured }) return 1;
         DeadLetter letter = letters.Values.Single();
         string? cause = letter.Cause is DeadLetterCause.Unrecognized { Word: var word } ? word : null;
         Console.WriteLine(JsonSerializer.Serialize(new { progress = progress.Fields, cause, payload = letter.Payload.GetRawText(), captured }));

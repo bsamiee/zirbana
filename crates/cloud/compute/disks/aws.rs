@@ -45,6 +45,7 @@ impl Kind<Account> for Disk {
         let condition = match native.state() {
             Some(VolumeState::Available | VolumeState::InUse) => is_settled.into(),
             Some(VolumeState::Error) => Condition::Failed("the EBS volume failed".to_owned()),
+            Some(VolumeState::Deleting | VolumeState::Deleted) => Condition::Leaving,
             _ => Condition::Pending,
         };
         native.observation(condition, Self { bytes: bytes(native.size()), kind, attached, .. })

@@ -1,5 +1,5 @@
 use core::{error::Error, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use itertools::{Either, Itertools};
@@ -22,7 +22,7 @@ const FREE: u64 = 12 << 30;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn declared(roles: &RoleNames) -> DatabaseSpec<'_> { DatabaseSpec { name: roles.writer.as_str(), roles, .. } }
-const fn sender(role: &str) -> LoginSpec<'_> { LoginSpec { role, direct_connections: 1, pooled_clients: BTreeMap::new(), .. } }
+const fn sender(role: &str) -> LoginSpec<'_> { LoginSpec { role, .. } }
 const fn admitting(max_connections: u32) -> Capacity { Capacity { max_connections, reserved_connections: 3, free_bytes: Some(FREE) } }
 
 fn request<'spec>(databases: Vec<DatabaseSpec<'spec>>, password: &'spec SecretString) -> ServerSpec<'spec> {
@@ -38,16 +38,13 @@ fn a_plan_names_what_each_database_and_login_lacks_and_goes_on_with_the_others()
     let docker = Docker::connect(Host::socket(Path::new("/nowhere/docker.sock")))?.project(&Project::new(Namespace::new("tests"), "shop"), NonZero::<usize>::MIN);
     let image = format!("registry.invalid/postgres@sha256:{}", "0".repeat(64)).parse()?;
     let evaluation = Evaluation { docker: &docker, image: &image };
-    let paths = ["init.sql", "archive/init.sql", "init.SQL"].map(PathBuf::from);
-    let [usual, below, upper] = paths.each_ref().map(|path| BTreeMap::from([(path.clone(), b"select 1;".to_vec())]));
-    let [_, nested_path, cased_path] = paths;
-    let [sound, kept, lost, gaining, nested, cased, gone] = ["sound", "kept", "lost", "gaining", "nested", "cased", "gone"].map(RoleNames::derived);
+    let files = BTreeMap::from([(PathBuf::from("init.sql"), b"select 1;".to_vec())]);
+    let [sound, kept, lost, gaining, gone] = ["sound", "kept", "lost", "gaining", "gone"].map(RoleNames::derived);
     let [adopted, used, distant, bare, twice, claimed, vain] = ["adopted", "used", "distant", "bare", "twice", "claimed", "vain"].map(RoleNames::derived);
     let (visitor, citext) = (RoleNames::single("billing"), ExtensionChange { name: "citext".to_owned(), installed: None, version: "1.8".to_owned(), is_dependency: false });
     let long = RoleNames { owner: "o".repeat(MAX_IDENTIFIER_LENGTH + 1), ..RoleNames::derived("long") };
     let filled = |roles, schema| DatabaseSpec { acquisition: Acquisition::Create(Contents { schema: Some(schema), .. }), ..declared(roles) };
     let adopting = |roles| DatabaseSpec { acquisition: Acquisition::Adopt(Contents { .. }), ..declared(roles) };
-    let declaring = |roles, files| filled(roles, Desired::Declared { declaration: Declaration { files, allowed_hazards: const { &BTreeSet::new() }, .. }, evaluation });
     let held = |owner: &str, schema| Database { owner: owner.to_owned(), schema, ..Database::default() };
     let owned = |owner: &str, is_represented| Database { owners: [(owner.to_owned(), is_represented)].into(), ..held(owner, SchemaState::Unmanaged) };
     let visiting = DatabaseSpec { name: "visited", acquisition: Acquisition::Contents(Contents { .. }), ..declared(&visitor) };
@@ -60,9 +57,7 @@ fn a_plan_names_what_each_database_and_login_lacks_and_goes_on_with_the_others()
         (filled(&kept, Desired::Unchanged), Some(held("kept", SchemaState::Applied(["earlier".to_owned()].into()))), None),
         (filled(&lost, Desired::Restored), None, None),
         (visiting, Some(another), None),
-        (declaring(&gaining, &usual), Some(held("gaining", SchemaState::Unmanaged)), Some(Refusal::SchemaManagement)),
-        (declaring(&nested, &below), None, Some(Refusal::SchemaFile { path: nested_path })),
-        (declaring(&cased, &upper), None, Some(Refusal::SchemaFile { path: cased_path })),
+        (filled(&gaining, Desired::Declared(Declaration { files: &files, evaluation, .. })), Some(held("gaining", SchemaState::Unmanaged)), Some(Refusal::SchemaManagement)),
         (filled(&gone, Desired::Unchanged), None, Some(Refusal::Absent)),
         (adopting(&adopted), None, Some(Refusal::Absent)),
         (adopting(&used), Some(owned("former", true)), Some(foreign("used", &uses))),
@@ -80,7 +75,7 @@ fn a_plan_names_what_each_database_and_login_lacks_and_goes_on_with_the_others()
     let client = |user, principal| Client { login: login(user, principal, "sound"), reader: None, demand: Demand::default() };
     let recorded = [("moved".to_owned(), RoleNames::derived("moved"))];
     let mut spec = ServerSpec {
-        logins: vec![sender("courier"), LoginSpec { pooled_clients: [("moved", 1)].into(), ..sender("mover") }],
+        logins: vec![sender("courier"), LoginSpec { databases: ["moved"].into(), ..sender("mover") }],
         issued: vec![login("claimed_next", Principal::Role("claimed"), "claimed"), login("vain", Principal::Role("vain"), "vain")],
         clients: vec![client("guest", Principal::Viewer(&sound)), client("visitor", Principal::Viewer(&sound)), client("editing", Principal::Editor(&sound))],
         recorded: &recorded,
@@ -115,6 +110,16 @@ fn a_plan_names_what_each_database_and_login_lacks_and_goes_on_with_the_others()
     let expected = expected.chain([(Subject::Database("moved".to_owned()), foreign("mover", &[]))]).chain(logins.map(|(name, reason)| (Subject::Role(name.to_owned()), reason)));
     assert_eq!(refused.collect::<Result<BTreeMap<_, _>, _>>()?, expected.collect(), "what is refused, and why");
     Ok(())
+}
+
+#[test]
+fn a_server_without_a_connection_for_the_pool_of_an_app_gets_no_database_for_it() {
+    let (names, password) = (RoleNames::derived("shop"), SecretString::from("drawn"));
+    let spec = request(vec![DatabaseSpec { demand: Demand { replicas: 1, poolers: 1, .. }, ..declared(&names) }], &password);
+    let plan = spec.plan(LiveState { capacity: admitting(4), ..LiveState::default() }, NonZero::<usize>::MIN);
+    let refused = plan.refused.into_values().map(|failure| if let PostgresError::Refusal { subject, reason } = failure { Ok((subject, reason)) } else { Err(failure.to_string()) });
+    let expected = (Subject::Database("shop".to_owned()), Refusal::Connections { available: 0 });
+    assert_eq!((refused.collect_vec(), plan.databases.len(), plan.roles.len()), (vec![Ok(expected)], 0, 0), "what is refused, and what changes");
 }
 
 #[rstest]

@@ -1,12 +1,14 @@
 use core::error::Error;
 use core::net::IpAddr;
-use core::{fmt, iter, ops::RangeInclusive, str::FromStr, time::Duration};
+use core::{fmt, future::ready, iter, ops::RangeInclusive, str::FromStr, time::Duration};
 use std::sync::{Arc, nonpoison::Mutex};
 use std::{collections::BTreeMap, error::Report, io};
 
 use futures::stream::{self, Stream};
-use http::status::InvalidStatusCode;
+use http::{Uri, status::InvalidStatusCode, uri::InvalidUri};
 use http_body_util::BodyExt;
+use hyper_util::client::legacy::connect::{HttpConnector, dns::Name};
+use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Body, Client, Method, Response, StatusCode, Url, tls::TlsInfo};
@@ -22,10 +24,10 @@ use tonic::{Code, Status};
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
-use tower::service_fn;
+use tower::{ServiceExt, service_fn};
 use url::{Host, Position};
 
-use self::connections::{connect, http_client, tls_config, validity};
+use self::connections::{http_client, tls_config, validity};
 use crate::InvalidSetting;
 use crate::alerts::format_duration;
 use crate::comparison::{Outcomes, Traffic};
@@ -57,7 +59,7 @@ impl<'name> Probe<'name> {
             }
             Target::Grpc { endpoint, service } => {
                 let client = http_client("endpoint", &endpoint, certificates, &[b"h2"], |client| client.pool_max_idle_per_host(0).tls_info(true).http2_prior_knowledge())?;
-                let origin = endpoint.as_str().parse().map_err(|source: http::uri::InvalidUri| InvalidSetting::new("endpoint", source.to_string()))?;
+                let origin = endpoint.as_str().parse().map_err(|source: InvalidUri| InvalidSetting::new("endpoint", source.to_string()))?;
                 (shown(&endpoint), Connection::Grpc { client, origin, service })
             }
             Target::Tcp(address) => (format!("tcp://{address}"), Connection::Stream { address, secured: None }),
@@ -91,8 +93,7 @@ impl<'name> Probe<'name> {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{namespace}/{environment} · {name} at {location}")]
 pub struct ProbeIdentity<'name> {
     pub namespace: &'name str,
@@ -188,15 +189,20 @@ pub struct Address {
 
 impl Address {
     async fn connect(&self) -> Result<TcpStream, Failure> {
-        let addresses = lookup_host(self.to_string()).await.map_err(|source| Failure::new(FailureKind::Dns, source))?.collect::<Vec<_>>();
-        connect(&addresses).await.map_err(|source| Failure::new(FailureKind::Connect, source))
+        const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+        let server = format!("tcp://{self}").parse::<Uri>().map_err(|source| Failure::new(FailureKind::Request, source))?;
+        let resolved = lookup_host(self.to_string()).await.map_err(|source| Failure::new(FailureKind::Dns, source))?.collect::<Vec<_>>();
+        let mut connector = HttpConnector::new_with_resolver(service_fn(move |_: Name| ready(Ok::<_, io::Error>(resolved.clone().into_iter()))));
+        connector.enforce_http(false);
+        connector.set_connection_attempt_delay(Some(ATTEMPT_DELAY));
+        connector.oneshot(server).await.map(TokioIo::into_inner).map_err(|source| Failure::new(FailureKind::Connect, source))
     }
 }
 
 #[derive(Debug, Clone)]
 enum Connection {
     Http(Client, HttpRequest),
-    Grpc { client: Client, origin: http::Uri, service: Option<String> },
+    Grpc { client: Client, origin: Uri, service: Option<String> },
     Stream { address: Address, secured: Option<(Arc<ClientConfig>, ServerName<'static>)> },
 }
 
@@ -226,12 +232,11 @@ impl Connection {
 
 // --- [RESULTS]
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Check<'name> {
     pub probe: ProbeIdentity<'name>,
     pub endpoint: String,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub started: Timestamp,
     pub elapsed: Duration = Duration::ZERO,
     pub method: Option<String> = None,
@@ -259,12 +264,11 @@ impl fmt::Display for Check<'_> {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Validity {
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub from: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub until: Timestamp,
 }
 
@@ -298,11 +302,10 @@ impl From<&Check<'_>> for CheckResult {
     fn from(check: &Check<'_>) -> Self { Self::probe(check.started, check.failure.as_ref().map(|failure| failure.kind)) }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error, schemars::JsonSchema)]
 #[error("failed {kind} · {message}")]
 pub struct Failure {
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub kind: FailureKind,
     pub message: String,
 }
@@ -352,7 +355,7 @@ impl FromStr for FailureKind {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn serving(client: &Client, origin: &http::Uri, service: Option<&str>, check: &Mutex<Check<'_>>) -> Result<(), Failure> {
+async fn serving(client: &Client, origin: &Uri, service: Option<&str>, check: &Mutex<Check<'_>>) -> Result<(), Failure> {
     let transport = service_fn(async move |request: http::Request<tonic::body::Body>| {
         let (parts, message) = request.into_parts();
         let message = message.collect().await.map_err(|source| Failure::new(FailureKind::Request, source))?.to_bytes();

@@ -1,17 +1,16 @@
-use core::{iter, num::NonZero};
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::app::process::{Probe, Probed, Ready};
+use zirbana::app::process::Lifecycle;
 use zirbana::grant;
-use zirbana::hosting::ServiceKind;
 use zirbana::quantities::Size;
 use zirbana::values::SettingValue;
 use zirbana_certificates::Certificate;
 use zirbana_docker::ContainerSpec;
-use zirbana_placement::catalog::interface;
+use zirbana_placement::catalog::{ServiceEngine, interface};
 use zirbana_registry::PinnedImage;
 use zirbana_state::exchange::Task;
 use zirbana_valkey::container::{self, Container, ServerConfig, Storage};
@@ -22,7 +21,7 @@ use crate::DeploymentError;
 use crate::state::Snapshot;
 use crate::state::grants::{Backends, Credential};
 use crate::state::logins::PasswordLogin;
-use crate::state::record::{self, InstanceRecord};
+use crate::state::record::InstanceRecord;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,23 +40,14 @@ impl KeyValueServer<'_> {
 // --- [CONTAINERS]
 
 pub(crate) fn server(target: ServiceTarget<'_>) -> Result<KeyValueServer<'_>, DeploymentError> {
-    match &target.stored.ownership()?.engine {
-        record::Engine::KeyValue(engine) => Ok(KeyValueServer { target, name: target.container(), engine: *engine }),
+    match target.stored.ownership()?.engine {
+        ServiceEngine::KeyValue(engine) => Ok(KeyValueServer { target, name: target.container(), engine }),
         engine => Err(DeploymentError::refused(target.stored.name, format!("{engine} holds no keys"))),
     }
 }
 
-pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Probed<Ready>) { (PORT, Probe::Exec(engine.ready()).into()) }
-
-pub(super) fn container(
-    target: ServiceTarget<'_>,
-    (engine, category): (Engine, ServiceKind),
-    image: PinnedImage,
-    memory: Option<Size>,
-    volume: Option<String>,
-    certificate: Option<&Certificate>,
-) -> Result<ContainerSpec, DeploymentError> {
-    let ServiceTarget { docker, stored } = target;
+pub(super) fn container(target: ServiceTarget<'_>, image: PinnedImage, memory: Option<Size>, volume: Option<String>, certificate: Option<&Certificate>) -> Result<ContainerSpec, DeploymentError> {
+    let (ServiceTarget { docker, stored }, KeyValueServer { engine, .. }) = (target, server(target)?);
     let settings = stored.instance.startup.iter().map(|(option, value)| {
         (option.clone(), match value {
             SettingValue::Boolean(true) => "yes".to_owned(),
@@ -68,7 +58,7 @@ pub(super) fn container(
     let issued = certificate.map(|Certificate { chain, key, .. }| (chain, SecretString::from(key.expose_secret())));
     let config = ServerConfig {
         engine,
-        storage: if interface(category).keeps_data { Storage::Durable { volume } } else { Storage::Cache },
+        storage: if interface(stored.ownership()?.category).keeps_data { Storage::Durable { volume } } else { Storage::Cache },
         max_memory: memory.map(|Size(bytes)| bytes),
         administrator: stored.administrator()?.into(),
         former_administrator: stored.instance.administrator.as_ref().and_then(|login| login.overlapping()?.try_as_password_ref()).map(Login::from),
@@ -82,7 +72,7 @@ pub(super) fn container(
 // --- [SESSIONS]
 
 pub(crate) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    server(target)?.container().connected(target.stored.administrator()?.into(), Ready::within().into(), work).await
+    server(target)?.container().connected(target.stored.administrator()?.into(), Lifecycle::START_TIMEOUT.into(), work).await
 }
 
 // --- [LOGINS]
@@ -90,7 +80,7 @@ pub(crate) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOn
 pub(crate) async fn change(target: ServiceTarget<'_>, changes: &Changes<'_>) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.reconcile(changes).await?)).await }
 
 pub(crate) async fn issue(target: ServiceTarget<'_>, namespace: &str, login: Login<'_>) -> Result<(), DeploymentError> {
-    Ok(server(target)?.container().issue(target.stored.administrator()?.into(), login, writer(namespace), Ready::within().into()).await?)
+    Ok(server(target)?.container().issue(target.stored.administrator()?.into(), login, writer(namespace), Lifecycle::START_TIMEOUT.into()).await?)
 }
 
 pub(crate) fn grants<'record>(stored: InstanceRecord<'record>, namespaces: impl IntoIterator<Item = &'record str>) -> BTreeMap<&'record str, Grant<'record>> {

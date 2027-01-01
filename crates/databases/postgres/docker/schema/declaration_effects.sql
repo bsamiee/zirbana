@@ -1,41 +1,49 @@
-CREATE SCHEMA "folder effects";
+create schema "folder effects";
 
-GRANT USAGE ON SCHEMA "folder effects" TO PUBLIC;
+grant usage on schema "folder effects" to public;
 
-CREATE TABLE "folder effects".effects (
-    place bigint GENERATED ALWAYS AS IDENTITY,
-    path text NOT NULL DEFAULT current_setting('declaration.file'),
-    statement text NOT NULL DEFAULT left(rtrim(regexp_replace(current_query(), '\s+', ' ', 'g'), '; '), 200),
-    effect text NOT NULL,
-    UNIQUE (path, statement, effect)
+-- --- [TYPES] ---------------------------------------------------------------------------
+
+create table "folder effects".effects (
+    place     bigint generated always as identity,
+    path      text not null default current_setting('declaration.file'),
+    statement text not null default left(rtrim(regexp_replace(current_query(), '\s+', ' ', 'g'), '; '), 200),
+    effect    text not null,
+    unique (path, statement, effect)
 );
 
-CREATE FUNCTION "folder effects".write_rows() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ BEGIN
-    INSERT INTO "folder effects".effects (effect) VALUES ('rows') ON CONFLICT DO NOTHING;
-    RETURN NULL;
-END $$;
+-- --- [OPERATIONS] ----------------------------------------------------------------------
 
-CREATE FUNCTION "folder effects".run_command() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$ DECLARE changed record; BEGIN
-    INSERT INTO "folder effects".effects (effect)
-        SELECT 'privileges' FROM pg_event_trigger_ddl_commands() WHERE command_tag IN ('GRANT', 'REVOKE', 'ALTER DEFAULT PRIVILEGES') AND NOT in_extension
-        ON CONFLICT DO NOTHING;
-    FOR changed IN SELECT objid::regclass AS name, command_tag IN ('CREATE TABLE AS', 'SELECT INTO') AS is_filled FROM pg_event_trigger_ddl_commands()
-        WHERE object_type = 'table' AND schema_name <> 'pg_temp' AND NOT in_extension
-    LOOP
-        EXECUTE format('INSERT INTO "folder effects".effects (effect) SELECT ''rows'' FROM %s WHERE %L LIMIT 1 ON CONFLICT DO NOTHING', changed.name, changed.is_filled);
-        EXECUTE format('CREATE OR REPLACE TRIGGER "folder effects" BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION "folder effects".write_rows()', changed.name);
-    END LOOP;
-END $$;
+create function "folder effects".write_rows() returns trigger language plpgsql security definer set search_path = pg_catalog as $$
+begin
+    insert into "folder effects".effects (effect) values ('rows') on conflict do nothing;
+    return null;
+end $$;
 
-CREATE EVENT TRIGGER "folder effects" ON ddl_command_end EXECUTE FUNCTION "folder effects".run_command();
+create function "folder effects".run_command() returns event_trigger language plpgsql security definer set search_path = pg_catalog as $$
+begin
+    insert into "folder effects".effects (effect)
+    select 'privileges' from pg_event_trigger_ddl_commands() where command_tag in ('GRANT', 'REVOKE', 'ALTER DEFAULT PRIVILEGES') and not in_extension
+    on conflict do nothing;
+    execute coalesce((
+        select string_agg(format('insert into "folder effects".effects (effect) select ''rows'' from %1$s where %2$L limit 1 on conflict do nothing;
+            create or replace trigger "folder effects" before insert or update or delete or truncate on %1$s for each statement execute function "folder effects".write_rows()',
+            objid::regclass, command_tag in ('CREATE TABLE AS', 'SELECT INTO')), '; ')
+        from pg_event_trigger_ddl_commands() where object_type = 'table' and schema_name <> 'pg_temp' and not in_extension), '');
+end $$;
 
-CREATE FUNCTION "folder effects".end_file() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog BEGIN ATOMIC
-    INSERT INTO "folder effects".effects (statement, effect)
-        SELECT format('SELECT setval(%L, %s%s)', c.oid::regclass, p.last_value, CASE WHEN NOT p.is_called THEN ', false' END), 'rows'
-            FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid CROSS JOIN LATERAL pg_get_sequence_data(s.seqrelid) p
-            WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = session_user) AND (p.is_called OR p.last_value <> s.seqstart) AND NOT EXISTS (SELECT FROM "folder effects".effects WHERE effect = 'rows')
-        UNION ALL SELECT format('GRANT ON DATABASE %I', datname), 'privileges' FROM pg_database WHERE age(xmin) < (SELECT age(xmin) FROM pg_namespace WHERE nspname = 'folder effects')
-        UNION ALL SELECT format('ALTER %s SET', concat_ws(' IN ', 'ROLE ' || nullif(setrole, 0)::regrole, 'DATABASE ' || quote_ident(datname))), 'settings'
-            FROM pg_db_role_setting held LEFT JOIN pg_database d ON d.oid = setdatabase WHERE age(held.xmin) < (SELECT age(xmin) FROM pg_namespace WHERE nspname = 'folder effects')
-        EXCEPT SELECT statement, effect FROM "folder effects".effects;
-END;
+create event trigger "folder effects" on ddl_command_end execute function "folder effects".run_command();
+
+create function "folder effects".end_file() returns void security definer set search_path = pg_catalog begin atomic
+    with opened as (
+        select age(xmin) from pg_namespace where nspname = 'folder effects'
+    )
+    insert into "folder effects".effects (statement, effect)
+    select format('SELECT setval(%L, %s%s)', seqrelid::regclass, last_value, case when not is_called then ', false' end), 'rows'
+    from pg_sequence cross join pg_get_sequence_data(seqrelid) join pg_class c on c.oid = seqrelid
+    where pg_get_userbyid(relowner) = session_user and (is_called or last_value <> seqstart) and not exists (select from "folder effects".effects where effect = 'rows')
+    union all select format('GRANT ON DATABASE %I', datname), 'privileges' from pg_database where age(xmin) < (table opened)
+    union all select format('ALTER %s SET', concat_ws(' IN ', 'ROLE ' || nullif(setrole, 0)::regrole, 'DATABASE ' || quote_ident(datname))), 'settings'
+    from pg_db_role_setting s left join pg_database d on d.oid = setdatabase where age(s.xmin) < (table opened)
+    except select statement, effect from "folder effects".effects;
+end;

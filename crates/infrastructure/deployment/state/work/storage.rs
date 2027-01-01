@@ -1,5 +1,5 @@
 use serde_json::Value;
-use zirbana::machine::assets::{AddressFamily, DiskFilesystem, DiskKind, DiskPlacement, SnapshotSource};
+use zirbana::machine::assets::{AddressFamily, DiskFilesystem, DiskKind, SnapshotSource};
 use zirbana::provider::ProviderName;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, Origin};
@@ -7,9 +7,12 @@ use zirbana::volume;
 use zirbana_accounts::{Identity, ObjectReference};
 use zirbana_compute::hardware;
 use zirbana_placement::candidates::Assignment;
+use zirbana_provisioning::procedure::{Cause, Stage, Undo};
+use zirbana_provisioning::record::Request;
 use zirbana_volumes::mounts::{self, Format, Mount};
 
 use super::{Infrastructure, stored};
+use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,7 +25,7 @@ pub struct Disk {
     pub kind: Option<DiskKind> = None,
     pub snapshot: Option<Id<{ Kind::Snapshot }>> = None,
     pub filesystem: Option<DiskFilesystem> = None,
-    pub placement: Option<DiskPlacement> = None,
+    pub placement: Option<ProviderName> = None,
     pub origin: Origin,
 }
 
@@ -83,6 +86,15 @@ pub struct Detachment {
 pub enum DetachmentStage {
     Stopping,
     Detaching,
+}
+
+impl Stage<Infrastructure> for DetachmentStage {
+    fn undo(self, _: &Request<Infrastructure>, _: Cause<'_, DeploymentError>) -> Undo<Self> {
+        match self {
+            Self::Stopping => Undo::Nothing,
+            Self::Detaching => Undo::Irreversible,
+        }
+    }
 }
 
 // --- [SNAPSHOTS]

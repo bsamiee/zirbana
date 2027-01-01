@@ -1,21 +1,17 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use core::{num::NonZero, ops::RangeInclusive};
+use core::net::Ipv4Addr;
+use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 
-use crate::errors::{Refusal, Site, prefixed};
+use crate::errors::{Refusal, Site};
 use crate::machine::{Capacity, MachineReference};
 use crate::names::{HttpsEndpoint, TailscaleTag, VariableName};
 use crate::provider::{ProviderAccount, ProviderName, ProviderScope, azure};
 use crate::reference::{EnvironmentAddress, Id, Kind, Origin};
 use crate::schema::{builder, record, words};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -128,56 +124,6 @@ impl Provider {
         }
     }
 
-    pub(crate) const fn limits(&self) -> Limits {
-        const AWS: RangeLimits = RangeLimits {
-            reserved: &[range([0, 0, 0, 0], 8), range([127, 0, 0, 0], 8), range([169, 254, 0, 0], 16), range([224, 0, 0, 0], 4)],
-            alternatives: &[range([10, 0, 0, 0], 8), range([172, 16, 0, 0], 12), range([192, 168, 0, 0], 16), range([198, 19, 0, 0], 16)],
-            solitary: &[(range([10, 0, 0, 0], 16), range([10, 0, 0, 0], 16)), (range([172, 31, 0, 0], 16), range([172, 16, 0, 0], 12))],
-            ..
-        };
-        const DIGITALOCEAN: RangeLimits = RangeLimits { is_private: true, reserved: &[range([10, 229, 0, 0], 16), range([10, 244, 0, 0], 15), range([10, 246, 0, 0], 24)], .. };
-        match self {
-            Self::Aws(_) => Limits { name: "AWS", ipv4: 16..=28, ipv6: &[44, 48, 52, 56, 60, 64], ranges: AWS, picks_ipv6: true, gateways: GatewayLimits { has_uplinks: true, .. }, .. },
-            Self::Azure(_) => Limits { name: "Azure", ipv4: 2..=29, ranges: RangeLimits { needs_ipv4: true, .. }, gateways: GatewayLimits { addresses: 16, .. }, .. },
-            Self::Digitalocean(_) => Limits {
-                name: "DigitalOcean",
-                ipv4: 16..=28,
-                ranges: DIGITALOCEAN,
-                spans_account: true,
-                routes_within_subnet: true,
-                gateways: GatewayLimits { has_sizes: true, new_addresses: 1, .. },
-                ..
-            },
-            Self::Google(_) => Limits { name: "Google Cloud", ipv4: 4..=29, picks_ipv6: true, .. },
-        }
-    }
-
-    pub(crate) fn unfit(&self, range: &IpNet) -> Option<String> {
-        let (length, Limits { name, ipv4, ipv6, ranges: RangeLimits { is_private, reserved, .. }, picks_ipv6, .. }) = (range.prefix_len(), self.limits());
-        let fits = match range {
-            IpNet::V4(range) => ipv4.contains(&length) && (!is_private || range.network().is_private()),
-            IpNet::V6(_) => ipv6.contains(&length),
-        };
-        let accepted = || {
-            let private = if is_private { "private " } else { "" };
-            let ipv6 = prefixed(", and IPv6 as ", (!ipv6.is_empty()).then(|| ipv6.iter().map(|length| format!("`/{length}`")).join(", ")));
-            let picked = if picks_ipv6 && range.addr().is_ipv6() { ". It picks a range by itself with `ipv6`" } else { "" };
-            format!("`{range}` does not fit. {name} takes {private}IPv4 ranges from `/{}` to `/{}`{ipv6}{picked}", ipv4.start(), ipv4.end())
-        };
-        let reserved = reserved.iter().find(|reserved| overlap(reserved, range)).map(|reserved| format!("`{range}` overlaps `{reserved}`, which {name} reserves"));
-        (!fits).then(accepted).or(reserved)
-    }
-
-    pub(crate) fn incompatible(&self, held: &IpNet, added: &IpNet) -> Option<String> {
-        let Limits { name, ranges: RangeLimits { alternatives, solitary, .. }, .. } = self.limits();
-        let whole = |block: &IpNet| alternatives.iter().find(|range| range.contains(block));
-        let mixed = whole(held).zip(whole(added)).filter(|(one, other)| one != other);
-        let mixed = mixed.map(|(one, other)| format!("`{added}` is of `{other}` and `{held}` of `{one}`. {name} takes one of the two for a network"));
-        let is_pair = |one: &IpNet, other: &IpNet| one.contains(held) && other.contains(added) || one.contains(added) && other.contains(held);
-        let crowded = solitary.iter().find(|(alone, around)| is_pair(alone, around));
-        mixed.or_else(|| crowded.map(|(alone, around)| format!("`{added}` cannot stand beside `{held}`. {name} takes a block of `{alone}` with no other one of `{around}`")))
-    }
-
     pub(crate) fn misplaced(&self, Subnet { location, origin, .. }: &Subnet) -> Option<String> {
         match (self, location) {
             (Self::Aws(Region { region, .. }), None) if *origin == Origin::Create => Some(format!("a new subnet needs its Availability Zone, such as `{region}a`")),
@@ -196,32 +142,6 @@ impl Provider {
             Self::Azure(_) | Self::Digitalocean(_) => true,
         }
     }
-}
-
-pub(crate) struct Limits {
-    pub(crate) name: &'static str,
-    pub(crate) ipv4: RangeInclusive<u8>,
-    pub(crate) ipv6: &'static [u8] = &[],
-    pub(crate) ranges: RangeLimits = RangeLimits { .. },
-    pub(crate) picks_ipv6: bool = false,
-    pub(crate) spans_account: bool = false,
-    pub(crate) routes_within_subnet: bool = false,
-    pub(crate) gateways: GatewayLimits = GatewayLimits { .. },
-}
-
-pub(crate) struct RangeLimits {
-    pub(crate) needs_ipv4: bool = false,
-    pub(crate) is_private: bool = false,
-    pub(crate) reserved: &'static [IpNet] = &[],
-    pub(crate) alternatives: &'static [IpNet] = &[],
-    pub(crate) solitary: &'static [(IpNet, IpNet)] = &[],
-}
-
-pub(crate) struct GatewayLimits {
-    pub(crate) has_sizes: bool = false,
-    pub(crate) has_uplinks: bool = false,
-    pub(crate) addresses: usize = usize::MAX,
-    pub(crate) new_addresses: usize = usize::MAX,
 }
 
 #[record]
@@ -324,8 +244,6 @@ pub struct Wireguard {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn overlap(left: &IpNet, right: &IpNet) -> bool { left.contains(right) || right.contains(left) }
-
 pub(crate) fn host_bits(range: &IpNet) -> Option<String> { (*range != range.trunc()).then(|| format!("`{range}` has host bits set. Use `{}`", range.trunc())) }
 
 pub(crate) fn overlapping<'range>(ranges: impl IntoIterator<Item = (Site, &'range IpNet)>) -> Vec<Refusal> {
@@ -339,5 +257,3 @@ pub(crate) fn overlapping<'range>(ranges: impl IntoIterator<Item = (Site, &'rang
     });
     nested.flatten().collect()
 }
-
-const fn range(address: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::from_octets(address)), length) }

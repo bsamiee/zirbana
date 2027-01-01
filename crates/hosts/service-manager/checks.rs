@@ -60,34 +60,27 @@ impl<E> From<Elapsed> for CheckError<E> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Check {
-    pub async fn ask<Stream, E>(
+    pub async fn ask<Stream, E, Connecting>(
         &self,
+        address: Option<IpAddr>,
         until: Instant,
-        connect: impl AsyncFnOnce(NonZero<u16>) -> Result<(SocketAddr, Stream), E>,
+        connect: impl Fn(SocketAddr) -> Connecting,
         run: impl AsyncFnOnce(&NEVec<String>) -> Result<(), E>,
     ) -> Result<(), CheckError<E>>
     where
         Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        Connecting: Future<Output = Result<Stream, E>>,
     {
-        let reached = async |port: NonZero<u16>| timeout_at(until, connect(port)).await?.map_err(CheckError::Reach);
+        let connect = &connect;
+        let reached = async |server: SocketAddr| timeout_at(until, connect(server)).await?.map_err(CheckError::Reach);
         match self {
-            Self::Tcp(port) => reached(*port).await.map(drop),
-            Self::Http { port, path } => {
-                let (address, stream) = reached(*port).await?;
-                fetch(stream, address, path, until).await
-            }
+            Self::Tcp(port) => first_good_answer(address, *port, async |server| reached(server).await.map(drop)).await,
+            Self::Http { port, path } => first_good_answer(address, *port, async |server| fetch(reached(server).await?, server, path, until).await).await,
             Self::Grpc { port, service } => {
-                let (_, stream) = reached(*port).await?;
-                Ok(timeout_at(until, grpc_health(stream, service.as_deref())).await??)
+                let asking = async |server| Ok::<_, CheckError<E>>(timeout_at(until, grpc_health(reached(server).await?, service.as_deref())).await??);
+                first_good_answer(address, *port, asking).await
             }
             Self::Command(words) => timeout_at(until, run(words)).await?.map_err(CheckError::Reach),
-        }
-    }
-
-    pub(crate) const fn address(&self) -> Option<IpAddr> {
-        match self {
-            Self::Tcp(_) | Self::Http { .. } | Self::Grpc { .. } => None,
-            Self::Command(_) => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         }
     }
 }
@@ -117,15 +110,17 @@ pub async fn grpc_health(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 's
     }
 }
 
-pub(crate) async fn first_good_answer<E>(address: Option<IpAddr>, ask: impl AsyncFn(IpAddr) -> Result<(), CheckError<E>>) -> Result<(), CheckError<E>> {
+pub(crate) async fn first_good_answer<E, Asking>(address: Option<IpAddr>, port: NonZero<u16>, ask: impl Fn(SocketAddr) -> Asking) -> Result<(), CheckError<E>>
+where Asking: Future<Output = Result<(), CheckError<E>>> {
+    let server = |address| SocketAddr::new(address, port.get());
     let Some(address) = address else {
-        let [six, four] = [IpAddr::from(Ipv6Addr::LOCALHOST), Ipv4Addr::LOCALHOST.into()].map(|address| Box::pin(ask(address)));
+        let [six, four] = [IpAddr::from(Ipv6Addr::LOCALHOST), Ipv4Addr::LOCALHOST.into()].map(|loopback| Box::pin(ask(server(loopback))));
         return match future::select(six, four).await {
             Either::Left((Err(first), other)) | Either::Right((Err(first), other)) => other.await.map_err(|last| if last.is_answer() || matches!(first, CheckError::Reach(_)) { last } else { first }),
             ready => ready.factor_first().0,
         };
     };
-    ask(address).await
+    ask(server(address)).await
 }
 
 async fn fetch<E>(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAddr, path: &str, until: Instant) -> Result<(), CheckError<E>> {

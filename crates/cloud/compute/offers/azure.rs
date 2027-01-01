@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use futures::future::{OptionFuture, join, join_all, join3};
+use futures::future::{OptionFuture, join, join3};
 use jiff::Timestamp;
 use serde::Deserialize;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, PROVIDER, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::quotas::{Quota, QuotaScope, ServiceLimit, ServiceLimits};
 use zirbana_accounts::{Location, ProviderError, Refusal, Scope};
-use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
+use zirbana_costs::prices::{Meters, Price, PriceList, Product, Quantity, Query};
 use zirbana_costs::{Gap, Partial, quotes::Quote};
 
 use super::{Availability, Catalog, DiskOrder, Offer, Order, Place, Storage, boot_disk};
@@ -50,11 +50,12 @@ impl Catalog for Subscription {
         const LICENSED: &str = "Azure bills the license of a commercial system in the image, such as Red Hat or SUSE Linux, beside this price";
         const SOLD: &str = "the publisher of the image bills its software beside the machine, at a price the list leaves out";
         let (size, region) = (machine.map(|machine| machine.size.name(PROVIDER)).transpose()?, self.region()?);
-        let terms = size.map(|size| ("armSkuName", size)).into_iter().collect::<Vec<_>>();
-        let query = Query { service: "Virtual Machines", region: Some(region), terms: &terms };
+        let terms = size.map(|size| ("armSkuName", size));
+        let query = Query { service: "Virtual Machines", region: Some(region), terms: terms.as_slice() };
         let image = machine.map(|machine| machine.launch::<Launch>(PROVIDER)).transpose()?.flatten().map(|launch| launch.image.boot(self));
         let (skus, products, image) = join3(skus(self, region), self.client.products(query, at), OptionFuture::from(image)).await;
         let skus = skus?;
+        let sizes = products.map(|products| Meters::by(products, |product| product.attribute("armSkuName").filter(|_| is_linux_on_demand(product)), str::to_ascii_lowercase));
         let (sold, licensed) = match &image {
             None => (None, None),
             Some(Ok(BootImage { plan: Some(_), .. })) => (Some(Gap::Omitted(SOLD.to_owned())), None),
@@ -69,10 +70,7 @@ impl Catalog for Subscription {
             storage: sku.storage(),
             locations: sku.locations(region, self.location().zone.as_ref()),
             estimate: {
-                let listed = products.as_ref().map(|products| {
-                    let sizes = products.iter().filter(|product| product.has("armSkuName", &sku.name) && is_linux_on_demand(product));
-                    Partial::of(&sku.name, sizes, Quantity::ONE)
-                });
+                let listed = sizes.as_ref().map(|sizes| sizes.estimate(&sku.name, Quantity::ONE));
                 [Partial::<Price>::from(listed), sold.clone().into()].into_iter().collect()
             },
             notes: licensed.iter().cloned().collect(),
@@ -116,16 +114,16 @@ impl Catalog for Subscription {
     }
 
     async fn quote<'order>(&'order self, order: &'order Order<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
-        const SNAPSHOTS: &str = "Standard HDD Managed Disks";
-        let address = meter(self, "Virtual Network", "Standard IPv4 Static Public IP".to_owned(), &["IP Addresses"], Quantity::ONE, at);
+        const ADDRESS: [(&str, &str); 2] = [("productName", "IP Addresses"), ("meterName", "Standard IPv4 Static Public IP")];
+        let address = self.client.price(Query { service: "Virtual Network", region: Some(self.region()?), terms: &ADDRESS }, Quantity::ONE, at);
         let addresses = counted(self, NETWORK_INTERFACES, "StandardSkuPublicIpAddresses", at);
         Ok(match order {
-            Order::Disk(disk) => Quote::new(disk_price(self, disk_meters(self, disk).await?, at), disk_limits(self, disk, at)),
+            Order::Disk(disk) => return disk_quote(self, disk, at).await,
             Order::Snapshot => {
-                let terms = [("productName", SNAPSHOTS), ("meterName", "ZRS Snapshots")];
-                let zonal = self.client.products(Query { service: "Storage", region: Some(self.region()?), terms: &terms }, at).await?;
-                let (redundancy, count) = if zonal.is_empty() { ("LRS", "StandardSnapshotCount") } else { ("ZRS", "ZRSSnapshotCount") };
-                Quote::new(meter(self, "Storage", format!("{redundancy} Snapshots"), &[SNAPSHOTS], Quantity::Metered, at), counted(self, VIRTUAL_MACHINES, count, at))
+                let query = Query { service: "Storage", region: Some(self.region()?), terms: &[("productName", "Standard HDD Managed Disks")] };
+                let meters = self.client.meters(query, "meterName", at).await?;
+                let (meter, count) = if meters.contains("ZRS Snapshots") { ("ZRS Snapshots", "ZRSSnapshotCount") } else { ("LRS Snapshots", "StandardSnapshotCount") };
+                Quote::new(ready(meters.estimate(meter, Quantity::Metered)), counted(self, VIRTUAL_MACHINES, count, at))
             }
             Order::Image => Quote::new(ready(Gap::Omitted("the price list of Azure names no meter for a managed image".to_owned())), ready(None::<Quota>)),
             Order::PublicAddress | Order::Address(AddressFamily::Ipv4) => Quote::new(address, addresses),
@@ -140,22 +138,24 @@ impl ResourceSku {
         self.temporary_disk().or((nvme > 0).then_some(0))?.checked_add(nvme).map(Storage::Local)
     }
 
-    fn locations(&self, region: &str, selected: Option<&String>) -> BTreeSet<Place> {
-        let restricted = self.restrictions.iter().filter_map(|rule| if let Restriction::Zone { scope } = rule { Some(&scope.zones) } else { None }).flatten().collect::<BTreeSet<_>>();
-        let is_open = !self.restrictions.iter().any(|rule| matches!(rule, Restriction::Location));
-        let zones = self.location_info.iter().flat_map(|info| &info.zones).collect::<BTreeSet<_>>();
-        let place = |zone: Option<&String>, is_sold: bool| {
-            let availability = if is_open && is_sold { Availability::Offered } else { Availability::Unavailable };
-            Place { location: Location { region: Some(region.to_owned()), zone: zone.cloned() }, availability, .. }
-        };
-        let zone = |id: &String| place(Some(id), zones.contains(id) && !restricted.contains(id));
-        match selected {
-            Some(id) => [zone(id)].into(),
-            None => iter::once(place(None, true)).chain(zones.iter().copied().map(zone)).collect(),
-        }
+    fn is_sold(&self, zone: Option<&String>) -> bool {
+        let restricted = self.restrictions.iter().any(|rule| match rule {
+            Restriction::Location => true,
+            Restriction::Zone { scope } => zone.is_some_and(|id| scope.zones.contains(id)),
+        });
+        !restricted && zone.is_none_or(|id| self.location_info.iter().any(|info| info.zones.contains(id)))
     }
 
-    fn is_sold(&self, region: &str, zone: Option<&String>) -> bool { self.locations(region, zone).iter().any(|place| place.availability == Availability::Offered) }
+    fn locations(&self, region: &str, selected: Option<&String>) -> BTreeSet<Place> {
+        let zones = self.location_info.iter().flat_map(|info| &info.zones).filter(|_| selected.is_none()).map(Some);
+        iter::once(selected)
+            .chain(zones)
+            .map(|zone| {
+                let availability = if self.is_sold(zone) { Availability::Offered } else { Availability::Unavailable };
+                Place { location: Location { region: Some(region.to_owned()), zone: zone.cloned() }, availability, .. }
+            })
+            .collect()
+    }
 
     fn fits(&self, gibibytes: u64) -> bool {
         let [least, most] = ["MinSizeGiB", "MaxSizeGiB"].map(|limit| self.capability::<u64>(limit));
@@ -165,37 +165,41 @@ impl ResourceSku {
 
 // --- [PRICES]
 
-async fn meter(subscription: &Subscription, service: &str, name: String, families: &[&str], quantity: Quantity, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
-    let products = subscription.client.products(Query { service, region: Some(subscription.region()?), terms: &[("meterName", name.as_str())] }, at).await?;
-    let is_of_family = |product: &&Product| product.attribute("productName").is_some_and(|product| families.iter().any(|family| product.ends_with(family)));
-    Ok(Partial::of(&name, products.iter().filter(is_of_family), quantity))
-}
-
-async fn disk_price(subscription: &Subscription, meters: Vec<(String, Option<Quantity>)>, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
-    let parts = meters.into_iter().map(async |(name, quantity)| match quantity {
-        Some(quantity) => meter(subscription, "Storage", name, &["Managed Disks", "Premium SSD v2", "Ultra Disks"], quantity, at).await,
-        None => Ok(Gap::Omitted(format!("the order leaves out how much it takes of {name}, which is billed too")).into()),
-    });
-    Ok(join_all(parts).await.into_iter().collect())
-}
-
-async fn disk_meters(subscription: &Subscription, disk: &DiskOrder<'_>) -> Result<Vec<(String, Option<Quantity>)>, ProviderError> {
+async fn disk_quote<'order>(subscription: &'order Subscription, disk: &'order DiskOrder<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
     let (region, name, gibibytes) = (subscription.region()?, disk.kind_or(STANDARD_DISK), PROVIDER.gibibytes::<u64>(disk.bytes)?);
     let unsold = || PROVIDER.refuse(name, Refusal::Unsupported("the region sells no disk of this kind and size"));
     let skus = skus(subscription, region).await?;
     let kinds = skus.iter().filter(|sku| sku.resource_type == ResourceKind::Disks && sku.name.eq_ignore_ascii_case(name) && sku.fits(gibibytes));
-    let sold = kinds.filter(|sku| sku.is_sold(region, subscription.location().zone.as_ref()));
+    let sold = kinds.filter(|sku| sku.is_sold(subscription.location().zone.as_ref()));
     let ResourceSku { name, size, tier, .. } = sold.min_by_key(|sku| sku.capability::<u64>("MaxSizeGiB")).ok_or_else(unsold)?;
     let (_, redundancy) = name.split_once('_').ok_or_else(unsold)?;
-    if size.ends_with(|letter: char| letter.is_ascii_digit()) {
-        return Ok(vec![(format!("{size} {redundancy} Disk"), Some(Quantity::ONE))]);
-    }
-    let [iops, throughput] = disk.rates();
-    let billed = |rate: Option<u64>, included: u64| if tier == "Ultra" { rate } else { Some(rate.unwrap_or(0).saturating_sub(included)) };
-    let rates = [("IOPS", billed(iops, 3_000)), ("Throughput (MBps)", billed(throughput, 125))].into_iter().filter(|(_, count)| *count != Some(0));
-    let rates = rates.map(|(part, count)| (part, count.map(|count| Quantity::Pieces(count.into()))));
-    let parts = iter::once(("Capacity", Some(Quantity::capacity(disk.bytes)))).chain(rates);
-    Ok(parts.map(|(part, quantity)| (format!("{tier} {redundancy} Provisioned {part}"), quantity)).collect())
+    let sized = size.ends_with(|letter: char| letter.is_ascii_digit());
+    let sku = format!("{} {redundancy}", if sized { size } else { tier });
+    let ultra = tier == "Ultra";
+    let estimate = async move {
+        let query = Query { service: "Storage", region: Some(region), terms: &[("skuName", &sku)] };
+        let products = subscription.client.products(query, at).await?;
+        let meters = Meters::by(products, |product| product.attribute("meterName").filter(|_| !product.has("productName", "Premium Page Blob")), str::to_ascii_lowercase);
+        if sized {
+            return Ok::<_, ProviderError>(meters.estimate(&format!("{sku} Disk"), Quantity::ONE));
+        }
+        let capacity = meters.estimate(&format!("{sku} Provisioned Capacity"), Quantity::capacity(disk.bytes));
+        let [iops, throughput] = disk.rates();
+        let rates = [("Provisioned IOPS", iops, 3_000), ("Provisioned Throughput (MBps)", throughput, 125)];
+        let charges = rates.into_iter().filter_map(|(part, rate, included)| {
+            let units = if ultra { rate } else { Some(rate.unwrap_or(0).saturating_sub(included)) };
+            (units != Some(0)).then(|| meters.estimate(&format!("{sku} {part}"), units.map(|units| Quantity::Pieces(units.into()))))
+        });
+        Ok(iter::once(capacity).chain(charges).collect())
+    };
+    let pool = name.to_ascii_lowercase().trim_end_matches("_lrs").replace('_', "");
+    let limits = async move {
+        let usage = usage(subscription, VIRTUAL_MACHINES, at).await?;
+        let count = disk.current.is_none().then(|| usage.quota(&format!("{pool}DiskCount"), Some(1)));
+        let capacity = usage.find(&format!("{pool}DiskSizeInGB"), Some(disk.added_gibibytes()));
+        Ok::<Partial<Quota>, ProviderError>(count.into_iter().chain(capacity).collect())
+    };
+    Ok(Quote::new(estimate, limits))
 }
 
 fn is_linux_on_demand(product: &Product) -> bool {
@@ -214,11 +218,3 @@ async fn usage(subscription: &Subscription, kind: ResourceType, observed: Timest
 }
 
 async fn counted(subscription: &Subscription, kind: ResourceType, name: &str, at: Timestamp) -> Result<Quota, ProviderError> { usage(subscription, kind, at).await?.quota(name, Some(1)) }
-
-async fn disk_limits(subscription: &Subscription, disk: &DiskOrder<'_>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
-    let usage = usage(subscription, VIRTUAL_MACHINES, at).await?;
-    let kind = disk.kind_or(STANDARD_DISK).to_ascii_lowercase();
-    let pool = kind.trim_end_matches("_lrs").replace('_', "");
-    let count = disk.current.is_none().then(|| usage.quota(&format!("{pool}DiskCount"), Some(1)));
-    Ok(count.into_iter().chain(usage.find(&format!("{pool}DiskSizeInGB"), Some(disk.added_gibibytes()))).collect())
-}

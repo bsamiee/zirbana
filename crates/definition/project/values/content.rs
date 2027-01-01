@@ -5,13 +5,12 @@ use base64::{Engine, engine::general_purpose::STANDARD_PAD_INDIFFERENT};
 use itertools::Itertools;
 use serde_json::Value;
 
-use crate::app::App;
+use crate::app::process::AppProcess;
 use crate::errors::{Refusal, Site};
-use crate::names::{Key, VariableName};
+use crate::names::{Hostname, Name, VariableName};
 use crate::overrides::{EndpointAuthority, EndpointField};
 use crate::reference::{Address, RecordedAddress};
-use crate::resource::Request;
-use crate::resource::connection::{Encoding, Property};
+use crate::resource::connection::{Connection, Encoding, Property};
 use crate::values::{Output, SettingValue, Tree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,7 +22,7 @@ pub enum Source<'document> {
     Literal(&'document SettingValue),
     Secret(Cow<'document, VariableName>),
     Field(Field<'document>),
-    Authority(&'document App, &'document Key),
+    Authority(Connection<'document>),
 }
 
 impl Source<'_> {
@@ -32,7 +31,7 @@ impl Source<'_> {
             Self::Literal(literal) => Encoding::from(*literal),
             Self::Secret(_) => Encoding::Secret,
             Self::Field(field) => field.encoding,
-            Self::Authority(..) => Encoding::Text,
+            Self::Authority(_) => Encoding::Text,
         }
     }
 }
@@ -46,12 +45,12 @@ pub struct Field<'document> {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Supplier<'document> {
-    Connection { app: &'document App, key: &'document Key, request: &'document Request },
-    Process(&'document Address),
+    Connection(Connection<'document>),
+    Process { address: &'document Address, process: AppProcess<'document> },
     Container(&'document Address),
-    Machine(&'document Address),
+    Machine { address: &'document Address, name: &'document Name },
     Computer,
-    Route(&'document Address),
+    Route { address: &'document Address, hostname: &'document Hostname },
     Granted(&'document RecordedAddress),
 }
 
@@ -140,16 +139,16 @@ impl<'document> Content<'document> {
         }
     }
 
-    fn refuse<E: From<Refusal>>(&self, reason: impl Into<Box<str>>) -> E { self.at.clone().refuse(reason).into() }
+    fn refuse<E: From<Refusal>>(&self, reason: impl Into<String>) -> E { self.at.clone().refuse(reason).into() }
 }
 
 impl fmt::Display for Content<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.form {
-            Form::Source(Source::Literal(literal)) => write!(out, "literal {}", <&str>::from(*literal).trim_start_matches("a ")),
+            Form::Source(Source::Literal(literal)) => write!(out, "literal {}", Encoding::from(*literal).to_string().trim_start_matches("a ")),
             Form::Source(Source::Secret(name)) => write!(out, "secret `{name}`"),
             Form::Source(Source::Field(field)) => write!(out, "{}", field.output),
-            Form::Source(Source::Authority(app, key)) => write!(out, "file of the certificate authority of `{key}` of `{}`", app.id),
+            Form::Source(Source::Authority(connection)) => write!(out, "file of the certificate authority of `{}` of `{}`", connection.key, connection.app.id),
             Form::Join(parts) => write!(out, "join of [{}]", parts.iter().format(", ")),
             Form::Json(tree) => write!(out, "JSON of {tree}"),
             Form::Toml(tree) => write!(out, "TOML of {tree}"),
@@ -183,7 +182,7 @@ impl<'document> Form<'document> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn decode(text: &str) -> Result<Vec<u8>, &'static str> {
+fn decode(text: &str) -> Result<Vec<u8>, &'static str> {
     let encoded = text.split_ascii_whitespace().collect::<String>();
     STANDARD_PAD_INDIFFERENT.decode(encoded).map_err(|_| "the text is not Base64")
 }

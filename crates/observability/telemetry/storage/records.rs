@@ -22,6 +22,7 @@ use crate::signals::{text, timestamp};
 
 #[derive(Serialize)]
 pub(super) struct RecordRow<'batch> {
+    pub(super) position: usize = 0,
     pub(super) source: usize = 0,
     #[serde(skip)]
     resource: &'batch [KeyValue],
@@ -38,17 +39,16 @@ pub(super) struct RecordRow<'batch> {
     pub(super) event: Option<&'batch str> = None,
     #[serde(skip)]
     text: Option<Cow<'batch, str>> = None,
+    route: Option<&'batch str> = None,
+    server: Option<&'batch str> = None,
+    #[serde(flatten)]
     request: Option<RequestRow<'batch>> = None,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<ErrorRow> = Vec::new(),
 }
 
 impl RecordRow<'_> {
-    pub(super) fn matches_route(&self, route: &str) -> bool {
-        let stated = |key| text(self.attributes, key).or_else(|| text(self.resource, key));
-        let path = self.request.as_ref().and_then(|request| request.route).or_else(|| stated(HTTP_ROUTE));
-        let host = self.request.as_ref().and_then(|request| request.server).or_else(|| stated(SERVER_ADDRESS));
-        path == Some(route) || host.zip(path).is_some_and(|(host, path)| route.strip_prefix(host) == Some(path))
-    }
+    pub(super) fn matches_route(&self, address: &str) -> bool { self.route == Some(address) || self.server.zip(self.route).is_some_and(|(server, route)| address.strip_prefix(server) == Some(route)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -88,11 +88,13 @@ impl Batch {
                 ..
             }
         });
-        let sourced = measured.chain(logs).chain(spans).scan((0, None), |(source, earlier), row| {
+        let placed = measured.chain(logs).chain(spans).enumerate().scan((0, None), |(source, earlier), (position, row)| {
             *source += usize::from(earlier.replace(row.resource).is_some_and(|earlier| !ptr::eq(earlier, row.resource)));
-            Some(RecordRow { source: *source, ..row })
+            let stated = |key| text(row.attributes, key).or_else(|| text(row.resource, key));
+            let route = row.request.as_ref().and_then(|request| request.route).or_else(|| stated(HTTP_ROUTE));
+            Some(RecordRow { position, source: *source, route, server: stated(SERVER_ADDRESS), ..row })
         });
-        sourced.collect()
+        placed.collect()
     }
 }
 
@@ -129,15 +131,16 @@ pub(super) fn hex_identifier<const LENGTH: usize>(bytes: &[u8]) -> Option<String
 
 pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64, rows: &[RecordRow<'_>]) -> sqlx::Result<()> {
     let sources = rows.chunk_by(|left, right| left.source == right.source);
-    let sources = sources.filter_map(|rows| Some((labels(rows.first()?.resource), rows.iter().filter_map(|row| row.severity).max()))).collect::<Vec<_>>();
+    let stated = |resource| labels(resource).into_iter().filter(|(_, value)| *value != "").collect::<BTreeMap<_, _>>();
+    let sources = sources.filter_map(|rows| Some((stated(rows.first()?.resource), rows.iter().filter_map(|row| row.severity).max()))).collect::<Vec<_>>();
     let event_keys = |row: &RecordRow<'_>| {
         let attributes = row.attributes.iter().filter(|_| row.event.is_some()).filter_map(|attribute| attribute_key(&attribute.key, &attribute_text(attribute)?));
         row.event.map(name_key).into_iter().chain(attributes).collect::<Vec<_>>()
     };
     let keys = rows.iter().flat_map(|row| row.traces.iter().cloned().chain(row.metric.map(name_key)).chain(event_keys(row))).sorted_unstable().dedup().join(" ");
-    let texts = rows.iter().enumerate().filter_map(|(position, row)| Some((position, Some(row.text.as_deref()?), None))).chain([((1 << 28) - 1, None, Some(keys))]).collect::<Vec<_>>();
+    let texts = rows.iter().filter_map(|row| Some((row.position, Some(row.text.as_deref()?), None))).chain([((1 << 28) - 1, None, Some(keys))]).collect::<Vec<_>>();
     let is_indexed = |row: &RecordRow<'_>| row.metric.is_none() && !row.traces.is_empty() || row.span.is_some() || row.request.is_some() || !row.errors.is_empty();
-    let records = rows.iter().enumerate().filter(|(_, row)| is_indexed(row)).collect::<Vec<_>>();
+    let records = rows.iter().filter(|row| is_indexed(row)).collect::<Vec<_>>();
     sqlx::query(include_str!("records.sql")).bind(Json((sources, texts, records))).bind(sequence).execute(connection).await.map(drop)
 }
 

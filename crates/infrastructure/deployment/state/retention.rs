@@ -5,8 +5,6 @@ use jiff::Timestamp;
 use nonempty_collections::NEBTreeSet;
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
@@ -23,6 +21,7 @@ use super::work::continuity::Restoration;
 use super::work::workloads::Container;
 use super::work::{Infrastructure, Work};
 use super::{Committed, Snapshot};
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,8 +35,8 @@ impl<E> FromIterator<Result<Vec<OpenWork>, E>> for OpenJobs {
     fn from_iter<T: IntoIterator<Item = Result<Vec<OpenWork>, E>>>(databases: T) -> Self { databases.into_iter().flatten_ok().collect::<Result<_, _>>().map_or(Self::Unread, Self::Read) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[serde(tag = "kind")]
 pub enum Consumer {
     #[display("it is the current release")]
     Current,
@@ -113,10 +112,11 @@ impl Snapshot {
         let version = |owner: &Segment, release: Uuid| programs.iter().find(|(root, request)| *root == owner && release_id(request) == release).map(|(_, request)| request.id);
         let recorded = self.records.values().flat_map(|record| [(record.current.as_ref(), Consumer::Current), (record.open().filter(|request| request.action != Action::Remove), Consumer::Rollout)]);
         let recorded = recorded.filter_map(|(request, consumer)| Some((request?.id, consumer))).collect::<Vec<_>>();
+        let stays = |id: &Uuid| recorded.iter().any(|(staying, _)| staying == id);
         let source = |owner: &Segment, member: &Member| {
             let made = version(owner, member.release);
             let fitting = member.fits.iter().filter_map(|release| version(owner, *release)).chain(made).collect::<Vec<_>>();
-            fitting.iter().copied().find(|id| recorded.iter().any(|(staying, _)| staying == id)).or(made).or_else(|| fitting.first().copied())
+            fitting.iter().copied().find(stays).or(made).or_else(|| fitting.first().copied())
         };
         let members = self.copies().filter_map(|(process, name, member)| Some((source(process.root(), member)?, (name.as_str(), member)))).collect::<Vec<_>>();
         let copies = members.iter().filter_map(|(id, (_, member))| Some((*id, Consumer::of(member.service)?)));
@@ -131,15 +131,15 @@ impl Snapshot {
                 unread.map(|(_, request)| (request.id, Consumer::UnreadJobs)).collect::<Vec<_>>()
             }
             OpenJobs::Read(work) => {
-                let is_leaving = |origin: &WorkerOrigin| makers(&programs, origin).iter().all(|maker| recorded.iter().all(|(staying, _)| staying != maker));
+                let is_leaving = |origin: &WorkerOrigin| !makers(&programs, origin).iter().any(stays);
                 let waiting = work.iter().filter(|runs| runs.needs(is_leaving)).flat_map(|runs| runs.origins.iter().map(move |origin| (origin, &runs.queue)));
                 waiting.flat_map(|(origin, queue)| makers(&programs, origin).into_iter().map(move |id| (id, Consumer::Jobs { queue: queue.clone() }))).collect()
             }
         };
         let consumers = chain!(recorded.iter().cloned(), copies, restored, returning, planned, importing, open).map(|(id, consumer)| (id, [consumer]));
-        let consumers = grouped::<_, _, BTreeSet<_>>(consumers);
+        let mut consumers = grouped::<_, _, BTreeSet<_>>(consumers);
         let retained = programs.iter().filter_map(|&(owner, request)| {
-            let consumers = NEBTreeSet::try_from_set(consumers.get(&request.id)?.clone())?;
+            let consumers = NEBTreeSet::try_from_set(consumers.remove(&request.id)?)?;
             let members = members.iter().filter(|(id, _)| *id == request.id).map(|&(_, member)| member).collect();
             Some(Retained { owner: owner.clone().into(), request, consumers, members })
         });
@@ -169,7 +169,7 @@ impl Snapshot {
     }
 
     fn restoring(&self) -> impl Iterator<Item = &Segment> {
-        let restored = self.records.values().filter_map(|record| record.open()?.work_of::<Restoration>()).flat_map(|restoration| &restoration.entries).flat_map(|entry| &entry.owners);
+        let restored = self.open_works::<Restoration>().flat_map(|(.., restoration)| &restoration.entries).flat_map(|entry| &entry.owners);
         let awaiting = self.conditions.values().flat_map(|condition| condition.awaiting.values()).flat_map(|archive| &archive.owners);
         restored.chain(awaiting).map(Address::root).unique()
     }

@@ -5,7 +5,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::errors::InvalidValue;
 use crate::names::VariableName;
-use crate::provider::{Admission, AssetOption, Attachment, BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName, ProviderScope};
+use crate::provider::{Admission, AssetOption, LaunchTerms, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Origin;
 use crate::schema::{record, words};
@@ -45,18 +45,11 @@ pub struct VirtualMachine {
 impl VirtualMachine {
     pub(crate) fn offering(&self) -> Offering<'_> {
         let account = ProviderAccount::Azure { subscription: &self.subscription };
-        let launch = self.launch.as_ref().map(|launch| LaunchTerms {
-            lacks: self.resource_group.is_none().then_some("an Azure resource group"),
-            login: Login::Unprivileged,
-            attachment: launch.network_interface.as_ref().map_or(Attachment::Missing, |_| Attachment::Interface),
-            private: launch.network_interface.is_none().then_some(false),
-            ..
-        });
+        let launch = self.launch.as_ref().map(|launch| LaunchTerms { private: launch.network_interface.is_none().then_some(false), .. });
         Offering {
             scope: ProviderScope { zone: self.zone.as_deref(), placement: self.resource_group.as_deref(), ..account.scope(self.credential.as_ref(), Some(&self.region)) },
             launch,
-            boot: BootDiskOption::Kind,
-            options: &[AssetOption::ResourceGroup, AssetOption::DiskKind, AssetOption::Lun, AssetOption::Interface, AssetOption::Ipv6],
+            options: &[AssetOption::Placement, AssetOption::DiskKind, AssetOption::Lun, AssetOption::Interface, AssetOption::Ipv6],
             ..
         }
     }
@@ -98,8 +91,6 @@ pub struct FlexibleServer {
     pub region: Name,
     #[schemars(description = "Resource group of the server.")]
     pub resource_group: Name,
-    #[schemars(description = "The Flexible Server SKU tier.")]
-    pub tier: ProviderName,
     #[schemars(description = "The Flexible Server SKU name.")]
     pub size: ProviderName,
     #[schemars(description = "Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.")]

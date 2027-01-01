@@ -1,10 +1,8 @@
-use core::error::Error;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::NEBTreeMap;
 use serde::{Deserialize, Serialize};
 use url::Host;
 use uuid::Uuid;
@@ -20,13 +18,12 @@ use zirbana_managed_databases::servers::Source;
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Credential, DatabaseEndpoint};
-use zirbana_postgres::connection::{NamedPool, Tls};
-use zirbana_provisioning::procedure::{Cause, Undo};
+use zirbana_postgres::connection::NamedPool;
+use zirbana_provisioning::procedure::{Cause, Stage, Undo};
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_reachability::paths::{self, Binding, Listener, Port, Transport, Trust};
+use zirbana_reachability::paths::{self, Binding, Transport};
 
 use super::branches::{BranchedArchive, ServerBranch};
-use super::continuity::RecoveryStage;
 use super::{Infrastructure, Outputs, Rewrite, Supplied, stored};
 use crate::DeploymentError;
 use crate::state::Snapshot;
@@ -48,6 +45,7 @@ pub struct Server {
     pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
     pub journal: bool = false,
     pub fronts: BTreeSet<Address> = BTreeSet::new(),
+    pub holds_ports: bool = false,
 }
 
 // --- [SUPPLIERS]
@@ -60,20 +58,20 @@ pub struct HostedServer {
     pub major: NonZero<u16>,
     pub consumers: BTreeSet<ComputeTarget>,
     pub origin: Origin,
-    pub branch: Option<ServerBranch> = None,
+    pub branch: Option<Box<ServerBranch>> = None,
 }
 
 #[stored]
 pub struct HostedDetails {
     pub sources: Option<BTreeSet<Source>> = None,
     pub machines: BTreeMap<Id<{ Kind::Machine }>, AdmittedMachine> = BTreeMap::new(),
-    pub endpoint: Option<PublicEndpoint> = None,
-    pub pools: Option<PoolAccess> = None,
+    pub endpoint: Option<DatabaseEndpoint> = None,
+    pub pools: Option<BTreeMap<String, NamedPool>> = None,
 }
 
 impl HostedDetails {
     pub(crate) fn server<H>(&self) -> Option<paths::Server<H, EnvironmentAddress>> {
-        let PublicEndpoint { host, port, tls } = self.endpoint.as_ref()?;
+        let DatabaseEndpoint { host, port, tls, .. } = self.endpoint.as_ref()?;
         let ranges = self.sources.as_ref().filter(|sources| !sources.contains(&Source::EVERYONE)).and_then(|sources| {
             let others = sources.iter().filter(|source| !matches!(source, Source::Machine(_)));
             let ranges = others.map(|source| match source {
@@ -82,15 +80,8 @@ impl HostedDetails {
             });
             ranges.collect::<Option<BTreeSet<_>>>()
         });
-        let transport = match tls {
-            Tls::Disabled => Transport::Plain,
-            Tls::Require => Transport::Tls(Trust::Unverified),
-            Tls::PublicRoots => Transport::Tls(Trust::Public),
-            Tls::Authority(certificates) => Transport::Tls(Trust::Authority(certificates.clone())),
-            Tls::Server(certificates) => Transport::Tls(Trust::Server(certificates.clone())),
-        };
-        let ports = NEBTreeMap::new(ServiceEngine::Postgres.to_string(), Port { transport, hostname: Some(host.clone()), number: Some(*port) });
-        Some(paths::Server { host: None, listeners: vec![Listener { binding: Binding::Internet { admits: ranges }, ports }] })
+        let endpoint = paths::Endpoint { transport: tls.clone(), host: Some(host.clone()), port: Some(*port), .. };
+        Some(paths::Server::listening(None, [Binding::Internet { admits: ranges }], &BTreeMap::from([(ServiceEngine::Postgres.to_string(), endpoint)])))
     }
 }
 
@@ -100,56 +91,24 @@ pub struct AdmittedMachine {
     pub sources: BTreeSet<Source> = BTreeSet::new(),
 }
 
-#[stored]
-pub struct PublicEndpoint {
-    pub host: Host<String>,
-    pub port: NonZero<u16>,
-    pub tls: Tls,
-}
-
-impl PublicEndpoint {
-    pub(crate) const fn socket(&self) -> (&Host<String>, NonZero<u16>) { (&self.host, self.port) }
-}
-
-impl From<PublicEndpoint> for DatabaseEndpoint {
-    fn from(PublicEndpoint { host, port, tls }: PublicEndpoint) -> Self { Self { host, port, tls, pool: None } }
-}
-
 #[derive(Debug, Clone)]
 pub struct ServedShare<'state> {
     pub server: &'state Name,
     pub machine: Option<&'state Id<{ Kind::Machine }>>,
-    pub endpoint: PublicEndpoint,
+    pub endpoint: DatabaseEndpoint,
     pub login: Credential<'state>,
     pub administrator: Option<Credential<'state>>,
-}
-
-#[stored]
-pub enum PoolAccess {
-    Direct,
-    Pooler { host: Host<String>, port: NonZero<u16> },
-    Logins(BTreeMap<String, NamedPool>),
-}
-
-impl PoolAccess {
-    pub(crate) fn after(self, former: Option<Self>, is_kept: impl Fn(&str) -> bool) -> Self {
-        match (former, self) {
-            (Some(Self::Logins(former)), Self::Logins(made)) => Self::Logins(former.into_iter().filter(|(user, _)| is_kept(user)).chain(made).collect()),
-            (_, made) => made,
-        }
-    }
 }
 
 #[stored(schemars::JsonSchema)]
 #[schemars(rename = "RestoredServerOrder")]
 pub struct RestoredServer {
     pub offering: HostedService,
-    pub region: Option<String>,
     pub copy: CopyOrder,
     pub unsent: BTreeSet<String> = BTreeSet::new(),
 }
 
-#[stored(stage)]
+#[stored(stage = Ordering)]
 pub enum ReplacementStage {
     Ordering,
     Preparing(ObjectReference),
@@ -170,10 +129,8 @@ impl ReplacementStage {
     }
 }
 
-impl RecoveryStage for ReplacementStage {
-    const FIRST: Self = Self::Ordering;
-
-    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+impl Stage<Infrastructure> for ReplacementStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
         match (self, cause) {
             (Self::Ordering, Cause::Failed(_)) => Undo::Nothing,
             (Self::Ordering, Cause::Withdrawn(withdrawal)) => Undo::Stage(Self::Removing { replacement: None, reason: withdrawal.to_string() }),
@@ -188,10 +145,7 @@ impl RecoveryStage for ReplacementStage {
 
 #[stored]
 pub struct ServerCopy {
-    pub resource: String,
-    pub instance: RecordedName,
-    pub offering: HostedService,
-    pub major: NonZero<u16>,
+    pub server: HostedServer,
     pub copy: CopyOrder,
     pub archives: BTreeMap<Address, BranchedArchive> = BTreeMap::new(),
 }
@@ -203,8 +157,8 @@ pub enum CopyStage {
     Removing { server: Option<ObjectReference>, failure: Option<String> },
 }
 
-impl CopyStage {
-    pub(crate) fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+impl Stage<Infrastructure> for CopyStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
         let server = match self {
             Self::Ordering => None,
             Self::Copying(server) => Some(server),
@@ -229,12 +183,12 @@ pub struct Disposal;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-zirbana::Rewrite! { Infrastructure: CopyOrder, NamedPool, Source, Tls }
+zirbana::Rewrite! { Infrastructure: CopyOrder, DatabaseEndpoint, NamedPool, Source }
 
 impl MemberRecord<'_> {
-    pub(crate) fn loopback(self) -> Result<PublicEndpoint, DeploymentError> {
-        let [port, ..] = ServiceEngine::from(&self.ownership()?.engine).ports() else { return Err(self.missing("port of its engine".to_owned())) };
-        Ok(PublicEndpoint { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: self.port(*port)?, tls: Tls::Disabled })
+    pub(crate) fn loopback(self) -> Result<DatabaseEndpoint, DeploymentError> {
+        let port = self.ownership()?.engine.port().ok_or_else(|| self.missing("port of its engine"))?;
+        Ok(DatabaseEndpoint { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: self.port(port)?, tls: Transport::Plain, .. })
     }
 }
 
@@ -250,7 +204,7 @@ impl Snapshot {
         Some(ServedShare { server, machine, endpoint, login: held.logins.get(share)?.current().into(), administrator })
     }
 
-    pub(crate) fn hosted_endpoint(&self, server: &Name) -> Option<&PublicEndpoint> { self.outputs::<HostedServer>(&self.services.address(server).child(Segment::Runtime))?.details.endpoint.as_ref() }
+    pub(crate) fn hosted_endpoint(&self, server: &Name) -> Option<&DatabaseEndpoint> { self.outputs::<HostedServer>(&self.services.address(server).child(Segment::Runtime))?.details.endpoint.as_ref() }
 
     pub(crate) fn serving_mut(&mut self, runtime: &Address, server: &ObjectReference) -> Option<&mut Supplied<HostedDetails>> {
         match self.records.get_mut(runtime).and_then(Record::outputs_mut).map(|outputs| &mut outputs.values) {

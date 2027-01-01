@@ -85,11 +85,11 @@ fn ended(state: State<Infrastructure>) -> Request<Infrastructure> { Request { st
 #[test]
 fn a_subnet_leaves_with_the_retired_machine_in_it_once_nothing_else_is_there() -> Outcome {
     at_digitalocean(droplets, async |shelf| {
-        let first = Checkout::declaring(&tools(within(office(&["10.30.1.0/24", "10.30.2.0/24"]))))?;
+        let first = Checkout::with(&within(office(&["10.30.1.0/24", "10.30.2.0/24"])))?;
         first.converge().await?;
         enter(shelf, "10.30.2.0/24", &["droplet:7", "loadbalancer:7"]);
-        let next = first.next(retiring(droplet()).networks(office(&["10.30.1.0/24"])))?;
-        next.record_server(Some("token"), "7").await?;
+        let next = first.next(&retiring().networks(office(&["10.30.1.0/24"])))?;
+        next.record_server(server("web", droplet()), Some("token"), "7").await?;
         let remove = async || -> Outcome<_> {
             let outcomes = next.remove(naming(&[])?).await?.outcomes;
             Ok((outcomes.iter().any(|outcome| matches!(outcome.settlement, Settlement::Kept(Reason::Unnamed(_)))), ranges(shelf)))
@@ -104,10 +104,10 @@ fn a_subnet_leaves_with_the_retired_machine_in_it_once_nothing_else_is_there() -
 #[test]
 fn a_new_subnet_takes_the_range_of_a_former_one_once_nobody_is_there() -> Outcome {
     at_digitalocean(droplets, async |shelf| {
-        let first = Checkout::declaring(&tools(within(office(&["10.30.1.0/24", "10.30.2.0/23", "10.30.4.0/24"]))))?;
+        let first = Checkout::with(&within(office(&["10.30.1.0/24", "10.30.2.0/23", "10.30.4.0/24"])))?;
         first.converge().await?;
         enter(shelf, "10.30.2.0/23", &["droplet:99"]);
-        let next = first.next(within(office(&["10.30.1.0/24", "10.30.2.0/24"])))?;
+        let next = first.next(&within(office(&["10.30.1.0/24", "10.30.2.0/24"])))?;
         let refused = next.converge().await;
         let is_named = refused.as_ref().is_err_and(|failure| failure.to_string().contains("network:office/subnet:10.30.2.0/23"));
         assert_eq!((is_named, ranges(shelf)), (true, ["10.30.1.0/24", "10.30.2.0/23", "10.30.4.0/24"].map(str::to_owned).into()), "{refused:?}");
@@ -129,10 +129,10 @@ fn a_plan_warns_that_connections_can_break_for(#[case] former: Environment, #[ca
         ["vpcs", "vpc_nat_gateways"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" })));
     };
     at_digitalocean(publishing, async |shelf| {
-        let first = Checkout::declaring(&tools(former))?;
+        let first = Checkout::with(&former)?;
         first.converge().await?;
         enter(shelf, "10.30.1.0/24", members);
-        let step = first.next(next)?.step(address).await?;
+        let step = first.next(&next)?.step(address).await?;
         assert_eq!((step.action.is_change(), step.interruption), (true, Interruption::Connections), "{step}");
         Ok(())
     })
@@ -144,7 +144,7 @@ fn a_plan_warns_that_connections_can_break_for(#[case] former: Environment, #[ca
 fn a_supplier_network_opens_the_port_of_a_mesh_once_a_member_stands_outside_of_it(#[case] elsewhere: Option<Machine>, #[case] admitted: &[&str]) -> Outcome {
     at_digitalocean(droplets, async |shelf| {
         let production = guarding(&server("web", droplet()).existing("7")).machines(elsewhere).mesh(wireguard::network().port(51_999));
-        let applied = Checkout::declaring(&tools(production))?.apply().await?;
+        let applied = Checkout::with(&production)?.apply().await?;
         let rules = shelf.change(|objects| objects.rows("firewalls").filter_map(|(_, firewall)| firewall["inbound_rules"].as_array()).flatten().cloned().collect_vec());
         let opening = rules.iter().filter(|rule| rule["protocol"] == "udp" && rule["ports"] == "51999");
         let sources = opening.filter_map(|rule| rule["sources"]["addresses"].as_array()).flatten().filter_map(Value::as_str);
@@ -162,7 +162,7 @@ fn a_machine_forwards_while_a_recorded_route_table_outside_the_definition_leads_
         let hub = server("hub", droplet()).existing("7");
         let part = |spec| Request { work: NetworkPart { spec, provider: None, origin: None }.into(), ..Request::completed((), ()) };
         let ends = async |routed: &str| -> Outcome<_> {
-            let checkout = Checkout::declaring(&tools(guarding(&hub)))?;
+            let checkout = Checkout::with(&guarding(&hub))?;
             checkout.place(FORWARDING, part(PartSpec::IpForwarding)).await?;
             let routes = [("0.0.0.0/0".parse()?, RouteTarget::Machine("hub".to_owned()))].into();
             let table = Request { dependencies: [FORWARDING.parse()?].into(), ..part(PartSpec::RouteTable { routes }) };
@@ -179,14 +179,14 @@ fn a_machine_forwards_while_a_recorded_route_table_outside_the_definition_leads_
 #[rstest]
 #[case::stays_as_declared(vec![apps(Some(data())), data()], vec![peering()], &[], &[])]
 #[case::leaves_once_neither_side_declares_it(vec![apps(None), data()], vec![peering()], &[], &[PEERING])]
-#[case::leaves_before_its_network(vec![apps(None)], vec![peering()], &["network:data"], &[PEERING])]
+#[case::is_asked_for_beside_the_network_that_leaves_with_it(vec![apps(None)], vec![peering()], &[], &[PEERING, "network:data"])]
 #[case::stays_while_its_order_is_open(vec![apps(None)], vec![ended(State::Open(Open { .. }))], &[PEERING, "network:data"], &[])]
 #[case::holds_no_network_after_a_refusal(vec![apps(None)], vec![ended(State::Rejected { at: Timestamp::UNIX_EPOCH, reason: "peering limit".to_owned() })], &[], &["network:data"])]
 #[case::holds_no_network_after_its_removal(vec![apps(None)], vec![peering(), Request { action: Action::Remove, ..Request::completed((), ()) }], &[], &["network:data"])]
 #[tokio::test]
 async fn a_peering(#[case] networks: Vec<Vpc>, #[case] requests: Vec<Request<Infrastructure>>, #[case] kept: &[&str], #[case] asked: &[&str]) -> Outcome {
-    let checkout = Checkout::declaring(&tools(environment("production").networks(networks)))?;
-    let former = declared(environment("production").networks([apps(Some(data())), data()]))?;
+    let checkout = Checkout::with(&environment("production").networks(networks))?;
+    let former = declared(&environment("production").networks([apps(Some(data())), data()]))?;
     checkout.update(|state| state.declared = Some(Box::new(former))).await?;
     for network in ["network:apps", "network:data"] {
         checkout.place(network, standing::<NetworkPart>(bought(object::<Network>(Some("token"), network), NetworkDetails { .. }))).await?;
@@ -222,7 +222,7 @@ fn a_silent_machine_leaves_its_mesh_once_every_silent_member_knows_or_goes_too(#
         let (port, mtu) = const { (NonZero::new(51_820).unwrap(), NonZero::new(1_280).unwrap()) };
         let network = MeshConfiguration::Wireguard(WireguardNetwork { range, port, mtu, members, .. });
         checkout.place(&format!("mesh:{OWNER}"), Request::completed(network, BTreeMap::new())).await?;
-        let (former, hosts) = (declared(meshed(&["data", "web"]))?, MEMBERS.map(|(name, ..)| (literal!(Id<Machine>, name), HOST_KEY.to_owned())));
+        let (former, hosts) = (declared(&meshed(&["data", "web"]))?, MEMBERS.map(|(name, ..)| (literal!(Id<Machine>, name), HOST_KEY.to_owned())));
         checkout.update(|state| (state.declared = Some(Box::new(former)), state.hosts.extend(hosts))).await?;
         let settled = checkout.remove(naming(forgotten)?).await?.outcomes;
         let state = checkout.state().await?;

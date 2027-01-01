@@ -56,7 +56,7 @@ fn withheld(needs: impl IntoIterator<Item = Address>) -> Unfinished { Unfinished
 #[case::is_closed("closed", "main", Some(REPOSITORY.get()), 0, true, Some(Pull::Retire))]
 #[case::is_closed_without_a_template("closed", "main", Some(REPOSITORY.get()), 0, false, Some(Pull::Retire))]
 fn a_pull_request(#[case] state: &str, #[case] base: &str, #[case] origin: Option<u64>, #[case] seconds: i64, #[case] has_policy: bool, #[case] decided: Option<Pull<'static>>) -> Outcome {
-    let policy = (Name::try_new("staging")?, "7d".parse::<Duration>()?);
+    let policy = ("staging".parse::<Name>()?, "7d".parse::<Duration>()?);
     let preview = Preview { source: Commit { repository: REPOSITORY, id: COMMIT.parse()? }, pull: NUMBER, expires: OPENED + SignedDuration::from_hours(7 * 24) };
     let now = OPENED + SignedDuration::from_secs(seconds);
     let pull = Pull::of(&request(state, base, origin)?, REPOSITORY, "main", has_policy.then_some(&policy), now)?;
@@ -75,7 +75,7 @@ fn a_release_goes_on_after_its_job_only_when_nothing_in_it_failed_or_stopped(
     #[case] failure: Option<DeploymentError>,
     #[case] is_expected: fn(&Phase) -> bool,
 ) -> Outcome {
-    let unfinished = unfinished.into_iter().map(|(name, unfinished)| Ok((app(Name::try_new(name)?), unfinished))).collect::<Outcome<_>>()?;
+    let unfinished = unfinished.into_iter().map(|(name, unfinished)| Ok((app(name.parse()?), unfinished))).collect::<Outcome<_>>()?;
     let phase = Phase::of(&releases::Outcome { unfinished, failures: failure.into_iter().collect(), ..releases::Outcome::default() }, None);
     assert!(is_expected(&phase), "{phase:?}");
     Ok(())
@@ -103,10 +103,11 @@ fn a_release_counts_as_tested_until_its_environment_takes_some_of_it_back(#[case
 #[case::completed_and_replaced_since(Phase::Interrupted, ReleaseState::Replaced, Some(Phase::Retired))]
 #[case::taken_back_by_a_person(Phase::Succeeded(None), ReleaseState::Replaced, Some(Phase::Retired))]
 #[case::went_back_by_itself(Phase::Waiting("a person".to_owned()), ReleaseState::Returned("web".to_owned()), Some(Phase::Failed("web".to_owned())))]
+#[case::went_back_after_it_served(Phase::Succeeded(None), ReleaseState::Returned("web".to_owned()), Some(Phase::Retired))]
 #[case::removed_while_it_waited(Phase::Waiting("a person".to_owned()), ReleaseState::Absent, Some(Phase::Interrupted))]
 #[case::serves_while_a_push_updates_its_preview(Phase::Succeeded(None), ReleaseState::Absent, None)]
 #[case::still_waits(Phase::Waiting("a person".to_owned()), ReleaseState::Open, None)]
 #[case::failed_and_left(Phase::Failed("web".to_owned()), ReleaseState::Absent, None)]
 fn a_delivery_follows_what_became_of_its_release(#[case] recorded: Phase, #[case] release: ReleaseState, #[case] corrected: Option<Phase>) {
-    assert_eq!(recorded.corrected(&release), corrected, "{recorded:?}");
+    assert_eq!(recorded.corrected(&release), corrected.unwrap_or_else(|| recorded.clone()), "{recorded:?}");
 }

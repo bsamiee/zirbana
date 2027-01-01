@@ -13,23 +13,21 @@ namespace Zirbana;
 
 public readonly record struct InitialPosition
 {
-    private InitialPosition(bool isEnd, long? position) => (IsEnd, Position) = (isEnd, position);
+    private readonly string? _text;
+
+    private InitialPosition(string text) => _text = text;
 
     public static InitialPosition Start => default;
 
-    public static InitialPosition End { get; } = new(true, null);
-
-    internal bool IsEnd { get; }
-
-    internal long? Position { get; }
+    public static InitialPosition End { get; } = new("end");
 
     public static InitialPosition At(long position)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(position);
-        return new(false, position);
+        return new(position.ToString(CultureInfo.InvariantCulture));
     }
 
-    public override string ToString() => Position?.ToString(CultureInfo.InvariantCulture) ?? (IsEnd ? "end" : "start");
+    public override string ToString() => _text ?? "start";
 }
 
 // --- [ITEMS]

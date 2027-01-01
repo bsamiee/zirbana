@@ -12,11 +12,11 @@ use zirbana_declarations::{Environment, environment, json};
 use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::state::work::branches::{ArchiveServer, BranchedArchive, ServerBranch};
 use zirbana_deployment::state::work::servers::{HostedServer, ServerCopy};
-use zirbana_managed_databases::servers::{CopyMethod, Point, Server};
+use zirbana_managed_databases::servers::{CopyMethod, Server};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 
-use super::{DATABASES, copied, hosted_server, main, scaled, tools};
+use super::{DATABASES, copied, hosted_server, main, scaled};
 use crate::environments::{Checkout, OWNER, bought, naming, object, request};
 use crate::supplied;
 
@@ -27,7 +27,7 @@ const BRANCHES: &str = "projects/copies/branches";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn at_neon(production: Environment, run: impl AsyncFnOnce(&Shelf, Checkout) -> Outcome) -> Outcome {
+fn at_neon(production: &Environment, run: impl AsyncFnOnce(&Shelf, Checkout) -> Outcome) -> Outcome {
     let shelf = Arc::new(Shelf::neon(|objects: &mut Objects| {
         objects.stock("projects/copies", &json!({ "name": Owner::name("copies-production", OWNER), "region_id": "aws-eu-central-1" }));
         for (branch, parent) in [("root", None), ("former", Some("root")), ("archive", Some("root"))] {
@@ -37,7 +37,7 @@ fn at_neon(production: Environment, run: impl AsyncFnOnce(&Shelf, Checkout) -> O
             objects.stock(&format!("projects/copies/endpoints/ep-{branch}"), &json!({ "project_id": "copies", "branch_id": branch }));
         }
     }));
-    supplied(Arc::clone(&shelf), async || run(&shelf, Checkout::declaring(&tools(production))?).await)
+    supplied(Arc::clone(&shelf), async || run(&shelf, Checkout::with(production)?).await)
 }
 
 fn server(branch: &str) -> ObjectReference { object::<Server>(None, &format!("copies/{branch}")) }
@@ -51,12 +51,12 @@ fn archives() -> Outcome<BTreeMap<Address, BranchedArchive>> {
 
 #[test]
 fn an_interrupted_preview_goes_on_with_a_branch_of_its_archive_that_ends_with_it() -> Outcome {
-    at_neon(environment("production").instances(main().hosted(scaled())), async |shelf, checkout| {
+    at_neon(&environment("production").instances(main().hosted(scaled())), async |shelf, checkout| {
         let expires = Timestamp::from_second((Timestamp::now() + SignedDuration::from_hours(7 * 24)).as_second())?;
         let order = HostedServer { resource: "db-3934be502d0e7e78ab297d50".to_owned(), ..hosted_server(main().hosted(scaled()))? };
         let (offering, major) = (order.provider.clone(), order.major);
-        let branch = ServerBranch { environment: literal!(Name, "production").into(), offering, major, archive: server("archive"), archives: archives()?, expires, longest: Some("30d".parse()?) };
-        checkout.place(DATABASES, Request { id: PREVIEW, ..request(Action::Create, HostedServer { branch: Some(branch), ..order }) }).await?;
+        let branch = ServerBranch { environment: literal!(Name, "production").into(), offering, major, archive: server("archive"), archives: archives()?, expires };
+        checkout.place(DATABASES, Request { id: PREVIEW, ..request(Action::Create, HostedServer { branch: Some(branch.into()), ..order }) }).await?;
         let stocked = shelf.change(|objects| objects.rows(BRANCHES).map(|(place, _)| place.clone()).collect_vec());
         let applied = checkout.apply().await?;
         let made = shelf
@@ -68,11 +68,11 @@ fn an_interrupted_preview_goes_on_with_a_branch_of_its_archive_that_ends_with_it
 
 #[test]
 fn destroy_removes_each_archive_branch_before_the_server_it_stands_on() -> Outcome {
-    at_neon(environment("production"), async |shelf, checkout| {
+    at_neon(&environment("production"), async |shelf, checkout| {
         const ROOT: &str = "services/backup";
-        let HostedServer { provider: offering, major, .. } = hosted_server(main().hosted(scaled()))?;
-        let copy = copied(server("root"), CopyMethod::Branch, Point::Latest);
-        let branched = ServerCopy { resource: "archive-main".to_owned(), instance: literal!(Name, "main").into(), offering: offering.clone(), major, copy, archives: archives()? };
+        let configured = hosted_server(main().hosted(scaled()))?;
+        let (offering, major, copy) = (configured.provider.clone(), configured.major, copied(server("root"), CopyMethod::Branch));
+        let branched = ServerCopy { server: HostedServer { resource: "archive-main".to_owned(), ..configured }, copy, archives: archives()? };
         checkout.place(ROOT, Request::completed(ArchiveServer { resource: "copies".to_owned(), offering, major }, bought(server("root"), ()))).await?;
         for branch in ["former", "archive"] {
             let made = Request { references: [ROOT.parse()?].into(), ..Request::completed(branched.clone(), bought(server(branch), ())) };

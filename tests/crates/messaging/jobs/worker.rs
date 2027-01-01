@@ -68,7 +68,7 @@ impl Attempt {
         let (queue, opened, told) = (MemoryQueue::new(PositiveDuration::week()), Instant::now(), Cell::new(None));
         let retry = RetryPolicy { initial: MOMENT, ..RetryPolicy::default() };
         let config = WorkerConfig { lease: Self::UNEVEN_LEASE, timeout: self.timeout.and_then(PositiveDuration::new), retry, ..worker_config() };
-        let id = queue.send(self.deadline.and_then(PositiveDuration::new).into_iter().fold(NewJob::new(&1)?, NewJob::with_deadline));
+        let id = queue.send(NewJob::new(&1)?.with_deadline(self.deadline.and_then(PositiveDuration::new)));
         let worker = queue.worker(config.clone());
         let reach = async |moment: Duration| {
             sleep_until(opened + moment).await;

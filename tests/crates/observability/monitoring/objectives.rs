@@ -1,6 +1,7 @@
 use core::{assert_matches, iter, time::Duration};
 use std::collections::BTreeSet;
 
+use jiff::Timestamp;
 use proptest::collection::vec;
 use proptest::prelude::any;
 use proptest::sample::select;
@@ -117,11 +118,11 @@ async fn an_objective_over_stored_checks_reads_the_checks_of_its_probe_alone() -
         store.record_checks(probe, [CheckResult::probe(at(second), failure)]).await?;
     }
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.5".parse()?, 3 * MINUTE, MINUTE, [])?;
-    let report = store.evaluate(cart, &objective, at(600), at(600)).await?;
+    let report = store.evaluate(cart, &objective, at(600)).await?;
     assert_eq!((report.measured, report.state), (Availability { available: 1, failed: 1, unobserved: 1 }, AlertState::Undetermined));
 
     store.retain([(RetentionSubject::Checks, 2 * MINUTE)], at(0)).await?;
-    assert_matches!(store.evaluate(cart, &objective, at(600), at(600)).await, Err(StoreError::Query(_)), "the window reaches past what the store keeps");
-    assert_matches!(store.evaluate(cart, &objective, at(601), at(600)).await, Err(StoreError::Query(_)), "the end lies ahead");
+    assert_matches!(store.evaluate(cart, &objective, at(600)).await, Err(StoreError::Query(_)), "the window reaches past what the store keeps");
+    assert_matches!(store.evaluate(cart, &objective, Timestamp::MAX).await, Err(StoreError::Query(_)), "the end lies ahead");
     Ok(())
 }

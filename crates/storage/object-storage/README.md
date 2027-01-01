@@ -21,7 +21,7 @@ zirbana-object-storage = { git = "https://github.com/bsamiee/zirbana", rev = "<r
 |  [03]   | `servers`   | Buckets and users of a SeaweedFS or RustFS server                  |
 |  [04]   | `docker`    | `servers`, and the server itself in a container                    |
 
-Without any feature, the package is `Endpoint` with the `PORT` and `REGION` of a SeaweedFS or RustFS server, and depends on nothing. `Endpoint` holds the URL and region of a store, whether it takes the bucket in the host name, its checksum mode and its certificate authority. Use the nightly Rust in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+Without any feature, the package is `Endpoint` and `Engine` with the `PORT` and `REGION` of a SeaweedFS or RustFS server. `Endpoint` holds the URL and region of a store, whether it takes the bucket in the host name, its checksum mode and its certificate authority. Use the nightly Rust in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 This function creates a public bucket on Amazon S3 that deletes its objects after 30 days, and stores a file in it.
 
@@ -43,7 +43,7 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
     let buckets: &dyn Supplier<Bucket> = &storage;
     let spec = BucketSpec { public: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
 
-    buckets.order(&("acme-reports", &spec), owner, None, &[], Duration::from_mins(5)).await?;
+    buckets.order(&("acme-reports", &spec), owner, None, Duration::from_mins(5)).await?;
 
     let properties = Properties { content_type: Some("application/pdf".to_owned()), ..Properties::default() };
     let upload = Upload { properties, condition: Condition::Absent, ..Upload::default() };
@@ -69,15 +69,13 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
 
 With a URL and an `aws_sdk::AccessKey` of `zirbana-accounts`, open the store with `Endpoint::new(url, region).open(key)?`. The host tells whether it is S3, R2, Spaces, B2 or another server. `ObjectStorage::open` takes the supplier and an `SdkConfig` of AWS, whose login can also be a role. What the store offers and how it is addressed follow from the supplier.
 
-Buckets at R2 and B2 have settings that their S3 API does not cover, so manage them with `cloudflare::Buckets` and `backblaze::Buckets`. The field `storage` of both moves the objects. `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `backblaze::Buckets::bucket` gives other clients the endpoint and login of a bucket.
+Buckets at R2 and B2 have settings that their S3 API does not cover, so manage them with `cloudflare::Buckets` and `backblaze::Buckets`. The field `storage` of both moves the objects. `cloudflare::Buckets::open` takes the endpoint that Cloudflare shows with the access key, as account and jurisdiction stand in its host. `backblaze::Buckets::bucket` gives other clients the endpoint and login of a bucket.
 
 `ObjectStorage::within` sets the region of requests and listings. Without a region in it, the listing covers all regions of the account. `with_concurrency` sets how many buckets, objects or users an operation reads or changes at once, which are 16 by default.
 
 If a private authority signed the certificate of a store, put the PEM certificates of that authority in `Endpoint::authority`. They replace the public authorities. State the old and the new authority together while a store changes its certificate. `open` refuses one that it cannot read.
 
-`ObjectStorage::is_held_by` compares the account you expect with the one that holds a bucket. R2 names it in the host. S3 compares it for a login that can list the bucket. Every other answer is `None`, as nobody tells.
-
-Only Amazon S3 and B2 record your `owner` on the bucket. If the reply to `create` is lost elsewhere, a repeated `create` is refused. Read the bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity.
+Only Amazon S3 and B2 record your `owner` on the bucket, so `order` finds the one it made when a reply was lost. Elsewhere it refuses a bucket that has the name. Read it with `Lookup::Id`, decide whether it is yours, and call `change` with its identity. `create` alone refuses every name the account already has.
 
 ## [03]-[SETTINGS]
 
@@ -108,7 +106,7 @@ Policy statement `PublicRead`, lifecycle rule `expiration`, cross-origin rule `b
 
 `remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` ignores ownership.
 
-`empty` aborts unfinished uploads and deletes what it lists, up to 64,000 objects or versions at a time. An object without a version of its own is deleted only while its ETag is the listed one, so an object replaced meanwhile stays and the call fails. R2 and B2 compare no ETag on deletion. On B2 every object has a version, and on R2 the listed keys are deleted as they are. S3 and R2 take 1,000 objects per request, other stores one.
+`empty` aborts unfinished uploads and deletes what it lists, 1,000 objects or versions at a time for each request that `with_concurrency` allows. An object without a version of its own is deleted only while its ETag is the listed one, so an object replaced meanwhile stays and the call fails. R2 and B2 compare no ETag on deletion. On B2 every object has a version, and on R2 the listed keys are deleted as they are. S3 and R2 take 1,000 objects per request, other stores one.
 
 `empty` bypasses governance holds, with `s3:BypassGovernanceRetention` on S3. Compliance and legal holds can block it. Pause writers, and call it again after a partial deletion.
 
@@ -152,6 +150,7 @@ Transfers have no time limit, as a part takes as long as the connection needs. A
 - B2 enforces no condition. `upload` reads the key before it writes, and programs that write at the same moment all succeed
 - After an error, the object can exist unless `is_rejected()` is true
 - Killed processes leave parts that cost money. `abort_uploads` deletes them. Select old ones, as a younger upload can still be running
+- Its answer has an error for each upload that it could not end
 - `select` is asked with the time an upload began, then with the time its last part arrived. Both answers have to select it
 - Parts are listed only for an upload that its key and beginning select
 - `download` compares the checksum of a store that keeps one. Compare a digest of your own on other stores
@@ -166,7 +165,7 @@ Transfers have no time limit, as a part takes as long as the connection needs. A
 
 `snapshot_bucket` lists the visible objects, and `BucketSnapshot::capture` reads those of that listing and writes them to a tar file. Writers pause for the listing alone if every listed object has a version of its own, as `BucketSnapshot::is_versioned` tells. Otherwise they wait until the archive is written. Each entry records the source version when available, the bytes and their CRC-64/NVME checksum, content headers, user metadata and supported tags. Earlier versions, delete markers, holds and S3 annotations stay in the source bucket. `omits` is asked for every key. What it selects is neither read nor counted, and a restore into a bucket that has such a key removes it.
 
-In a bucket that keeps versions, the archive holds each object as listed, even when it is replaced or deleted before it is read. Without versions, or for a login that may not read the versioning of the bucket, such an object is left out and named in `BucketCapture::changed`. Use `BucketCapture::complete` where that has to be a failure. Objects wait in the folder for temporary files until the archive has them, so it needs room for as many as are read at once.
+In a bucket that keeps versions, the archive holds each object as listed, even when it is replaced or deleted before it is read. Without versions, or for a login that may not read the versioning of the bucket, such an object ends the capture with `BucketError::Changed`, as a restore removes what its archive lacks. Objects wait in the folder for temporary files until the archive has them, so it needs room for as many as are read at once.
 
 `stage_bucket` compares an archive with a bucket and writes nothing. It returns a `BucketRestore`, plain data that you can store or drop. Print it to review each addition, replacement and removal. Call `changes()` for counts and `conditions()` for the provider, what it enforces for each kind of change, and the limits of the ETag comparison. `BucketError::Unsupported(plan)` identifies the operations that block the whole restore before any write.
 
@@ -191,9 +190,9 @@ Pass the saved plan and the same unchanged file to `install_bucket`. It writes m
 
 Both calls of a restore compare each object in the archive with its CRC-64/NVME checksum. Stores that compare it refuse an upload that differs. Afterwards the checksum the store reports has to be the same. Where a store reports none, both calls download each object whose properties are the same into the folder for temporary files and calculate it there. An upload whose reply was lost counts as restored once the bucket has that object.
 
-After an interruption, retry the same plan to skip completed changes. `plan.covers(&remaining)` rejects a different provider, archive or bucket name, a new operation or a change to a remaining revision or condition. Use the same account and endpoint.
+After an interruption, retry the same plan to skip completed changes. `plan.covers(&remaining)` rejects a different provider, archive or bucket name, a new operation or a change to a remaining revision. Use the same account and endpoint.
 
-Review a fresh plan after `BucketError::Changed` or `BucketError::Concurrent`. A conditional upload rejected with HTTP 409 or 412 reports a changed key even when the response body is empty. A bodyless 404 while rereading a listed object also reports a change. An explicit `NoSuchBucket` or `NoSuchUpload` during a write returns `BucketError::Transfer`. Inspect the provider error before retrying.
+Review a fresh plan after `BucketError::Changed` or `BucketError::Concurrent`. A conditional upload rejected with HTTP 409 or 412 reports a changed key even when the response body is empty. A bodyless 404 while rereading a listed object also reports a change. An explicit `NoSuchBucket` or `NoSuchUpload` during a write returns `BucketError::Transfer`. Inspect the provider error before retrying. `BucketError::kind` says in the words of `std::io::ErrorKind` what a failure asks of you.
 
 ## [05]-[SERVERS]
 
@@ -213,14 +212,14 @@ zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 
 use std::error::Error;
 use std::num::NonZero;
-use std::time::Duration;
 
 use secrecy::SecretString;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker::{ProjectClient, projects::plan};
+use zirbana_object_storage::Engine;
 use zirbana_object_storage::buckets::BucketSpec;
 use zirbana_object_storage::container::{Container, ServerConfig};
-use zirbana_object_storage::servers::{Desired, Engine, Grant, Management};
+use zirbana_object_storage::servers::{Desired, Grant, Management, Server};
 use zirbana_registry::PinnedImage;
 
 async fn serve(
@@ -239,7 +238,7 @@ async fn serve(
         users: [("shop", Some(Grant { bucket: "shop", key: app, .. }))].into(),
     };
     Container { docker, name: &name, engine, .. }
-        .with_server(Duration::from_secs(90), async |server| {
+        .with_server(Server::LIMIT, async |server| {
             Ok(server.converge(&desired).await?)
         })
         .await
@@ -263,7 +262,7 @@ SeaweedFS opens more ports than the one of S3, and those of its filer and volume
 
 ### [05.1]-[BUCKETS_AND_USERS]
 
-`servers::Server` brings buckets and users to the state you pass, and `Server::connect` opens a server that runs without Docker. `plan` reads the server and changes nothing. `BucketPlan` has the changes of a bucket, each with its difference and whether it lets the server delete objects, and `UserPlan` has the differences of a user. `apply` carries the plan out and returns what failed for each bucket and user. `converge` does both and returns the first failure. After a failure or an interruption, plan again and apply the rest.
+`servers::Server` brings buckets and users to the state you pass, and `Server::connect` opens a server that runs without Docker. `plan` reads the server and changes nothing. It has a `BucketPlan` or a failure for each bucket you list, and a `UserPlan` or a failure for each user. `BucketPlan` has the changes of a bucket, each with its difference and whether it lets the server delete objects, and `UserPlan` has the differences of a user. `apply` carries the plan out and returns what failed for each bucket and user. `converge` does both and returns the first failure. After a failure or an interruption, plan again and apply the rest.
 
 | [INDEX] | [MANAGEMENT] | [BUCKET]                                                                        |
 | :-----: | :----------- | :------------------------------------------------------------------------------ |
@@ -278,11 +277,13 @@ Each user has one bucket and an access key you choose. Users can share a bucket,
 - Users who add objects can also list and abort uploads in parts
 - `Access::Policy` is a `zirbana_accounts::aws_sdk::policies::Policy` of your own, which also decodes from JSON
 - `Access::Revoked` ends the user, and the call returns once the server refuses the key of the grant
-- Users with `Write` get `Append` while their bucket is locked, whoever locked it through this package. `Plan::locked` names those buckets
+- Users with `Write` get `Append` while their bucket is locked, whoever locked it through this package
+- `Plan::locked_buckets` names the locked buckets that users of the plan reach
 - Object Lock that somebody else set on a bucket keeps its own rule
 - Users with `Write` can still hide an object there, and its versions stay. Grant them `Append` to prevent that
 - Keys you do not name are deleted once the new one has listed the bucket. Name the old one as `Grant::former` until all programs have switched
 - Keys that somebody switched off are deleted and made again with the secret you pass
+- Users of a bucket you do not list are refused while the server does not say whether it is locked
 - Users of a new bucket are refused while it could not be created with all its settings, and nothing is made for them
 - Users you do not name stay, also those that share a bucket or a policy with yours
 - `Relinquish` fails while the server does not say whether the bucket is public, expires or admits origins, so nothing of it stays unseen. Repeat it
@@ -292,7 +293,7 @@ Call `Server::rotate` with a new key and the ID of the former one to let both wo
 
 RustFS remembers for up to a minute that it does not know a key. When you delete a key and give it back, clients that used it in between are refused for that long. `apply` and `rotate` wait until the server knows a key, and `apply` waits until it refuses a revoked one. Any other refusal fails at once.
 
-Time limits that you pass to `connect` or `with_server` end each change of a key as a whole, and in `apply` the change of each user. For RustFS, choose 90 seconds or more. A server made with `Server::new` takes the operation timeout of its configuration, or 90 seconds without one.
+Time limits that you pass to `connect` or `with_server` end each change of a key as a whole, and in `apply` the change of each user. `Server::LIMIT` is 90 seconds, and RustFS needs as many. A server made with `Server::new` takes the operation timeout of its configuration, or `Server::LIMIT` without one.
 
 ### [05.2]-[LOCKED_BUCKETS]
 

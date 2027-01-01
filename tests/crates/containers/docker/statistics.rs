@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use zirbana_docker::DockerError;
 use zirbana_docker::containers::Container;
 use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements};
+use zirbana_machine::facts::Fact;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -74,8 +75,8 @@ fn a_zero_timestamp_skips_the_sample_and_a_malformed_timestamp_fails() {
 
 #[rstest]
 fn a_container_is_exported_in_exactly_one_state(#[values("created", "running", "paused", "restarting", "removing", "exited", "dead", "stopping")] status: &str) -> io::Result<()> {
-    let usage = ContainerUsage { container: Ok(inspected(&json!({ "Status": status }), &Value::Null)?), sample: Ok(None) };
-    let state = usage.metrics().find(|metric| metric.name == "container.state.status").and_then(|metric| metric.data);
+    let usage = ContainerUsage { container: Fact(Ok(inspected(&json!({ "Status": status }), &Value::Null)?)), sample: Fact(Ok(None)) };
+    let state = usage.metrics().into_iter().find(|metric| metric.name == "container.state.status").and_then(|metric| metric.data);
     let Some(metric::Data::Sum(sum)) = &state else { return Err(io::Error::other(format!("{state:?}"))) };
     assert_eq!(sum.data_points.iter().filter(|point| point.value == Some(number_data_point::Value::AsInt(1))).count(), 1, "{status}");
     Ok(())

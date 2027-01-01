@@ -33,8 +33,8 @@ use zirbana_faults::wire::served;
 use zirbana_provisioning::{outputs::Outputs, record};
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Service, ServiceId};
-use zirbana_state::StateKey;
 use zirbana_state::records::Fingerprint;
+use zirbana_state::{Sealed, StateKey};
 
 use super::{Invocation, Project, WITHIN};
 
@@ -55,6 +55,12 @@ async fn refuses_without_a_secret(command: &mut Command, status: ExitCode) -> Ou
     let output = command.within(WITHIN).await?;
     assert_eq!((ExitCode::try_from(output.status)?, printed(&output)), (status, [BTreeSet::new(), BTreeSet::new()]), "{output:?}");
     Ok(())
+}
+
+fn saved_plan(project: &Project) -> Outcome<Value> {
+    let file = read::<Value>(&fs_err::read(project.path("release.json"))?)?;
+    let (_, plan) = Sealed::<(Value, Value)>::deserialize(file.get("plan").ok_or("the file holds no plan")?)?.open(None)?;
+    Ok(plan)
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -142,8 +148,9 @@ fn recorded() -> Outcome<Snapshot> {
     let object = json!({ "instance": "main", "share": "shop_db", "content": { "database": "shop_db" }, "has_certificate": false });
     let granted = json!({ "database": { "login": { "user": "login", "password": format!("{MARK}grant") }, "reader": null, "pool": null } });
     let lent = json!({ "generation": Uuid::nil(), "server": object, "credential": granted, "readers": null, "stage": { "active": { "copies": 1, "reservedConnections": 1 } } });
-    let lease = json!({ "terms": { "access": "read", "fields": {} }, "permit": "offered", "uses": [], "hosts": [], "logins": [lent] });
-    let grants = json!({ "app:shop/database:db": { "identity": Uuid::max(), "rotation": null, "leases": [[[Uuid::nil(), "billing/production"], lease]] } });
+    let terms = json!({ "access": "read", "fields": [] });
+    let lease = json!({ "identity": Uuid::max(), "rotation": null, "terms": terms, "permit": "offered", "uses": [], "hosts": [], "logins": [lent] });
+    let grants = json!([[["app:shop/database:db", Uuid::nil(), "billing/production"], lease]]);
     let mut state = serde_path_to_error::deserialize::<_, Snapshot>(json!({ "release_key": format!("{MARK}release-key"), "grants": grants }))?;
 
     let endpoint = |name: &str| format!("https://trial:{MARK}{name}@{name}.invalid/?token={MARK}{name}-query");
@@ -205,9 +212,11 @@ async fn only_config_and_the_requested_program_print_their_inputs() -> Outcome {
 #[tokio::test]
 async fn a_failed_probe_keeps_credentials_out_of_its_report_and_history() -> Outcome {
     let ((peer, _refusing), project) = (refusing(StatusCode::FORBIDDEN).await?, Project::new(&[])?);
-    let (endpoint, header) = (format!("http://trial:{MARK}password@{peer}/?token={MARK}query"), format!("authorization:{MARK}header"));
-    let probe = ["probe", &endpoint, "--header", &header, "--history", "observations.sqlite3", "--json"];
-    refuses_without_a_secret(&mut project.probing(&probe), ExitCode::Unavailable).await?;
+    for peer in [peer.as_str(), "127.0.0.1:1"] {
+        let (endpoint, header) = (format!("http://trial:{MARK}password@{peer}/?token={MARK}query"), format!("authorization:{MARK}header"));
+        let probe = ["probe", &endpoint, "--header", &header, "--history", "observations.sqlite3", "--json"];
+        refuses_without_a_secret(&mut project.probing(&probe), ExitCode::Unavailable).await?;
+    }
     assert_eq!(marked(&fs_err::read(project.path("observations.sqlite3"))?), BTreeSet::new());
     Ok(())
 }
@@ -266,7 +275,7 @@ async fn a_refused_role_login_repeats_no_token_in_the_log_a_command_starts_with(
 #[case::store_address(backend("tools").state(s3_compatible("journal", "http://trial:confidential-word@state.invalid", "here")), &["state", "inspect", "production"])]
 #[case::store_url(backend("tools").state(postgres_store("postgresql://trial:confidential-word/x@state.invalid/studio")), &["plan"])]
 #[case::login_in_a_repository(backend("tools").registry("trial:confidential-word@registry.invalid/shop"), &["plan"])]
-#[case::secret_in_place_of_its_reference(backend("tools").apps(app("web", node("./web")).processes("web", json!({ "env": { "TOKEN": { "secret": "confidential-word" } } }))), &["plan"])]
+#[case::secret_in_place_of_its_reference(backend("tools").apps(app("web", node("./web")).processes("web", Process::new().env("TOKEN", secret("confidential-word")))), &["plan"])]
 #[case::variable_no_process_can_hold(backend("tools").local(local().containers(container("cache", "busybox").env("TOKEN", "confidential-word\0"))), &["plan"])]
 #[case::store_in_an_argument(backend("tools"), &["state", "move", "--to", r#"{"postgresStore":{"url":"postgresql://trial:confidential-word@state.invalid/studio"}}"#])]
 #[case::header_without_a_name(backend("tools"), &["telemetry", "probe", "http://127.0.0.1:1", "--header", "confidential-word"])]
@@ -299,7 +308,7 @@ async fn a_saved_plan_without_exporters_applies_without_opening_the_application_
     let snapshot = recorded()?;
     project.update_state("production", |state| *state = snapshot).await?;
     let planned = project.engine(&["plan", "production", "--json", "--out", "release.json"]).text().await?;
-    assert_eq!([planned.into_bytes(), fs_err::read(project.path("release.json"))?].map(|shown| marked(&shown)), [BTreeSet::new(), BTreeSet::new()]);
+    assert_eq!([planned, saved_plan(&project)?.to_string()].map(|shown| marked(shown.as_bytes())), [BTreeSet::new(), BTreeSet::new()]);
     project.engine(&["apply", "--plan", "release.json"]).report().await?.whole()
 }
 
@@ -312,8 +321,8 @@ async fn whoever_reads_two_reports_cannot_match_a_guessed_value_against_a_digest
         let mut changes = planned["changes"].as_array().into_iter().flatten();
         let secret = changes.find_map(|change| change.pointer("/work/program/environment").filter(|_| change["address"] == "container:cache"));
         project.engine(&["plan", "production", "--out", "release.json"]).text().await?;
-        let saved = read::<Value>(&fs_err::read(project.path("release.json"))?)?;
-        let held = [("secret of a container", secret), ("definition of a saved plan", saved.pointer("/plan/deployment/definition"))];
+        let saved = saved_plan(&project)?;
+        let held = [("secret of a container", secret), ("definition of a saved plan", saved.pointer("/deployment/definition"))];
         held.into_iter().map(|(subject, digest)| Ok((subject, Fingerprint::deserialize(digest.ok_or_else(|| format!("no digest of the {subject} in {planned} or {saved}"))?)?))).collect()
     };
     assert_eq!(&digests().await? & &digests().await?, BTreeSet::new(), "digests that two checkouts of one definition share");

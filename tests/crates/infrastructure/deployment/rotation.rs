@@ -17,12 +17,12 @@ use zirbana_accounts::{Identity, ObjectReference};
 use zirbana_accounts_tests::Outcome;
 use zirbana_certificates::acme::AccountKey;
 use zirbana_compute::machines::Machine;
-use zirbana_declarations::{Backend, backend, environment, machine, ssh};
+use zirbana_declarations::{Environment, environment, machine, ssh};
 use zirbana_deployment::plan::report::PartialPlan;
 use zirbana_deployment::rotation::{Course, Requested, Rotated};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::logins::{Credential, Login, PasswordLogin, Phase, Renewal};
-use zirbana_deployment::state::record::{Engine, Instance, Location, Member, Ownership};
+use zirbana_deployment::state::record::{Instance, Location, Member, Ownership};
 use zirbana_deployment::state::replicas::{self, Replicas, Service};
 use zirbana_deployment::state::work::certificates::AuthorityAccount;
 use zirbana_deployment::state::work::lifecycle::MachineStage;
@@ -33,8 +33,8 @@ use zirbana_deployment::state::work::{Infrastructure, Receipt, Secrets};
 use zirbana_deployment::{DeploymentError, FailureClass, RemovalSelection};
 use zirbana_mesh_networks::Membership;
 use zirbana_mesh_networks::peers::Peer;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::postgres::EngineRole;
-use zirbana_project_tests::document;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Open, Record, Request, State};
@@ -42,7 +42,9 @@ use zirbana_provisioning::record::{Open, Record, Request, State};
 use crate::aliases::HOST_KEY;
 use crate::closed;
 use crate::connections::key;
-use crate::environments::{Checkout, is_refused, lost, member, object, placed, request, runtime};
+use crate::environments::{Checkout, is_refused, lost, object, request, runtime};
+use crate::releases::placed;
+use crate::state::member;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -65,16 +67,16 @@ pub(crate) async fn finish(checkout: &Checkout, requested: Requested) -> Outcome
 fn admitted(state: &Snapshot) -> Outcome<(String, BTreeSet<(String, String, bool)>)> {
     let server = literal!(Name, "store");
     let valid = state.valid_logins(&server)?;
-    let own = iter::chain(&valid.roles, &valid.former_administrator).map(|login| (login.user, login.user, true));
-    let clients = valid.clients.iter().map(|client| (client.login.user, &*client.principal, client.acts_as_principal));
-    Ok((valid.administrator.user.to_owned(), own.chain(clients).map(|(user, role, is_own)| (user.to_owned(), role.to_owned(), is_own)).collect()))
+    let former = valid.former_administrator.iter().map(|login| (login.user, login.user, true));
+    let logins = valid.logins.iter().map(|valid| (valid.login.user, valid.role(), valid.acts_as_principal));
+    Ok((valid.administrator.user.to_owned(), former.chain(logins).map(|(user, role, is_own)| (user.to_owned(), role.to_owned(), is_own)).collect()))
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [ROTATIONS]
 
-fn tools(machines: &[&str]) -> Backend { backend("tools").environments(environment("production").machines(machines.iter().map(|name| closed(name)))) }
+fn on(machines: &[&str]) -> Environment { environment("production").machines(machines.iter().map(|name| closed(name))) }
 fn withdrawing() -> Requested { Requested { course: Course::Withdraw, ..Requested::default() } }
 
 fn requesting(addresses: impl IntoIterator<Item: AsRef<str>>) -> Outcome<Requested> {
@@ -90,11 +92,11 @@ async fn open(checkout: &Checkout, progress: PhaseProgress, replaced: ReplacedCr
 
 // --- [SERVERS]
 
-pub(crate) fn record_server<'state>(state: &'state mut Snapshot, name: &str, on: Option<&str>, engine: Engine, roles: &[&str]) -> Outcome<&'state mut Instance> {
+pub(crate) fn record_server<'state>(state: &'state mut Snapshot, name: &str, on: Option<&str>, engine: ServiceEngine, roles: &[&str]) -> Outcome<&'state mut Instance> {
     let name = name.parse::<Name>()?;
     let server = state.services.instances.entry(name.into()).or_default();
-    server.initialize(&engine);
-    let (category, kind) = if matches!(engine, Engine::Postgres(_)) { (ResourceKind::Postgres, "database") } else { (ResourceKind::Cache, "cache") };
+    server.initialize(engine);
+    let (category, kind) = if engine == ServiceEngine::Postgres { (ResourceKind::Postgres, "database") } else { (ResourceKind::Cache, "cache") };
     let shares = roles.iter().take(1).map(|share| Ok(((*share).to_owned(), format!("app:{share}/{kind}:{share}").parse()?))).collect::<Outcome<_>>()?;
     server.members = on.map(|machine| (Location::Machine(literal!(Id<Machine>, machine)), Member { .. })).into_iter().collect();
     server.ownership = Some(Box::new(Ownership { category: category.into(), engine, shares, .. }));
@@ -103,19 +105,19 @@ pub(crate) fn record_server<'state>(state: &'state mut Snapshot, name: &str, on:
 }
 
 async fn servers() -> Outcome<Checkout> {
-    let stopped = Checkout::declaring(&tools(&[]))?;
+    let stopped = Checkout::with(&on(&[]))?;
     stopped.remove(RemovalSelection::Workloads).await?;
     let recording = stopped.update(|state| -> Outcome {
         state.hosts.extend(MACHINES.map(|machine| (literal!(Id<Machine>, machine), HOST_KEY.to_owned())));
-        let recorded = [(Engine::KeyValue(zirbana_valkey::Engine::Valkey), &["pages"][..]), (Engine::Postgres(None), &["shop", "shop_mover"]), (Engine::Postgres(None), &["blog"])];
+        let recorded = [(ServiceEngine::KeyValue(zirbana_valkey::Engine::Valkey), &["pages"][..]), (ServiceEngine::Postgres, &["shop", "shop_mover"]), (ServiceEngine::Postgres, &["blog"])];
         iter::zip(SERVERS, recorded).try_for_each(|((name, on), (engine, roles))| record_server(state, name, on, engine, roles).map(drop))
     });
     recording.await??;
-    Ok(stopped.beside(document(&tools(&MACHINES))?)?)
+    stopped.next(&on(&MACHINES))
 }
 
 fn shop_database(state: &mut Snapshot, phase: Option<Phase>) -> Outcome {
-    let server = record_server(state, "store", None, Engine::Postgres(None), &["shop", MIGRATOR, "shop_read", "wiki", "wiki_read"])?;
+    let server = record_server(state, "store", None, ServiceEngine::Postgres, &["shop", MIGRATOR, "shop_read", "wiki", "wiki_read"])?;
     server.logins.iter_mut().filter(|(role, _)| role.starts_with("wiki")).for_each(|(_, login)| login.is_revoked = true);
     let logins = server.logins.iter_mut().map(|(role, login)| (role.as_str(), login)).chain(server.administrator.iter_mut().map(|login| ("postgres", login)));
     for (role, login) in logins.filter(|(_, login)| !login.is_revoked) {
@@ -153,9 +155,9 @@ fn account(key: AccountKey) -> Outcome<Request<Infrastructure>> {
 #[case::while_the_next_logins_end(Some(Phase::Withdrawing), "", Some("_next"))]
 fn a_promoted_server_lets_in_every_login_somebody_holds_and_a_recovered_one_those_a_rotation_ends_with(#[case] phase: Option<Phase>, #[case] used: &str, #[case] other: Option<&str>) -> Outcome {
     let logins = [lent("lent_1", &json!("ending")), lent("lent_2", &json!({ "active": { "copies": 1, "reservedConnections": 0 } }))];
-    let lease = json!({ "terms": { "access": "write", "fields": {} }, "permit": "offered", "uses": [], "hosts": [], "logins": logins });
-    let grant = json!({ "identity": Uuid::nil(), "rotation": null, "leases": [[[Uuid::nil(), "studio/production"], lease]] });
-    let mut state = serde_path_to_error::deserialize::<_, Snapshot>(json!({ "grants": { "app:shop/database:db": grant } }))?;
+    let lease = json!({ "identity": Uuid::nil(), "rotation": null, "terms": { "access": "write", "fields": [] }, "permit": "offered", "uses": [], "hosts": [], "logins": logins });
+    let grants = json!([[["app:shop/database:db", Uuid::nil(), "studio/production"], lease]]);
+    let mut state = serde_path_to_error::deserialize::<_, Snapshot>(json!({ "grants": grants }))?;
     shop_database(&mut state, phase)?;
 
     let own = |user: String, role: &str| (user, role.to_owned(), true);
@@ -179,11 +181,11 @@ fn a_promoted_server_lets_in_every_login_somebody_holds_and_a_recovered_one_thos
 #[case::the_new_login_on_the_way_back(withdrawing(), Some(ROTATION), Phase::Withdrawn)]
 #[tokio::test]
 async fn a_rotation_lets_the_copies_leave_that_still_hold(#[case] requested: Requested, #[case] rotation: Option<Uuid>, #[case] ended: Phase) -> Outcome {
-    let checkout = Checkout::declaring(&tools(&[]))?;
+    let checkout = Checkout::with(&on(&[]))?;
     open(&checkout, PhaseProgress { phase: Phase::Moving, .. }, ReplacedCredentials::default()).await?;
     let credentials = BTreeSet::from([Generation { instance: literal!(Name, "store").into(), role: "shop".to_owned(), rotation, .. }]);
     let leaving = replicas::Member { credentials, ..member(Uuid::nil(), "machine:web", Service::Leaving { until: Timestamp::UNIX_EPOCH })? };
-    let copies = Replicas { places: BTreeMap::new(), ..placed("machine:web", 0, Some(leaving))? };
+    let copies = Replicas { places: BTreeMap::new(), members: BTreeMap::from([("web".to_owned(), leaving)]), ..placed(0)? };
     let placing = checkout.update(|state| -> Outcome {
         state.replicas.insert("app:shop/process:web".parse()?, copies);
         shop_database(state, Some(Phase::Moving))
@@ -221,7 +223,7 @@ async fn a_rotation_leaves_each_server_the_logins_it_may_know_beside_lost_machin
     });
     losing.await??;
     rotate(&checkout, requested).await?;
-    let checkout = checkout.beside(document(&tools(staying))?)?;
+    let checkout = checkout.next(&on(staying))?;
     let (rotated, _) = rotate(&checkout, Requested { id: Some(open.id), ..Requested::default() }).await?;
 
     let is_unheard = (ended, reached) == (Phase::Complete, Phase::Issuing);
@@ -249,8 +251,8 @@ async fn a_rotation_leaves_each_server_the_logins_it_may_know_beside_lost_machin
 
 #[tokio::test]
 async fn a_rotation_needs_the_machine_whose_relay_signs_in_to_a_server_elsewhere_and_no_other_silent_one() -> Outcome {
-    let checkout = servers().await?.beside(document(&tools(&["api", "spare", "web"]))?)?;
-    let path = json!({ "route": { "through": null, "carrier": { "type": "internet" }, "to": null, "from": null }, "admission": "open", "endpoints": {} });
+    let checkout = servers().await?.next(&on(&["api", "spare", "web"]))?;
+    let path = json!({ "route": { "through": null, "carrier": { "type": "internet" }, "to": null, "from": null }, "is_admitted": true, "endpoints": {} });
     let paths = json!({ "machine:api/daemon:outbox-relay": { "machine:api": [{ "instance:ledger": path }] } });
     let relaying = serde_path_to_error::deserialize::<_, Snapshot>(json!({ "paths": paths }))?;
     let recording = checkout.update(|state| {
@@ -261,7 +263,7 @@ async fn a_rotation_needs_the_machine_whose_relay_signs_in_to_a_server_elsewhere
     let requested = requesting(["instance:ledger"])?;
     let planned = checkout.operate("rotate", async |operator| operator.rotation(requested).await).await;
     let refusal = planned.as_ref().err().and_then(|refusal| refusal.find::<PartialPlan>()).ok_or_else(|| format!("no plan asked the machines for their services: {planned:?}"))?;
-    let silent = refusal.0.unresolved().filter_map(|cause| Some(cause.site()?.subject.try_as_declared()?.root().clone())).collect::<BTreeSet<_>>();
+    let silent = refusal.0.unresolved().filter_map(|cause| Some(cause.site()?.subject.root().clone())).collect::<BTreeSet<_>>();
     assert_eq!(silent, MACHINES.map(|machine| Segment::Machine(literal!(Name, machine))).into(), "the relay on `api` holds a login that ends with this rotation, and nothing on `spare` does");
     Ok(())
 }
@@ -272,7 +274,7 @@ async fn a_rotation_needs_the_machine_whose_relay_signs_in_to_a_server_elsewhere
 #[case::whose_archives_return(MachineStage::Returning { since: Timestamp::UNIX_EPOCH, down: BTreeMap::new(), running: BTreeSet::new() })]
 fn a_machine_keeps_its_credentials_beside_a_silent_one_and_a_plan_alone_names_keys_that_clients_change(#[case] stage: MachineStage) -> Outcome {
     let production = environment("production").machines([machine("data", ssh("127.0.0.1").port(1)), machine("web", ssh("127.0.0.1").port(2))]);
-    let checkout = Checkout::declaring(&backend("tools").environments(production))?;
+    let checkout = Checkout::with(&production)?;
     let [data, web, cache, authority] = ["machine:data", "machine:web", "instance:cache/runtime", "ingress/certificate"].try_map(str::parse::<Address>)?;
     let (client, tailnet) = (web.child(Segment::Mesh(Uuid::nil())), Mesh::Tailscale(Tailnet { tailnet: "example.org".parse()?, .. }));
     let member = ObjectReference::new::<Peer>(Identity { id: "web".to_owned(), immutable: "web".to_owned() }, Some(Uuid::nil()));
@@ -287,7 +289,7 @@ fn a_machine_keeps_its_credentials_beside_a_silent_one_and_a_plan_alone_names_ke
             state.place(&client, Request::completed(MembershipRequest { mesh: tailnet, .. }, JoinedMesh { request: Uuid::nil(), membership }));
             state.place(&web.operation(), lost(stage));
             state.place(&authority, registered);
-            record_server(state, "cache", Some("data"), Engine::KeyValue(zirbana_valkey::Engine::Valkey), &[]).map(drop)
+            record_server(state, "cache", Some("data"), ServiceEngine::KeyValue(zirbana_valkey::Engine::Valkey), &[]).map(drop)
         });
         recording.await??;
         let planned = checkout.operate("rotate", async |operator| operator.rotation(Requested::default()).await).await?;
@@ -315,7 +317,7 @@ async fn an_account_keeps_its_key_while_its_authority_does_not_answer_and_holds_
     #[case] ended: Phase,
     #[case] other_work: Option<FailureClass>,
 ) -> Outcome {
-    let (checkout, authority) = (Checkout::declaring(&tools(&["web"]))?, "ingress/certificate".parse::<Address>()?);
+    let (checkout, authority) = (Checkout::with(&on(&["web"]))?, "ingress/certificate".parse::<Address>()?);
     let (former, next) = (AccountKey::generate()?, AccountKey::generate()?);
     let mut replaced = ReplacedCredentials::default();
     replaced.account_key = Some(next.clone());

@@ -114,7 +114,7 @@ async fn a_package_is_missing_until_it_is_configured_and_changes_follow_one_anot
     assert_eq!(machine.exec(["cat", "/srv/runs"]).await?, b"configured\n", "a change goes on when its caller has left, and the next one waits for it");
 
     machine.root().place([("/usr/bin/apt-get", Content::file(APT, 0o755))]).await?;
-    let (installed, beside, offered) = tokio::join!(machine.ensure_packages(&["trial-one"], within), machine.ensure_packages(&["trial-other"], within), machine.package_versions(&["trial-third"]));
+    let (installed, beside, offered) = tokio::join!(machine.ensure_packages(&["trial-one"], within), machine.ensure_packages(&["trial-other"], within), machine.package_version("trial-third"));
     installed.and(beside).and(offered)?;
     let overlapping = machine.root().read("/srv/beside").await?.map(String::from_utf8).transpose()?;
     assert_eq!(overlapping, None, "an update empties the folder another change has downloaded into, where the image cleans it");
@@ -140,8 +140,8 @@ async fn software_brings_its_signed_repository_unless_the_host_lists_it_and_take
         let files = machine.observe::<()>([sources, key]).await?;
         Ok::<_, MachineError>((is_installed, files.into_keys().collect::<Vec<_>>()))
     };
-    let versions = machine.package_versions(&["curl", "docker-buildx-plugin"]).await?;
-    assert_eq!(versions.into_keys().collect::<Vec<_>>(), ["curl"], "the distribution offers `curl` alone");
+    let versions = [machine.package_version("curl").await?, machine.package_version("docker-buildx-plugin").await?];
+    assert_matches!(versions, [Some(_), None], "the distribution offers `curl` alone");
     let refused = software.install(&machine, |_| None, within).await;
     assert_matches!(refused, Err(MachineError::Failed { .. }), "the supplier has no packages for this distribution");
     let unknown = Software { packages: &["docker-buildx-plugin", "trial-never"], ..software }.install(&machine, repository, within).await;

@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use zirbana::app::App;
-use zirbana::app::process::{Lifecycle, Process, Trigger};
+use zirbana::app::process::{AppProcess, Lifecycle, Trigger};
 use zirbana::daemon::Daemon;
-use zirbana::errors::Subject;
 use zirbana::file::MountPath;
+use zirbana::hosting::Place;
 use zirbana::quantities::{Cpus, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::volume::Volume;
@@ -27,17 +27,6 @@ pub struct Resources<On: Stage = ()> {
     pub daemons: Vec<Daemon<Scope, On::Program>>,
     pub instances: Vec<Instance<On::Server>>,
     pub volumes: Vec<Volume<On>>,
-}
-
-impl<On: Stage> Resources<On> {
-    pub(crate) fn retained(&self, includes: impl Fn(&Address) -> bool) -> Self {
-        Self {
-            containers: self.containers.iter().filter(|container| includes(&(&container.id).into())).cloned().collect(),
-            daemons: self.daemons.iter().filter(|daemon| includes(&(&daemon.id).into())).cloned().collect(),
-            instances: self.instances.iter().filter(|instance| includes(&instance.address())).cloned().collect(),
-            volumes: self.volumes.iter().filter(|volume| includes(&(&volume.id).into())).cloned().collect(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, zirbana::Rewrite)]
@@ -62,16 +51,15 @@ pub struct Run<On = Assignment> {
 }
 
 impl Run<()> {
-    pub fn of(app: &App, reference: ProcessReference, process: &Process) -> Self {
-        let port = app.serving_port(process);
+    pub fn of(process: AppProcess<'_>, rule: Option<&Place>) -> Self {
         Self {
-            process: reference,
+            process: process.reference(),
             entry: process.entry.clone(),
-            port,
+            port: process.serving_port(),
             published: process.port,
-            memory: process.memory,
-            cpus: process.cpus,
-            gpus: process.gpus,
+            memory: rule.and_then(|rule| rule.memory).or(process.memory),
+            cpus: rule.and_then(|rule| rule.cpus).or(process.cpus),
+            gpus: rule.and_then(|rule| rule.gpus).or(process.gpus),
             mounts: process.mounts.clone(),
             trigger: process.run.clone(),
             timeout: process.timeout,
@@ -88,13 +76,11 @@ impl<On> Run<On> {
         match (source, &self.entry) {
             (_, Some(entry)) => Ok(Some(entry.clone())),
             (Source::Files(_) | Source::Dockerfile(_) | Source::Image(_), None) => Ok(None),
-            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), UnconnectedReason::Entry)),
+            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Address::from(&self.process), UnconnectedReason::Entry)),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<Item = Run<()>> {
-    apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)))
-}
+pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<Item = Run<()>> { apps.into_iter().flat_map(App::processes).map(|process| Run::of(process, None)) }

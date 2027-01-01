@@ -95,12 +95,11 @@ pub(crate) fn request(id: u64, method: Method, params: &impl Serialize) -> Resul
     serde_json::to_string(&Request::borrowed(method.into(), Some(&params), Id::Number(id))).map_err(LeaseError::Encode)
 }
 
-pub(crate) fn response(id: Id<'_>, outcome: Result<&impl Serialize, Refusal>) -> Result<String, serde_json::Error> {
-    let payload = match outcome {
-        Ok(value) => ResponsePayload::success(value),
-        Err(refusal) => ResponsePayload::error(refusal),
-    };
-    serde_json::to_string(&Response::new(payload, id))
+pub(crate) fn response(id: Id<'_>, outcome: Result<impl Serialize, Refusal>) -> Result<String, serde_json::Error> {
+    match outcome {
+        Ok(value) => serde_json::to_string(&Response::new(ResponsePayload::success(&value), id)),
+        Err(refusal) => serde_json::to_string(&Response::new(ResponsePayload::<()>::error(refusal), id)),
+    }
 }
 
 pub(crate) fn invalid(reason: impl Display, path: &str) -> Refusal { ErrorObject::owned(ErrorCode::InvalidParams.code(), reason.to_string(), Some(path)).into() }

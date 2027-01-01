@@ -5,7 +5,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement, Share};
 use zirbana_valkey::LoginState;
 
-use crate::changes::comparison::{Field, Reading};
+use crate::changes::observation::{Field, Reading};
 use crate::host::each;
 use crate::machines::hosts::Engine;
 use crate::plan::Draft;
@@ -21,11 +21,11 @@ impl Draft<'_> {
     pub(super) async fn compare_logins(&self, state: &Snapshot) -> Findings {
         let instances = self.placement.iter().flat_map(|placement| &placement.resources.instances);
         let servers = instances.filter_map(|instance| {
-            let engine = instance.hosting.engine().filter(|engine| matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis))?;
+            let engine = instance.hosting.engine().filter(|engine| matches!(engine, ServiceEngine::KeyValue(_)))?;
             let stored = state.writer(instance.name()).ok()?;
             let shares = instance.shares.iter().filter(|share| share.sources().any(|source| self.covers(source))).collect::<Vec<_>>();
             (!shares.is_empty() || self.covers(&instance.address())).then_some(())?;
-            let Engine { docker, observed, .. } = self.connections.engine(stored.machine?.name())?;
+            let Engine { docker, observed, .. } = self.inventory.engine(stored.machine?.name())?;
             let target = ServiceTarget { docker, stored };
             let is_running = observed.running(&target.container()).is_some();
             is_running.then_some((instance, shares, engine, target))

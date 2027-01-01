@@ -35,12 +35,6 @@ public sealed record GithubPreviewPolicy : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("environment", Environment), ("lifetime", Lifetime), ("applicationSecrets", ApplicationSecrets), ("data", Data), ("schedules", Schedules)];
 }
 
-/// <summary>GitHub delivery settings. By default, use the Git repository's origin and default branch.</summary>
-public sealed partial class GithubDelivery : Declaration
-{
-    internal GithubDelivery(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Github
 {
@@ -52,6 +46,6 @@ public static class Github
     /// <param name="preview">Preview deployments for open pull requests and their expiration policy.</param>
     /// <param name="repository">Repository owned by the named GitHub user or organization.</param>
     /// <param name="runner">GitHub Actions runner label for the workflow.</param>
-    public static GithubDelivery Delivery(Environment production, string? branch = null, string? drift = null, GithubEngineRelease? engine = null, GithubPreviewPolicy? preview = null, string? repository = null, string? runner = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Delivery Delivery(Environment production, string? branch = null, string? drift = null, GithubEngineRelease? engine = null, GithubPreviewPolicy? preview = null, string? repository = null, string? runner = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Github.Delivery", new(sourceFilePath, sourceLineNumber)) { Tag = "github.delivery", Fields = [("production", production), ("branch", branch), ("drift", drift), ("engine", engine), ("preview", preview), ("repository", repository), ("runner", runner)] });
 }

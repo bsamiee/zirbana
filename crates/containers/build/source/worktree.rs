@@ -32,18 +32,15 @@ pub(super) struct Worktree {
 
 impl Worktree {
     pub(super) async fn discover(folder: PathBuf) -> Result<Option<Self>, SourceError> {
-        let roots = folder.ancestors().map(|root| Ok::<_, SourceError>((root.to_owned(), fs_err::exists(root.join(".jj"))?, fs_err::exists(root.join(".git"))?)));
-        let nearest = roots.filter_ok(|(_, is_jujutsu, is_git)| *is_jujutsu || *is_git).next().transpose()?;
-        match nearest {
-            Some((root, true, _)) => Self::jujutsu(root, folder).await.map(Some),
-            Some((_, false, _)) | None => {
-                let discovering = blocking(move || match gix::discover(&folder) {
-                    Err(error) if error.is_not_found() => Ok(None),
-                    discovered => Self::git(discovered?, folder),
-                });
-                discovering.await
-            }
+        let roots = folder.ancestors().map(|root| Ok::<_, SourceError>((root, fs_err::exists(root.join(".jj"))?, fs_err::exists(root.join(".git"))?)));
+        if let Some((root, true, _)) = roots.filter_ok(|(_, is_jujutsu, is_git)| *is_jujutsu || *is_git).next().transpose()? {
+            return Self::jujutsu(root.to_owned(), folder).await.map(Some);
         }
+        let discovering = blocking(move || match gix::discover(&folder) {
+            Err(error) if error.is_not_found() => Ok(None),
+            discovered => Self::git(discovered?, folder),
+        });
+        discovering.await
     }
 
     pub(super) fn nested(&self, path: &Path) -> Result<Option<Self>, SourceError> {

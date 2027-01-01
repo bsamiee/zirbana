@@ -41,18 +41,18 @@ One capture serves every platform. Publish it for amd64 and arm64 with a builder
 use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Os};
-use zirbana_build::{Build, BuildError, Builder, Capture, Destination, Tls};
+use zirbana_build::{Build, BuildError, Builder, Capture, ClientTlsConfig, Destination};
 use zirbana_docker::Docker;
 use zirbana_registry::{Client, PinnedImage, platforms};
 
 async fn publish(docker: &Docker, registry: &Client, capture: &Capture, repository: &Reference) -> Result<PinnedImage, BuildError> {
     let platforms = nev![platforms::new(Os::Linux, Arch::Amd64, None), platforms::new(Os::Linux, Arch::ARM64, None)];
-    let builders = [Builder::docker(docker).await?, Builder::tcp("arm.example.com:1234", Some(&Tls { .. })).await?];
+    let builders = [Builder::docker(docker).await?, Builder::buildkit("tcp://arm.example.com:1234", Some(ClientTlsConfig::new().with_native_roots())).await?];
     capture.build(Destination::Registry(repository, &platforms), &Build { builders: &builders, registry, .. }).await
 }
 ```
 
-It returns the reference with its digest, which [zirbana-docker](../docker/README.md) starts. An image that exists is returned without a build. Each platform goes to the builder that runs it best: one of that platform, then one that compiles for it, then one that emulates it. `capture.select` answers the same from `builder.offers()` alone.
+It returns the reference with its digest, which [zirbana-docker](../docker/README.md) starts. An image that exists is returned without a build. Each platform goes to the builder that runs it best: one of that platform, then one that compiles for it, then one that emulates it. `capture.select` answers the same from `builder.offer` alone.
 
 Engines take an image without a registry, each for the platform it runs:
 
@@ -77,20 +77,20 @@ Dockerfiles can name an image by tag, a file of a server or a Git repository, wh
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use zirbana_build::{Build, BuildError, Capture, Destination, Sources};
+use zirbana_build::{Build, BuildError, BuildInputs, Capture, Destination};
 use zirbana_registry::PinnedImage;
 
-async fn publish_recorded(capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>, build: Build<'_>) -> Result<(Sources, PinnedImage), BuildError> {
+async fn publish_recorded(capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>, build: Build<'_>) -> Result<(BuildInputs, PinnedImage), BuildError> {
     let sources = capture.sources(platforms, &build).await?;
-    for (input, pin) in sources.iter() {
+    for (input, pin) in &sources {
         println!("{input} is {pin}");
     }
     let image = capture.build(Destination::Registry(repository, platforms), &Build { sources: Some(&sources), ..build }).await?;
-    Ok((sources, image))
+    Ok((BuildInputs { capture: capture.digest(), sources }, image))
 }
 ```
 
-One input is `docker-image://docker.io/library/node:24`, and its `Pin` the digest of that image. Files have a checksum and Git repositories a commit. BuildKit then refuses every other input that is not pinned by a digest. That includes the scanner of a software bill of materials, so state `BUILDKIT_ATTEST_SBOM` with a `generator` by digest. The published image carries the record, which `Sources::recorded` reads. `Sources` is a Serde value, so a plan can keep it for a build weeks later. Without a builder, the registry answers when each input is an image named in full, where `$NAME` and `${NAME:-default}` can stand for an `ARG` before the first `FROM`. Otherwise `BuildError::Unresolved` names the input that needs one.
+One input is `docker-image://docker.io/library/node:24`, and its `Pin` the digest of that image. Files have a checksum and Git repositories a commit. BuildKit then refuses every other input that is not pinned by a digest. That includes the scanner of a software bill of materials, so state `BUILDKIT_ATTEST_SBOM` with a `generator` by digest. `BuildInputs` are the digest of the capture with its sources. Each published image carries them, and `BuildInputs::recorded` reads them back. They are a Serde value, so a plan can keep them for a build weeks later. Without a builder, the registry answers when each input is an image named in full, where `$NAME` and `${NAME:-default}` can stand for an `ARG` before the first `FROM`. Otherwise `BuildError::Unresolved` names the input that needs one.
 
 `WorkingTree::read` includes uncommitted changes and untracked files allowed by ignore rules. It reads submodules and other repositories inside the folder the same way, each by its own ignore rules and Git settings, whatever commit the outer repository names. An untracked `.env` can enter the capture. Later edits do not reach the build. Keep the checkout until the capture is built or published, as committed files are read from it.
 
@@ -131,13 +131,13 @@ async fn follow(
     archives: &Archives,
 ) -> Result<(Development, PinnedImage, LockedRevision), BuildError> {
     let development = working.develop(image, platform, Reaction::Restart, evaluate, paths).await?;
-    let base = development.image().build(destination, build).await?;
+    let base = development.image.build(destination, build).await?;
     let locked = development.revision(archives, build).await?;
     Ok((development, base, locked))
 }
 ```
 
-Pass the image and `locked.revision` on as `ContainerSpec::image` and `ContainerSpec::revision` of [zirbana-docker](../docker/README.md), which starts a container with them beside the one that serves. `evaluate` is the closure over an `Evaluator` of the first example, and `Archives::new` takes a folder for the files of all revisions. `paths` runs for a Dockerfile that synchronizes files, and `Evaluator::paths` answers it: BuildKit says which files the steps read, without running one. The `cache` of the evaluator keeps that answer for all checkouts until the text, the arguments, the target or the contexts change. `Evaluator::retain` takes the projects and the names of the Dockerfile apps whose answers you still need.
+Pass the image and `locked.revision` on as `ContainerSpec::image` and `ContainerSpec::revision` of [zirbana-docker](../docker/README.md), which starts a container with them beside the one that serves. `evaluate` is the closure over an `Evaluator` of the first example, and `Archives` has the folder for the files of all revisions. `paths` runs for a Dockerfile that synchronizes files, and `Evaluator::paths` answers it: BuildKit says which files the steps read, without running one. The `cache` of the evaluator keeps that answer for all checkouts until the text, the arguments, the target or the contexts change. `Evaluator::retain` takes the projects and the names of the Dockerfile apps whose answers you still need.
 
 Files take one of four ways into the container:
 
@@ -148,10 +148,10 @@ Files take one of four ways into the container:
 |  [03]   | Python with a `command` and local packages                           | Run the command on the installation, which stays a layer  |
 |  [04]   | Any other build                                                      | Run the build, and take the files it added or the program |
 
-- `development.image()` is a capture like any other, and its digest covers no source file
-- `development.digest()` names image, files and platform together, without building any of them
+- `development.image` is a capture like any other, and its digest covers no source file
+- `development.digest` names image, files and platform together, without building any of them
 - `revision` returns at once when the archive of these files exists
-- BuildKit starts only for a project with something to run, such as a `build` script. `BuildError::Command` is a failed build, which leaves no archive
+- BuildKit starts only for a project with something to run, such as a `build` script. A failed build leaves no archive
 - Local Python packages are installed once, into an archive of their own, and again after an edit of a file that their installation reads
 - Archives are on the disk in full before they have their name, so a power loss leaves a whole one or none
 - `Archives::retain` deletes the `.tar` files of its folder except those of the digests you name, such as the revisions that containers run
@@ -174,13 +174,13 @@ Files take one of four ways into the container:
 
 `Capture::digest` covers captured files, Dockerfile text, context path, stage, contexts, build arguments, names of secrets and labels. It leaves out platforms, so a registry holds one capture for all of them. Generated Dockerfiles include their base image digests and system package arguments. Another commit or checkout with the same inputs has the same digest. `Capture::context` holds the files the build reads, so `git ls-tree` lists `capture.context().tree()` in `capture.context().repository()`.
 
-`Capture::reference` returns the name of an image in a repository, for the platforms it runs on:
+`BuildInputs::reference` returns the name of an image in a repository, for the platforms it runs on:
 
 | [INDEX] | [TAG]                                   | [CONTENT]                                                                       |
 | :-----: | :-------------------------------------- | :------------------------------------------------------------------------------ |
-|  [01]   | `<digest>-linux-amd64`                  | Image for one platform                                                          |
+|  [01]   | `<digest>-linux-amd64`                  | Image for one platform, or the promoted one that has it                         |
 |  [02]   | `<digest of the capture and platforms>` | Image for more than one platform, which joins theirs                            |
-|  [03]   | 01 or 02 with the digest of `Sources`   | Image that was built from exactly these `Build.sources`                         |
+|  [03]   | 01 or 02 with the digest of the inputs  | Image that was built from exactly these `Build.sources`                         |
 |  [04]   | `<digest of the image>`                 | Image that was built without `Build.sources`, or that `Capture::promote` copied |
 |  [05]   | `<digest>-capture`                      | Capture                                                                         |
 
@@ -215,9 +215,9 @@ Without `Build.sources`, builds of one capture can differ, as they take what a t
 - `Build.cache` has the references where builders share finished steps, `export` for what a build adds and `imports` for what it can take
 - Each platform has its own cache, whose tag the library derives from the one you state
 
-`Capture::publish` stores a capture without building it. Another runner without the checkout passes its digest and the platforms it needs to `Capture::find`, which returns the image if it exists, or else the capture to build. `Capture::built` asks a repository for the image of a capture in hand, by its recorded sources first and then by the newest build, and returns it with what it was built from. `Capture::fetch` returns the capture of an image, whose `arguments` say what it was built with, and `Capture::promote` copies an image with its capture and record to another repository. The copy keeps its names there, those for each of its platforms too, so an environment with fewer platforms finds what was tested.
+`Capture::publish` stores a capture without building it. Another runner without the checkout passes its digest to `Capture::fetch` and builds what it returns, whose `arguments` say what it is built with. `BuildInputs::built` asks a repository for an image, by its sources first and then by the newest build of the capture, and returns it with what it was built from. `Capture::promote` copies an image with its capture to another repository. There it has the name for all its platforms and for each of them alone, so an environment with fewer platforms finds the image that was tested.
 
-No index names a capture, and one capture belongs to the images of every platform. Before you clean up a repository with [`Client::removal`](../registry/README.md#04-remove), pass the images you need to `Capture::retained`. It returns what has to stay, with the captures and the images for one platform each, which a promotion takes along.
+No index names a capture, and one capture belongs to the images of every platform. Before you clean up a repository with [`Client::removal`](../registry/README.md#04-remove), pass the images you need to `Capture::retained`. It returns what has to stay, with the captures and the images for one platform each.
 
 `Capture::files` runs a build for one platform and writes its files as one tar archive into an open file or another writer, in place of an image. `Files::Stage` takes the last stage. `Files::Difference` takes what is new or changed in one stage since another, and leaves out what the later one removed. After a failure, the writer can hold a part of the archive.
 
@@ -242,13 +242,15 @@ Repeat a call that failed or was interrupted. It continues from what exists.
 - `BuildError::Independent` holds each failure of a call that works on more than one platform, engine or image
 - `BuildError::Unoffered` names a platform without a builder
 - `BuildError::Variable` names a secret that is missing or no text. Both come before the first write
-- `BuildError::Command` has the exit code of a build step, its name and the end of its output. Other platforms finish first and are kept
-- `BuildError::Dockerfile` has the line and step BuildKit cannot carry out, such as an unknown instruction or a missing file of a `COPY`
-- `BuildError::Dockerfile` has in `image` the image whose settings BuildKit could not read
-- `BuildError::Dockerfile` also names the line and step whose input `Build.sources` does not have
+- `BuildError::Solve` is a failed build with its `step`, the `line` of the Dockerfile and the `reason` BuildKit gives
+- Failed commands have their exit `code` and both ends of their `output`. Other platforms finish first and are kept
+- `InvalidInput` is the `kind` of a mistake in the files: a failed command, an unknown instruction or a missing file of a `COPY`
+- It also is the `kind` for an input that `Build.sources` does not have
+- `StorageFull` is the `kind` for a builder without disk space, memory or open files
+- `Other` is the `kind` of every other failure of BuildKit, such as a base image or URL that nobody could read
+- `image` is the one whose settings BuildKit could not read
 - `BuildError::Registry` is a base image that is missing, private or limited by rate, which its `kind()` tells apart
-- `BuildError::Connection` is a lost builder and `BuildError::Exhausted` one without disk space or memory
-- `BuildError::Solve` is every other failure of BuildKit, such as a base image or URL that nobody could read
+- `BuildError::Connection` is a lost builder
 - `BuildError::Unread` ends the reading of a .NET project that MSBuild does not finish within `Evaluator.within`, 10 minutes by default
 - Images get their name last, after the capture, so no name leads to an incomplete image or to one without its files
 - Builds in an engine name their image once it is complete, so an interrupted one leaves that image or none
@@ -258,7 +260,8 @@ Builds have no time limit. After the solve ends, status collection stops when th
 ## [05]-[REQUIREMENTS]
 
 - `Builder::docker` needs a Docker Engine with the containerd image store, local or over SSH
-- `Builder::unix` and `Builder::tcp` reach a standalone BuildKit, with `Tls` for its authority and your certificate
+- `Builder::buildkit` reaches a standalone BuildKit under an address of `buildctl`, such as `unix:///run/buildkit/buildkitd.sock`
+- `ClientTlsConfig` of tonic has the authorities you trust in a `tcp://` server and your certificate
 - Standalone BuildKit servers connect to registries by themselves
 - State a registry or token service with an authority of your own in the `buildkitd.toml` of such a server
 - `Builder::connect` takes a function that opens a stream of yours, such as one through `docker exec`

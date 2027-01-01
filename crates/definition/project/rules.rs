@@ -1,14 +1,16 @@
+use core::iter;
+
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 
 use crate::declaration::{Declaration, Lookup, renamed};
 use crate::delivery::Delivery;
 use crate::environment::Environment;
-use crate::errors::{Refusal, Site, Subject, repeated};
+use crate::errors::{Refusal, Site, repeated};
 use crate::program::Program;
 use crate::project::Document;
 use crate::reference::{Address, Segment};
-use crate::values::View;
+use crate::view::View;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,22 +27,12 @@ mod telemetry;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub struct Project(Document);
-
-impl Project {
-    pub fn from_json(bytes: &[u8]) -> Result<Self, DocumentError> { Document::decode(bytes)?.compile() }
-    pub const fn document(&self) -> &Document { &self.0 }
-    pub fn into_document(self) -> Document { self.0 }
-}
-
 #[derive(derive_more::Debug, thiserror::Error)]
-pub enum DocumentError {
-    #[error(transparent)]
-    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("{}", refusals.iter().format("\n"))]
-    #[debug("{}", refusals.iter().format("\n"))]
-    Rules { document: Box<Document>, refusals: NEVec<Refusal> },
+#[error("{}", refusals.iter().format("\n"))]
+#[debug("{self}")]
+pub struct DocumentError {
+    pub document: Box<Document>,
+    pub refusals: NEVec<Refusal>,
 }
 
 struct Place<'document> {
@@ -52,11 +44,11 @@ struct Place<'document> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Document {
-    pub fn compile(self) -> Result<Project, DocumentError> {
+    pub fn compile(self) -> Result<Self, DocumentError> {
         let document = Self { environments: self.environments.into_iter().map(Environment::with_pool_members).collect(), ..self };
         match NEVec::try_from_vec(check(&document)) {
-            Some(refusals) => Err(DocumentError::Rules { document: Box::new(document), refusals }),
-            None => Ok(Project(document)),
+            Some(refusals) => Err(DocumentError { document: Box::new(document), refusals }),
+            None => Ok(document),
         }
     }
 }
@@ -78,22 +70,29 @@ fn check(document: &Document) -> Vec<Refusal> {
 }
 
 fn check_backend(document: &Document) -> Vec<Refusal> {
-    let root = Site::from(Subject::Backend);
+    let root = Site::from(Segment::Backend);
     let stores = [("state", &document.state), ("exchange", &document.exchange)];
     let unconditional = stores.into_iter().filter(|(_, store)| store.as_ref().is_some_and(|store| !store.supports_conditional_writes()));
     let unconditional = unconditional.map(|(field, _)| root.key(field).refuse("Backblaze B2 lacks the conditional `PutObject` that shared state needs. It can hold backups"));
-    let targets = document.delivery.iter().flat_map(Delivery::targets).filter_map(|(target, path)| Some((root.key("delivery").keys(path), document.environments.require(target).err()?)));
-    let unsaved = document.delivery.as_ref().and_then(Delivery::preview_data).and_then(|(source, path)| {
+
+    let at = root.keys(&["delivery", "github.delivery"]);
+    let github = document.delivery.as_ref().map(|Delivery::GitHub(github)| github);
+    let preview = github.and_then(|github| github.preview.as_ref());
+    let data = preview.and_then(|policy| Some((policy.data.as_ref()?, at.keys(&["preview", "data"]))));
+    let environments = iter::chain(github.map(|github| (&github.production, at.key("production"))), preview.map(|policy| (&policy.environment, at.keys(&["preview", "environment"]))));
+    let undeclared = environments.chain(data.clone()).filter_map(|(target, at)| Some(at.refuse(document.environments.require(target).err()?.to_string())));
+    let unsaved = data.and_then(|(source, at)| {
         let environment = document.environments.find(source)?;
         let missing = match (&environment.backup, View::new(document, environment).is_copied()) {
             (Some(_), true) => return None,
             (None, _) => "has no `backup`",
             (Some(_), false) => "has no database, key-value store or bucket that states `copies`",
         };
-        Some(root.key("delivery").keys(path).refuse(format!("`{source}` {missing}, so it has no sanitized archive to start a preview from")))
+        Some(at.refuse(format!("`{source}` {missing}, so it has no sanitized archive to start a preview from")))
     });
+
     let defaults = hosting::check_offerings(&root, &document.hosted).into_iter().chain(document.builds.check(&root.key("builds"), &View::local(document)));
-    unconditional.chain(targets.map(|(at, undeclared)| at.refuse(undeclared.to_string()))).chain(unsaved).chain(defaults).collect()
+    unconditional.chain(undeclared).chain(unsaved).chain(defaults).collect()
 }
 
 fn check_names(places: &[Place<'_>]) -> Vec<Refusal> {

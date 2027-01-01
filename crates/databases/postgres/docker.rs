@@ -1,21 +1,22 @@
-use core::{iter, num::NonZero, ops::Deref};
+use core::{num::NonZero, ops::Deref};
 use std::collections::BTreeMap;
 
 use bollard::models::ExecConfig;
 use futures::future::{OptionFuture, join_all};
-use itertools::Itertools;
-use nonempty_collections::nev;
+use itertools::{Itertools, chain};
 use secrecy::SecretString;
-use zirbana_docker::{ContainerSpec, DockerError, ProjectClient, projects::Observation, projects::plan::Desired, projects::plan::at_once};
+use zirbana_docker::{ContainerSpec, DockerError, ProjectClient, projects::Observation, projects::plan::Desired};
 use zirbana_docker::{containers::comparison::Difference, containers::files::FileUpdate};
 use zirbana_registry::PinnedImage;
 
 use self::containers::{CONFIG, DATA_DIRECTORY, READY, settings, upload};
 use self::programs::Session;
 use crate::configuration::{self, SettingChanges};
+use crate::connection::Connection;
 use crate::errors::PostgresError;
 use crate::installation::is_reserved;
 use crate::pgbackrest::Archiving;
+use crate::pgbouncer::PooledConnection;
 use crate::replication::Membership;
 use crate::server::{SILENCE, Server, liveness, poll};
 use crate::statistics::Sample;
@@ -49,13 +50,15 @@ pub struct Container<'server> {
 }
 
 impl<'server> Container<'server> {
-    pub const fn server(self, server: Server<'server>) -> Instance<'server> { Instance { server: Server { container: Some(self), ..server }, container: self } }
+    pub const fn server(self, server: Server<'server>) -> Instance<'server> {
+        Instance { server: Server { administrator: Connection { container: Some(self), ..server.administrator }, ..server }, container: self }
+    }
 
     pub(crate) fn primary_name(&self) -> String { self.docker.project.container_name(self.name) }
 
     pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> { free_bytes(self.docker, &self.primary_name(), [self.data_directory]).await.map(|[free]| free) }
 
-    async fn write_configuration(&self, file: &[u8]) -> Result<(), PostgresError> { Ok(self.docker.update_files(&self.primary_name(), &FileUpdate { uploads: vec![upload(CONFIG, file)], .. }).await?) }
+    async fn write_configuration(&self, file: &[u8]) -> Result<(), PostgresError> { Ok(self.docker.update_files(&self.primary_name(), FileUpdate { uploads: vec![upload(CONFIG, file)], .. }).await?) }
 
     async fn read_configuration(&self) -> Result<Vec<u8>, PostgresError> {
         let unit = self.primary_name();
@@ -88,16 +91,16 @@ impl<'server> Instance<'server> {
 
     pub async fn run(&self, configuration: &Configuration) -> Result<Option<Turn>, PostgresError> {
         let docker = self.container.docker;
-        let member = configuration.membership.as_ref().map(|membership| ReplicatedServer::new(&self.container, membership.clone()));
+        let member = configuration.membership.as_ref().map(|membership| self.container.member(membership));
         let spec = self.spec(configuration)?;
         docker.recover(|_| true).await?;
         let observed = docker.observe().await?;
         let restarting = self.needs_restart(&spec, configuration, &observed).await?.into_iter().collect();
-        let plan = docker.plan(&Desired { containers: vec![nev![spec]], restarting, keeps_undeclared: true, .. }, &observed)?;
+        let plan = docker.plan(&Desired { restarting, ..spec.into() }, &observed)?;
         let interrupted = plan.replacement(&self.container.primary_name()).is_some();
-        OptionFuture::from(member.as_ref().filter(|_| interrupted).map(|member| member.admit_restart(docker))).await.transpose()?;
-        docker.apply(plan, at_once).await.into_result()?;
-        let turn = OptionFuture::from(member.as_ref().map(|member| Box::pin(member.serve(docker, self.system, READY)))).await.transpose()?;
+        OptionFuture::from(member.as_ref().filter(|_| interrupted).map(ReplicatedServer::admit_restart)).await.transpose()?;
+        docker.apply(plan).await?;
+        let turn = OptionFuture::from(member.map(|member| Box::pin(member.serve(self.system, READY)))).await.transpose()?;
         let is_answering = !matches!(turn, Some(Turn::Empty | Turn::Recovering { .. }));
         OptionFuture::from(is_answering.then(|| self.reload(configuration))).await.transpose()?;
         Ok(turn)
@@ -143,10 +146,14 @@ impl<'server> Instance<'server> {
             [_, ..] => self.container.docker.read_file(&self.container.primary_name(), CONFIG).await?,
         };
         let Some(settled) = file.as_deref().and_then(|file| file.strip_prefix(Self::RECONNECT)) else { return Ok(()) };
-        let outdated = self.with_cluster(self.administrator.database, configuration::outdated).await?;
-        let retiring = join_all(self.poolers.iter().map(|pooler| pooler.retire_sessions(&outdated, self.drain))).await;
-        let are_retired = retiring.into_iter().process_results(|mut retired| retired.all(|is_retired| is_retired))?;
-        OptionFuture::from(are_retired.then(|| self.container.write_configuration(settled))).await.transpose().map(drop)
+        let outdated = self.with_cluster(self.administrator.database, async |connection| Ok(configuration::current(connection).await?.outdated)).await?;
+        let is_outdated = |server: &PooledConnection| outdated.contains(&server.process);
+        let renewing = self.poolers.iter().map(async |pooler| {
+            pooler.renew(is_outdated).await?;
+            pooler.retired(self.drain, is_outdated).await
+        });
+        let left = join_all(renewing).await.into_iter().collect::<Result<Vec<_>, PostgresError>>()?;
+        OptionFuture::from(left.iter().all(Vec::is_empty).then(|| self.container.write_configuration(settled))).await.transpose().map(drop)
     }
 
     async fn install(&self, wanted: &[u8], changes: &SettingChanges) -> Result<(), PostgresError> {
@@ -193,15 +200,14 @@ impl Configuration {
         let sized = self.rounded_memory_bytes().map(|bytes| {
             let kibibytes = bytes >> 10;
             let quarter = kibibytes / 4;
-            [("shared_buffers", quarter), ("effective_cache_size", quarter * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))]
+            let sizes = [("shared_buffers", quarter), ("effective_cache_size", quarter * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))];
+            sizes.map(|(name, kibibytes)| (name, format!("{kibibytes}kB")))
         });
-        let sized = sized.into_iter().flatten().map(|(name, kibibytes)| (name.to_owned(), format!("{kibibytes}kB")));
         let silence = self.membership.as_ref().map_or(SILENCE, |membership| membership.silence);
-        let peers = liveness(["tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout"], silence).map(|(name, value)| (name.to_owned(), value));
-        let stored = self.storage.settings().iter().map(|&(name, value)| (name.to_owned(), value.to_owned()));
-        let stated = self.settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone()));
-        let compressed = iter::once(("wal_compression".to_owned(), "zstd".to_owned()));
-        let parameters = compressed.chain(sized).chain(peers).chain(stored).chain(stated).collect::<BTreeMap<_, _>>();
+        let peers = liveness(["tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout"], silence);
+        let fixed = chain!([("wal_compression", "zstd")], self.storage.settings().iter().copied()).map(|(name, value)| (name, value.to_owned()));
+        let own = chain!(sized.into_iter().flatten(), peers, fixed).map(|(name, value)| (name.to_owned(), value));
+        let parameters = own.chain(self.settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))).collect::<BTreeMap<_, _>>();
         match parameters.keys().find(|name| is_reserved(name)) {
             Some(name) => Err(PostgresError::refused(format_args!("setting `{name}`"), "belongs to the service")),
             None => Ok(parameters.into_iter().chain(self.archiving.iter().flat_map(Archiving::settings).map(|(name, value)| (name.to_owned(), value))).collect()),
@@ -248,16 +254,14 @@ async fn free_bytes<const PATHS: usize>(docker: &ProjectClient, container: &str,
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use self::archiving::ArchiveClient;
-pub use self::capture::Dump;
 pub use self::containers::{Storage, readiness};
-pub use self::loading::{Admission, rehearse};
+pub use self::loading::rehearse;
 pub use self::manifest::ArchivedDatabase;
 pub use self::pooler::{PoolerConfiguration, PoolerState};
-pub use self::preparation::{Cleared, Preparation, Prepared, ServerCopy, sanitize};
-pub use self::programs::OfflineServer;
+pub use self::preparation::{Cleared, Preparation, Prepared, sanitize};
 pub use self::recovery::{IsolatedServer, Reached, RecoveredLogins, RecoveredServer, RecoveryEnd, Successor, SuccessorProgress, SuccessorRecord, UnarchivedWal};
-pub use self::restoration::{Restoration, RestoredCopy};
+pub use self::restoration::{Restoration, RestoreReview, RestoredCopy};
 pub use self::router::{MemberAddress, Router, RouterReport, Undrained};
 pub use self::schema::Evaluation;
-pub use self::standbys::{Commit, Divergence, Joined, Origin, Promoted, ReplicatedServer, Table, Turn, WriterLocks};
+pub use self::standbys::{Commit, Divergence, Joined, Origin, ReplicatedServer, Table, Turn};
 pub use self::tls::ServerTls;

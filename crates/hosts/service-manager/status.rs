@@ -105,7 +105,7 @@ impl From<String> for UnitResult {
     fn from(result: String) -> Self { result.parse().unwrap_or(Self::Other(result)) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ExecutedCommand {
     pub command: Vec<String>,
     pub exit: Option<ExitStatus>,
@@ -118,30 +118,25 @@ pub struct Execution {
     pub commands: Vec<ExecutedCommand>,
 }
 
+#[serde_with::skip_serializing_none]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServiceStatus {
     pub process: ProcessState,
     pub active: Option<ActiveState>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub since: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub exited_at: Option<Timestamp>,
     pub enabled: Option<bool>,
     pub restarts: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_bytes: Option<u64>,
     pub finished: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<UnitResult>,
     pub needs_reload: bool,
     pub masked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub next: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub last: Option<Timestamp>,
     pub fragment: Option<PathBuf>,

@@ -1,16 +1,19 @@
 use core::fmt::Debug;
 use core::future::ready;
+use core::iter;
 use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
 use core::time::Duration;
 use std::io::ErrorKind;
 
 use futures::future::{join, join_all};
-use futures::{Stream, StreamExt, TryFutureExt, stream};
-use itertools::Itertools;
+use futures::{Stream, StreamExt, stream};
+use itertools::{Itertools, chain};
+use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
 use k8s_openapi::api::core::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
-use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions, WatchParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
+use kube::core::{Status, response::StatusDetails};
 use kube::runtime::WatchStreamExt;
 use kube::runtime::watcher::watch_object;
 use kube::{Api, Resource, ResourceExt};
@@ -20,6 +23,10 @@ use tokio::time::{Instant, sleep, timeout_at};
 use crate::client::{Namespace, Scope};
 use crate::errors::{KubernetesError, ObjectName};
 use crate::pods::Obstacle;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const LIFECYCLE: [&str; 3] = ["delete", "list", "watch"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,8 +48,9 @@ impl Namespace {
         object.map(|object| self.owner.owns(object.meta().labels.as_ref()).then_some(object).ok_or_else(|| KubernetesError::Foreign { object: ObjectName::of::<K>(name) })).transpose()
     }
 
-    pub(crate) async fn list<K: Object>(&self, labels: &str) -> Result<Vec<K>, KubernetesError> {
-        Ok(self.objects::<K>().list(&ListParams::default().labels(&format!("{},{labels}", self.owner))).await?.items)
+    pub(crate) async fn list<K: Object>(&self, labels: Option<&str>) -> Result<Vec<K>, KubernetesError> {
+        let labels = iter::once(&*self.owner.to_string()).chain(labels).join(",");
+        Ok(self.objects::<K>().list(&ListParams::default().labels(&labels)).await?.items)
     }
 
     pub(crate) async fn visible<K: Object>(&self, selection: &ListParams) -> Result<Vec<K>, KubernetesError> {
@@ -54,14 +62,14 @@ impl Namespace {
 
     pub(crate) async fn events(&self, fields: &str) -> Result<Vec<Event>, KubernetesError> { self.visible(&ListParams::default().fields(fields)).await }
 
-    pub(crate) async fn apply<K: Object>(&self, object: K) -> Result<K, KubernetesError> {
-        let current = self.owned::<K>(&object.name_any()).await?;
-        self.send(succeeding(object, current), PatchParams::default()).await
-    }
+    pub(crate) async fn apply<K: Object>(&self, object: K) -> Result<K, KubernetesError> { self.revise(object, PatchParams::default()).await }
 
-    pub(crate) async fn apply_dependent<K: Object>(&self, mut object: K, owner: &OwnerReference) -> Result<K, KubernetesError> {
-        *object.owner_references_mut() = vec![owner.clone()];
-        self.apply(object).await
+    pub(crate) async fn supply<K: Object>(&self, owner: &OwnerReference, dependents: impl IntoIterator<Item = K>) -> Result<(), KubernetesError> {
+        each(dependents, async |mut dependent| {
+            *dependent.owner_references_mut() = vec![owner.clone()];
+            self.apply(dependent).await.map(drop)
+        })
+        .await
     }
 
     pub(crate) async fn remove<K: Object>(&self, name: &str) -> Result<(), KubernetesError> {
@@ -69,7 +77,12 @@ impl Namespace {
         delete(&self.objects::<K>(), name, &current.uid().unwrap_or_default()).await
     }
 
-    async fn send<K: Object>(&self, mut object: K, params: PatchParams) -> Result<K, KubernetesError> {
+    async fn revise<K: Object>(&self, object: K, params: PatchParams) -> Result<K, KubernetesError> {
+        let current = self.owned::<K>(&object.name_any()).await?;
+        self.send(succeeding(object, current), params).await
+    }
+
+    pub(crate) async fn send<K: Object>(&self, mut object: K, params: PatchParams) -> Result<K, KubernetesError> {
         object.labels_mut().extend(self.owner.labels());
         let params = PatchParams { field_manager: Some(self.owner.field_manager()), ..params }.force().validation_strict();
         Ok(self.objects::<K>().patch(&object.name_any(), &params, &Patch::Apply(&object)).await?)
@@ -98,34 +111,34 @@ pub(crate) fn succeeding<K: Object>(mut object: K, current: Option<K>) -> K {
 // --- [REHEARSALS]
 
 impl Namespace {
-    pub(crate) async fn rehearse<K: Object>(&self, object: K) -> Vec<KubernetesError> {
-        let is_denied = |failure: &KubernetesError| failure.kind() == ErrorKind::PermissionDenied;
-        let (is_present, conditioned, unread) = match self.owned::<K>(&object.name_any()).await {
-            Ok(current) => (current.is_some(), succeeding(object.clone(), current), None),
-            Err(failure) if is_denied(&failure) => (false, object.clone(), Some(failure)),
-            Err(failure) => return vec![failure],
-        };
-        let applied = self.send(conditioned, PatchParams::default().dry_run()).await.err();
-        let created = match &applied {
-            Some(failure) if !is_present && matches!(failure.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
-                let creation = PostParams { dry_run: true, field_manager: Some(self.owner.field_manager()) };
-                self.objects::<K>().create(&creation, &object).await.err().map(KubernetesError::from).filter(is_denied)
-            }
-            Some(_) | None => None,
-        };
-        [unread, applied, created].into_iter().flatten().unique_by(ToString::to_string).collect()
+    pub(crate) async fn rehearse<K: Object>(&self, object: K, verbs: &[&str]) -> Vec<KubernetesError> {
+        let name = object.name_any();
+        let refused = self.revise(object, PatchParams::default().dry_run()).await.err();
+        let writing = refused.as_ref().map_or_default(|_| &["create", "get", "patch"][..]);
+        let (unwritable, denied) = join(self.denied::<K>(Some(&name), writing), self.denied::<K>(Some(&name), verbs)).await;
+        let refused = refused.filter(|failure| unwritable.is_empty() || failure.kind() != ErrorKind::PermissionDenied);
+        chain!(unwritable, denied, refused).collect()
     }
 
-    pub(crate) async fn rehearse_watch<K: Object>(&self, selection: &ListParams) -> Vec<KubernetesError> {
-        let objects = self.objects::<K>();
-        let watching = WatchParams { label_selector: selection.label_selector.clone(), field_selector: selection.field_selector.clone(), ..WatchParams::default() };
-        let answers = join(objects.list(selection).map_ok(drop), objects.watch(&watching, "0").map_ok(drop)).await;
-        <[_; 2]>::from(answers).into_iter().filter_map(Result::err).map(KubernetesError::from).collect()
+    pub(crate) async fn denied<K: Object>(&self, name: Option<&str>, verbs: &[&str]) -> Vec<KubernetesError> {
+        join_all(verbs.iter().map(|verb| self.permitted::<K>(name, verb))).await.into_iter().filter_map(Result::err).collect()
     }
 
-    pub(crate) async fn rehearse_end<K: Object>(&self, name: &str) -> Vec<KubernetesError> {
-        let ended = self.objects::<K>().delete_opt(name, &DeleteParams::foreground().dry_run()).await;
-        ended.err().map(KubernetesError::from).into_iter().collect()
+    async fn permitted<K: Object>(&self, name: Option<&str>, verb: &str) -> Result<(), KubernetesError> {
+        let (group, resource) = (K::group(&()).into_owned(), K::plural(&()).into_owned());
+        let refusal = format!("this login has no right to {verb} {resource} in namespace `{}`", self.name);
+        let details = StatusDetails { name: name.unwrap_or_default().to_owned(), group: group.clone(), kind: resource.clone(), uid: String::new(), causes: Vec::new(), retry_after_seconds: 0 };
+        let right = ResourceAttributes {
+            group: Some(group),
+            name: name.map(str::to_owned),
+            namespace: Some(self.name.clone()),
+            resource: Some(resource),
+            verb: Some(verb.to_owned()),
+            ..ResourceAttributes::default()
+        };
+        let spec = SelfSubjectAccessReviewSpec { non_resource_attributes: None, resource_attributes: Some(right) };
+        let review = self.objects().create(&PostParams::default(), &SelfSubjectAccessReview { spec, ..SelfSubjectAccessReview::default() }).await?;
+        review.status.is_some_and(|status| status.allowed).ok_or_else(|| KubernetesError::Status(Status::failure(&refusal, "Forbidden").with_code(403).with_details(details).boxed()))
     }
 }
 
@@ -133,28 +146,29 @@ impl Namespace {
 
 impl Namespace {
     pub(crate) async fn vacated<K: Object, W: Into<Obstacle>>(&self, name: &str, deadline: Instant, remainder: impl Fn(&K) -> W) -> Result<(), KubernetesError> {
-        until(ObjectName::of::<K>(name), deadline, watch_object(self.objects::<K>(), name).default_backoff(), |current| {
+        self.settle(name, deadline, |current: Option<K>| {
             let leaving = current.filter(|current| current.meta().deletion_timestamp.is_some());
             leaving.map_or(ControlFlow::Break(Ok(())), |leaving| ControlFlow::Continue(remainder(&leaving)))
         })
         .await
     }
 
-    pub(crate) async fn settle<K: Object, T>(
+    pub(crate) async fn settle<K: Object, T, W: Into<Obstacle>>(
         &self,
         name: &str,
         deadline: impl Into<Option<Instant>>,
-        observe: impl Fn(Option<K>) -> ControlFlow<Result<T, KubernetesError>, String>,
+        observe: impl Fn(Option<K>) -> ControlFlow<Result<T, KubernetesError>, W>,
     ) -> Result<T, KubernetesError> {
         until(ObjectName::of::<K>(name), deadline, watch_object(self.objects::<K>(), name).default_backoff(), observe).await
     }
 }
 
-pub(crate) fn observing<Change, State: Future>(changes: impl Stream<Item = Change>, mut observe: impl FnMut() -> State) -> Pin<Box<impl Stream<Item = State::Output>>> {
+pub(crate) fn observing<K: Object, State: Future>(objects: Api<K>, name: &str, mut observe: impl FnMut() -> State) -> Pin<Box<impl Stream<Item = State::Output>>> {
     const RESYNC: Duration = Duration::from_secs(5);
     const BATCH: usize = 64;
     let turns = stream::once(ready(())).chain(stream::repeat(()).then(|()| sleep(RESYNC)));
-    Box::pin(stream::select(changes.map(drop), turns).ready_chunks(BATCH).then(move |_| observe()))
+    let changes = watch_object(objects, name).default_backoff().map(drop);
+    Box::pin(stream::select(changes, turns).ready_chunks(BATCH).then(move |_| observe()))
 }
 
 pub(crate) fn until<S, E: Into<KubernetesError>, T, W: Into<Obstacle>>(
@@ -172,11 +186,9 @@ pub(crate) fn until<S, E: Into<KubernetesError>, T, W: Into<Obstacle>>(
                 Some(end) => timeout_at(end, states.next()).await.ok().flatten(),
                 None => states.next().await,
             };
-            obstacle = match state.map(|state| state.map_err(Into::<KubernetesError>::into)) {
-                Some(Ok(state)) => match observe(state) {
-                    ControlFlow::Break(outcome) => break outcome,
-                    ControlFlow::Continue(next) => next.into(),
-                },
+            obstacle = match state.map(|state| state.map_err(Into::<KubernetesError>::into).map(&observe)) {
+                Some(Ok(ControlFlow::Break(outcome))) => break outcome,
+                Some(Ok(ControlFlow::Continue(next))) => next.into(),
                 Some(Err(failure)) if failure.is_transient() => failure.to_string().into(),
                 Some(Err(failure)) => break Err(failure),
                 None => break Err(KubernetesError::Pending { object, obstacle }),

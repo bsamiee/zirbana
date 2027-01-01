@@ -5,15 +5,15 @@ use itertools::Itertools;
 use crate::app::App;
 use crate::backups::{ArchiveDeletion, Backups, BaseBackups};
 use crate::declaration::Check;
-use crate::errors::{Refusal, Site, Subject, circular, repeated};
+use crate::errors::{Refusal, Site, circular, repeated};
 use crate::filesystem::{SharedFilesystem, Source};
 use crate::hosting::{ComputeTargets, HostedService, Instance, Workload};
 use crate::machine::Machine;
 use crate::machine::assets::{Asset, AssetReferences, AssetSite, Disk, DiskSnapshot, SnapshotSource};
 use crate::program::{Program, ProgramKind};
 use crate::provider::{CompatibleBucket, Offering, Store, aws, azure, google};
-use crate::reference::{Id, Kind, Origin};
-use crate::values::View;
+use crate::reference::{Id, Kind, Origin, Segment};
+use crate::view::View;
 use crate::volume::{Access, Storage, Volume};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -58,9 +58,9 @@ impl<'document> View<'document> {
     }
 
     fn offering(&self, asset: Asset<'document>) -> Option<Offering<'document>> {
-        let AssetSite { holder, machine, scope } = self.environment.asset_site(asset)?;
+        let AssetSite { machine, scope } = self.environment.asset_site(asset)?;
         let offering = machine.capacity.offering()?;
-        offering.assets.contains(&holder.address().kind()).then_some(Offering { scope, ..offering })
+        offering.assets.contains(&asset.address().kind()).then_some(Offering { scope, ..offering })
     }
 }
 
@@ -90,7 +90,7 @@ where for<'row> Asset<'row>: From<&'row T>
         });
         let unmade = source.and_then(|(field, source)| {
             let reason = match view.environment.asset(&source) {
-                None => format!("{} declares no `{source}`", view.site().subject),
+                None => format!("`{}` declares no `{source}`", view.environment.id),
                 Some(held) if view.offering(held)?.scope.shares_region(offering?.scope) => return None,
                 Some(_) => format!("`{source}` is at another provider, account or location than `{address}`"),
             };
@@ -155,14 +155,14 @@ impl Volume {
 
 impl Backups {
     fn check(&self, at: &Site, view: &View<'_>) -> Vec<Refusal> {
-        let Self { store, schedule, continuous, sanitized, branches, lock, deletion } = self;
+        let Self { store, schedule, continuous, sanitized, branches, lock, deletion, rehearsals } = self;
         let endpoint = if let Store::Compatible(CompatibleBucket { endpoint, .. }) = store { Some(endpoint) } else { None };
         let nested = endpoint.filter(|endpoint| continuous.is_some() && endpoint.as_ref().path() != "/").map(|endpoint| {
             let reason = format!("pgBackRest writes these archives, and it reaches an S3 server without a path alone. `{endpoint}` has one");
             at.key("continuous").refuse(reason).beside(at.key("store").case(store).key("endpoint"))
         });
         let shared = view.document.state.as_ref().filter(|state| state.shares_bucket(store));
-        let shared = shared.map(|_| at.key("store").refuse("the backend keeps its state in this bucket. Backups need another").beside(Site::from(Subject::Backend).key("state")));
+        let shared = shared.map(|_| at.key("store").refuse("the backend keeps its state in this bucket. Backups need another").beside(Site::from(Segment::Backend).key("state")));
         let is_lockable = matches!(store, Store::Aws(_) | Store::Azure(_) | Store::Backblaze(_) | Store::Compatible(_) | Store::Google(_));
         let is_shared = deletion.as_ref().is_some_and(|deletion| store.credential_scope() == Some(&deletion.credential));
         let is_expiring = schedule.or(*sanitized).is_some() || continuous.is_some();
@@ -174,12 +174,13 @@ impl Backups {
             (&["store"], matches!(store, Store::Postgres(_)).then(|| "a PostgreSQL store holds state alone. Backups need object storage".to_owned())),
             (&["schedule", "within"], schedule.and_then(|schedule| schedule.overlong())),
             (&["continuous", "baseBackups", "full"], base.map(|BaseBackups { every, .. }| format!("is shorter than the {every} between two base backups"))),
-            (&["sanitized"], is_empty.then(|| format!("no database, key-value store or bucket in {} states `copies`, so these archives would hold nothing", view.site().subject))),
+            (&["sanitized"], is_empty.then(|| format!("no database, key-value store or bucket in `{}` states `copies`, so these archives would hold nothing", view.environment.id))),
             (&["sanitized", "within"], sanitized.and_then(|schedule| schedule.overlong())),
             (&["branches"], unshared.map(|offering| format!("{offering} copies a whole server for each preview, and `neon.postgres` alone shares storage with a copy"))),
             (&["lock"], lock.filter(|_| !is_lockable).map(|_| "the selected store does not support an object lock on an individual archive".to_owned())),
             (&["deletion", "credential"], is_shared.then(|| "must name a different credential from the archive writer".to_owned())),
             (&["deletion", "on"], pruning.filter(|_| !is_expiring).map(|machine| format!("nothing here expires that {machine} could remove. State `schedule`, `sanitized` or `continuous`"))),
+            (&["rehearsals", "on"], rehearsals.as_ref().and_then(|rehearsals| view.server(rehearsals.on.as_ref()?).err())),
             (&["deletion", "on"], pruning.and_then(|machine| view.server(machine).err()).map(|reason| format!("{reason}, so it cannot run retention"))),
         ]);
         faults.chain(nested).chain(shared).chain(branches.as_ref().map_or_default(|offering| offering.check(&at.key("branches")))).collect()

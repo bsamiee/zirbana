@@ -20,24 +20,18 @@ use crate::schema::{Annotation, builder, record};
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod content;
-mod view;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub type ProgramEnvironment = BTreeMap<VariableName, Expression>;
-
-#[record(PartialOrd, Ord, strum::IntoStaticStr, derive_more::Display, derive_more::From)]
+#[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
 #[schemars(description = "Text, a whole number or a boolean.")]
 #[serde(untagged, expecting = "expected text, a whole number or a boolean. Write a fraction as text, such as `\"1.1\"`")]
 pub enum SettingValue {
     #[from(&str, String)]
-    #[strum(serialize = "text")]
     Text(String),
     #[from]
-    #[strum(serialize = "a whole number")]
     Integer(i64),
     #[from]
-    #[strum(serialize = "a boolean")]
     Boolean(bool),
 }
 
@@ -248,4 +242,3 @@ fn flattened(schema: &mut Schema) {
 
 pub(crate) use content::Form;
 pub use content::{Content, Field, Source, Supplier};
-pub use view::View;

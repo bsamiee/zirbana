@@ -15,7 +15,7 @@ use oci_client::errors::{OciDistributionError, OciEnvelope};
 use oci_client::transport::{Body, BoxError, EffectiveUrl, Request, Response};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
-use reqwest::{Certificate, Url, redirect::Policy};
+use reqwest::{Certificate, ClientBuilder, Url, redirect::Policy};
 use tokio::sync::{self, Semaphore};
 use tower::service_fn;
 
@@ -73,15 +73,12 @@ impl Registry {
         };
         let address = Reference::with_tag(host.to_string(), String::new(), String::new());
         let origin = format!("{scheme}://{}/", address.resolve_registry()).parse::<Url>().map_err(|source| io::Error::new(ErrorKind::InvalidInput, source))?;
-        let clients = || {
-            let trusted = authority.map(|certificates| Certificate::from_pem_bundle(certificates.as_bytes())).transpose()?.unwrap_or_default();
-            let client = |timeout| reqwest::Client::builder().user_agent(Self::USER_AGENT).connect_timeout(CONNECT_TIMEOUT).read_timeout(timeout).tls_certs_merge(trusted.clone());
-            Ok::<_, reqwest::Error>([client(READ_TIMEOUT).build()?, client(WRITE_TIMEOUT).build()?, client(READ_TIMEOUT).redirect(Policy::none()).build()?])
-        };
-        match clients() {
-            Ok([reading, writing, signing]) => Ok(Self { host, origin, reading, writing, signing, credentials, sessions: Mutex::default(), .. }),
-            Err(source) => Err(RegistryError::malformed(format!("the settings of the connection to registry `{host}`"), source)),
-        }
+        let malformed = |source: reqwest::Error| RegistryError::malformed(format!("the settings of the connection to registry `{host}`"), source);
+        let trusted = authority.map(|certificates| Certificate::from_pem_bundle(certificates.as_bytes())).transpose().map_err(malformed)?.unwrap_or_default();
+        let client = |timeout| reqwest::Client::builder().user_agent(Self::USER_AGENT).connect_timeout(CONNECT_TIMEOUT).read_timeout(timeout).tls_certs_merge(trusted.clone());
+        let clients = [client(READ_TIMEOUT), client(WRITE_TIMEOUT), client(READ_TIMEOUT).redirect(Policy::none())];
+        let [reading, writing, signing] = clients.try_map(ClientBuilder::build).map_err(malformed)?;
+        Ok(Self { host, origin, reading, writing, signing, credentials, sessions: Mutex::default(), .. })
     }
 
     pub(crate) fn indexes_referrers(&self) -> bool { self.indexes_referrers.load(Ordering::Relaxed) }

@@ -98,9 +98,7 @@ impl Docker {
         let listings = stream::repeat_with(move || {
             let (docker, projects) = (docker.clone(), Arc::clone(&projects));
             let listing = async move {
-                const CLOCK: &str = "system time of the engine";
-                let now = instant(docker.api().info().await?.system_time.as_deref()).map_err(|source| DockerError::malformed(CLOCK, source))?;
-                let since = now.ok_or_else(|| DockerError::missing(CLOCK))?;
+                let since = instant("the engine", docker.api().info().await?.system_time.as_deref())?.ok_or_else(|| DockerError::missing("system time of the engine"))?;
                 let mut listed = docker.containers(HashMap::new()).await?;
                 listed.retain(|summary| projects.iter().any(|project| project.manages(summary.labels.as_ref())));
                 let changed = docker.changes(containers(), since).try_filter(move |event| ready(projects.iter().any(|project| project.owns(Some(&event.labels)))));

@@ -35,7 +35,7 @@ async def deliver(fixtures: Any) -> dict[str, object]:
 
         async def handle(job: Job[object]) -> None:
             payloads.append(job.payload)
-            quote = await job.step_in_transaction("quote", connection, lambda _, __: ask("INSERT INTO ledger VALUES (7) RETURNING amount"))
+            quote = await job.step_in_transaction("quote", connection, lambda _: ask("INSERT INTO ledger VALUES (7) RETURNING amount"))
             await job.complete_in_transaction(connection, lambda _: ask(f"INSERT INTO ledger VALUES ({-quote}) RETURNING amount"))
             stop.set()
 

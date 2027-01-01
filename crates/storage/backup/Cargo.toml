@@ -36,7 +36,6 @@ google-cloud-wkt = { workspace = true, optional = true }
 hex.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
-object_store.workspace = true
 parse-display.workspace = true
 percent-encoding.workspace = true
 schemars = { workspace = true, features = ["uuid1"] }
@@ -47,8 +46,7 @@ serde_with = { workspace = true, features = ["hex"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
-uuid = { workspace = true, features = ["serde", "v4", "v5"] }
+uuid = { workspace = true, features = ["serde", "std", "v4", "v5"] }
 walkdir.workspace = true
 zirbana-accounts = { workspace = true, features = ["object-store"] }
 zirbana-filesystem = { workspace = true, features = ["digests"] }

@@ -27,18 +27,16 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use zirbana_telemetry::export::{Destination, Destinations};
-use zirbana_telemetry::metrics::{Instrument, Observation, metrics, number};
-use zirbana_telemetry::signals::resource_metrics;
+use zirbana_telemetry::metrics::{Instrument, metrics};
 use zirbana_telemetry::storage::{Query, SeriesFilter};
 use zirbana_telemetry::{Batch, OtlpExporter, ServiceIdentity, TelemetryStore};
 
 pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
-    let store = TelemetryStore::new(Path::new("observations.sqlite3"));
+    let store = TelemetryStore::new(Path::new("observations.sqlite3")).with_destinations(["collector"]);
     let now = Timestamp::now();
-    let points = Observation { time: now, start: None }.points([], [("queue.depth", "{job}", Instrument::Gauge, Some(number(depth)))]);
-    let service = ServiceIdentity::new("shop", "production", "orders");
-    let batch = Batch::from(resource_metrics(service.attributes(), metrics(points)));
-    store.record(&batch, now, None, &["collector"]).await?;
+    let waiting = metrics(now, None, [Instrument::Gauge.integer("queue.depth", "{job}", depth)]);
+    let batch = Batch::new(ServiceIdentity::new("shop", "production", "orders").attributes(), waiting);
+    store.record(&batch, now, None).await?;
 
     let destination = Destination { endpoint: "https://otlp.example.com".parse()?, protocol: None };
     let exporter = OtlpExporter::new(&Destinations::from(destination), std::env::vars_os())?;
@@ -58,7 +56,7 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`signals` alone is on by default. It holds the batches and their conversions, and every other feature includes it. Without it, the package is `Protocol`, the names of the OTLP protocols, and `Traffic`: how many requests succeeded, failed or are unknown, and a [`Histogram`](#04-histograms) of how long they took. `schema` describes them as JSON Schema.
+`signals` alone is on by default. It holds the batches and their conversions, and every other feature includes it. Without it, the package is `Protocol`, the names of the OTLP protocols, `metrics::Measurement`, one number of a metric with its attributes, and `Traffic`: how many requests succeeded, failed or are unknown, and a [`Histogram`](#04-histograms) of how long they took. `schema` describes them as JSON Schema.
 
 | [INDEX] | [FEATURE]    | [ADDS]                                                                  |
 | :-----: | :----------- | :---------------------------------------------------------------------- |
@@ -87,6 +85,10 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 |  [11]   | `deployment`  | `deployment.id`               | Release, or revision of the edited sources |
 
 OpenTelemetry has no attribute for a working copy or a declared process, so these are our own.
+
+`Batch::new` takes those attributes with the records of one resource: log records, spans or metrics. For a batch of more than one resource, collect what `Record::of_resource` makes of each.
+
+`Instrument::integer` and `Instrument::double` return a `Measurement`, or nothing for a value that is `None`, infinite or not a number. `with_attributes` adds attributes to each measurement of a list, and `metrics` turns those taken at one time into OTLP metrics. The start you give it applies to counters and deltas. Set `Measurement::start` where a count began at another time. `states` counts how many of a group are in each state, also those without any.
 
 Programs without an exporter can still be read. `output_record` makes a log record of a line they print. When the line is a JSON object, the record takes its message, severity, trace, span and exception from it, under the names that pino, structlog, `tracing`, Serilog and the .NET console formatter use. Any other line is its own body, with the severity it begins with.
 
@@ -157,7 +159,7 @@ Spans of a `Trace` stand depth first, each with its depth, service, timing, fail
 
 Set `origin.deployment` and the filter's `baseline` to compare 2 releases or edits. Requests report both timings, and print the change. Errors report how often the baseline had the same exception, and 0 marks a new one. Exceptions of different checkouts stay apart.
 
-When spans share a start time, trace and span ID within a namespace, environment and checkout, reports use the copy received last. Series and ingress timings use the same rule for repeated measurements at one timestamp. Batch sequence breaks ties and determines the order of raw pages, even when an older batch arrives from another store. A request span can supply its route and server address. Missing values come from its resource.
+When spans share a start time, trace and span ID within a namespace, environment and checkout, reports use the copy received last. Series and ingress timings use the same rule for repeated measurements at one timestamp. Batch sequence breaks ties and determines the order of raw pages, even when an older batch arrives from another store. Spans and log records can state their own route and server address. Missing values come from the resource.
 
 `BatchFilter::event` and `attributes` find log records by their event name and by attributes that all have to match. Both are in the index, up to 128 bytes for a name with its value, so a rare event costs the batches that hold it.
 
@@ -167,8 +169,11 @@ When spans share a start time, trace and span ID within a namespace, environment
 
 - Without a deployment, a route has the requests its visitors sent, from the server histogram of the proxy
 - With one, it has those the proxy passed on to that release, from the client histogram
+- Where the app counts the same route under the service name of the proxy, each request counts once, from the histogram of the proxy
+- Timings of a release and its `baseline` come from one source, as those of [releases](#032-releases) do
 - Client histograms without `http.route` are calls of an app to another service and count for no route
-- HTTP 5xx and the gRPC codes of a server fault are failures. Calls whose gRPC status the proxy did not see count as `unknown`
+- HTTP 5xx and the gRPC codes of a server fault are failures
+- Calls whose gRPC status the proxy did not see count as `unknown`, unless the app counted them too
 - WebSocket and SSE sessions count as requests and stay out of percentiles
 
 When a series predates the query, its first reading establishes the starting counts. One that appears beside others of its resource starts at zero. A start time between readings or a decrease in any bucket marks a reset. Correcting a start time before both readings preserves the measured increase.
@@ -234,7 +239,6 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 - Expiration removes the oldest batches first
 - Batches larger than the size limit fail with `StoreError::Oversized`
 - `StoreError::kind` and `DeliveryError::kind` say in the words of `std::io::ErrorKind` what a failure asks of you
-- `Interrupted` is the kind of a delivery that another sender took over
 - `Retention::backlog` defaults to 256 MiB per signal and destination. Full queues drop the oldest deliveries and keep the batches until expiry
 - Both size limits count compressed payload bytes. Destinations share a batch on disk. Allow additional space for indexes and the SQLite journal
 - Writes, deliveries and `expire` enforce retention. A running receiver also expires batches between writes
@@ -249,9 +253,9 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 
 ## [06]-[EXPORT]
 
-`record` takes the names of the destinations that are to get the batch. You choose these names. `deliver` sends one destination what it has not received yet. Nothing is sent between your calls, so call it on a schedule or after each `record`. A `TelemetryServer` calls it for you.
+`with_destinations` returns a handle to the same store, and each batch recorded through it is owed to the destinations you name there. You choose these names. `deliver` sends one destination what it has not received yet. Nothing is sent between your calls, so call it on a schedule or after each `record`. A `TelemetryServer` calls it for you.
 
-`deliver` claims one pending batch at a time per signal and sends up to 128 per signal in parallel with the other signals. Another sender can resume an interrupted delivery once its timeout and a five-second grace period pass. Inspect `pending`, `failures` and `refused` even when the call succeeds. When another sender took over a batch meanwhile, the report counts the acceptance and records the lost claim in `failures`. The queue then keeps what the other sender learned. `failures` has the error that ended the delivery of a signal.
+`deliver` claims one pending batch at a time per signal and sends up to 128 per signal in parallel with the other signals. Another sender can resume an interrupted delivery once its timeout and a five-second grace period pass. Inspect `pending`, `failures` and `refused` even when the call succeeds. Receipts count whenever they arrive, also after another sender has taken over the batch. Nobody sends it again then, and when that sender gets an answer too, its answer stands. `failures` has the error that ended the delivery of a signal.
 
 | [INDEX] | [ANSWER]                                                               | [BATCH]                                 |
 | :-----: | :--------------------------------------------------------------------- | :-------------------------------------- |
@@ -264,7 +268,7 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 |  [07]   | None, as the stored batch cannot be unpacked                           | In `refused`, never sent again          |
 
 - Only this one call names a refused batch, so log it. The store owes it to that destination no longer
-- `Destinations::identify_batches` states the ID and the age of each batch to a store with the same history. `Destinations::of_store` sets it
+- `Destinations::identify_batches` is for a store with the same history, which then gets the ID and age of each batch. `of_store` sets it
 - `Acceptance::store` is the ID of the store behind a `TelemetryServer`, which `TelemetryStore::identity` returns there
 - Call `abandon` for a retired destination. Its queue goes, and a batch recorded for that name afterwards is owed again
 
@@ -282,22 +286,19 @@ use std::error::Error;
 use jiff::Timestamp;
 use reqwest::Url;
 use zirbana_telemetry::TelemetryStore;
+use zirbana_telemetry::export::Destinations;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::serve::TelemetryServer;
-use zirbana_telemetry::storage::Subscription;
 
 pub async fn replicate(store: TelemetryStore, stores: Vec<(String, Url)>, shutdown: impl Future<Output = ()> + Send) -> Result<(), Box<dyn Error>> {
-    let subscriptions = stores.into_iter().map(|(name, endpoint)| (name, Subscription::History(endpoint)));
-    let forwarding = store.subscribe(subscriptions, std::env::vars_os(), Timestamp::now()).await?;
+    let destinations = stores.into_iter().map(|(name, endpoint)| (name, Destinations::of_store(endpoint)));
+    let forwarding = store.subscribe(destinations, std::env::vars_os(), Timestamp::now()).await?;
     TelemetryServer::new(store, Limits::default(), forwarding).forward(shutdown).await;
     Ok(())
 }
 ```
 
-| [INDEX] | [SUBSCRIPTION]           | [RECEIVES]                                          |
-| :-----: | :----------------------- | :-------------------------------------------------- |
-|  [01]   | `Arrivals(Destinations)` | Batches recorded for it                             |
-|  [02]   | `History(Url)`           | Those too, and what the store held at first contact |
+Every destination receives the batches recorded for it. One with `identify_batches` also gets what the store held at first contact.
 
 - New batches go first, then the history from the newest batch backwards
 - Another store ID behind the endpoint is another history, as after the loss of a machine. It gets everything again
@@ -305,7 +306,6 @@ pub async fn replicate(store: TelemetryStore, stores: Vec<(String, Url)>, shutdo
 - What waits for a destination that left goes as new batches to the first declared store
 - Without a declared store, what waits for a store that left goes to each destination that is declared, and what waits for any other one is lost
 - Call `subscribe` on a new first store before the collectors that send to it
-- New batches that a store takes before it knows a destination outside are stored and passed on to nobody
 - While nothing is declared, the stores that left stand in `Forwarding::former`
 - Stores in `Forwarding::former` get what waits for them until they have all or it expires, and no new batch
 - `QueueStatus::history` counts the batches still to be copied. A store has everything when `pending` is 0
@@ -319,7 +319,13 @@ Stores with the same history can pass it on to one collector outside, which gets
 
 Receivers compare source receipt times, so an older copy cannot replace a newer batch with the same identity. New batches age from their last receipt there. History keeps its original receipt time and skips onward delivery.
 
-Batches a store passed on under an ID are owed by the store that took them. When one of them comes back as new, because that store lost its way to the next destination, this store owes it again. Batches that a last destination accepted are never owed twice while the store holds them.
+One store at a time owes a batch to the collector outside:
+- Whoever passes a batch on under an ID leaves its debt to the store that took it
+- After that, the sender no longer owes it, also when it becomes a store itself or records the batch again
+- Its own delivery to the collector then ends without a request
+- Debts come back with a batch that arrives as new, after the store that had it lost its way to the collector
+- Batches that a last destination accepted are never owed twice while the store holds them
+- Let a store take batches only after it has called `subscribe`, as one that does not know the collector owes it nothing
 
 ### [06.2]-[EXPORT_WITHOUT_A_STORE]
 
@@ -329,10 +335,10 @@ Batches a store passed on under an ID are owed by the store that took them. When
 use std::error::Error;
 
 use zirbana_telemetry::export::Disposition;
-use zirbana_telemetry::{Batch, OtlpExporter, Payload};
+use zirbana_telemetry::{Batch, OtlpExporter};
 
 pub async fn send(exporter: &OtlpExporter, batch: &Batch) -> Result<(), Box<dyn Error>> {
-    match exporter.send(&Payload::from(batch)).await {
+    match exporter.send(batch).await {
         Ok(acceptance) if acceptance.rejected > 0 => eprintln!("lost {} records: {}", acceptance.rejected, acceptance.message.unwrap_or_default()),
         Ok(_) => {}
         Err(error) if error.disposition() == Disposition::Refused => eprintln!("lost {} records: {error}", batch.record_count()),
@@ -422,7 +428,7 @@ One port accepts OTLP and answers queries at `/query/<kind>`. It has no login an
 
 Requests for `text/event-stream` follow the query. Each event holds a page and its position as the event ID, so an `EventSource` resumes where it stopped. The streams end when the server shuts down.
 
-Bind the listener before you serve, and `local_addr` tells its address. `Destinations::from` with the URL that reaches it, then `variables`, gives the settings with which another program sends its signals there.
+Bind the listener before you serve, and `local_addr` tells its address. `Destinations::from` a `Destination` with the URL that reaches it, then `variables`, gives the settings with which another program sends its signals there.
 
 `TelemetryServer` shows a page at `/`. It follows failures, traces, logs, requests and the use of each copy, grouped by checkout, session and process. `/?trace=<id>` opens one trace as a timeline with its exceptions and logs.
 
@@ -445,7 +451,7 @@ Senders get a success once their batch is stored. They can lose records when the
 
 ## [08]-[SCRAPING]
 
-`Scraper::scrape` reads one endpoint without a retry, and a loopback address without the proxy of the environment. `Exposition::parse` reads a response you fetched yourself. `Exposition::announced` takes its format from the content type, and `guessed` from the text.
+`Scraper::scrape` reads one endpoint without a retry, and a loopback address without the proxy of the environment. `parse` reads a response you fetched yourself. `announced` takes its `Format` from the content type, and with `TextFormat::Guess` the text decides.
 
 | [INDEX] | [HISTOGRAM]                      | [EXPOSITION]                               | [IN_OTLP]             |
 | :-----: | :------------------------------- | :----------------------------------------- | :-------------------- |
@@ -460,8 +466,8 @@ Senders get a success once their batch is stored. They can lose records when the
 - When a native histogram contradicts itself, its classic buckets take its place
 - Counts of a float histogram are read when they are whole numbers
 - Series that OTLP cannot hold are left out and named in `Scrape::errors`, such as gauge histograms and fractional counts
-- `Target::resource` describes what you scrape. The labels `job` and `instance` and those of `target_info` add what it leaves open
-- Where they contradict it, it wins, and `job` and `instance` stay as `prometheus.job` and `prometheus.instance`
+- `Target::attributes` describe what you scrape. The labels `job` and `instance` and those of `target_info` add what they leave open
+- Where the labels contradict them, the attributes win, and `job` and `instance` stay as `prometheus.job` and `prometheus.instance`
 - With `honor_labels` the labels win, as with this setting in Prometheus, and each `job` and `instance` becomes a resource of its own
 
 ## [09]-[LIMITS_OF_QUERIES]

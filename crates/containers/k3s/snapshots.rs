@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytesize::ByteSize;
 use itertools::Itertools;
 use jiff::Timestamp;
+use k8s_openapi::api::storage::v1::VolumeError;
 use kube::Api;
 use kube::api::ListParams;
 use kube::core::{ApiResource, GroupVersionKind, Object};
@@ -89,6 +90,13 @@ pub enum Stage {
     Restored,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("`{name}`{}", claim.iter().format_with("", |(namespace, claim), output| output(&format_args!(" (claim `{claim}` in `{namespace}`)"))))]
+pub struct Volume {
+    pub name: String,
+    pub claim: Option<(String, String)>,
+}
+
 // --- [RECORDS]
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,12 +115,7 @@ struct State {
     creation_time: Option<Timestamp>,
     ready_to_use: Option<bool>,
     size: Option<String>,
-    error: Option<Failure>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Failure {
-    message: Option<String>,
+    error: Option<VolumeError>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -144,7 +147,7 @@ pub(crate) async fn on_disk(node: &NodeName, server: &Machine, names: &str) -> R
             records=$(test "${digest%% *}" = "$stated" && content "$file" | records | base64 -w 0)
             printf '%s\0%s\0%s\0%s\0' "$file" "$(stat -c %s "$file")" "$(stat -c %Y "$file")" "$records"
         done"#;
-    let files = server.root().records::<4>(SUBJECT, shell(&format!("{RECORDS}\n{LIST}")).args([SNAPSHOTS, names])).await?;
+    let files = server.records::<4>(SUBJECT, shell(&format!("{RECORDS}\n{LIST}")).args([SNAPSHOTS, names])).await?;
     let snapshots = files.into_iter().map(|file| {
         let [name, bytes, modified, records] = file.map(String::from_utf8_lossy_owned);
         let taken = suffix(&name).map_or_else(|| modified.parse(), Ok).ok().and_then(|seconds| Timestamp::from_second(seconds).ok())?;
@@ -182,7 +185,7 @@ impl ObjectStorage {
         };
         let (address, headers) = signing.await.map_err(|source| K3sError::Unsigned { name: name.to_owned(), source: source.into() })?;
         let settings = format!("url = \"{address}\"\n{}", headers.iter().format_with("", |(header, value), line| line(&format_args!("header = \"{header}: {value}\"\n"))));
-        let (server, limit) = (server.root(), within.as_secs().max(1).to_string());
+        let limit = within.as_secs().max(1).to_string();
         server.ensure_program("curl", "curl", within).await?;
         let command = shell(FETCH).args([DATA, SNAPSHOTS, name, &limit, self.authority.as_deref().unwrap_or_default()]);
         Ok(server.open(command).await?.success(settings.as_bytes()).await.map(drop)?)

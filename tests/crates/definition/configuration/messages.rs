@@ -6,13 +6,13 @@ use zirbana::decoding::read;
 use zirbana_configuration::{Language, Library};
 use zirbana_declarations::{Unnamed, backend, postgres, queue, receive, stream};
 
-use crate::programs::{Failure, Project, reader, run_command, shop};
+use crate::programs::{Failure, Project, application, reader, run_command};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn sharing(language: Language, library: Library, file: &str, program: &str) -> Result<Project, Failure> {
     let schemas = read::<BTreeMap<String, Value>>(include_bytes!("messages/schemas.json"))?;
-    let shop = schemas.into_iter().fold(shop(language).resources("db", postgres()), |shop, (key, schema)| match key.as_str() {
+    let shop = schemas.into_iter().fold(application("shop", language).resources("db", postgres()), |shop, (key, schema)| match key.as_str() {
         "inbox" | "shapes" => shop.resources(key.as_str(), receive(queue(key.as_str()).message(schema))),
         "moves" => shop.resources(key, stream().message(schema)),
         "receipts" => {

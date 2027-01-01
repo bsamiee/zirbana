@@ -6,13 +6,14 @@ use std::error::Report;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use futures::future::join_all;
+use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use jiff::Timestamp;
 use k8s_openapi::ClusterResourceScope;
 use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::{Node, NodeSystemInfo};
 use k8s_openapi::api::storage::v1::VolumeAttachment;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 use kube::api::ListParams;
 use kube::{Api, Resource, ResourceExt};
 use nonempty_collections::NEVec;
@@ -23,16 +24,16 @@ use zirbana_kubernetes::nodes::{self, Occupant, Readiness};
 use zirbana_kubernetes::{Cluster, KubernetesError};
 use zirbana_machine::Machine;
 
-use crate::configuration::NodeName;
+use crate::configuration::{Member, NodeName, Role};
 use crate::connection::{address, connect};
 use crate::errors::K3sError;
 use crate::etcd;
 use crate::members::Host;
-use crate::release::{InvalidVersion, Version};
+use crate::release::Version;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const CORDON: &str = concat!(env!("CARGO_PKG_NAME"), "/cordon");
+pub(crate) const CONVERGENCE: &str = concat!(env!("CARGO_PKG_NAME"), "/convergence");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -84,21 +85,10 @@ pub enum Seat {
 
 // --- [KUBERNETES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::Display, strum::EnumString)]
-#[strum(serialize_all = "lowercase")]
-pub enum Cordon {
-    Convergence,
-    Maintenance,
-}
-
-impl Cordon {
-    pub(crate) fn of(node: &Node) -> Option<Self> { node.annotations().get(CORDON)?.parse().ok() }
-}
-
 #[derive(Debug, Clone)]
 pub struct Registration {
     pub node: nodes::Node,
-    pub cordon: Option<Cordon>,
+    pub is_cordoned: bool,
     pub occupants: Option<Vec<Occupant>>,
     pub volumes: BTreeSet<String>,
 }
@@ -107,23 +97,27 @@ impl Registration {
     pub(crate) fn is_ready(&self) -> bool { self.node.readiness == Readiness::Ready }
     pub(crate) fn is_vacant(&self) -> bool { self.occupants.as_ref().is_some_and(Vec::is_empty) }
     pub(crate) fn is_drained(&self) -> bool { !self.node.is_schedulable && self.is_vacant() }
-    pub(crate) fn is_withdrawn(&self) -> bool { self.node.is_out_of_service || self.cordon == Some(Cordon::Convergence) }
-    pub(crate) fn release(&self) -> Result<Option<Version>, InvalidVersion> { Some(&self.node.system.kubelet_version).filter(|version| !version.is_empty()).map(|version| version.parse()).transpose() }
+    pub(crate) const fn is_withdrawn(&self) -> bool { self.node.is_out_of_service || self.is_cordoned }
+    pub(crate) fn release(&self) -> Option<Version> { self.node.system.kubelet_version.parse().ok() }
 
-    async fn read(cluster: &Cluster, node: Node, volumes: BTreeSet<String>) -> Result<(NodeName, Self), K3sError> {
-        let (cordon, node) = (Cordon::of(&node), nodes::Node::from(node));
+    async fn read(cluster: &Cluster, node: Node, attached: &BTreeMap<String, BTreeSet<String>>) -> Result<(NodeName, Self), K3sError> {
+        let holds = |entry: &ManagedFieldsEntry| entry.fields_v1.as_ref().is_some_and(|fields| fields.0.pointer("/f:spec/f:unschedulable").is_some());
+        let is_cordoned = node.managed_fields().iter().any(|entry| entry.manager.as_deref() == Some(CONVERGENCE) && holds(entry));
+        let node = nodes::Node::from(node);
+        let volumes = attached.get(&node.name).cloned().unwrap_or_default();
         let occupants = match node.readiness {
             Readiness::Ready if node.is_schedulable && !node.is_out_of_service => None,
             Readiness::Ready | Readiness::NotReady { .. } | Readiness::Silent { .. } => Some(cluster.occupants(&node.name).await?),
         };
-        Ok((NodeName::from(node.name.as_str()), Self { node, cordon, occupants, volumes }))
+        Ok((NodeName::from(node.name.as_str()), Self { node, is_cordoned, occupants, volumes }))
     }
 }
 
 // --- [NODES]
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Status {
+    pub declared: Option<Role> = None,
     pub installation: Installation = Installation::Unknown,
     pub seat: Option<Seat> = None,
     pub registration: Option<Registration> = None,
@@ -138,6 +132,17 @@ impl Status {
     }
 
     pub const fn votes(&self) -> bool { matches!(self.seat, Some(Seat::Voter { is_ready: true, .. })) }
+
+    pub(crate) const fn is_unread(&self) -> bool { matches!(self.installation, Installation::Unknown) }
+    pub(crate) const fn voter(&self) -> Option<&EtcdMember> { if let Some(Seat::Voter { member, .. }) = &self.seat { Some(member) } else { None } }
+
+    pub(crate) fn release(&self) -> Option<Version> {
+        match &self.installation {
+            Installation::K3s(host) => host.release(),
+            Installation::Unknown => self.registration.as_ref()?.release(),
+            Installation::None(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -147,11 +152,19 @@ pub struct Observation {
 }
 
 impl Observation {
-    pub(crate) async fn read(machines: &BTreeMap<NodeName, Machine>, within: Duration) -> Result<Self, K3sError> {
-        let hosts = machines.iter().map(async |(node, machine)| match timeout(within, Installation::read(machine)).await {
-            Ok(Ok(installation)) => Ok((node.clone(), Status { installation, .. })),
-            Ok(Err(failure)) if !failure.is_silence() => Err(failure),
-            Ok(Err(_)) | Err(_) => Ok((node.clone(), Status { .. })),
+    pub(crate) fn named(&self, is_meant: impl Fn(&NodeName, &Status) -> bool) -> BTreeSet<NodeName> {
+        self.nodes.iter().filter(|(name, status)| is_meant(name, status)).map(|(name, _)| name.clone()).collect()
+    }
+
+    pub(crate) async fn read(declared: &BTreeMap<NodeName, Member>, machines: &BTreeMap<NodeName, Machine>, within: Duration) -> Result<Self, K3sError> {
+        let names = declared.keys().chain(machines.keys()).collect::<BTreeSet<_>>();
+        let hosts = names.into_iter().map(async |node| {
+            let installation = match OptionFuture::from(machines.get(node).map(|machine| timeout(within, Installation::read(machine)))).await {
+                Some(Ok(Ok(installation))) => installation,
+                Some(Ok(Err(failure))) if !failure.is_silence() => return Err(failure),
+                Some(Ok(Err(_)) | Err(_)) | None => Installation::Unknown,
+            };
+            Ok((node.clone(), Status { declared: declared.get(node).map(|member| member.role), installation, .. }))
         });
         let nodes = join_all(hosts).await.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
         let failure = match timeout(within, Self::join(&nodes, machines)).await {
@@ -169,35 +182,29 @@ impl Observation {
         let Some(servers) = NEVec::try_from_vec(holders.iter().map(|(.., server)| (*server).clone()).collect()) else { return Ok(None) };
         let cluster = connect(servers).await?;
         let loopback = address(cluster.server()).ok_or(K3sError::NoServer)?.ip();
-        let probes = holders.iter().map(async |(node, _, server)| match server.current().await {
-            Ok(server) => ((*node).clone(), etcd::is_ready(&server, loopback).await),
-            Err(_) => ((*node).clone(), false),
+        let probes = holders.iter().map(async |&(node, member, server)| {
+            let server = server.current().await.ok()?;
+            etcd::is_ready(&server, loopback).await.then_some((node, member))
         });
-        let (members, registered, volumes, renewals, probes) = tokio::join!(etcd::members(&cluster), list::<Node>(&cluster), attached(&cluster), renewals(&cluster), join_all(probes));
-        let (members, registered, mut volumes, renewals) = (members?, registered?, volumes?, renewals?);
-        let answering = probes.into_iter().filter(|(_, is_ready)| *is_ready).map(|(node, _)| node).collect::<BTreeSet<_>>();
+        let (members, registered, volumes, renewals, answers) = tokio::join!(etcd::members(&cluster), list::<Node>(&cluster), attached(&cluster), renewals(&cluster), join_all(probes));
+        let (members, registered, volumes, renewals) = (members?, registered?, volumes?, renewals?);
+        let answering = answers.into_iter().flatten().collect::<BTreeMap<_, _>>();
         let is_voter = |node: &&Node| node.status.iter().flat_map(|status| status.conditions.iter().flatten()).any(|condition| condition.type_ == "EtcdIsVoter" && condition.status == "True");
         let voters = registered.iter().filter(is_voter).map(|node| NodeName::from(node.name_any().as_str())).collect::<BTreeSet<_>>();
-        let registered = registered.into_iter().map(|node| (volumes.remove(&node.name_any()).unwrap_or_default(), node)).collect::<Vec<_>>();
-        let registrations = join_all(registered.into_iter().map(async |(volumes, node)| Registration::read(&cluster, node, volumes).await)).await;
-        let mut registrations = registrations.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
+        let registrations = join_all(registered.into_iter().map(async |node| Registration::read(&cluster, node, &volumes).await)).await;
+        let registrations = registrations.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
 
-        let is_foreign = |(node, name, _): &&(&NodeName, &str, &Machine)| answering.contains(*node) && !members.iter().any(|member| member.name == *name);
-        let foreign = holders.iter().filter(is_foreign).map(|(node, ..)| ((*node).clone(), Seat::OtherCluster)).collect::<Vec<_>>();
+        let foreign = answering.iter().filter(|(_, name)| !members.iter().any(|member| member.name == **name)).map(|(&node, _)| (node.clone(), Seat::OtherCluster)).collect::<Vec<_>>();
         let seat = |member: EtcdMember| {
             let node = member.node();
-            let is_unread = hosts.get(&node).is_none_or(|status| matches!(status.installation, Installation::Unknown));
-            let is_ready = answering.contains(&node) || is_unread && voters.contains(&node) && registrations.get(&node).is_some_and(Registration::is_ready);
+            let is_unread = hosts.get(&node).is_none_or(Status::is_unread);
+            let is_ready = answering.contains_key(&&node) || is_unread && voters.contains(&node) && registrations.get(&node).is_some_and(Registration::is_ready);
             (node, if member.is_learner || member.name.is_empty() { Seat::Learner(member) } else { Seat::Voter { member, is_ready } })
         };
-        let mut seats = members.into_iter().map(seat).chain(foreign).collect::<BTreeMap<_, _>>();
-        let names = hosts.keys().chain(seats.keys()).chain(registrations.keys()).cloned().collect::<BTreeSet<_>>();
-        let nodes = names.into_iter().map(|name| {
-            let installation = hosts.get(&name).map_or(Installation::Unknown, |status| status.installation.clone());
-            let status = Status { installation, seat: seats.remove(&name), registration: registrations.remove(&name) };
-            (name, status)
-        });
-        Ok(Some(Self { nodes: nodes.collect(), control_plane: Ok(renewals) }))
+        let mut nodes = hosts.clone();
+        members.into_iter().map(seat).chain(foreign).for_each(|(name, seat)| nodes.entry(name).or_default().seat = Some(seat));
+        registrations.into_iter().for_each(|(name, registration)| nodes.entry(name).or_default().registration = Some(registration));
+        Ok(Some(Self { nodes, control_plane: Ok(renewals) }))
     }
 }
 

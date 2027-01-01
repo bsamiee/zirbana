@@ -7,19 +7,17 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
+use zirbana::View;
 use zirbana::declaration::Lookup;
 use zirbana::diagnostics::SourceMap;
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind};
-use zirbana::values::View;
-use zirbana_accounts::fail_fast;
+use zirbana::reference::Address;
+use zirbana_accounts::{Cache, fail_fast};
 use zirbana_docker::{Docker, Project, ProjectClient};
-use zirbana_kubernetes::Cluster;
 use zirbana_mesh_networks::access::Connection;
-use zirbana_provisioning::execution::Ledger;
 use zirbana_registry::Client;
 use zirbana_registry::credentials::InvalidHost;
 use zirbana_state::{Partition, Scope, StateFailure};
@@ -32,7 +30,7 @@ use crate::host::docker::LocalEngine;
 use crate::host::ownership::{self, checkout, declared_project};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, boxed};
-use crate::plan::notes::Note;
+use crate::notes::Note;
 use crate::state::{self, Claim, ClaimStore, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -44,7 +42,7 @@ pub(crate) struct Shared {
     store: OnceCell<ClaimStore>,
     registry: OnceLock<Arc<Client>>,
     public_registry: OnceLock<Arc<Client>>,
-    pub(crate) clusters: Mutex<BTreeMap<Id<{ Kind::Cluster }>, Cluster>>,
+    pub(crate) clusters: Cache,
     pub(crate) meshes: Mutex<BTreeMap<Uuid, (BTreeSet<Connection>, Option<Note>)>>,
     pub(crate) poolers: Mutex<()>,
 }
@@ -97,6 +95,7 @@ impl<'run> Context<'run> {
         Context { run, ..self.clone() }
     }
 
+    pub(crate) fn as_caller(&self) -> Self { Self { accounts: Accounts::caller(self.run, self.host), ..self.clone() } }
     pub(crate) fn with_positions(self, positions: Option<&'run SourceMap>) -> Self { Self { positions, ..self } }
     pub(crate) fn with_secrets(self, secrets: Secrets) -> Self { Self { secrets, ..self } }
     pub(crate) fn resuming(self, accounts: Accounts, shared: Arc<Shared>) -> Self { Self { accounts, shared, ..self } }
@@ -133,7 +132,7 @@ impl<'run> Context<'run> {
     }
 
     pub(crate) async fn overlapping<T>(&self, scope: Scope, command: impl Display, work: impl AsyncFnOnce(Review<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let (store, name, holder) = (self.store().await?, self.name(), self.host.claimant(command));
+        let (store, name, holder) = (self.store().await?, self.name(), self.run.claimant(command));
         boxed(|| store.reviewed(self.run, name, scope, &holder, async |review| work(Review { at: self, pending: review }).await)).await
     }
 
@@ -182,11 +181,10 @@ impl<'run> Operator<'run> {
     }
 
     pub(crate) fn with_secrets(self, secrets: Secrets) -> Self { Self { context: self.context.with_secrets(secrets) } }
-    pub(crate) fn as_caller(&self) -> Self { Self { context: Context { accounts: Accounts::caller(self.run, self.host), ..self.context.clone() } } }
+    pub(crate) fn as_caller(&self) -> Self { Self { context: self.context.as_caller() } }
 
-    pub(crate) fn require_own(&self, backend: &Name, environment: &Name) -> Result<(), DeploymentError> {
-        let own = (&self.document.backend, self.name());
-        ((backend, environment) == own).ok_or_else(|| DeploymentError::refused(environment, format!("the plan is for {environment} of backend {backend}, and not for {} of {}", own.1, own.0)))
+    pub(crate) fn require_planned(&self, environment: &Name) -> Result<(), DeploymentError> {
+        (environment == self.name()).ok_or_else(|| DeploymentError::refused(environment, format_args!("the plan is for {environment}, and not for {}", self.name())))
     }
 
     pub(crate) async fn claimed<T>(&self, scope: Scope, command: impl Display, work: impl AsyncFnOnce(&Claimed<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -218,14 +216,6 @@ pub(crate) struct Claimed<'claim, At = Operator<'claim>> {
 impl<'claim, At> Claimed<'claim, At> {
     pub(crate) const fn new(at: &'claim At, claim: &'claim Claim) -> Self { Self { at, claim } }
     pub(crate) fn state(&self) -> Arc<Snapshot> { self.claim.state() }
-
-    pub(crate) async fn while_held<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        tokio::select! {
-            biased;
-            ended = self.claim.ended() => Err(ended.into()),
-            worked = boxed(|| work()) => worked,
-        }
-    }
 }
 
 impl<'claim> Claimed<'claim> {

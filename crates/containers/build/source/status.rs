@@ -1,4 +1,3 @@
-use core::convert::identity;
 use core::sync::atomic::AtomicBool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
@@ -14,77 +13,58 @@ use gix::status::plumbing::index_as_worktree::traits::{CompareBlobs, ReadData, S
 use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use gix::status::plumbing::index_as_worktree_with_renames::{Entry, Recorder};
 use gix::worktree::Stack;
-use itertools::{Either, Itertools};
 use rustix::fs::{Access, access};
 use rustix::io::Errno;
 
-use crate::source::reader::{Content, WorktreeFile};
+use crate::source::reader::WorktreeFile;
 use crate::source::refusals::{Refusal, SourceError};
 use crate::source::snapshot::{File, path_from_bytes};
 use crate::source::worktree::Worktree;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Status {
-    pub(super) contents: BTreeMap<PathBuf, Content>,
-    pub(super) files: BTreeMap<PathBuf, WorktreeFile>,
-    pub(super) folders: BTreeSet<PathBuf>,
-    pub(super) repositories: BTreeSet<PathBuf>,
-    pub(super) excludes: Stack,
+pub(super) struct Walk<'worktree> {
+    index: &'worktree State,
+    root: &'worktree Path,
+    prefix: &'worktree Path,
+    spellings: Option<AccelerateLookup<'worktree>>,
+    pub(super) files: BTreeMap<PathBuf, Result<Option<WorktreeFile>, Refusal>> = BTreeMap::new(),
+    pub(super) folders: BTreeSet<PathBuf> = BTreeSet::new(),
+    pub(super) repositories: BTreeSet<PathBuf> = BTreeSet::new(),
 }
 
-impl Status {
-    pub(super) fn read(Worktree { repository, index, folder, prefix, .. }: &Worktree) -> Result<Self, SourceError> {
+impl<'worktree> Walk<'worktree> {
+    pub(super) fn read(Worktree { repository, index, folder, prefix, .. }: &'worktree Worktree) -> Result<(Self, Stack), SourceError> {
         let repository = repository.to_thread_local();
         let pattern = |magic: &str, path: &Path| BString::from([b":(top,literal".as_slice(), magic.as_bytes(), b")", path.as_os_str().as_bytes()].concat());
         let within = (!prefix.as_os_str().is_empty()).then(|| pattern("", prefix));
         let interrupt = AtomicBool::new(false);
         let root = folder.ancestors().nth(prefix.components().count()).unwrap_or(folder);
-        let (mut files, folders, closed, mut repositories, excludes) = {
-            let mut walk = Walk { index, root, prefix, spellings: repository.filesystem_options()?.ignore_case.then(|| index.prepare_icase_backing()), .. };
-            let excludes = repository.dirwalk(index, within.clone(), &interrupt, repository.dirwalk_options()?, &mut walk)?.excludes.detach();
-            let Walk { files, folders, closed, repositories, .. } = walk;
-            (files, folders, closed, repositories, excludes)
-        };
+        let mut walk = Self { index, root, prefix, spellings: repository.filesystem_options()?.ignore_case.then(|| index.prepare_icase_backing()), .. };
+        let excludes = repository.dirwalk(index, within.clone(), &interrupt, repository.dirwalk_options()?, &mut walk)?.excludes.detach();
 
+        let closed = walk.files.iter().filter(|(_, file)| file.is_err()).map(|(path, _)| path.clone()).collect::<Vec<_>>();
         let patterns = within.into_iter().chain(closed.iter().map(|path| pattern(",exclude", &prefix.join(path))));
         let mut tracked = Recorder::default();
         repository.index_worktree_status(index, patterns, &mut tracked, StatAlone, StatAlone, &mut Discard, &interrupt, Options::default())?;
-        let changes = tracked.records.into_iter().filter_map(|record| match record {
-            Entry::Modification { entry, rela_path, status, .. } => {
-                let path = path_from_bytes(rela_path).strip_prefix(prefix).ok()?.to_owned();
-                match status {
-                    EntryStatus::Change(Change::Removed) => Some(Either::Left((path, Content::Absent))),
-                    EntryStatus::Conflict { .. } => Some(Either::Left((path, Content::Refused(Refusal::Unmerged)))),
-                    EntryStatus::Change(_) | EntryStatus::IntentToAdd => Some(Either::Right((path.clone(), WorktreeFile { path, tracked: File::indexed(entry) }))),
-                    EntryStatus::NeedsUpdate(_) => None,
-                }
-            }
-            Entry::DirectoryContents { .. } | Entry::Rewrite { .. } => None,
-        });
-        let (mut contents, edited): (BTreeMap<_, _>, Vec<_>) = changes.partition_map(identity);
-        files.extend(edited);
+        walk.files.extend(tracked.records.into_iter().filter_map(|record| {
+            let Entry::Modification { entry, rela_path, status, .. } = record else { return None };
+            let path = path_from_bytes(rela_path).strip_prefix(prefix).ok()?.to_owned();
+            let file = match status {
+                EntryStatus::Change(Change::Removed) => Ok(None),
+                EntryStatus::Conflict { .. } => Err(Refusal::Unmerged),
+                EntryStatus::Change(_) | EntryStatus::IntentToAdd => Ok(Some(WorktreeFile { path: path.clone(), tracked: File::indexed(entry), .. })),
+                EntryStatus::NeedsUpdate(_) => return None,
+            };
+            Some((path, file))
+        }));
 
         let submodules = index.entries().iter().filter(|entry| entry.mode.is_submodule());
-        repositories.extend(submodules.filter_map(|entry| path_from_bytes(entry.path(index)).strip_prefix(prefix).map(Path::to_owned).ok()));
-        repositories.retain(|path| !closed.iter().any(|closed| path.starts_with(closed)));
-        contents.extend(closed.into_iter().map(|path| (path, Content::Refused(Refusal::UnreadableFolder))));
-        Ok(Self { contents, files, folders, repositories, excludes })
+        walk.repositories.extend(submodules.filter_map(|entry| path_from_bytes(entry.path(index)).strip_prefix(prefix).map(Path::to_owned).ok()));
+        walk.repositories.retain(|path| !closed.iter().any(|closed| path.starts_with(closed)));
+        Ok((walk, excludes))
     }
-}
 
-struct Walk<'worktree> {
-    index: &'worktree State,
-    root: &'worktree Path,
-    prefix: &'worktree Path,
-    spellings: Option<AccelerateLookup<'worktree>>,
-    files: BTreeMap<PathBuf, WorktreeFile> = BTreeMap::new(),
-    folders: BTreeSet<PathBuf> = BTreeSet::new(),
-    closed: BTreeSet<PathBuf> = BTreeSet::new(),
-    repositories: BTreeSet<PathBuf> = BTreeSet::new(),
-}
-
-impl Walk<'_> {
     fn spelling(&self, path: &BStr) -> Option<BString> {
         path.rfind_iter("/").find_map(|end| {
             let folder = self.index.entry_closest_to_directory_or_directory_icase(path.get(..end)?.as_bstr(), true, self.spellings.as_ref()?)?;
@@ -100,7 +80,7 @@ impl Delegate for Walk<'_> {
             Some(entry::Kind::File | entry::Kind::Symlink) | None => {
                 let spelling = self.spelling(&entry.rela_path);
                 let name = spelling.and_then(|name| path_from_bytes(&name).strip_prefix(self.prefix).map(Path::to_owned).ok()).unwrap_or_else(|| path.clone());
-                self.files.insert(name, WorktreeFile { path, tracked: None });
+                self.files.insert(name, Ok(Some(WorktreeFile { path, tracked: None, .. })));
             }
             Some(entry::Kind::Repository) => drop(self.repositories.insert(path)),
             Some(entry::Kind::Directory | entry::Kind::Untrackable) => (),
@@ -114,7 +94,7 @@ impl Delegate for Walk<'_> {
         let path = path_from_bytes(&entry.rela_path);
         let folder = self.root.components().chain(path.components()).collect::<PathBuf>();
         let is_closed = is_walked && access(&folder, Access::READ_OK | Access::EXEC_OK) == Err(Errno::ACCESS);
-        self.closed.extend(is_closed.then(|| path.strip_prefix(self.prefix).map_or_default(Path::to_owned)));
+        self.files.extend(is_closed.then(|| (path.strip_prefix(self.prefix).map_or_default(Path::to_owned), Err(Refusal::UnreadableFolder))));
         self.folders.extend((is_walked && !is_closed).then_some(folder));
         is_walked && !is_closed
     }

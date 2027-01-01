@@ -136,11 +136,11 @@ impl<'de> Deserializer<'de> for Json {
 
     fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, JsonError> { self.deserialize_map(visitor) }
 
-    fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, JsonError> {
+    fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, words: &'static [&'static str], visitor: V) -> Result<V::Value, JsonError> {
         match self {
             Self::String(word) | Self::MapKey(word) => visitor.visit_enum(word.into_deserializer()),
             Self::Object(fields) if fields.len() == 1 => visitor.visit_enum(MapAccessDeserializer::new(keyed(fields))),
-            held => held.deserialize_any(UntaggedEnumVisitor::new().expecting("an object with one key, which names its kind, or a word alone")),
+            held => held.deserialize_any(UntaggedEnumVisitor::new().expecting(format_args!("an object with one key, or a word alone, of {}", quoted(words)))),
         }
     }
 
@@ -181,8 +181,7 @@ impl Error for JsonError {
 
     fn unknown_variant(found: &str, words: &'static [&'static str]) -> Self {
         let is_word = found.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-' | '_' | '/'));
-        let words = words.iter().format_with(", ", |word, write| write(&format_args!("`{word}`")));
-        Self(format!("unknown word{}, expected one of {words}", prefixed(" ", is_word.then(|| format!("`{found}`")))))
+        Self(format!("unknown word{}, expected one of {}", prefixed(" ", is_word.then(|| format!("`{found}`"))), quoted(words)))
     }
 }
 
@@ -207,6 +206,8 @@ pub(crate) fn entries<'de, D: Deserializer<'de>, K: DeserializeOwned + Ord, V: D
 fn keyed<'de>(fields: Vec<(String, Json)>) -> MapDeserializer<'de, impl Iterator<Item = (Json, Json)>, JsonError> {
     MapDeserializer::new(fields.into_iter().map(|(key, value)| (Json::MapKey(key), value)))
 }
+
+fn quoted(words: &[&str]) -> impl fmt::Display { fmt::from_fn(move |out| write!(out, "{}", words.iter().format_with(", ", |word, write| write(&format_args!("`{word}`"))))) }
 
 fn describe_expected(expected: &dyn Expected) -> Cow<'static, str> {
     let stated = expected.to_string();

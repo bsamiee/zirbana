@@ -37,11 +37,11 @@ async fn promote(home: &Path) -> Result<PinnedImage, Box<dyn Error>> {
 
 - `copy` writes an image under another tag or into another repository
 - `publish` writes a layout, which you packed from files or read from an archive
-- `join` makes one image of those for single platforms, which differ in architecture, variant or `os.version`
+- `join` makes one image for the platforms you list, each with the image it comes from
 - `claim` returns the image a tag names, or makes one if the tag is free
 - `attach` adds an artifact, such as a signature, to an image
 
-`join` takes the annotations of the new image and gives it no tag, so name it with `copy` or `claim`. `copy` and `publish` move an existing tag without a question. When the target has no tag, they take the 64 digits of the digest, as many registries delete images without one within hours. To keep a tag as it is, use a repository with immutable tags.
+`join` takes the stated platform from each image with its provenance, and leaves out what else that image has. It refuses platforms with the same architecture, variant and `os.version` as `RegistryError::DuplicatePlatform`. `join` takes the annotations of the new image and gives it no tag, so name it with `copy` or `claim`. `copy` and `publish` move an existing tag without a question. When the target has no tag, they take the 64 digits of the digest, as many registries delete images without one within hours. To keep a tag as it is, use a repository with immutable tags.
 
 Each manifest is written once, after what it consists of and after the manifest it names as its subject. The tag comes last, so it never names an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived.
 
@@ -232,6 +232,6 @@ async fn copy_to_edge(image: Reference, login: Option<Credential>) -> Result<(),
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - `unpack` reads no layers compressed with zstd
 
-Features `layout` and `server` are on by default. `layout` adds OCI layouts, packing and unpacking, and `server` adds `Layout::serve`.
+`Layout::serve` needs the feature `server`, which is on by default.
 
 To build images, use [zirbana-build](../build/README.md), and to run them [zirbana-docker](../docker/README.md).

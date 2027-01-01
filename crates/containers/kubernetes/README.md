@@ -29,18 +29,17 @@ use zirbana_kubernetes::claims::{AccessMode, Claim, Storage};
 use zirbana_kubernetes::program::{Listener, Mount, Program, User};
 use zirbana_kubernetes::proposal::Finding;
 use zirbana_kubernetes::routes::{self, Route, Share};
-use zirbana_kubernetes::services::{Backend, Origin, StableService};
 use zirbana_kubernetes::tasks::{Dispatch, Outcome};
-use zirbana_kubernetes::traffic::Traffic;
-use zirbana_kubernetes::{Access, Cluster, Namespace, Owner};
+use zirbana_kubernetes::traffic::{Backend, Origin, StableService, Traffic};
+use zirbana_kubernetes::{Cluster, Namespace, Owner, kubeconfig};
 
 const PORT: NonZero<u16> = NonZero::new(8080).unwrap();
 const COPIES: u16 = 3;
 
-async fn replace(kubeconfig: &SecretString, image: &str, database: &SecretString) -> Result<(), Box<dyn Error>> {
+async fn replace(login: &SecretString, image: &str, database: &SecretString) -> Result<(), Box<dyn Error>> {
     let within = |minutes| Instant::now() + Duration::from_mins(minutes);
-    let cluster = Cluster::connect(Access::kubeconfig(kubeconfig, None).await?)?;
-    let namespace = cluster.namespace("shop", Owner::new("deployer", "shop")?);
+    let cluster = Cluster::connect(kubeconfig(login, None).await?)?;
+    let namespace = cluster.namespace("shop", Owner::new("deployer", "shop"));
     let storage = Storage::Provisioned { class: None, bytes: NonZero::new(10 << 30).ok_or("no size")? };
     let uploads = Claim { name: "uploads".to_owned(), access: AccessMode::ReadWriteMany, storage };
     let program = Program {
@@ -122,6 +121,8 @@ fn backend(version: &str) -> Backend { Backend::Service { name: format!("api-{ve
 
 `image` names a digest, as in `ghcr.io/acme/api@sha256:<digest>`. After an interruption, `apply`, `publish` and `end` can be repeated as they are. Requests fail when the cluster has not answered within 90 seconds, also on a connection that died, except for logs. A migration must not run twice, so [follow the recorded attempt](#07-tasks) first.
 
+`Cluster::connect` takes any `Config`. `kubeconfig` reads one from the text of a file, and a program inside the cluster passes `Config::incluster()`. Names in `Owner` become labels and a field manager, and the cluster refuses the first change when they are no label values.
+
 `Namespace::create` makes a namespace that the owner has to itself, and returns once the cluster accepts pods in it. `Namespace::observe` gives the UID of a namespace, and the owner its labels name.
 
 `Namespace::terminate` removes the namespace with the versions and tasks of its owner. It refuses while pods, claims or services of others are in it, which `Namespace::others` names. It also refuses while the owner has a claim there, as the data would go too. [Delete claims](#06-claims) yourself first.
@@ -162,14 +163,17 @@ For anything else a pod can have, change `Workload::template` between `workload`
 
 - `apply` brings a version to its copies, and `resize` changes their number without the program, down to zero and up again
 - `wait_ready` returns when all copies are ready and the pods of those that leave are gone, with their volumes unmounted
-- `Rollout::runs` answers whether a version was last applied with this workload, so an unchanged one can stay
+- `Rollout::runs` answers whether the pods of a version are those of this workload
+- Another `apply` of such a workload changes at most the service, as for another `Exposure`, and restarts nothing
 - `end` removes the version with its secrets, service and budget, and returns when its programs have stopped
 - `observe` answers where a version stands, with its copies and its [`progress`](#031-without_waiting). `Namespace::versions` lists all the owner runs
-- `Rollout::pods` has the pods of a version, oldest first, with their nodes. Each is ready, ending, or has an obstacle of its own
-- `PodStatus` and `Obstacle` implement `Serialize`, `Deserialize` and `JsonSchema`
+- `Rollout::pods` has the pods of a version, oldest first, with their nodes and a `Progress` of their own
+- Each version has the progress of its worst part
+- `PodStatus`, `Progress` and `Obstacle` implement `Serialize`, `Deserialize` and `JsonSchema`
 - `backends` lists addresses for callers in the cluster, and with `Exposure::Nodes` those of every ready node, by its name
 - Nodes under maintenance are left out of `backends` while others are ready. Ask again after the nodes of a cluster changed
 - Without the right to list nodes, `backends` has only those that run a ready copy
+- Versions without a `listener` have no backends, and `backends` fails with `Absent`
 - `node_ports` has the port each node opens for a version with `Exposure::Nodes`, by the port of its program
 - Kubernetes draws the port of the nodes as soon as the version is applied
 
@@ -199,7 +203,7 @@ async fn is_serving(version: &Version, workload: &Workload, copies: u16) -> Resu
 
 `Failed` has one of these reasons. `wait_ready` ends with `KubernetesError::RolloutFailed` for them:
 - For 15 seconds the cluster refuses a pod, or a container cannot start or its program exits, which is enough for a second attempt
-- Programs run for longer than `ready_within` and were never ready. One that restarts gets that time again
+- Programs run for longer than `ready_within`, in whole seconds, and were never ready. One that restarts gets that time again
 - For 15 seconds nobody finishes an `apply` that was cut off (`Obstacle::Interrupted`). Apply it again
 
 Nothing else fails a version early. A node that fits can still appear, and a copy that was ready once can become ready again, as after an outage of its database. A copy without a check was ready if its last run took `min_ready` or longer. A version that had all its copies once stays `Pending` whatever happens to it, also with another workload or number of copies. A version applied without copies has proved nothing, so its first ones can still fail.
@@ -212,7 +216,7 @@ All times are those the cluster recorded, compared by the clock of its API serve
 
 ## [04]-[PROPOSAL]
 
-`propose` changes nothing. It sends the server every request of a start and an end as a dry run, with a pod as the cluster would make it, and compares that pod with the one that comes back.
+`propose` changes nothing. It asks the server for each right a start and an end take, and sends every object of a start as a dry run. With them goes a pod as the cluster would make it, which it compares with the one that comes back.
 
 | [INDEX] | [FINDING]    | [MEANING]                                                                                                     |
 | :-----: | :----------- | :------------------------------------------------------------------------------------------------------------ |
@@ -228,7 +232,7 @@ All times are those the cluster recorded, compared by the clock of its API serve
 
 Ask before the namespace exists too. Each right the login lacks is then a `Refused` of its own, beside one `Absent` for the namespace. Policies, webhooks and quotas answer once the namespace is there, so propose again after `create`.
 
-`Namespace::propose` asks the same for the namespace itself, and `propose_claim` for a claim. A claim without a class is `Refused` where the cluster has no default storage class, as nothing would bind it.
+`Namespace::propose` asks the same for the namespace itself, and `propose_claim` for a claim. A claim without a class is `Refused` where the cluster gives it none by default, as nothing would bind it.
 
 `room` says how many copies fit beside the other versions at this moment, and which quota, claim or version with GPUs limits them. Without a limit, it answers `None`. To make room, `resize` the former version before you `apply` the next one.
 
@@ -288,7 +292,7 @@ async fn restore(namespace: &Namespace, claim: &str, uid: &str, tools: &Program,
 }
 ```
 
-`tools` names an image with `sh`, GNU `tar` and GNU coreutils. Its login, architectures and limits count too. Kubernetes gives a new volume with all its files to the group of the first pod that mounts it. State the `user` of your programs, and that pod is this one, so what you write keeps its owners. Without `user`, it takes the group of a pod that mounts the claim at that time.
+`tools` names an image with `sh`, GNU `tar` and GNU coreutils. Its login, architectures, memory and processor limits count too, and nothing else of it. Kubernetes gives a new volume with all its files to the group of the first pod that mounts it. State the `user` of your programs, and that pod is this one, so what you write keeps its owners. Without `user`, it takes the group of a pod that mounts the claim at that time.
 
 - `write` fills a hidden folder and gives it its name once everything is on the disk. After a failure, a full volume has its space back
 - Archives that stop before their end marks are refused, also between files

@@ -1,35 +1,34 @@
 #![feature(default_field_values)]
 
 use core::error::Error;
+use core::future::ready;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
 use futures::FutureExt;
-use futures::future::{BoxFuture, join};
 use ipnet::Ipv4Net;
 use k8s_openapi::api::core::v1::{Container, HostPathVolumeSource, Pod, PodSpec, PodTemplateSpec, Toleration, Volume, VolumeMount};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::PostParams;
-use kube::config::Kubeconfig;
 use kube::runtime::wait::{Condition, await_condition};
 use kube::{Api, ResourceExt};
 use nonempty_collections::nev;
 use secrecy::SecretString;
+use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::SetOnce;
 use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 use zirbana_docker_tests::{Launch, Network, SystemContainer, machine_image, prepare};
+use zirbana_faults::Failpoint;
 use zirbana_kubernetes::nodes::Readiness;
 use zirbana_kubernetes::objects::Object;
 use zirbana_kubernetes::program::{Listener, Program, Workload};
 use zirbana_kubernetes::versions::Version;
-use zirbana_kubernetes::{Access, Cluster, KubernetesError, Namespace, Owner};
+use zirbana_kubernetes::{Cluster, Config, KubernetesError, Namespace, Owner, kubeconfig};
 use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::Stop;
 
@@ -45,15 +44,16 @@ pub struct SharedCluster {
     pub cluster: Cluster,
     image: PinnedImage,
     tools: PinnedImage,
-    kubeconfig: Kubeconfig,
     network: String,
+    login: Config,
 }
 
 impl SharedCluster {
     pub async fn of_this_run() -> Result<Self, Box<dyn Error + Send + Sync>> {
         let server = prepare("kubernetes", include_str!("cluster.sh"), [machine_image()?, zirbana_docker_tests::Volume::K3s.prepare()?, zirbana_docker_tests::image("debian")?])?;
-        let (network, image, tools, kubeconfig) = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&server))?;
-        Ok(Self { cluster: connect(&kubeconfig).await?, image, tools, kubeconfig, network })
+        let (network, image, tools, login) = serde_path_to_error::deserialize::<_, (_, _, _, Value)>(&mut serde_json::Deserializer::from_str(&server))?;
+        let login = kubeconfig(&SecretString::from(login.to_string()), None).await?;
+        Ok(Self { cluster: Cluster::connect(login.clone())?, image, tools, network, login })
     }
 
     pub async fn with_namespace(purpose: &str) -> Result<(Self, Namespace), Box<dyn Error + Send + Sync>> {
@@ -69,15 +69,15 @@ impl SharedCluster {
     pub fn web(&self, page: &str) -> Program { web(&self.image, page) }
 
     pub async fn namespace(&self, purpose: &str) -> Result<Namespace, KubernetesError> {
-        let namespace = self.cluster.namespace(unique(purpose), project("shop")?);
+        let namespace = self.cluster.namespace(unique(purpose), project("shop"));
         namespace.create(deadline()).await?;
         Ok(namespace)
     }
 
-    pub async fn login(&self, user: &str) -> Result<Cluster, Box<dyn Error + Send + Sync>> {
-        let mut kubeconfig = self.kubeconfig.clone();
-        kubeconfig.auth_infos.iter_mut().filter_map(|login| login.auth_info.as_mut()).for_each(|login| login.impersonate = Some(user.to_owned()));
-        connect(&kubeconfig).await
+    pub fn login(&self, user: &str) -> Result<Cluster, KubernetesError> {
+        let mut login = self.login.clone();
+        login.auth_info.impersonate = Some(user.to_owned());
+        Cluster::connect(login)
     }
 
     pub async fn join(&self, purpose: &str) -> Result<OwnNode, Box<dyn Error + Send + Sync>> {
@@ -115,49 +115,16 @@ impl OwnNode {
 
 // --- [ACCESS]
 
-pub fn project(name: &str) -> Result<Owner, KubernetesError> { Owner::new("zirbana-tests", name) }
+pub fn project(name: &str) -> Owner { Owner::new("zirbana-tests", name) }
 pub fn unique(purpose: &str) -> String { format!("{purpose}-{:08x}", Uuid::new_v4().as_fields().0) }
 
-pub async fn before_first_change<Late, First>(namespace: &Namespace, work: impl AsyncFnOnce(Namespace) -> Late, rival: impl AsyncFnOnce() -> First) -> (Late, First) {
-    let (reached, passed) = (Arc::new(SetOnce::new()), Arc::new(SetOnce::new()));
-    let gates = (Arc::clone(&reached), Arc::clone(&passed));
-    let interrupted = fenced(namespace, move || {
-        let (reached, passed) = gates.clone();
-        async move {
-            drop(reached.set(()));
-            passed.wait().await;
-            Ok(())
-        }
-        .boxed()
+pub fn behind(namespace: &Namespace, point: &Arc<Failpoint>) -> Namespace {
+    let point = Arc::clone(point);
+    let cluster = namespace.cluster.clone().fenced(move || {
+        let point = Arc::clone(&point);
+        async move { point.call(ready(Ok(())), || "the connection is cut".into()).await }.boxed()
     });
-    let working = async {
-        let late = work(interrupted).await;
-        drop(reached.set(()));
-        late
-    };
-    let overtaking = async {
-        reached.wait().await;
-        let first = rival().await;
-        drop(passed.set(()));
-        first
-    };
-    join(working, overtaking).await
-}
-
-pub fn cut_after(namespace: &Namespace, changes: usize) -> Namespace {
-    let made = AtomicUsize::new(0);
-    fenced(namespace, move || {
-        let is_cut = made.fetch_add(1, Ordering::Relaxed) >= changes;
-        async move { if is_cut { Err("the connection is cut".into()) } else { Ok(()) } }.boxed()
-    })
-}
-
-async fn connect(kubeconfig: &Kubeconfig) -> Result<Cluster, Box<dyn Error + Send + Sync>> {
-    Ok(Cluster::connect(Access::kubeconfig(&SecretString::from(serde_json::to_string(kubeconfig)?), None).await?)?)
-}
-
-fn fenced(namespace: &Namespace, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Namespace {
-    namespace.cluster.clone().fenced(fence).namespace(&namespace.name, namespace.owner.clone())
+    cluster.namespace(&namespace.name, namespace.owner.clone())
 }
 
 // --- [PROGRAMS]

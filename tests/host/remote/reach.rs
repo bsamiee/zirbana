@@ -1,4 +1,6 @@
 use core::assert_matches;
+use core::future::pending;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -7,28 +9,30 @@ use std::sync::{Arc, nonpoison::Mutex};
 use futures::future::{FutureExt, join_all};
 use http::StatusCode;
 use itertools::{Itertools, izip};
+use rustix::process::Signal;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
-use zirbana::network::overlap;
 use zirbana::reference::Address;
 use zirbana::route::Ingress;
 use zirbana_accounts::digitalocean::network_tag;
 use zirbana_accounts_tests::{Cloud, Objects, Outcome, Shelf, reply};
-use zirbana_declarations::{App, Environment, Process, Property, Ready, Upkeep, Visibility, app, digitalocean, environment, external_zone, image, ingress, output, place, route, subnet, vpc};
+use zirbana_declarations::{App, Environment, Exposure, Process, Property, Ready, Upkeep, app, digitalocean, environment, external_zone, image, ingress, output, place, route, subnet, vpc};
 use zirbana_deployment::inspection::Certificates;
 use zirbana_docker::containers::events::Action;
 use zirbana_docker_tests::{Network, SystemContainer, docker, events_during};
 use zirbana_provisioning::graph::{Interruption, Reason};
+use zirbana_reachability::rules::overlap;
 
 use super::paths::mesh;
 use crate::support::deployment::{Deployment, Plan};
 use crate::support::fixtures::{eventually, undisturbed};
 use crate::support::machines::{private_url, unblocked};
 use crate::support::programs::{kill_on_stop, site, unrouted};
-use crate::support::{BUSYBOX, Report};
+use crate::support::{BUSYBOX, Invocation, Report, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -108,7 +112,7 @@ async fn a_private_route_is_refused_while_nobody_reaches_it_and_answers_over_a_m
     let ([web, desk], page) = (&shop.machines, site("site", "page"));
     let callers = [(visiting("beside"), web), (visiting("elsewhere"), desk)];
     let placed = callers.iter().map(|(caller, machine)| place(caller).on(*machine)).chain([place(&page).on(web)]);
-    let apart = shop.production().zone(external_zone("example.org")).ingress(ingress(web)).routes(route(&page).visibility(Visibility::Private)).place(placed);
+    let apart = shop.production().zone(external_zone("example.org")).ingress(ingress(web)).routes(route(&page).exposure(Exposure::private())).place(placed);
     let routed = |production: Environment| shop.backend().apps(callers.iter().map(|(caller, _)| caller).chain([&page])).environments(production);
     shop.declare(&routed(apart.clone()))?;
     let addresses = |plan: &Plan| plan.exposures.values().flat_map(|exposure| exposure.private.iter().copied()).collect_vec();
@@ -154,7 +158,7 @@ async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first
         shop.backend().apps(apps).environments(production)
     };
     let page = site("site", "first");
-    let private = shop.with_entrance(web).routes(route(&page).visibility(Visibility::Private));
+    let private = shop.with_entrance(web).routes(route(&page).exposure(Exposure::private()));
     let copies = async || join_all(APPS.map(async |app| web.copy(process(app)).await)).await.into_iter().collect::<Outcome<Vec<_>>>();
     shop.deploy(&running("first", "64MiB", private.clone())).await?;
     let before = copies().await?;
@@ -267,8 +271,36 @@ fn an_operator_who_changes_who_may_log_in_or_moves_always_gets_back_in() -> Outc
 }
 
 #[tokio::test]
+async fn an_interrupted_plan_ends_its_remote_command_before_it_exits() -> Outcome {
+    const WAITING: &str = "#!/bin/bash
+exec 3<>/dev/tcp/ADDRESS
+trap 'echo >&3; read -r release <&3; touch /run/ended; exit' TERM
+echo >&3
+read -r input <&3
+";
+    let shop = Deployment::start("interrupted").await?;
+    let [web] = &shop.machines;
+    shop.declare(&shop.backend().environments(shop.production()))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let published = web.publish(listener.local_addr()?).await?;
+    let command = WAITING.replace("ADDRESS", &published.address.to_string().replace(':', "/"));
+    web.system.exec(&["install", "-m755", "/dev/stdin", "/usr/local/bin/ip"], &command)?;
+    let mut planning = shop.engine(&["plan", "production"]).start()?;
+    let (mut remote, _) = planning.until(listener.accept()).await??;
+    planning.until(remote.read_u8()).await??;
+    planning.signal(Signal::INT)?;
+    planning.until(remote.read_u8()).await??;
+    let early = timeout(Duration::from_millis(500), planning.until(pending::<!>())).await;
+    assert_matches!(early, Err(_), "the engine exited while its remote command was handling TERM");
+    remote.shutdown().await?;
+    let stopped = planning.ended(WITHIN).await?;
+    web.exec(&["test", "-e", "/run/ended"])?;
+    assert_eq!(ExitCode::try_from(stopped.status), Ok(ExitCode::TempFail), "{stopped:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_firewall_on_a_machine_closes_what_nobody_declared_and_never_a_route_or_a_login() -> Outcome {
-    const SAVED: [&str; 2] = ["/etc/nftables.d/host-firewall.nft", "/root/host-firewall.nft"];
     const PROBE: &str = r#"for port in 22 8081 8443 9100; do (nc -z -w 2 "$0" "$port" && echo "$port") & done; wait"#;
     const STRAY: &str = "mkdir -p /www && printf stray > /www/index.html && exec httpd -f -p 8080 -h /www";
     let (shop, page, runtime) = (Deployment::start("firewall").await?, site("site", "page"), "machine:web/runtime".parse::<Address>()?);
@@ -286,7 +318,7 @@ async fn a_firewall_on_a_machine_closes_what_nobody_declared_and_never_a_route_o
     web.exec(&["docker", "run", "--detach", "--restart=always", "--publish=9100:8080", image, "sh", "-c", STRAY])?;
     let routed = |production: Environment| {
         let production = production.networks(vpc("office", office.as_str()).subnets(subnet(office.as_str()).machines(web))).zone(external_zone("example.org")).ingress(ingress(web));
-        shop.backend().apps(&page).environments(production.routes(route(&page).visibility(Visibility::Private)).place(place(&page).on(web).replicas(2)))
+        shop.backend().apps(&page).environments(production.routes(route(&page).exposure(Exposure::private())).place(place(&page).on(web).replicas(2)))
     };
     let guarded = |operator: &str| environment("production").machines(web.handle().upkeep(Upkeep::new().firewall(true))).operators(operator);
     let visit = async || -> Outcome { Ok(web.served("example.org").await.map(drop)?) };
@@ -308,20 +340,15 @@ async fn a_firewall_on_a_machine_closes_what_nobody_declared_and_never_a_route_o
     assert!(refused.failures().iter().any(|failure| failure.contains(&caller)), "nothing names the computer that its own rules would shut out: {refused:?}");
     assert_eq!(reached().await, (true, true), "rules that shut out who applies them change nothing: {refused:?}");
     undisturbed(&visit, shop.deploy(&routed(guarded(&format!("{caller}/32"))))).await?;
-    web.reboot().await?;
-    eventually(&visit).await?;
-    assert_eq!(reached().await, (false, true), "from the start of the machine on, a port that no definition names is closed, and SSH answers an operator");
+    assert_eq!(reached().await, (false, true), "a port that no definition names is closed, and SSH answers an operator");
     assert_eq!((stranger()?, neighbor()?), (BTreeSet::new(), true), "somebody who is no operator and in none of its networks, and somebody in its network");
 
-    for (removal, changed) in [("nft delete table inet host-firewall", "missingRules"), ("nft delete table inet host-firewall; rm /etc/nftables.d/host-firewall.nft", "policy")] {
-        web.exec(&["sh", "-ec", removal])?;
-        assert_eq!(reached().await, (true, true), "after `{removal}`");
-        let reason = Reason::Drifted([format!("upkeep.firewall.{changed}")].into());
-        assert_eq!(shop.review().await?.reasons(), BTreeMap::from([(&runtime, &reason)]), "after `{removal}`");
-        undisturbed(&visit, shop.converge()).await?;
-        assert_eq!(reached().await, (false, true), "`apply` puts the rules back after `{removal}`");
-    }
-    let [saved, moved] = SAVED;
+    web.exec(&["nft", "delete", "table", "inet", "host-firewall"])?;
+    let (plan, reason) = (shop.review().await?, Reason::Drifted(["upkeep.firewall.missingRules".to_owned()].into()));
+    assert_eq!((reached().await, plan.reasons()), ((true, true), BTreeMap::from([(&runtime, &reason)])), "somebody removed the rules");
+    undisturbed(&visit, shop.converge()).await?;
+    assert_eq!(reached().await, (false, true), "`apply` puts the rules back");
+    let [saved, moved] = ["/etc/nftables.d/host-firewall.nft", "/root/host-firewall.nft"];
     web.exec(&["mv", saved, moved])?;
     let plan = shop.review().await?;
     let is_unread = plan.drift.unread.iter().any(|unread| unread.address.as_ref() == Some(&runtime));

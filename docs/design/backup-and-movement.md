@@ -7,7 +7,7 @@ import { app, backend, backups, environment, machine, node, postgres, ssh } from
 import { aws } from 'zirbana/aws';
 
 const shop = app('shop', node('./web'), { resources: { db: postgres() } });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 const archives = backups(aws.s3('archives'), {
     schedule: { every: '6h', keep: '7d' },
     deletion: { credential: 'PRUNE' },
@@ -234,7 +234,7 @@ PostgreSQL compares the rows and contents of tables outside extensions, large ob
 
 Key-value rehearsals report how many keys loaded. Keys can expire between capture and rehearsal. Rehearsals do not run application code.
 
-With a controller, set `monitoring.rehearsals.every` to rehearse the latest available copies. With a [continuous archive](#021-continuous_archives), it also replays each server to its newest instant with all its databases, and checks every table and index there. That runs on the disk of the server, needs room for a base backup, and waits for base backups and restores of the same server. Databases and volumes use scratch storage on `rehearsals.on` or the first machine that [evaluates alerts](observability.md#043-continuous_evaluation). Rehearsal success and scheduled archive freshness have [separate alerts](observability.md#043-continuous_evaluation).
+With a controller, set `rehearsals.every` in `backup` to rehearse the latest available copies. With a [continuous archive](#021-continuous_archives), it also replays each server to its newest instant with all its databases, and checks every table and index there. That runs on the disk of the server, needs room for a base backup, and waits for base backups and restores of the same server. Databases and volumes use scratch storage on `rehearsals.on` or the first machine that [evaluates alerts](observability.md#043-continuous_evaluation). Rehearsal success and scheduled archive freshness have [separate alerts](observability.md#043-continuous_evaluation).
 
 ## [05]-[RECOVERY]
 
@@ -249,7 +249,7 @@ zirbana apply --plan restore.json
 
 Without a selection, a new `backup restore production` plan uses pending [machine recovery](#054-machine_loss) selections first. When none remain, it selects the latest copies of all covered self-hosted PostgreSQL and key-value databases. A missing archive can block the whole plan.
 
-Plans have a `kind`. One plan of `data` holds databases, key-value stores, buckets and volumes alike, or [a whole server](#051-databases) alone. Each of its `entries` names the `data`, the machine or cluster it is `on`, the `archive`, the `owners` that stop, and the `change`. Data from a continuous archive has no `archive`, and its `change` names the recovery. A `hosted` plan orders [a replacement](#052-hosted_databases) at the supplier. An environment has one unfinished restore of data at a time.
+Plans have a `kind` and a `value`. One plan of `data` holds databases, key-value stores, buckets and volumes alike, or [a whole server](#051-databases) alone. Each of its `entries` names the `data`, the machine or cluster it is `on`, the `archive`, the `owners` that stop, and the `change`. Data from a continuous archive has no `archive`, and its `change` names the recovery. A `hosted` plan orders [a replacement](#052-hosted_databases) at the supplier. An environment has one unfinished restore of data at a time.
 
 To select an archive, name [its data](#011-names_of_data) and then its ID. Adopt an `existing` database before replacing it. Plans name affected resources and compare PostgreSQL inventories or loaded key counts at review time.
 
@@ -309,7 +309,7 @@ Processes in a [cluster](clusters.md) stop and start in the same way, and nothin
 
 No transaction spans databases. Failure during exchange can leave some copies serving and writers stopped. Resume an unfinished restore with the same request or saved plan, or give it up.
 
-Inspect `verified` in JSON for [reported differences](#04-test) by PostgreSQL database. Recovery reports where former data remains on each server. PostgreSQL leaves former databases closed to connections. Recover any intervening writes you need before removal.
+Each entry of `outcomes` in the result has in `verified` the [reported differences](#04-test) of its PostgreSQL database. Recovery reports where former data remains on each server. PostgreSQL leaves former databases closed to connections. Recover any intervening writes you need before removal.
 
 `backup forget production "$RESTORE"` previews removal of that former data together, with the place of each database or store in `retained`. Add `--apply` after its retention ends. Use the restore ID, distinct from each input archive ID.
 
@@ -330,7 +330,7 @@ zirbana backup restore production main/shop_db --at 2026-12-29T20:39:00Z
 - Recoveries that would take the last tenth of the free space end and remove what they wrote
 - Once the copy stands, everything goes as from an archive: writers stop for the exchange, and relays are compared
 - What was written since stays in the former database
-- Results say in `reached` where the replay ended
+- Each entry of `outcomes` says in `reached` where its replay ended
 - Meanwhile no base backup of that server is taken, and none expires
 - When the base backup of a plan expired before `apply`, another one that leads to the same instant on the same timeline takes its place
 - For an instant older than `keep` there is mostly none, and the restore is refused before any program stops
@@ -561,7 +561,7 @@ const shop = app('shop', node('./web'), {
         media: bucket({ copies: { omit: ['exports/*'] } }),
     },
 });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 const archives = backups(aws.s3('archives'), { schedule: { every: '6h', keep: '7d' }, sanitized: { every: '1d', keep: '7d' } });
 
 export default backend('shop', shop, environment('production', web, archives));
@@ -692,7 +692,7 @@ const staging = environment('staging', trial, { hosted: server });
 - Each branch has an entry in the store, beside the sanitized archives and with the same expiry
 - Logins that read this prefix find the branch there, and `backup list --sanitized` shows it as `instance:<name>.branch`
 - Branches are ordered with the person's own key for that Neon project, from their environment variables. That project holds sanitized data alone
-- Reports state the age of the data and when Neon ends the branch: after the time in `--expire`, and after 30 days at the latest
+- Reports state when the data was captured and when Neon ends the branch: after the time in `--expire`, and after 30 days at the latest
 - From then on, a server of the checkout holds the database, without that data
 - Administrators of the branch get a new password, and the apps use that login
 - `up` brings the declared schema to the branch and runs release tasks, as with an [endpoint](definition.md#033-endpoints) in `reconcile`

@@ -8,32 +8,31 @@ use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use zirbana::app::api::Protocol;
 use zirbana::cluster::Cluster;
 use zirbana::errors::grouped;
 use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
-use zirbana::route::{Addressed, Ingress, Visibility};
+use zirbana::route::{self, Addressed, Ingress, Visibility};
 use zirbana_dns::records::RecordSet;
 use zirbana_kubernetes::Namespace;
 use zirbana_kubernetes::program;
 use zirbana_kubernetes::proposal::Finding;
 use zirbana_kubernetes::routes::{self, Listener, Route, Share};
-use zirbana_kubernetes::services::{self, Origin, StableService};
-use zirbana_kubernetes::traffic::Traffic;
-use zirbana_reverse_proxy::traefik::{Endpoint, Protocol, RouteState};
+use zirbana_kubernetes::traffic::{self, Origin, StableService, Traffic};
+use zirbana_reverse_proxy::traefik::{Endpoint, RouteState};
 use zirbana_state::records::Revision;
 
 use super::publications::{Backend, SharedRoute};
 use super::{Entrances, LOADS_WITHIN, LedRoute, dns};
 use crate::DeploymentError;
-use crate::clusters::version_id;
 use crate::errors::refused;
+use crate::host::ownership::version_id;
 use crate::network::connectivity::Connectivity;
-use crate::network::connectivity::names::Names;
 use crate::operator::Operator;
 use crate::state::Snapshot;
-use crate::state::work::routes::{Entrance, Exposure, Version};
+use crate::state::work::routes::{Entrance, Exposure, Names, Publication, Version};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,22 +61,20 @@ impl Snapshot {
 
     pub(super) fn answering_gateways(&self, ingress: Option<&Ingress>, host: &Hostname, visibility: Visibility) -> impl Iterator<Item = &Entrance> {
         let name: &str = host.as_ref();
-        let routed = self.publications.values().filter(|publication| visibility == Visibility::Public && publication.led().any(|led| led.hostname == host && led.route.visibility == visibility)).map(
-            |publication| {
-                let leads = publication.clusters.serving.iter().filter(|(_, traffic)| traffic.routes.values().any(|route| route.hostname == name));
-                leads.map(|(cluster, _)| cluster).collect::<BTreeSet<_>>()
-            },
-        );
-        let leading = routed.reduce(|leading, others| &leading & &others).unwrap_or_default();
-        let declared = ingress.into_iter().flat_map(Ingress::gateways).map(|gateway| &gateway.cluster).collect::<BTreeSet<_>>();
-        leading.into_iter().filter(move |cluster| declared.contains(cluster)).filter_map(|cluster| self.gateway(cluster))
+        let leads = |publication: &&Publication| publication.led().any(|led| led.hostname == host && led.route.visibility() == Visibility::Public);
+        let leading = self.publications.values().filter(|_| visibility == Visibility::Public).filter(leads).collect_vec();
+        let answers = move |cluster: &&Id<{ Kind::Cluster }>| {
+            let is_led = |publication: &&Publication| publication.clusters.serving.get(*cluster).is_some_and(|traffic| traffic.routes.values().any(|route| route.hostname == name));
+            !leading.is_empty() && leading.iter().all(is_led)
+        };
+        ingress.into_iter().flat_map(Ingress::gateways).map(|gateway| &gateway.cluster).filter(answers).filter_map(|cluster| self.gateway(cluster))
     }
 }
 
 impl Operator<'_> {
     pub(crate) async fn propose_routes(&self, cluster: &Cluster, state: &Snapshot) -> Result<(), DeploymentError> {
         let listeners = self.gateway_listeners(&cluster.id).collect_vec();
-        let direct = self.view.routes().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none()).collect_vec();
+        let direct = self.view.routes().filter(|routed| routed.route.exposure == route::Exposure::Public).collect_vec();
         let led = direct.iter().filter_map(|routed| Some((routed.route.target.declared()?, LedRoute::from(*routed))));
         let routes = led.cartesian_product(&listeners).map(|((workload, led), listener)| route(workload, listener, led, None, BTreeMap::new())).collect::<BTreeMap<_, _>>();
         if routes.is_empty() {
@@ -102,13 +99,13 @@ impl Operator<'_> {
         let has_others = self.environment.ingress.as_ref().is_some_and(|ingress| ingress.entrances.iter().nth(1).is_some());
         let managed = direct.iter().filter(|routed| !matches!(routed.zone, DnsZone::External { .. })).unique_by(|routed| &routed.hostname);
         let asked = managed.map(async |Addressed { hostname, zone, .. }| {
-            let is_apex = hostname.to_string() == zone.id().domain().to_string();
-            let flattens = if is_apex && !has_others { self.accounts.zone_client(zone).await?.capabilities().flattens_cnames } else { true };
-            let reason = match (has_others, flattens) {
-                (true, _) => "DNS holds one such name or addresses, and other entrances answer as well. Leave one of the two out of `ingress`",
-                (false, false) =>
-                    "DNS allows no `CNAME` at the top of a zone, and its provider does not flatten one. Give the route a `subdomain`, or serve the zone at a provider that does, such as Cloudflare",
-                (false, true) => return Ok(()),
+            let is_apex = AsRef::<str>::as_ref(hostname) == AsRef::<str>::as_ref(zone.id().domain());
+            let reason = if has_others {
+                "DNS holds one such name or addresses, and other entrances answer as well. Leave one of the two out of `ingress`"
+            } else if is_apex && !self.accounts.zone_client(zone).await?.capabilities().flattens_cnames {
+                "DNS allows no `CNAME` at the top of a zone, and its provider does not flatten one. Give the route a `subdomain`, or serve the zone at a provider that does, such as Cloudflare"
+            } else {
+                return Ok(());
             };
             Err(refused(&Segment::Route(hostname.clone()).into(), format!("leads to {reported}, the name a gateway reports. {reason}")))
         });
@@ -194,7 +191,7 @@ impl Entrances<'_> {
         });
         let shares = shares.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
 
-        let direct = self.shared(versions).filter(|SharedRoute { led, .. }| led.route.visibility == Visibility::Public && (led.edge.is_none() || leaving.contains(led.hostname)));
+        let direct = self.shared(versions).filter(|SharedRoute { led, .. }| led.is_direct() || led.route.visibility() == Visibility::Public && leaving.contains(led.hostname));
         let routes = direct.cartesian_product(&listeners).map(|(SharedRoute { led, timeout, versions }, listener)| {
             let timeout = timeout.map(routes::Duration::try_from).transpose().map_err(|reason| refused(workload, format!("has a `timeout` at {} that no gateway takes: {reason}", led.hostname)))?;
             let split = versions.keys().filter_map(|revision| shares.get(revision)?.clone()).collect();
@@ -205,7 +202,7 @@ impl Entrances<'_> {
         let shares = shares.into_values().flatten().collect::<BTreeMap<_, _>>();
         let service = |name: &String, origin: Origin| {
             let former = previous.services.get(name).map(|service| &service.backend);
-            (name.clone(), StableService { origin, backend: Share::leading(&shares, former).cloned().unwrap_or(services::Backend::NOBODY) })
+            (name.clone(), StableService { origin, backend: Share::leading(&shares, former).cloned().unwrap_or(traffic::Backend::NOBODY) })
         };
         let adopting = adopted.iter().map(async |name| match previous.services.get(name).map(|service| &service.origin) {
             Some(origin @ Origin::Adopted { .. }) => Ok::<_, DeploymentError>(service(name, origin.clone())),
@@ -226,14 +223,14 @@ fn share(weight: NonZero<u32>, backends: &[&Backend], place: &ComputeTarget) -> 
     let endpoints = backends.iter().map(|backend| backend.endpoints.get(place).ok_or_else(|| refused(&place.into(), format!("has no way to {}, where a copy runs that it asks for", backend.on))));
     let (sockets, named): (_, Vec<_>) = endpoints.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().partition_map(|endpoint| match endpoint {
         Endpoint::Socket(socket) => Either::Left(*socket),
-        Endpoint::Name { host, port } => Either::Right(services::Backend::Service { name: host.clone(), port: *port }),
+        Endpoint::Name { host, port } => Either::Right(traffic::Backend::Service { name: host.clone(), port: *port }),
     });
     Ok(backends.first().map(|backend| {
         let protocol = match backend.protocol {
             Protocol::Http1 => program::Protocol::Http1,
             Protocol::Http2 => program::Protocol::Http2,
         };
-        Share { weight, backend: named.into_iter().next().unwrap_or(services::Backend::External { sockets, protocol }) }
+        Share { weight, backend: named.into_iter().next().unwrap_or(traffic::Backend::External { sockets, protocol }) }
     }))
 }
 

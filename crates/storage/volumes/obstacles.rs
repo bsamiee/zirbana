@@ -59,8 +59,8 @@ pub(crate) async fn offered(machine: &Machine, name: fn(PackageManager) -> &'sta
     match distribution.package_manager().map(name) {
         None => Ok(Err(Obstacle::Distribution { distribution: distribution.to_string() })),
         Some(package) => {
-            let offer = machine.package_versions(&[package]).await?.pop_first();
-            Ok(offer.ok_or_else(|| Obstacle::Package { distribution: distribution.to_string(), package: package.to_owned() }))
+            let version = machine.package_version(package).await?;
+            Ok(version.map(|version| (package.to_owned(), version)).ok_or_else(|| Obstacle::Package { distribution: distribution.to_string(), package: package.to_owned() }))
         }
     }
 }

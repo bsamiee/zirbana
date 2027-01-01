@@ -1,5 +1,5 @@
 use core::{assert_matches, pin::pin, slice, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use itertools::Itertools;
@@ -24,7 +24,7 @@ async fn requests<Evidence: Serialize>(transport: Transport, firing: Alert<Evide
     let site = Site::open(transport).await?;
     let monitor = site.monitor("only");
     for (alerts, second) in [(vec![firing], 1), (Vec::new(), 2)] {
-        monitor.store.observe(WEB, &evaluation("disk", alerts), at(second), slice::from_ref(&site.receiver)).await?;
+        monitor.store.observe(&evaluation(WEB, second, "disk", alerts), slice::from_ref(&site.receiver)).await?;
     }
     assert_eq!(monitor.deliver(3).await?.accepted, 2, "an alert and its end");
     Ok(site.inbox.requests())
@@ -89,15 +89,16 @@ async fn a_new_endpoint_hears_of_open_alerts_and_the_former_one_still_hears_of_t
     let receivers = [site.receiver.clone(), Transport::Webhook.receiver("oncall", &format!("{}/next", site.endpoint), REQUEST_TIMEOUT)?];
     let (firing, clear) = (AlertState::Firing, AlertState::Clear);
     for (definition, state, second, told) in [("mail", firing, 1, 0..2), (WEB, firing, 1, 0..1), (WEB, firing, 2, 0..2), (WEB, clear, 3, 1..2)] {
-        store.observe(definition, &evaluation("availability", [alert("availability", "cart", state)]), at(second), &receivers[told]).await?;
+        store.observe(&evaluation(definition, second, "availability", [alert("availability", "cart", state)]), &receivers[told]).await?;
     }
     for receiver in &receivers {
-        store.deliver_to(SHOP, slice::from_ref(receiver), at(4)).await?;
+        store.deliver_to(SHOP, receiver, at(4)).await?;
         let told = site.inbox.notifications().into_iter().map(|sent| (sent.alert.definition, sent.firing));
         assert_eq!(told.collect::<Vec<_>>(), [true, false].map(|firing| (WEB.to_owned(), firing)), "{receiver:?}");
     }
-    let [web, mail] = [WEB, "mail"].map(|definition| AlertIdentity { definition: definition.to_owned(), rule: "availability".to_owned(), subject: subject("cart") });
-    assert_eq!(store.accepted(&[web.clone(), mail]).await?, [web].into());
+    let [web, mail] = [WEB, "mail"].map(|definition| evaluation(definition, 4, "availability", [alert("availability", "cart", firing)]));
+    let told = AlertIdentity { definition: WEB.to_owned(), rule: "availability".to_owned(), subject: subject("cart") };
+    assert_eq!((store.accepted(&web).await?, store.accepted(&mail).await?), (BTreeSet::from([told]), BTreeSet::new()));
     Ok(())
 }
 
@@ -108,7 +109,7 @@ async fn a_receiver_is_left_alone_for_as_long_as_it_asks_though_the_alert_it_put
     let site = Site::open(Transport::Webhook).await?;
     let monitor = site.monitor("only");
     let alerts = ["cart", "mail"].map(|name| alert("availability", name, AlertState::Firing));
-    monitor.store.observe(WEB, &evaluation("availability", alerts), at(1), slice::from_ref(&site.receiver)).await?;
+    monitor.store.observe(&evaluation(WEB, 1, "availability", alerts), slice::from_ref(&site.receiver)).await?;
     site.inbox.state().answer = Answer::Later;
     let failures = monitor.deliver(2).await?.failures;
     assert_matches!(&*failures, [failure] if failure.retry_at() >= Some(at(52)), "{failures:?}");
@@ -126,7 +127,7 @@ async fn a_failing_receiver_is_asked_every_five_minutes_at_the_longest() -> Resu
     site.inbox.state().answer = Answer::Status("502 away");
     let (mut now, mut waits) = (at(1), Vec::new());
     for _ in 0..12 {
-        let report = monitor.store.deliver_to(SHOP, slice::from_ref(&site.receiver), now).await?;
+        let report = monitor.store.deliver_to(SHOP, &site.receiver, now).await?;
         let next = report.failures.iter().find_map(DeliveryFailure::retry_at).ok_or("no retry was planned")?;
         waits.push(next.duration_since(now).as_secs());
         now = next + SignedDuration::from_secs(1);
@@ -157,8 +158,8 @@ async fn a_message_that_may_have_arrived_is_sent_again_by_one_sender_and_named(#
     site.inbox.state().point = Some(Arc::clone(&point));
     let first = point.run(monitor.deliver(2)).await.transpose()?;
     let unrecorded = first.iter().flat_map(|report| &report.failures).map(|failure| match &failure.source {
-        DeliveryError::Unrecorded { outcome: Ok(_), source: Some(_) } => Ok(true),
-        DeliveryError::Unrecorded { outcome: Err(refusal), source: Some(_) } if matches!(&**refusal, DeliveryError::Http { reason, .. } if reason == "too deep") => Ok(false),
+        DeliveryError::Unrecorded { outcome: Ok(_), .. } => Ok(true),
+        DeliveryError::Unrecorded { outcome: Err(refusal), .. } if matches!(&**refusal, DeliveryError::Http { reason, .. } if reason == "too deep") => Ok(false),
         other => Err(other.to_string()),
     });
     assert_eq!(unrecorded.collect::<Vec<_>>(), is_taken.map(Ok::<_, String>).into_iter().collect::<Vec<_>>(), "what became of it is named though the store failed after it");
@@ -173,21 +174,26 @@ async fn a_message_that_may_have_arrived_is_sent_again_by_one_sender_and_named(#
     Ok(())
 }
 
+#[rstest]
+#[case::that_was_taken_as_well(Answer::Taken)]
+#[case::that_nobody_confirmed(Answer::Status("503 overloaded"))]
 #[tokio::test]
-async fn a_late_receipt_cannot_end_the_delivery_of_another_sender() -> Result<(), Failure> {
+async fn a_late_receipt_counts_beside_the_repeat_of_another_sender(#[case] repeated: Answer) -> Result<(), Failure> {
     let (site, posting) = (Site::open(Transport::Slack).await?, Pause::before(0));
     let (monitor, next) = (site.monitor("only"), site.monitor("only"));
     monitor.play(&[(1, FIRING)]).await?;
     site.inbox.state().point = Some(Arc::clone(&posting.point));
     let mut late = pin!(monitor.deliver(2));
     let posting = posting.during(late.as_mut()).await?;
+    site.inbox.state().answer = repeated;
     let takeover = next.deliver(100).await?;
     posting.resume();
-    let displaced = late.await?;
-    assert_matches!(&*displaced.failures, [failure] if failure.retry_at().is_none() && matches!(failure.source, DeliveryError::Unrecorded { outcome: Ok(_), source: None }));
-    assert_eq!((takeover.accepted, takeover.resent.len()), (1, 1));
+    let receipt = late.await?;
+    assert_eq!((takeover.resent.len(), receipt.accepted, receipt.failures.len()), (1, 1, 0), "{:?}", receipt.failures);
     let occurrences = next.occurrences(false).await?;
-    assert_matches!(&*occurrences.iter().flat_map(Occurrence::deliveries).collect::<Vec<_>>(), [Delivery { state: DeliveryState::Accepted, attempts: 2, in_doubt: false, .. }]);
+    assert_matches!(&*occurrences.iter().flat_map(Occurrence::deliveries).collect::<Vec<_>>(), [Delivery { state: DeliveryState::Accepted, in_doubt: false, .. }]);
+    next.deliver(HOUR).await?;
+    assert_eq!(site.inbox.requests().len(), 2, "nobody sends it a third time");
     Ok(())
 }
 
@@ -207,7 +213,7 @@ async fn a_receiver_in_trouble_gets_the_same_notification_again(#[case] transpor
     let (monitor, impatient) = (site.monitor("only"), transport.receiver("oncall", &site.endpoint, Duration::from_secs(1))?);
     monitor.play(&[(1, FIRING)]).await?;
     site.inbox.state().answer = answer;
-    let failures = monitor.store.deliver_to(SHOP, &[impatient], at(2)).await?.failures;
+    let failures = monitor.store.deliver_to(SHOP, &impatient, at(2)).await?.failures;
     assert_matches!(&*failures, [failure] if (failure.delivery.state, failure.delivery.in_doubt) == (state, in_doubt), "{failures:?}");
     site.inbox.state().answer = Answer::Taken;
     let again = monitor.deliver(HOUR).await?;

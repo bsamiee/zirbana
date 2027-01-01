@@ -13,11 +13,12 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
-use zirbana_accounts::{Deadline, ObjectReference, Observation, Pending, Provider, ProviderError, Refusal, Supplier, http};
+use zirbana_accounts::{Deadline, ObjectReference, Observation, Pending, Provider, ProviderError, Refusal, http};
+use zirbana_reachability::paths::Transport;
 
 use crate::endpoints::ServerName;
-use crate::servers::{AdministratorLogin, AdministratorSource, Change, Endpoint, Firewall, Login, Request, Route, Server, Source, SourceChange};
-use crate::service::{DatabaseService, Trust};
+use crate::servers::{AdministratorLogin, AdministratorSource, Change, Endpoint, Firewall, Login, Origin, Request, Route, Server, Source, SourceChange};
+use crate::service::DatabaseService;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,26 +26,26 @@ use crate::service::{DatabaseService, Trust};
 pub struct ServerClient {
     pub service: Arc<dyn DatabaseService>,
     pub reference: ObjectReference,
-    pub firewall: ObjectReference,
     pub server: Observation<Server>,
+    pub firewall: Option<ObjectReference> = None,
+    pub password: Option<SecretString> = None,
 }
 
 impl ServerClient {
     pub async fn order(service: Arc<dyn DatabaseService>, request: &Request<'_>, owner: Uuid, earlier: Option<Duration>, within: Duration) -> Result<Self, ProviderError> {
-        let servers: &dyn Supplier<Server> = &*service;
-        let (reference, server) = servers.order(request, owner, earlier, &[], within).await?;
-        Ok(Self { service, reference: reference.clone(), firewall: reference, server })
+        let (reference, server) = service.order(request, owner, earlier, within).await?;
+        let login = if let Origin::Empty { administrator, .. } = request.origin { administrator } else { None };
+        Ok(Self { service, reference, server, password: login.map(|login| login.password.clone()), .. })
     }
 
     pub async fn open(service: Arc<dyn DatabaseService>, reference: &ObjectReference) -> Result<Option<Self>, ProviderError> {
-        let servers: &dyn Supplier<Server> = &*service;
-        let server = servers.recorded(reference).await?;
-        Ok(server.map(|server| Self { service, reference: reference.clone(), firewall: reference.clone(), server }))
+        let server = service.recorded(reference).await?;
+        Ok(server.map(|server| Self { service, reference: reference.clone(), server, .. }))
     }
 
     pub async fn find(service: Arc<dyn DatabaseService>, name: &str) -> Result<Option<Self>, ProviderError> {
-        let (servers, parsed): (&dyn Supplier<Server>, _) = (&*service, ServerName::parse(name));
-        let (listed, unread): (Vec<_>, Vec<_>) = servers.list().collect::<Vec<_>>().await.into_iter().partition_result();
+        let parsed = ServerName::parse(name);
+        let (listed, unread): (Vec<_>, Vec<_>) = service.list().collect::<Vec<_>>().await.into_iter().partition_result();
         let aliased = if parsed.is_none() && !listed.is_empty() { addresses(name.to_owned()).await } else { BTreeSet::new() };
         let leads_here = async |server: &Observation<Server>| {
             let is_reported = match &parsed {
@@ -56,53 +57,69 @@ impl ServerClient {
         };
         let answers = join_all(listed.iter().map(leads_here)).await;
         let Some((server, _)) = iter::zip(listed, answers).find(|(_, leads_here)| *leads_here) else { return unread.into_iter().next().map_or(Ok(None), Err) };
-        let reference = servers.record(&server, None).await?;
+        let reference = service.record(&server, None).await?;
         let is_held = parsed.and_then(|parsed| parsed.account).is_none_or(|account| reference.account.as_ref() == Some(&account));
-        Ok(is_held.then(|| Self { service, reference: reference.clone(), firewall: reference, server }))
+        Ok(is_held.then(|| Self { service, reference, server, .. }))
     }
 
-    pub async fn settle(&self, change: &Change<'_>, request: Uuid, within: Duration) -> Result<Self, ProviderError> {
-        let servers: &dyn Supplier<Server> = &*self.service;
-        Ok(Self { server: servers.settle(&self.reference, change, request, within).await?, ..self.clone() })
+    pub async fn change(&self, change: &Change<SourceChange<'_>>, request: Uuid, within: Duration) -> Result<Self, ProviderError> {
+        Ok(Self { server: self.service.change(&self.reference, change, request, within).await?, ..self.clone() })
     }
 
     fn refuse(&self, reason: &'static str) -> ProviderError { self.service.provider().refuse(&self.server.identity.id, Refusal::State(reason)) }
 
-    // --- [ADMINISTRATORS]
+    // --- [LOGINS]
 
-    pub async fn administrator(&self, route: Route<'_>, password: Option<&SecretString>) -> Result<Administrator, ProviderError> {
-        let (service, server, login) = (&*self.service, &self.server, self.named_administrator()?);
-        let endpoint = server.observed.endpoint(route).ok_or_else(|| self.refuse("it has no endpoint on the selected network"))?;
-        let (held, trust) = join(service.administrator_password(server), service.trust(server)).await;
-        let password = held?.or_else(|| password.cloned()).ok_or_else(|| self.unsigned())?;
-        Ok(Administrator { endpoint: endpoint.clone(), trust: trust?, login: Login { user: login.user.clone(), password }, database: login.database.clone() })
+    pub async fn identity(&self, route: Route<'_>, user: &str, database: &str) -> Result<Access, ProviderError> {
+        let endpoint = self.endpoint(route)?;
+        self.access(endpoint, database, self.service.identity_login(&self.server, endpoint, user)).await
     }
 
-    pub async fn issue_administrator(&self, route: Route<'_>, password: Option<&SecretString>, request: Uuid, within: Duration) -> Result<Administrator, ProviderError> {
+    pub async fn administrator(&self, route: Route<'_>) -> Result<Access, ProviderError> {
+        let (endpoint, AdministratorLogin { user, database, .. }) = (self.endpoint(route)?, self.named_administrator()?);
+        let signing = async {
+            let held = self.service.administrator_password(&self.server, user).await?;
+            let password = held.or_else(|| self.password.clone()).ok_or_else(|| self.unsigned())?;
+            Ok::<_, ProviderError>(Login { user: user.clone(), password })
+        };
+        self.access(endpoint, database, signing).await
+    }
+
+    pub async fn issue_administrator(&self, route: Route<'_>, request: Uuid, within: Duration) -> Result<Access, ProviderError> {
         let (service, deadline) = (&*self.service, Deadline::after(within));
-        let holder = service.capabilities().administrator;
-        (holder != AdministratorSource::Caller || password.is_some()).ok_or_else(|| self.unsigned())?;
-        let client = self.settle(&Change { administrator: Some(holder), .. }, request, deadline.left()).await?;
-        let operation = service.reset_administrator(&client.server, &client.named_administrator()?.user, password, request).await?;
+        self.require_administrator()?;
+        let client = self.change(&Change { administrator: Some(service.capabilities().administrator), ..Change::default() }, request, deadline.left()).await?;
+        let operation = service.reset_administrator(&client.server, &client.named_administrator()?.user, self.password.as_ref(), request).await?;
         service.finish(&operation, "set the password of the database administrator", deadline.left()).await?;
-        client.administrator(route, password).await
+        client.administrator(route).await
     }
 
     pub async fn administer<T, E: From<ProviderError>>(
         &self,
         tasks: &TaskTracker,
         route: Route<'_>,
-        password: Option<&SecretString>,
         within: Duration,
-        work: impl AsyncFnOnce(&Administrator) -> Result<T, E>,
+        work: impl AsyncFnOnce(&Access) -> Result<T, E>,
     ) -> (Result<T, E>, Result<(), ProviderError>) {
-        match self.administrator(route, password).await {
+        match self.administrator(route).await {
             Ok(administrator) => self.reach(tasks, &administrator.endpoint, None, within, async || work(&administrator).await).await,
             Err(error) => (Err(error.into()), Ok(())),
         }
     }
 
-    pub(crate) fn named_administrator(&self) -> Result<&AdministratorLogin, ProviderError> {
+    fn endpoint(&self, route: Route<'_>) -> Result<&Endpoint, ProviderError> { self.server.observed.endpoint(route).ok_or_else(|| self.refuse("it has no endpoint on the selected network")) }
+
+    async fn access(&self, endpoint: &Endpoint, database: &str, signing: impl Future<Output = Result<Login, ProviderError>>) -> Result<Access, ProviderError> {
+        let (login, trust) = join(signing, self.service.trust(&self.server)).await;
+        Ok(Access { endpoint: endpoint.clone(), transport: Transport::Tls(trust?), login: login?, database: database.to_owned() })
+    }
+
+    pub(crate) fn require_administrator(&self) -> Result<(), ProviderError> {
+        self.named_administrator()?;
+        (self.service.capabilities().administrator != AdministratorSource::Caller || self.password.is_some()).ok_or_else(|| self.unsigned())
+    }
+
+    fn named_administrator(&self) -> Result<&AdministratorLogin, ProviderError> {
         let login = self.server.observed.administrator.as_ref();
         login.ok_or_else(|| self.refuse("its supplier names no administrator. The credential in use needs the right to read the connection of the server"))
     }
@@ -112,6 +129,8 @@ impl ServerClient {
     }
 
     // --- [ADMISSION]
+
+    fn firewall(&self) -> &ObjectReference { self.firewall.as_ref().unwrap_or(&self.reference) }
 
     pub async fn reach<T, E: From<ProviderError>>(
         &self,
@@ -141,7 +160,7 @@ impl ServerClient {
     }
 
     async fn excluded(&self, endpoint: &Endpoint, address: Option<IpNet>) -> Result<Option<IpNet>, ProviderError> {
-        let can_admit = self.firewall.owner.is_some() && endpoint.is_on(Route::Public) && self.service.capabilities().firewall != Firewall::SecurityGroups;
+        let can_admit = self.firewall().owner.is_some() && endpoint.is_on(Route::Public) && self.service.capabilities().firewall != Firewall::SecurityGroups;
         let is_shut = self.server.observed.sources.as_ref().is_some_and(|sources| can_admit && !sources.contains(&Source::EVERYONE));
         let own = match address {
             _ if !is_shut => return Ok(None),
@@ -161,19 +180,19 @@ impl ServerClient {
         }
         drop(released.await);
         let withdrawn = self.adjust_sources(&none, &source).await.map_err(ProviderError::unconfirmed);
-        withdrawn.inspect_err(|error| tracing::warn!(error = %Report::new(error), server = %self.firewall.identity.id, address = %own, "the firewall of the server may still admit this computer"))
+        withdrawn.inspect_err(|error| tracing::warn!(error = %Report::new(error), server = %self.firewall().identity.id, address = %own, "the firewall of the server may still admit this computer"))
     }
 
     async fn adjust_sources(&self, admit: &BTreeSet<Source>, withdraw: &BTreeSet<Source>) -> Result<(), ProviderError> {
-        let (servers, change): (&dyn Supplier<Server>, _) = (&*self.service, Change { sources: Some(SourceChange::Adjust { admit, withdraw }), .. });
-        servers.settle(&self.firewall, &change, Uuid::new_v4(), servers.limits().step).await.map(drop)
+        let change = Change { sources: Some(SourceChange::Adjust { admit, withdraw }), ..Change::default() };
+        self.service.change(self.firewall(), &change, Uuid::new_v4(), self.service.limits().step).await.map(drop)
     }
 }
 
 #[derive(Debug)]
-pub struct Administrator {
+pub struct Access {
     pub endpoint: Endpoint,
-    pub trust: Trust,
+    pub transport: Transport,
     pub login: Login,
     pub database: String,
 }

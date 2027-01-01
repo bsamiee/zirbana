@@ -2,13 +2,12 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["Droplet", "Launch", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
-
+__all__ = ["Launch", "droplet", "postgres", "spaces", "vpc", "zone"]
 
 
 class Launch(TypedDict, closed=True):
@@ -23,12 +22,6 @@ class Launch(TypedDict, closed=True):
     """VPC UUID. Omit to use the regional default VPC."""
 
 
-class Droplet(_values.Declaration):
-    """A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing."""
-
-    __slots__ = ()
-
-
 
 def droplet(
     *,
@@ -36,7 +29,7 @@ def droplet(
     credential: str | None = None,
     launch: Launch | None = None,
     region: str | None = None,
-) -> Droplet:
+) -> zirbana.Capacity:
     """A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
@@ -46,16 +39,10 @@ def droplet(
         region: A region slug. Omit it to discover the size in every offered region. Required with `launch`.
     """
     return _values.build(
-        Droplet,
+        zirbana.Capacity,
         {"size": size, "credential": credential, "launch": launch, "region": region},
         tag="digitalocean.droplet",
     )
-
-
-class Postgres(_values.Declaration):
-    """DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
-
-    __slots__ = ()
 
 
 
@@ -65,7 +52,7 @@ def postgres(
     size: str,
     admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
-) -> Postgres:
+) -> zirbana.HostedService:
     """DigitalOcean Managed PostgreSQL. Clusters take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
 
     Args:
@@ -74,45 +61,27 @@ def postgres(
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return _values.build(
-        Postgres,
+        zirbana.HostedService,
         {"region": region, "size": size, "admits": admits, "credential": credential},
         tag="digitalocean.postgres",
     )
 
 
-class Spaces(_values.Declaration):
-    """DigitalOcean Spaces for app object storage. Provisioning is unavailable."""
 
-    __slots__ = ()
-
-
-
-def spaces(*, region: str, credential: str | None = None) -> Spaces:
+def spaces(*, region: str, credential: str | None = None) -> zirbana.HostedService:
     """DigitalOcean Spaces for app object storage. Provisioning is unavailable.
 
     Args:
         region: Provider region for the bucket.
         credential: Credential variable prefix for the provider account.
     """
-    return _values.build(Spaces, {"region": region, "credential": credential}, tag="digitalocean.spaces")
+    return _values.build(zirbana.HostedService, {"region": region, "credential": credential}, tag="digitalocean.spaces")
 
 
-class Vpc(_values.Declaration):
+
+def vpc(region: str, /, *, credential: str | None = None) -> zirbana.NetworkProvider:
     """DigitalOcean VPC network in one region."""
-
-    __slots__ = ()
-
-
-
-def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
-    """DigitalOcean VPC network in one region."""
-    return _values.build(Vpc, {"region": region, "credential": credential}, tag="digitalocean.vpc")
-
-
-class Zone(_values.Declaration):
-    """DigitalOcean DNS zone in the account selected by the credentials."""
-
-    __slots__ = ()
+    return _values.build(zirbana.NetworkProvider, {"region": region, "credential": credential}, tag="digitalocean.vpc")
 
 
 
@@ -126,7 +95,7 @@ def zone(
     existing: str | None = None,
     mark: str | None = None,
     protect: bool | None = None,
-) -> Zone:
+) -> zirbana.Zone:
     """DigitalOcean DNS zone in the account selected by the credentials.
 
     Args:
@@ -138,7 +107,7 @@ def zone(
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return _values.build(
-        Zone,
+        zirbana.Zone,
         {
             "id": f"zone:{domain}",
             "adopt": adopt,

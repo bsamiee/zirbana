@@ -2,13 +2,12 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache, partial
 from hashlib import md5
 import json
-import os
 import sys
 from typing import Any, cast, Literal, Never, overload, override, Required, TypedDict, Unpack
 from uuid import UUID
@@ -17,12 +16,12 @@ lazy from opentelemetry import context, propagate
 lazy from psycopg import AsyncConnection, AsyncTransaction, Connection
 lazy from psycopg.adapt import PyFormat
 lazy from psycopg.types.json import Json, Jsonb
-from zirbana._psycopg import Database, finished, scalar
+from zirbana._psycopg import answered, Database, scalar
 from zirbana._termination import termination
-from zirbana._worker import Attempt, Call, encodable, lease, line, present, SCOPE, Scope, state
+from zirbana._worker import Attempt, Call, encodable, lease, line, present, SCOPE
 from zirbana.connections import Queue, QueueReceiver, QueueSender, Receiver, Sender, Stream
 from zirbana.engine import Engine
-lazy from zirbana._protocol import Answer, CancellationReason, Group, Operation, Outcome, PROTOCOL, Reservation, WorkerOrigin
+lazy from zirbana._protocol import Answer, CancellationReason, Group, Operation, Outcome, PROTOCOL, Reservation
 lazy from zirbana._streams import Gap, Keepalive, Records, records, stream_cursor, StreamItem, StreamRecord
 lazy from zirbana.operations import JsonValue
 
@@ -74,13 +73,6 @@ class _SendOptions(TypedDict, total=False, closed=True):
 
 
 # --- [OUTCOMES]
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SendReceipt:
-    """The job, record or outbox ID assigned by the sending database."""
-
-    id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,9 +134,14 @@ class CommitUnknownError(RuntimeError):
 # --- [DELIVERIES]
 
 
+def _as_recorded(value: Any, /) -> Any:
+    """Return the recorded JSON as it is."""
+    return value
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Steps[Message = object]:
-    """One attempt at a job of a queue or a record of a stream, as the effect of a step sees it. It takes steps of its own, and cannot suspend or complete the job."""
+class Job[Message = object]:
+    """One attempt at a job of a queue or a record of a stream."""
 
     id: str
     delivery: str = field(repr=False)
@@ -160,29 +157,21 @@ class Steps[Message = object]:
     @property
     def cancellation(self) -> CancellationReason | None:
         """Why the running attempt was cancelled: `timeout` of the attempt, `expired` deadline of the job, `shutdown`, `lost` lease or `suspended` job."""
-        return None if (scope := SCOPE.get()) is None else scope.attempt.cancellation
+        return None if (around := SCOPE.get()) is None else around.attempt.cancellation
 
     def idempotency_key(self, name: str, /) -> str:
         """Return the same key for this name across all steps and attempts of the job."""
         return str(UUID(bytes=md5(f"{self.id}/key:{name}".encode(), usedforsecurity=False).digest()))
 
-    @overload
-    async def step(self, name: str, effect: Callable[[Steps[Message]], Awaitable[object]], /) -> JsonValue: ...
-    @overload
-    async def step[Result](self, name: str, effect: Callable[[Steps[Message]], Awaitable[object]], /, *, decode: Callable[[JsonValue], Result]) -> Result: ...
-    async def step(self, name: str, effect: Callable[[Steps[Message]], Awaitable[object]], /, *, decode: Callable[[JsonValue], object] | None = None) -> object:
-        """Return the recorded JSON or decode it on every attempt. A lost attempt can repeat an effect whose result it did not record."""
+    async def step[Result = JsonValue](self, name: str, effect: Callable[[], Awaitable[object]], /, *, decode: Callable[[JsonValue], Result] = _as_recorded) -> Result:
+        """Return the recorded JSON or decode it on every attempt. A lost attempt can repeat an effect whose result it did not record. An effect can take steps of its own."""
 
         async def record(call: Call, _: Reservation) -> Answer:
-            return await call.ask({"record": {"result": cast("JsonValue", await effect(self))}})
+            return await call.ask({"record": {"result": cast("JsonValue", await effect())}})
 
         return await _perform(self, {"step": {"name": name}}, record, decode)
 
-    @overload
-    async def step_external[Value](self, name: str, lookup: _Lookup[Value], effect: _Dispatch[Value], /) -> JsonValue: ...
-    @overload
-    async def step_external[Value, Result](self, name: str, lookup: _Lookup[Value], effect: _Dispatch[Value], /, *, decode: Callable[[JsonValue], Result]) -> Result: ...
-    async def step_external[Value](self, name: str, lookup: _Lookup[Value], effect: _Dispatch[Value], /, *, decode: Callable[[JsonValue], object] | None = None) -> object:
+    async def step_external[Value, Result = JsonValue](self, name: str, lookup: _Lookup[Value], effect: _Dispatch[Value], /, *, decode: Callable[[JsonValue], Result] = _as_recorded) -> Result:
         """Look up an uncertain request by key and receipt. A draining worker or an attempt past its timeout records a result and sends no other request."""
 
         async def resolve(call: Call, reservation: Reservation) -> Answer:
@@ -199,20 +188,14 @@ class Steps[Message = object]:
 
         return await _perform(self, {"effect": {"name": name}}, resolve, decode)
 
-    @overload
-    async def step_in_transaction[App: AsyncConnection[Any]](self, name: str, connection: App, effect: Callable[[Steps[Message], App], Awaitable[object]], /) -> JsonValue: ...
-    @overload
-    async def step_in_transaction[App: AsyncConnection[Any], Result](
-        self, name: str, connection: App, effect: Callable[[Steps[Message], App], Awaitable[object]], /, *, decode: Callable[[JsonValue], Result]
-    ) -> Result: ...
-    async def step_in_transaction[App: AsyncConnection[Any]](
-        self, name: str, connection: App, effect: Callable[[Steps[Message], App], Awaitable[object]], /, *, decode: Callable[[JsonValue], object] | None = None
-    ) -> object:
+    async def step_in_transaction[App: AsyncConnection[Any], Result = JsonValue](
+        self, name: str, connection: App, effect: Callable[[App], Awaitable[object]], /, *, decode: Callable[[JsonValue], Result] = _as_recorded
+    ) -> Result:
         """Commit a recorded step together with the effect's writes on an idle connection to the job's database."""
 
         async def record(call: Call, reservation: Reservation) -> Answer:
             async def update() -> None:
-                result = Jsonb(await effect(self, connection))
+                result = Jsonb(await effect(connection))
                 await call.ask("prepare")
                 await scalar(connection, t"SELECT jobs.finish_step({self.id}::uuid, {self.delivery}::uuid, {reservation['key']}::uuid, {result}) IS NOT NULL")
 
@@ -223,14 +206,9 @@ class Steps[Message = object]:
 
         return await _perform(self, {"step": {"name": name}}, record, decode)
 
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Job[Message = object](Steps[Message]):
-    """One attempt at a job of a queue or a record of a stream, as its handler sees it."""
-
     async def sleep(self, duration: timedelta, /) -> None:
         """Suspend the job once the steps before are recorded. This attempt is cancelled, and one after the duration passes the sleep."""
-        await _suspend(self, {"sleep": {"duration": _duration(duration)}})
+        await _suspend(self, {"sleep": present(duration=duration)})
 
     async def wait(self, name: str, /, *, timeout: timedelta) -> JsonValue:
         """Suspend the job as `sleep` does, until its queue receives a signal of this name.
@@ -241,7 +219,7 @@ class Job[Message = object](Steps[Message]):
         Raises:
             TimeoutError: If no signal arrived in time.
         """
-        match await _suspend(self, {"wait": {"name": name, "timeout": _duration(timeout)}}):
+        match await _suspend(self, {"wait": present(name=name, timeout=timeout)}):
             case {"signal": payload}:
                 return cast("JsonValue", payload)
             case _:
@@ -249,8 +227,7 @@ class Job[Message = object](Steps[Message]):
 
     async def complete_in_transaction[App: AsyncConnection[Any]](self, connection: App, effect: Callable[[App], Awaitable[object]], /) -> None:
         """Commit a delivery's completion and the effect's writes on an idle connection to the job's database. Nothing of the job runs after it."""
-        scope = _scope(self)
-        with scope.attempt.call(scope.within) as call:
+        with _within(self) as call:
 
             async def update() -> None:
                 await effect(connection)
@@ -266,29 +243,26 @@ class Job[Message = object](Steps[Message]):
 # --- [WORKFLOWS]
 
 
-def _scope(job: Steps[Any], /) -> Scope:
-    """Return the attempt and the step around a call. The engine decides what may run there, as a pause may not inside a step."""
-    if (scope := SCOPE.get()) is None or scope.attempt.envelope["delivery"] != job.delivery:
+def _within(job: Job[Any], /) -> AbstractContextManager[Call]:
+    """Begin a call in the handler of a job or in the effect of a step. The engine decides what may run there, as a pause may not inside a step."""
+    if (around := SCOPE.get()) is None or around.attempt.envelope["delivery"] != job.delivery:
         raise RuntimeError(f"Job {job.id} can only be suspended or take a step in its own handler")
-    return scope
+    return around.attempt.call(around.request)
 
 
-async def _perform(job: Steps[Any], operation: Operation, effect: Callable[[Call, Reservation], Awaitable[Answer]], decode: Callable[[JsonValue], object] | None, /) -> object:
+async def _perform[Result](job: Job[Any], operation: Operation, effect: Callable[[Call, Reservation], Awaitable[Answer]], decode: Callable[[JsonValue], Result], /) -> Result:
     """Return the recorded result of a step, or run its effect and record one."""
-    scope = _scope(job)
-    with scope.attempt.call(scope.within) as call:
+    with _within(job) as call:
         answer = await call.open(operation)
         if "opened" in answer:
-            with SCOPE.set(Scope(call.attempt, call.request)):
+            with SCOPE.set(call):
                 answer = await effect(call, answer["opened"])
-        recorded = call.recorded(answer)
-        return recorded if decode is None else decode(recorded)
+        return decode(call.recorded(answer))
 
 
 async def _suspend(job: Job[Any], operation: Operation, /) -> JsonValue:
     """Pass a sleep or a wait that is over. An open one cancels the attempt."""
-    scope = _scope(job)
-    with scope.attempt.call(scope.within) as call:
+    with _within(job) as call:
         return call.recorded(await call.open(operation))
 
 
@@ -333,8 +307,6 @@ async def _commit(call: Call, connection: AsyncConnection[Any], update: Callable
     try:
         await commit.aclose()
     except (Exception, asyncio.CancelledError) as lost:
-        if (state(lost) or "08")[:2] not in {"08", "57", "58", "XX"}:
-            raise
         try:
             answer = await call.ask("read")
         except (RuntimeError, asyncio.CancelledError) as cause:
@@ -379,9 +351,9 @@ def _written(connection: Database, name: str, payload: object, message: Mapping[
 
 
 @overload
-def send[Message](connection: Connection[Any], queue: Sender[Message], payload: Message, /, **options: Unpack[_SendOptions]) -> SendReceipt: ...
+def send[Message](connection: Connection[Any], queue: Sender[Message], payload: Message, /, **options: Unpack[_SendOptions]) -> str: ...
 @overload
-def send[Message](connection: AsyncConnection[Any], queue: Sender[Message], payload: Message, /, **options: Unpack[_SendOptions]) -> Coroutine[Any, Any, SendReceipt]: ...
+def send[Message](connection: AsyncConnection[Any], queue: Sender[Message], payload: Message, /, **options: Unpack[_SendOptions]) -> Coroutine[Any, Any, str]: ...
 def send[Message](connection: Database, queue: Sender[Message], payload: Message, /, **options: Unpack[_SendOptions]) -> object:
     """Send a job or a record in the caller's transaction, awaited on an asynchronous connection. A payload that JSON or the declared schema does not admit raises `ValueError` before.
 
@@ -395,14 +367,10 @@ def send[Message](connection: Database, queue: Sender[Message], payload: Message
         ID of the job, or of the record or message that stands for it.
     """
     written = _written(connection, queue.name, payload, queue.message)
-    sending = _send(connection, queue.name, written, options)
-    return finished(sending) if isinstance(connection, Connection) else sending
-
-
-async def _send(connection: Database, name: str, written: str, options: _SendOptions, /) -> SendReceipt:
     key, delay, retention, deadline = options.get("key"), options.get("delay"), options.get("key_retention"), options.get("deadline")
     headers = Jsonb(_traced(options.get("headers", {})))
-    return SendReceipt(id=str(await scalar(connection, t"SELECT jobs.send({name}::text, {written}::json, {key}::text, {delay}::interval, {headers}, {retention}::interval, {deadline}::interval)")))
+    sending = scalar(connection, t"SELECT jobs.send({queue.name}::text, {written}::json, {key}::text, {delay}::interval, {headers}, {retention}::interval, {deadline}::interval)::text")
+    return answered(connection, sending)
 
 
 @overload
@@ -415,8 +383,7 @@ def signal(connection: Database, queue: Queue[Any] | QueueSender[Any] | QueueRec
     Returns:
         Number of waiting jobs that resume. A queue in another database counts none.
     """
-    signalling = scalar(connection, t"SELECT jobs.signal({queue.name}::text, {name}::text, {_written(connection, queue.name, payload)}::json)")
-    return finished(signalling) if isinstance(connection, Connection) else signalling
+    return answered(connection, scalar(connection, t"SELECT jobs.signal({queue.name}::text, {name}::text, {_written(connection, queue.name, payload)}::json)"))
 
 
 # --- [TRACES]
@@ -445,7 +412,7 @@ async def work[Message](queue: Receiver[Message], handler: Handler[Message], /, 
     A handler that returns nothing completes its job, and one that raises is retried. A drain starts no further job and leaves running handlers their grace period.
     Cancelling again kills the engine and waits for the cleanup of the handlers.
     """
-    await _run(queue, handler, options, schedules)
+    await _run(queue, handler, schedules=schedules, **options)
 
 
 async def subscribe[Message](stream: Stream[Message], name: str, handler: Handler[Message], /, *, from_: int | Literal["start", "end"] = "start", **options: Unpack[WorkerOptions]) -> None:
@@ -453,42 +420,34 @@ async def subscribe[Message](stream: Stream[Message], name: str, handler: Handle
 
     Consumers with one name share the records, and each name gets all of them. A new name begins at `from_`, and a known one where it stopped.
     """
-    await _run(stream, handler, options, group={"name": f"{stream.app}/{name}", "from": {"at": from_} if isinstance(from_, int) else from_})
+    await _run(stream, handler, group={"name": f"{stream.app}/{name}", "from": str(from_)}, **options)
 
 
-async def _run[Message](source: Receiver[Message] | Stream[Message], handler: Handler[Message], options: WorkerOptions, /, schedules: Sequence[Schedule] = (), group: Group | None = None) -> None:
-    retry, shutdown = options.get("retry"), options.get("shutdown")
-    settings = present(
-        message=source.message,
-        timeout=_duration(options.get("timeout")),
-        grace_period=_duration(options.get("grace_period")),
-        retry=None if retry is None else {**retry, **present(initial=_duration(retry.get("initial")), cap=_duration(retry.get("cap")))},
-        version=options.get("version"),
-        origin=_origin(),
-        replica=os.environ.get("ZIRBANA_REPLICA"),
-        schedules=[*schedules] or None,
-    )
-
+async def _run[Message](
+    source: Receiver[Message] | Stream[Message],
+    handler: Handler[Message],
+    /,
+    *,
+    engine: Engine | None = None,
+    shutdown: asyncio.Event | None = None,
+    slots: int | None = None,
+    retry: RetryPolicy | None = None,
+    schedules: Sequence[Schedule] = (),
+    group: Group | None = None,
+    **settings: object,
+) -> None:
     async def handle(attempt: Attempt) -> Outcome:
         _continue_trace(attempt.envelope["headers"])
         return _settlement(await handler(_job(attempt)))
 
+    opening = present(
+        protocol=PROTOCOL,
+        source=present(url=source.url, pool_url=source.pool_url, name=source.name, group=group),
+        slots=slots,
+        worker=present(message=source.message, retry=None if retry is None else present(**retry), schedules=[*schedules] or None, **settings),
+    )
     with termination() if shutdown is None else nullcontext(shutdown) as requested:
-        await lease(
-            options.get("engine") or Engine(),
-            {"protocol": PROTOCOL, "source": {"url": source.url, "pool_url": source.pool_url, "name": source.name, **present(group=group)}, "worker": settings, **present(slots=options.get("slots"))},
-            handle,
-            requested,
-        )
-
-
-def _origin() -> WorkerOrigin | None:
-    """Return the process and the release this program runs for, which a named environment states together."""
-    match os.environ:
-        case {"ZIRBANA_PROCESS": str(process), "ZIRBANA_RELEASE": str(release)}:
-            return {"process": process, "release": release}
-        case _:
-            return None
+        await lease(engine or Engine(), opening, handle, requested)
 
 
 def _job(attempt: Attempt, /) -> Job[Any]:
@@ -498,11 +457,11 @@ def _job(attempt: Attempt, /) -> Job[Any]:
         id=envelope["id"],
         delivery=envelope["delivery"],
         attempt=envelope["attempt"],
+        enqueued=datetime.fromisoformat(envelope["enqueued"]),
+        deadline=None if deadline is None else datetime.fromisoformat(deadline),
         position=envelope.get("position"),
         headers=envelope["headers"],
         payload=envelope["payload"],
-        enqueued=datetime.fromisoformat(envelope["enqueued"]),
-        deadline=None if deadline is None else datetime.fromisoformat(deadline),
     )
 
 
@@ -511,18 +470,9 @@ def _settlement(outcome: Retry | Failed | None, /) -> Outcome:
         case Failed(reason):
             return {"failed": present(reason=None if reason is None else encodable(reason))}
         case Retry(delay, reason):
-            return {"retry": present(delay=_duration(delay), reason=None if reason is None else encodable(reason))}
+            return {"retry": present(delay=delay, reason=None if reason is None else encodable(reason))}
         case None:
             return "completed"
-
-
-@overload
-def _duration(value: timedelta, /) -> str: ...
-@overload
-def _duration(value: timedelta | None, /) -> str | None: ...
-def _duration(value: timedelta | None, /) -> str | None:
-    """Write a duration as whole microseconds."""
-    return None if value is None else f"{value // timedelta.resolution}us"
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------
@@ -543,8 +493,6 @@ __all__ = [
     "Retry",
     "RetryPolicy",
     "Schedule",
-    "SendReceipt",
-    "Steps",
     "StreamItem",
     "StreamRecord",
     "WorkerOptions",

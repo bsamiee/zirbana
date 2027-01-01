@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use futures::future::join_all;
-use itertools::Itertools;
 use k8s_openapi::api::core::v1::PersistentVolume;
 use kube::ResourceExt;
 use tokio::time::timeout;
@@ -12,16 +11,7 @@ use crate::errors::K3sError;
 use crate::members::{self, BINARY, Host, SNAPSHOTS, TOMBSTONE};
 use crate::observation::list;
 use crate::planning::Members;
-use crate::snapshots::{self, Recovery, Snapshot, Stage};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("`{name}`{}", claim.iter().format_with("", |(namespace, claim), output| output(&format_args!(" (claim `{claim}` in `{namespace}`)"))))]
-pub struct Volume {
-    pub name: String,
-    pub claim: Option<(String, String)>,
-}
+use crate::snapshots::{self, Recovery, Snapshot, Stage, Volume};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -33,15 +23,14 @@ impl Members<'_> {
         if let Ok(Ok(snapshots)) = listing.await {
             return Ok(snapshots);
         }
-        let disks = join_all(self.machines.iter().map(async |(node, server)| snapshots::on_disk(node, &server.current().await?, "*").await)).await;
+        let disks = join_all(self.machines.keys().map(async |node| snapshots::on_disk(node, &self.reach(node).await?, "*").await)).await;
         Ok(snapshots::joined(disks.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().chain(recorded.iter().cloned())))
     }
 
     pub async fn take_snapshot(&self, name: &str) -> Result<Snapshot, K3sError> {
         let observation = self.observe().await?;
-        let mut voters = observation.nodes.iter().filter(|(_, status)| status.votes());
-        let (node, server) = voters.find_map(|(node, _)| self.machines.get_key_value(node)).ok_or(K3sError::NoServer)?;
-        let server = server.current().await?.root();
+        let (node, _) = observation.nodes.iter().find(|(node, status)| status.votes() && self.machines.contains_key(*node)).ok_or(K3sError::NoServer)?;
+        let server = self.reach(node).await?;
         server.exec([BINARY, "etcd-snapshot", "save", "--name", name]).await?;
         let taken = snapshots::on_disk(node, &server, &format!("{name}-{node}-*")).await?.pop();
         taken.ok_or_else(|| K3sError::OutOfReach { host: server.host().into_owned(), name: name.to_owned() })
@@ -52,9 +41,9 @@ impl Members<'_> {
         let snapshots = snapshots::list(&cluster).await?;
         let newest = snapshots.iter().rfind(|snapshot| snapshot.is_complete()).map(|snapshot| &snapshot.name);
         let unneeded = snapshots.iter().filter(|snapshot| Some(&snapshot.name) != newest && !is_needed(snapshot)).map(|snapshot| snapshot.name.as_str()).collect::<Vec<_>>();
-        let deleting = self.machines.iter().filter(|(node, _)| !unneeded.is_empty() && self.topology.role(node) == Some(Role::Server)).map(async |(_, server)| {
+        let deleting = self.machines.keys().filter(|node| !unneeded.is_empty() && self.topology.role(node) == Some(Role::Server)).map(async |node| {
             let command = [BINARY, "etcd-snapshot", "delete"].into_iter().chain(unneeded.iter().copied());
-            Ok::<_, K3sError>(server.current().await?.root().exec(command).await.map(drop)?)
+            Ok::<_, K3sError>(self.reach(node).await?.exec(command).await.map(drop)?)
         });
         join_all(deleting).await.into_iter().collect::<Result<(), _>>()?;
         let left = snapshots::list(&cluster).await?.into_iter().map(|snapshot| snapshot.name).collect::<BTreeSet<_>>();
@@ -77,17 +66,16 @@ impl Members<'_> {
         let token = self.verify(first, &snapshot.name).await?;
         let halted = self.each(async |_, machine| members::halt(&machine, self.policy.grace).await).await;
         if halted.is_err() && *stage == Stage::Asked {
-            drop(self.each(async |_, machine| members::begin(&machine, self.policy.answer).await).await);
+            drop(self.each(async |_, machine| members::start(&machine, self.policy.answer).await).await);
         }
         halted.map(|()| token.clone())
     }
 
     pub(crate) async fn restore(&self, first: &NodeName, snapshot: &str, token: &Token) -> Result<(), K3sError> {
-        let (machine, _) = self.install(first, token, &Phase::Voting).await?;
-        let (machine, limit) = (machine.root(), self.policy.start.as_secs().max(1).to_string());
+        let (machine, limit) = (self.install(first, token, &Phase::Voting).await?, self.policy.start.as_secs().max(1).to_string());
         machine.place([(TOMBSTONE, Content::Absent)]).await?;
         machine.exec(["timeout", &limit, BINARY, "server", "--cluster-reset", "--etcd-s3=false", &format!("--cluster-reset-restore-path={SNAPSHOTS}/{snapshot}")]).await?;
-        let is_restored = Host::observe(&machine).await?.is_some_and(|host| host.is_reset());
+        let is_restored = Host::observe(&machine).await?.and_then(|host| host.database).is_some_and(|database| database.is_reset);
         is_restored.ok_or_else(|| K3sError::Damaged { host: machine.host().into_owned(), name: snapshot.to_owned() })?;
         self.each(async |node, machine| if node == first { Ok(()) } else { members::clear(&machine).await }).await
     }

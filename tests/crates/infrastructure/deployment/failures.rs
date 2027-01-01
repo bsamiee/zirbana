@@ -9,11 +9,9 @@ use uuid::Uuid;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::{Answer, Provider, ProviderError, Status};
-use zirbana_backup::Selection;
-use zirbana_deployment::accounts::AccountError;
+use zirbana_backup::{Problem, RepositoryError, Subject};
+use zirbana_deployment::accounts::MissingCredential;
 use zirbana_deployment::accounts::credentials::Secret;
-use zirbana_deployment::continuity::ArchiveError;
-use zirbana_deployment::state::work::continuity::Data;
 use zirbana_deployment::{Cancel, DeploymentError, Ended, Failure, FailureClass, Regroup, RunHandle};
 use zirbana_docker::{Conflict, ConflictReason, DockerError, Owner, Resource};
 use zirbana_provisioning::errors::{ChangeError, Fault, Pending, StepError};
@@ -33,22 +31,15 @@ fn signed_out() -> ProviderError { ProviderError::sdk(Provider::Aws, "issue cred
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::once_its_time_has_passed(stopped(Fault::Unfinished(Pending::Expired)), FailureClass::Retry, None)]
+#[case::once_its_time_has_passed(stopped(Fault::Unfinished(Pending::Expired(None))), FailureClass::Retry, None)]
 #[case::once_another_run_came_first(stopped(Fault::Stale), FailureClass::Retry, Some("plan production"))]
 #[case::beside_an_open_request(stopped(Fault::Open), FailureClass::Refused, Some("state repair production"))]
 #[case::while_nobody_knows_its_outcome(stopped(Fault::Unresolved("the supplier gave no answer".to_owned())), FailureClass::Refused, Some("state inspect production"))]
 #[case::after_a_refusal_of_the_supplier(stopped(Fault::Rejected { reason: "no such size".to_owned(), waiting: None }), FailureClass::Refused, None)]
 #[case::that_the_engine_lost_an_input_of(stopped(Fault::Unsupplied { producer: "disk:ledger".to_owned() }), FailureClass::Defect, None)]
-#[case::with_a_login_that_ended(
-    deploying(AccountError::Unissued { target: "state".to_owned(), credential: Secret::Named(literal!(VariableName, "LOGIN")), source: signed_out().into() }),
-    FailureClass::Forbidden,
-    None
-)]
-#[case::at_a_file_nobody_may_read(
-    deploying(AccountError::Unusable { target: "sealed file".to_owned(), source: io::Error::from(io::ErrorKind::PermissionDenied).into() }),
-    FailureClass::Forbidden,
-    None
-)]
+#[case::without_a_login(deploying(MissingCredential(Secret::Named(literal!(VariableName, "LOGIN")))), FailureClass::Forbidden, None)]
+#[case::with_a_login_that_ended(deploying(signed_out()), FailureClass::Forbidden, None)]
+#[case::at_a_file_nobody_may_read(deploying(io::Error::from(io::ErrorKind::PermissionDenied)), FailureClass::Forbidden, None)]
 #[case::at_the_name_of_a_session(
     occupied(ConflictReason::Session(Owner { home: "ann".to_owned(), session: "shop".to_owned(), engine: "1.4.2".to_owned() })),
     FailureClass::Retry,
@@ -61,7 +52,7 @@ fn signed_out() -> ProviderError { ProviderError::sdk(Provider::Aws, "issue cred
 #[case::without_the_archive_beside_a_failed_neighbor(
     deploying(nev![
         DeploymentError::unresolved("a neighbor"),
-        ArchiveError::Missing { data: Box::new(Data::KeyValue(literal!(Name, "cart").into())), selection: Selection::Latest }.into()
+        RepositoryError::Archive { subject: Subject { service: "main".to_owned(), name: "cart".to_owned() }, id: Uuid::nil(), problem: Problem::Missing }.into()
     ]),
     FailureClass::Refused,
     Some("backup list production")
@@ -82,8 +73,7 @@ fn a_state_nobody_can_use_says_what_helps_wherever_it_is_met(
     #[values(
         DeploymentError::from,
         |state: StateFailure| bollard::errors::Error::IOError { err: io::Error::other(DockerError::Fenced(state.into())) }.into(),
-        |state: StateFailure| stopped(Fault::Unrecorded(io::Error::from(state).into())),
-        |state: StateFailure| AccountError::Unusable { target: "sealed file".to_owned(), source: state.into() }.into()
+        |state: StateFailure| stopped(Fault::Unrecorded(io::Error::from(state).into()))
     )]
     met: fn(StateFailure) -> DeploymentError,
 ) {

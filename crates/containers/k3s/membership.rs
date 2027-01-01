@@ -3,14 +3,15 @@ use core::hash::Hash;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use ipnet::IpNet;
+use itertools::{Itertools, iproduct};
 use nonempty_collections::NEVec;
-use zirbana_firewall::HostPolicy;
+use zirbana_firewall::{Forwarding, HostPolicy, IngressRule, Ports, Protocol};
 use zirbana_kubernetes::nodes::Occupant;
 
-use crate::configuration::{Cluster, Join, Node, NodeName, ReservedOption, Role, Token, TokenHash};
-use crate::members::{Expiration, Host, Member};
-use crate::observation::{EtcdMember, Installation, Observation, Registration, Seat, Status};
+use crate::configuration::{Cluster, Member, Node, NodeName, PORT, Phase, ReservedOption, Role, Token, TokenHash};
+use crate::members::{Expiration, Host};
+use crate::observation::{EtcdMember, Observation, Registration, Seat, Status};
 use crate::release::{Release, UnsupportedStep, Version};
 use crate::snapshots::Recovery;
 
@@ -29,28 +30,38 @@ impl Topology {
     pub fn new(cluster: Cluster, release: Release, servers: NEVec<Node>, agents: Vec<Node>) -> Result<Self, InvalidTopology> {
         (release.version >= Version::OLDEST).ok_or(InvalidTopology::TooOld(release.version))?;
         let nodes = iter::chain(servers.into_iter().map(|node| (Role::Server, node)), agents.into_iter().map(|node| (Role::Agent, node)));
-        let members = nodes.map(|(role, node)| Ok((node.name.clone(), Member { role, configuration: cluster.configuration(&node)?, node }))).collect::<Result<Vec<_>, ReservedOption>>()?;
+        let members = nodes.map(|(role, node)| Ok((node.name.clone(), cluster.member(role, node)?))).collect::<Result<Vec<_>, ReservedOption>>()?;
         let repeated = members.iter().map(|(name, _)| name).duplicates().next().cloned();
         repeated.map_or(Ok(()), |name| Err(InvalidTopology::Repeated(name)))?;
         Ok(Self { cluster, release, members: members.into_iter().collect() })
     }
 
-    pub fn revision(&self, node: &NodeName) -> Option<&str> { self.members.get(node).map(|member| member.configuration.revision.as_str()) }
+    pub fn revision(&self, node: &NodeName) -> Option<&str> { self.members.get(node).map(|member| member.revision.as_str()) }
 
     pub fn policy(&self, node: &NodeName) -> HostPolicy {
-        let others = self.members.iter().filter(|(name, _)| *name != node).map(|(_, member)| (member.role, &member.node));
-        let admissions = self.role(node).map_or_default(|role| self.cluster.admissions(role, others));
-        HostPolicy { admissions, forwarded: self.cluster.forwarded(), ..HostPolicy::default() }
+        const KUBELET: u16 = 10_250;
+        const ETCD: Ports = Ports::new(2379, 2380).unwrap();
+        let Cluster { pods, services, traffic, .. } = &self.cluster;
+        let others = self.members.iter().filter(|(name, _)| *name != node).flat_map(|(_, member)| member.node.addresses.iter().map(move |&address| (member.role, address)));
+        let admissions = self.role(node).map_or_default(|role| {
+            let reached = [Some(Protocol::Tcp(KUBELET.into())), (role == Role::Server).then_some(Protocol::Tcp(PORT.into()))];
+            let between = others.flat_map(|(other, address)| {
+                let etcd = ([role, other] == [Role::Server; 2]).then_some(Protocol::Tcp(ETCD));
+                let own = [etcd, Some(Protocol::Udp(traffic.port(address).into()))];
+                reached.into_iter().chain(own).map(move |protocol| (protocol, IpNet::from(address)))
+            });
+            between.chain(iproduct!(reached, pods.iter().copied())).filter_map(|(protocol, source)| Some(IngressRule { protocol: protocol?, source })).collect()
+        });
+        let forwarded = iproduct!(pods, services).filter(|(pods, services)| pods.addr().is_ipv4() == services.addr().is_ipv4());
+        HostPolicy { admissions, forwarded: forwarded.map(|(&source, &destination)| Forwarding { source, destination }).collect(), ..HostPolicy::default() }
     }
 
     pub fn without(mut self, node: &NodeName) -> Option<Self> {
         self.members.remove(node);
-        let has_server = self.servers().next().is_some();
-        has_server.then_some(self)
+        self.members.values().any(|member| member.role == Role::Server).then_some(self)
     }
 
     pub(crate) fn role(&self, node: &NodeName) -> Option<Role> { self.members.get(node).map(|member| member.role) }
-    pub(crate) fn servers(&self) -> impl Iterator<Item = &NodeName> { self.members.iter().filter(|(_, member)| member.role == Role::Server).map(|(name, _)| name) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,32 +97,20 @@ pub enum Absence {
     Interrupting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Departure {
-    Temporary,
-    Final,
-}
-
 // --- [ACTIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Action {
-    #[display("start a new cluster on `{_0}`")]
-    Found(NodeName),
     #[display("read snapshot `{}` on `{first}`, and end K3s with its pods on every host", recovery.snapshot.name)]
     Halt { first: NodeName, recovery: Recovery },
-    #[display("restore snapshot `{}` on `{first}`, and delete the databases of the others", recovery.snapshot.name)]
-    Restore { first: NodeName, recovery: Recovery, token: Token },
-    #[display("start the restored cluster on `{first}`")]
-    Resume { first: NodeName, recovery: Option<Recovery> },
+    #[display("restore snapshot `{snapshot}` on `{first}`, and delete the databases of the others")]
+    Restore { first: NodeName, snapshot: String, token: Token },
+    #[display("bring K3s on `{node}` to its declared release and settings{phase}")]
+    Install { node: NodeName, phase: Phase },
     #[display("start K3s on `{node}`{}{}", expiration.map_or_default(|expiration| format!(" ({expiration})")), token.as_ref().map_or_default(|token| format!(" with the token {}", token.hash)))]
     Start { node: NodeName, expiration: Option<Expiration>, token: Option<Token> },
-    #[display("join `{node}` to the cluster through {}", join.server)]
-    Join { node: NodeName, join: Join },
     #[display("give the cluster its declared token through `{through}`")]
     Rotate { through: NodeName, login: Token, former: Token },
-    #[display("restart K3s on `{node}` with its declared release and settings")]
-    Update { node: NodeName, join: Option<Join> },
     #[display("move the pods of `{_0}` to other nodes")]
     Drain(NodeName),
     #[display("let `{_0}` take pods again")]
@@ -127,15 +126,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const fn new_member(&self) -> Option<&NodeName> { if let Self::Found(node) | Self::Resume { first: node, .. } | Self::Join { node, .. } = self { Some(node) } else { None } }
-
-    pub const fn recovery(&self) -> Option<&Recovery> {
-        match self {
-            Self::Restore { recovery, .. } => Some(recovery),
-            Self::Resume { recovery, .. } => recovery.as_ref(),
-            _ => None,
-        }
-    }
+    pub const fn starts(&self) -> Option<&NodeName> { if let Self::Install { node, .. } | Self::Start { node, .. } = self { Some(node) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -178,11 +169,6 @@ pub enum Reason {
     #[display("a database opens with the token of hash {_0} alone, which no host has and which is not among the given ones. Add it to them")]
     UnknownToken(TokenHash),
     Release(UnsupportedStep),
-    #[display("`{node}` runs K3s `{version}`, and nobody can tell which releases may follow it")]
-    Unreadable {
-        node: NodeName,
-        version: String,
-    },
     #[display("something it uses does not admit `{_0}` yet")]
     Unadmitted(NodeName),
 }
@@ -200,7 +186,7 @@ impl Reason {
             | Self::Occupied { .. }
             | Self::Reporting(_)
             | Self::Unadmitted(_) => true,
-            Self::Stateless | Self::Needed(_) | Self::Unfenced(_) | Self::UnknownToken(_) | Self::Release(_) | Self::Unreadable { .. } => false,
+            Self::Stateless | Self::Needed(_) | Self::Unfenced(_) | Self::UnknownToken(_) | Self::Release(_) => false,
         }
     }
 }
@@ -212,37 +198,30 @@ impl Error for Reason {}
 impl Observation {
     pub fn absence(&self, node: &NodeName) -> Result<Absence, Reason> {
         match (&self.control_plane, self.nodes.get(node).and_then(Status::host)) {
-            (Ok(_), _) => self.permit(node, Departure::Temporary),
+            (Ok(_), _) => self.permit(node, self.quorum()),
             (Err(_), Some(Host { role: Role::Agent, .. })) => Ok(Absence::Unnoticed),
-            (Err(failure), _) => {
-                let silent = self.nodes.iter().filter(|(_, status)| matches!(status.installation, Installation::Unknown));
-                Err(Reason::NoQuorum { away: silent.map(|(name, _)| name.clone()).collect(), failure: failure.clone() })
-            }
+            (Err(failure), _) => Err(Reason::NoQuorum { away: self.named(|_, status| status.is_unread()), failure: failure.clone() }),
         }
     }
 
-    pub(crate) fn permit(&self, node: &NodeName, departure: Departure) -> Result<Absence, Reason> {
+    pub(crate) fn quorum(&self) -> Quorum { Quorum { voters: self.nodes.values().filter(|status| status.voter().is_some()).count() } }
+
+    pub(crate) fn permit(&self, node: &NodeName, quorum: Quorum) -> Result<Absence, Reason> {
         let Status { seat, registration, .. } = self.nodes.get(node).unwrap_or(const { &Status { .. } });
-        let others = self.nodes.iter().filter(|(name, status)| *name != node && matches!(status.seat, Some(Seat::Voter { .. }))).count();
-        let away = self.away().into_iter().filter(|name| name != node).collect::<BTreeSet<_>>();
+        let present = self.nodes.iter().filter(|(name, status)| *name != node && status.votes()).count();
+        let away = self.named(|name, status| name != node && status.voter().is_some() && !status.votes());
         let learner = self.nodes.iter().find(|(_, status)| matches!(status.seat, Some(Seat::Learner(_)))).map(|(name, _)| name);
         let leaderless = self.leaderless();
-        let quorum = match departure {
-            Departure::Temporary => Quorum { voters: others + 1 },
-            Departure::Final => Quorum { voters: others },
-        };
-        match (seat, learner, departure) {
+        match (seat, learner) {
             _ if registration.as_ref().is_some_and(Registration::is_ready) && !leaderless.is_empty() => Err(Reason::Leaderless(leaderless)),
-            (None | Some(Seat::OtherCluster), ..) => Ok(Absence::Unnoticed),
-            (Some(Seat::Learner(_) | Seat::Voter { is_ready: true, .. }), Some(learner), _) => Err(Reason::Joining(learner.clone())),
-            _ if others.saturating_sub(away.len()) >= quorum.needed() => Ok(Absence::Unnoticed),
+            (None | Some(Seat::OtherCluster), _) => Ok(Absence::Unnoticed),
+            (Some(Seat::Learner(_) | Seat::Voter { is_ready: true, .. }), Some(learner)) => Err(Reason::Joining(learner.clone())),
+            _ if present >= quorum.needed() => Ok(Absence::Unnoticed),
             _ if !away.is_empty() => Err(Reason::Margin { node: node.clone(), away, quorum }),
-            (.., Departure::Temporary) => Ok(Absence::Interrupting),
-            (.., Departure::Final) => Err(Reason::Needed(node.clone())),
+            _ if quorum.voters == 0 => Err(Reason::Needed(node.clone())),
+            _ => Ok(Absence::Interrupting),
         }
     }
-
-    pub(crate) fn away(&self) -> BTreeSet<NodeName> { self.nodes.iter().filter(|(_, status)| matches!(status.seat, Some(Seat::Voter { is_ready: false, .. }))).map(|(name, _)| name.clone()).collect() }
 
     fn leaderless(&self) -> BTreeSet<String> {
         let servers = self.nodes.values().filter_map(Status::host).filter(|host| host.role == Role::Server);

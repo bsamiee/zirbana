@@ -9,11 +9,11 @@ use russh::keys::{Certificate, PrivateKey};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use zirbana_ssh::SshError;
-use zirbana_ssh::authentication::Auth;
+use zirbana_ssh::authentication::{Auth, private_key, public_key};
 use zirbana_ssh::authorized_keys::{AuthorizedKeys, Grant};
+use zirbana_ssh::{Client, ClientConfig, SshError};
 
-use super::key;
+use super::{key, server};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -34,12 +34,12 @@ pub(super) async fn start_agent(folder: &Path, identities: &[(PrivateKey, Option
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn an_agent_gives_the_one_identity_that_matches_and_a_certificate_before_its_key() -> Result<(), Box<dyn Error>> {
+async fn an_agent_gives_the_one_identity_that_matches_a_certificate_before_its_key_and_none_once_it_has_ended() -> Result<(), Box<dyn Error>> {
     const DEADLINE: Duration = Duration::from_secs(10);
     let folder = TempDir::new()?;
     let mut certificate = Builder::new([0; Builder::RECOMMENDED_NONCE_SIZE], key(2).public_key().key_data().clone(), 0, u64::from(u32::MAX))?;
     certificate.cert_type(CertType::User)?.valid_principal("fixture")?;
-    let (socket, _agent) = start_agent(folder.path(), &[(key(1), None), (key(2), Some(certificate.sign(&key(0))?))]).await?;
+    let (socket, mut agent) = start_agent(folder.path(), &[(key(1), None), (key(2), Some(certificate.sign(&key(0))?))]).await?;
     let choose = async |seed: Option<u8>| {
         let chosen = seed.map(|seed| key(seed).public_key().clone());
         Auth::agent(Some(&socket), chosen.as_ref(), DEADLINE).await
@@ -47,8 +47,22 @@ async fn an_agent_gives_the_one_identity_that_matches_and_a_certificate_before_i
     assert_matches!(choose(None).await, Err(SshError::AgentIdentity { matching: 2 }), "nobody said which of two");
     assert_matches!(choose(Some(3)).await, Err(SshError::AgentIdentity { matching: 0 }), "the agent lacks the chosen one");
     assert_matches!(choose(Some(2)).await?, Auth::Agent { identity, .. } if matches!(&*identity, AgentIdentity::Certificate { .. }));
-    assert_eq!(choose(Some(1)).await?.public_key().key_data(), key(1).public_key().key_data());
+    let auth = choose(Some(1)).await?;
+    assert_eq!(auth.public_key().key_data(), key(1).public_key().key_data());
+
+    let config = ClientConfig { auth, ..server(0).await?.config };
+    agent.kill().await?;
+    assert_matches!(choose(None).await, Err(SshError::AgentIdentities { .. }));
+    assert_matches!(Client::open(config).await, Err(SshError::Agent { user, .. }) if user == "fixture", "the host refused nothing, as nobody signed");
     Ok(())
+}
+
+#[test]
+fn an_identity_that_cannot_be_read_is_named_and_a_private_one_is_not_repeated() {
+    const TEXT: &str = "ssh-ed25519 AAAA";
+    assert_matches!(public_key(TEXT), Err(SshError::Decode { subject, .. }) if subject.contains(TEXT));
+    assert_matches!(Auth::certificate(key(1), TEXT), Err(SshError::Decode { .. }));
+    assert_matches!(private_key(&TEXT.into(), None), Err(SshError::Decode { subject, .. }) if !subject.contains(TEXT));
 }
 
 #[test]

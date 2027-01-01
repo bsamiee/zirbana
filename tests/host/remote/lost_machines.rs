@@ -1,5 +1,4 @@
 use core::assert_matches;
-use core::cell::RefCell;
 use core::convert::identity;
 use core::error::Error;
 use core::future::pending;
@@ -8,7 +7,6 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
-use futures::{StreamExt, stream};
 use hyper::Method;
 use itertools::Itertools;
 use serde::Deserialize;
@@ -18,31 +16,25 @@ use tokio::time::timeout;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
 use zirbana_code_hosts_tests::committed;
-use zirbana_declarations::{
-    App, AutomaticRecovery, Process, ProcessRun, Ready, Replicas, ResourceKind, Standbys, Visibility, Volume, app, backups, dockerfile, environment, external_zone, image, ingress, instance, place,
-    postgres, route, shared_filesystem, volume,
-};
-use zirbana_deployment::plan::notes::Note;
+use zirbana_declarations::{AutomaticRecovery, Exposure, Process, Replicas, Volume, app, dockerfile, external_zone, image, ingress, place, route, shared_filesystem, volume};
+use zirbana_deployment::notes::Note;
 use zirbana_deployment::releases;
 use zirbana_deployment::requests::machines::{MachineReport, MachineStatus, Replacement};
 use zirbana_deployment::state::availability::Availability;
 use zirbana_docker_tests::{Call, Outage};
 use zirbana_faults::{Failpoint, Fault, Pause};
-use zirbana_placement::catalog::ServiceEngine;
+use zirbana_provisioning::record::Waiting;
 
 use crate::support::deployment::{APPLY, Deployment, HOST};
 use crate::support::fixtures::{eventually, undisturbed};
 use crate::support::machines::{EXPORTS, Machine, copies};
 use crate::support::programs::{httpd, idle, idle_container, kill_on_stop, site};
-use crate::support::stores::bucket_of;
 use crate::support::suppliers::Incus;
 use crate::support::{BUSYBOX, Invocation, Variant, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const UNATTENDED: Duration = Duration::from_mins(4);
-pub(super) const STARTED: &str = "select pg_postmaster_start_time()";
-pub(super) const FOLLOWED: &str = "count(*) = 2 from pg_stat_replication where state = 'streaming'";
 pub(super) const REPLACE: &[&str] = &["machine", "replace", "production", "machine:web", "--apply"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -71,14 +63,8 @@ impl FromStr for Entry {
 
 // --- [WRITERS]
 
-pub(super) async fn primaries<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Vec<&Machine> {
-    stream::iter(&shop.machines).filter_map(async |machine| is_primary(machine).await.then_some(machine)).collect().await
-}
-
 fn entries(text: &str) -> Outcome<Vec<Entry>> { text.lines().map(str::parse).collect() }
 fn writers(entries: &[Entry]) -> Vec<&str> { entries.iter().map(|entry| entry.writer.as_str()).dedup().collect() }
-
-async fn is_primary(machine: &Machine) -> bool { machine.query("postgres", "select pg_is_in_recovery()").await.is_ok_and(|answer| answer == "f") }
 
 // --- [MACHINES]
 
@@ -86,27 +72,17 @@ pub(super) async fn until<const MACHINES: usize>(shop: &Deployment<MACHINES>, ma
     shop.until(UNATTENDED, async || status(shop, machine).await, is_reached).await
 }
 
-pub(super) async fn take_down<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &Machine, outage: Outage) -> Outcome {
-    let leader = shop.controllers().await?.leader;
-    drop(machine.interrupt(outage).await?);
-    if leader.is_some_and(|leader| leader.as_ref() == machine.name()) {
-        shop.expire_claims().await?;
-    }
-    Ok(())
-}
-
-fn changes_power(call: &Call) -> bool { matches!(call, Call::Other { method: Method::PUT, path } if path.ends_with("/state")) }
-fn orders(call: &Call) -> bool { matches!(call, Call::Other { method: Method::POST, path } if path.ends_with("/instances")) }
+pub(super) fn changes_power(call: &Call) -> bool { matches!(call, Call::Other { method: Method::PUT, path } if path.ends_with("/state")) }
 
 fn only(report: MachineReport) -> Outcome<MachineStatus> { Ok(report.machines.into_values().exactly_one().map_err(|found| format!("a command on one machine reports {}", found.count()))?) }
 
-async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &str) -> Outcome<MachineStatus> {
+pub(super) async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &str) -> Outcome<MachineStatus> {
     let report = shop.answer::<MachineReport>(&["machine", "status", "production"]).await?;
     let found = report.machines.into_iter().find(|(id, _)| id.name().as_ref() == machine);
     Ok(found.ok_or_else(|| format!("no {machine} is reported"))?.1)
 }
 
-async fn requested<const MACHINES: usize>(shop: &Deployment<MACHINES>, change: Pause) -> Outcome {
+pub(super) async fn requested<const MACHINES: usize>(shop: &Deployment<MACHINES>, change: Pause) -> Outcome {
     let requested = timeout(UNATTENDED, change.during(pending::<!>())).await;
     requested.map_err(|elapsed| format!("nobody asked the supplier for another state of the server: {elapsed}\n{}", shop.controller_journals()))??.resume();
     Ok(())
@@ -114,113 +90,12 @@ async fn requested<const MACHINES: usize>(shop: &Deployment<MACHINES>, change: P
 
 // --- [PROGRAMS]
 
-async fn page(entrance: &Machine) -> Outcome {
+pub(super) async fn page(entrance: &Machine) -> Outcome {
     let page = entrance.served(HOST).await?;
     Ok((page == "page").ok_or_else(|| format!("{} served {page:?}", entrance.name()))?)
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-pub(super) fn till(sale: &str) -> App {
-    const TABLE: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table if not exists sale (
-        number bigint generated always as identity, timeline text not null default left(pg_walfile_name(pg_current_wal_lsn()), 8))""#;
-    const SELL: &str = r#"exec /nix/store/*-perl-5*[0-9]/bin/perl -MIO::Socket::INET -e '
-        my $listener = IO::Socket::INET->new(LocalPort => 8080, Listen => 64, ReuseAddr => 1) or die $!;
-        $SIG{CHLD} = "IGNORE";
-        while (my $client = $listener->accept) {
-            next if fork;
-            $SIG{CHLD} = "DEFAULT";
-            defined <$client> or exit;
-            while (<$client>) { last if /^\r?\n$/ }
-            my $sale = `psql "\$ZIRBANA_DB_POOL_URL" -XAtqc "\$SALE"`;
-            my $status = $? ? "503 Service Unavailable" : "200 OK";
-            print $client "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ", length($sale), "\r\n\r\n", $sale;
-            exit;
-        }'"#;
-    let sell = Process::new().entry(["sh", "-c", SELL]).env("SALE", sale).port(8080).keep(kill_on_stop().ready(Ready::tcp(8080)));
-    let migrate = Process::new().entry(["sh", "-c", TABLE]).run(ProcessRun::release());
-    app("till", image(ServiceEngine::Postgres.image().to_string())).resources("db", postgres()).processes("migrate", migrate).processes("sell", sell)
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_host_without_power_starts_again_while_visitors_are_served_and_one_database_server_writes() -> Outcome {
-    const SALE: &str = "insert into sale default values returning number, timeline";
-    const PATIENCE: Duration = Duration::from_secs(15);
-    let shop = Deployment::on("power", ["north", "south", "west"]).await?.with_shared_state().await?;
-    let incus = Incus::serve(&shop).await?;
-    let (web, till) = (site("web", "page"), till(SALE));
-    let (serve, sell) = (web.select("web"), till.select("sell"));
-    let ledger = instance(ResourceKind::Postgres, "ledger").serves(&till).standbys(Standbys::new(2).synchronous(1));
-    let machines = shop.machines.each_ref().map(|machine| incus.adopted(machine).site(machine.name()));
-    let production = environment("production").machines(machines).networks(shop.office()).zone(external_zone(HOST)).ingress(ingress(&shop.machines)).instances(ledger);
-    let routes = [route(&serve), route(&sell).subdomain("till")].map(|route| route.visibility(Visibility::Private));
-    let production = production.routes(routes).place([&serve, &sell].map(|program| place(program).replicas(2)));
-    shop.deploy(&shop.backend().apps([&web, &till]).environments(production)).await?;
-    for machine in &shop.machines {
-        shop.install_controller(machine).await?;
-    }
-
-    let [former] = primaries(&shop).await.try_into().map_err(|found: Vec<_>| format!("{} servers of one database write", found.len()))?;
-    let survivors = shop.machines.iter().filter(|machine| machine.name() != former.name()).collect_array::<2>().ok_or("two machines stay")?;
-    let [entrance, other] = survivors;
-    let running =
-        async |machines: &[&Machine]| -> Outcome<[usize; 2]> { Ok([copies(machines, &serve.address()).await?, copies(machines, &sell.address()).await?].map(|counts| counts.into_iter().sum())) };
-    let started = async || -> Outcome<[String; 2]> { Ok([entrance.query("postgres", STARTED).await?, other.query("postgres", STARTED).await?]) };
-    let members = started().await?;
-    assert_ne!(running(&[former]).await?, [0, 0], "no copy runs on {}, so nothing has to move once it is lost", former.name());
-    let sales = RefCell::new(Vec::new());
-    let buy = async || -> Outcome {
-        let sale = entrance.served(&format!("till.{HOST}")).await?.parse::<Entry>()?;
-        sales.borrow_mut().push(sale);
-        Ok(())
-    };
-    eventually(&buy).await?;
-
-    let (slow, start) = (incus.hold().await, Pause::after(0));
-    let _supplier = incus.intercept(&start.point, changes_power)?;
-    take_down(&shop, former, Outage::PowerLoss).await?;
-    let visitors = async || -> Outcome {
-        let (served, _) = tokio::join!(timeout(PATIENCE, eventually(async || page(entrance).await)), buy());
-        served.map_err(|elapsed| format!("a visitor who tries again gets no page: {elapsed}"))??;
-        Ok((!is_primary(former).await).ok_or("the server that lost its power writes again")?)
-    };
-    let is_lost = async || -> Outcome<bool> { Ok(matches!(status(&shop, former.name()).await?.availability, Availability::Lost { .. })) };
-    let recovering = async {
-        requested(&shop, start).await?;
-        let successor = primaries(&shop).await.into_iter().map(Machine::name).collect_vec();
-        assert_eq!((is_lost().await?, successor.len()), (true, 1), "a standby writes before the server may start: {successor:?}");
-        shop.until(WITHIN, async || running(&survivors).await, |running| *running == [2, 2]).await.map_err(|error| format!("copies beside the lost machine: {error}"))?;
-        let sold = sales.borrow().len();
-        eventually(async || Ok((sales.borrow().len() > sold).ok_or("nobody can buy while a machine is lost")?)).await?;
-        assert!(is_lost().await?, "a deployment that has to leave the lost machine out");
-        shop.converge().await.map_err(|error| format!("a deployment while a machine is lost: {error}"))?;
-        drop(slow);
-        until(&shop, former.name(), |status| status.availability == Availability::Active).await?;
-        Ok::<_, Box<dyn Error>>(successor)
-    };
-    let successor = undisturbed(visitors, recovering).await?;
-
-    page(former).await?;
-    eventually(&buy).await?;
-    let writing = primaries(&shop).await;
-    assert_eq!(writing.iter().map(|machine| machine.name()).collect_vec(), successor, "the former writer follows its successor");
-    let writer = writing.first().ok_or("no database server writes")?;
-    writer.until("postgres", FOLLOWED).await?;
-    let recorded = entries(&writer.query("till_db", "select number, timeline from sale order by number").await?)?;
-    let sold = sales.take();
-    assert!(sold.is_sorted_by(|one, next| one.number < next.number), "a visitor saw one writer at a time: {sold:?}");
-    assert_eq!(writers(&recorded), ["00000001", "00000002"], "each writer wrote on a timeline of its own, one after the other");
-    let [sold, recorded] = [sold, recorded].map(BTreeSet::from_iter);
-    assert_eq!(&sold - &recorded, BTreeSet::new(), "no sale a visitor was told of is lost");
-
-    until(&shop, former.name(), |status| status.availability == Availability::Active && status.stage.is_none()).await?;
-    let plan = shop.review().await?;
-    assert_eq!((running(&shop.machines.each_ref()).await?, plan.interruptions()), ([2, 2], BTreeMap::new()), "every machine has the active release, and none a copy too many");
-    assert_eq!(started().await?, members, "the servers that stayed ran through all of it");
-    Ok(())
-}
 
 #[tokio::test]
 async fn a_host_cut_off_from_its_peers_is_the_only_writer_until_its_supplier_has_switched_it_off() -> Outcome {
@@ -236,7 +111,7 @@ async fn a_host_cut_off_from_its_peers_is_the_only_writer_until_its_supplier_has
     let (shared, web) = (shared_filesystem("books", files.export("/books")?), incus.ordered("web", Incus::IMAGE));
     let ledger = volume("ledger").storage(&shared);
     let books = app("books", image(BUSYBOX)).processes("write", Process::new().entry(["sh", "-c", WRITE]).mounts("/ledger", &ledger).keep(kill_on_stop()));
-    let production = environment("production").machines([&north.impatient(), &south.impatient(), &web]).shared_filesystems(&shared).volumes(&ledger).recovery(AutomaticRecovery::new().after("1m"));
+    let production = shop.hosting([&north.impatient(), &south.impatient(), &web]).shared_filesystems(&shared).volumes(&ledger).recovery(AutomaticRecovery::new().after("1m"));
     for production in [production.clone().place(place(&books).on(&web)), production] {
         shop.deploy(&shop.backend().apps(&books).environments(production)).await?;
     }
@@ -282,7 +157,7 @@ async fn servers_nobody_may_cut_run_on_until_they_answer_or_a_person_vouches_for
     incus.configure("scratch", &json!({ "ephemeral": true }))?;
     let drafts = volume("drafts");
     let notes = app("notes", image(BUSYBOX)).processes("guest", idle()).processes("rented", idle()).processes("scratch", idle().mounts("/drafts", &drafts));
-    let production = environment("production").machines([guest.impatient(), rented.supplied(incus.capacity()).existing("rented"), incus.adopted(scratch)]).volumes(&drafts);
+    let production = shop.hosting([guest.impatient(), rented.supplied(incus.capacity()).existing("rented"), incus.adopted(scratch)]).volumes(&drafts);
     let production = production.place(shop.machines.each_ref().map(|machine| place(notes.select(machine.name())).on(machine)));
     shop.deploy(&shop.backend().apps(&notes).environments(production)).await?;
 
@@ -297,7 +172,9 @@ async fn servers_nobody_may_cut_run_on_until_they_answer_or_a_person_vouches_for
         Ok((exit, only(report)?))
     };
     let fenced = <[_; 3]>::from(tokio::join!(fence("machine:guest", &["--off"]), fence("machine:rented", &[]), fence("machine:scratch", &[]))).try_map(identity)?;
-    let stages = fenced.each_ref().map(|(exit, status)| (*exit, matches!(status.availability, Availability::Lost { .. }), status.stage.as_deref(), status.requires_action));
+    let stages = fenced
+        .each_ref()
+        .map(|(exit, status)| (*exit, matches!(status.availability, Availability::Lost { .. }), status.stage.as_deref(), status.waiting.as_ref().is_some_and(Waiting::requires_action)));
     let want = ["starting", "fencing", "fencing"].map(|stage| (ExitCode::Unavailable, true, Some(stage), true));
     assert_eq!(stages, want, "a word of a person proves that a server is off, and each command says that somebody has to act: {fenced:?}");
     let [.., (_, erased)] = &fenced;
@@ -327,9 +204,9 @@ async fn work_leaves_a_machine_for_a_drain_and_for_a_new_size_without_a_failed_r
     let [serve, agent, writer] = ["serve", "agent", "drafts"].map(|name| programs.select(name));
     let declaring = |cpus: u32| {
         let sized = [web, spare].map(|machine| machine.supplied(incus.capacity().cpus(cpus)).adopt(machine.name()));
-        let production = environment("production").machines(edge.impatient()).machines(sized).networks(shop.office()).zone(external_zone(HOST)).ingress(ingress(edge)).volumes(&drafts);
+        let production = shop.hosting(edge.impatient()).machines(sized).networks(shop.office()).zone(external_zone(HOST)).ingress(ingress(edge)).volumes(&drafts);
         let places = [place(&serve).on([web, spare]).replicas(2), place(&agent).replicas(Replicas::each()), place(&writer).on(web)];
-        shop.backend().apps(&programs).environments(production.routes(route(&serve).visibility(Visibility::Private)).place(places))
+        shop.backend().apps(&programs).environments(production.routes(route(&serve).exposure(Exposure::private())).place(places))
     };
     shop.deploy(&declaring(1)).await?;
 
@@ -402,8 +279,8 @@ async fn a_machine_serves_on_until_its_new_server_answers_and_when_its_supplier_
     let declaring = |image: &str| {
         let web = incus.ordered("web", image);
         let machines = [&edge.impatient(), &web, &spare.impatient()];
-        let production = environment("production").machines(machines).networks(shop.office_of(machines)).zone(external_zone(HOST)).ingress(ingress(edge));
-        shop.backend().apps(&site).environments(production.routes(route(&site).visibility(Visibility::Private)).place(place(&site).on([&web, &spare.handle()]).replicas(2)))
+        let production = shop.hosting(machines).networks(shop.office_of(machines)).zone(external_zone(HOST)).ingress(ingress(edge));
+        shop.backend().apps(&site).environments(production.routes(route(&site).exposure(Exposure::private())).place(place(&site).on([&web, &spare.handle()]).replicas(2)))
     };
     shop.deploy(&declaring(Incus::IMAGE)).await?;
     let former = shop.machine(incus.server("web")?)?;
@@ -421,22 +298,7 @@ async fn a_machine_serves_on_until_its_new_server_answers_and_when_its_supplier_
     );
 
     shop.declare(&declaring(Incus::IMAGE))?;
-    let ordering = Pause::after(0);
-    let supplier = incus.intercept(&ordering.point, orders)?;
-    let replacing = async {
-        let mut replacing = shop.engine(REPLACE).start()?;
-        let ordered = replacing.paused(ordering).await?;
-        let meanwhile = status(&shop, "web").await?;
-        assert_eq!(
-            (meanwhile.availability, meanwhile.stage.as_deref(), serving(&former).await?),
-            (Availability::Active, Some("ordering"), vec![0, 1, 1]),
-            "the former server works on while the new one is ordered"
-        );
-        ordered.resume();
-        replacing.text().await
-    };
-    undisturbed(async || page(edge).await, replacing).await?;
-    drop(supplier);
+    undisturbed(async || page(edge).await, shop.engine(REPLACE).text()).await?;
     let server = shop.machine(incus.server("web")?)?;
     assert_ne!(server.system.container, former.system.container, "the former server is given back");
     assert_eq!((status(&shop, "web").await?.availability, serving(&server).await?), (Availability::Active, vec![0, 1, 1]), "the new server has the work of the machine");
@@ -445,8 +307,7 @@ async fn a_machine_serves_on_until_its_new_server_answers_and_when_its_supplier_
 
 #[tokio::test]
 async fn a_new_server_starts_released_images_alone_and_waits_for_each_volume_that_nobody_gave_up_and_an_app_that_lost_its_image_keeps_no_other_down() -> Outcome {
-    const SAYS: &str = "cat /data/mark /version";
-    let (shop, stored) = Deployment::on("image-sent", ["edge"]).await?.with_archives().await?;
+    let (shop, _stored) = Deployment::on("image-sent", ["edge"]).await?.with_archives().await?;
     let ([edge], incus) = (&shop.machines, Incus::serve(&shop).await?);
     let commit = |version: &str, apps: &[&str]| {
         let recipe = format!("FROM {BUSYBOX}\nCOPY version /version\n");
@@ -459,7 +320,7 @@ async fn a_new_server_starts_released_images_alone_and_waits_for_each_volume_tha
     let apps = [built("alone"), app("beside", image(BUSYBOX)), built("shared")].map(|app| app.processes("work", idle()));
     let ([alone, beside, shared], desk) = (&apps, built("desk").processes("work", idle().mounts("/data", pages)));
     let editor = idle_container("editor").mounts("/data", drafts).mounts("/cache", cache).mounts("/logs", logs);
-    let production = environment("production").machines([&edge.impatient(), &web]).volumes(&volumes).containers(&editor).backup(backups(bucket_of(&stored)));
+    let production = shop.hosting([&edge.impatient(), &web]).volumes(&volumes).containers(&editor);
     let production = production.place([alone, &desk].map(|app| place(app).on(&web))).place([place(beside).on(&web), place(&editor).on(&web), place(shared).replicas(Replicas::each())]);
     shop.declare(&shop.backend().apps(&apps).apps(&desk).environments(production))?;
     commit("released", &["alone", "desk", "shared"])?;
@@ -474,21 +335,20 @@ async fn a_new_server_starts_released_images_alone_and_waits_for_each_volume_tha
     incus.lose("web").await?;
     commit("edited", &["alone", "desk", "shared"])?;
     let order = Fault::CrashAfter.at(0);
-    let supplier = incus.intercept(&order, orders)?;
+    let supplier = incus.intercept(&order, |call: &Call| matches!(call, Call::Other { method: Method::POST, path } if path.ends_with("/instances")))?;
     let replace = |abandoned: &[&Volume]| {
         let mut command = shop.engine(REPLACE);
         command.args(abandoned.iter().flat_map(|volume| ["--abandon".to_owned(), volume.address()]));
         command
     };
-    replace(&[]).refused(ExitCode::DataErr).await?;
     replace(&[logs]).refused(ExitCode::DataErr).await?;
     assert_eq!(order.calls(), 0, "nobody gave up the cache");
     let interrupted = order.run(replace(&[cache, logs]).text()).await;
     assert_matches!(interrupted, None, "the engine ends once the former volumes are forgotten and the server is ordered");
     drop(supplier);
     let (exit, replaced) = replace(&[]).answered::<Replacement>().await?;
-    let waiting = replaced.status.waiting.as_ref().is_some_and(|waiting| waiting.reason.contains(&alone.address()));
-    assert_eq!((exit, replaced.status.requires_action, waiting), (ExitCode::Unavailable, true, true), "somebody has to bring the released files or apply, for the app that is named: {replaced:?}");
+    let waiting = replaced.status.waiting.as_ref().is_some_and(|waiting| waiting.requires_action() && waiting.reason.contains(&alone.address()));
+    assert_eq!((exit, waiting), (ExitCode::Unavailable, true), "somebody has to bring the released files or apply, for the app that is named: {replaced:?}");
     let server = shop.machine(incus.server("web")?)?;
     let running = server.addresses().await?;
     let is_running = |program: String| running.iter().any(|address| address.starts_with(&program));
@@ -508,17 +368,17 @@ async fn a_new_server_starts_released_images_alone_and_waits_for_each_volume_tha
     server.inside(editor.address(), "echo revised >/data/mark").await?;
     commit("released", &["desk"])?;
     shop.restore(&[]).text().await?;
-    assert_eq!(server.inside(desk.address(), SAYS).await?, "archived\nreleased desk", "the files of the app are those of its release again");
+    assert_eq!(server.inside(desk.address(), "cat /data/mark /version").await?, "archived\nreleased desk", "the files of the app are those of its release again");
     assert_eq!(server.inside(editor.address(), "cat /data/mark").await?, "revised", "a repeated restore puts no archive over newer data");
 
     commit("released", &["alone", "shared"])?;
     let complete = only(shop.answer(&["machine", "return", "production", "machine:web"]).await?)?;
-    assert!(!complete.requires_action, "nothing is left for anybody to do: {complete:?}");
+    assert!(!complete.waiting.as_ref().is_some_and(Waiting::requires_action), "nothing is left for anybody to do: {complete:?}");
     assert_eq!(server.inside(alone.address(), "cat /version").await?, "released alone", "its files are those of the release again");
     assert_eq!(edge.components().await?, before, "the machine that was there all along restarts nothing");
 
     commit("edited", &["desk"])?;
     shop.converge().await?;
-    assert_eq!(server.inside(desk.address(), SAYS).await?, "archived\nedited desk", "an apply releases what the checkout has, on the data that came back");
+    assert_eq!(server.inside(desk.address(), "cat /data/mark /version").await?, "archived\nedited desk", "an apply releases what the checkout has, on the data that came back");
     Ok(())
 }

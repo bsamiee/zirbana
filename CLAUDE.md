@@ -15,7 +15,7 @@ Teams define their backend once in code. One Rust engine resolves that definitio
 
 Before writing or reviewing code, every agent and subagent must read all files in [docs/quality/](docs/quality/) and load `rust:coding`, `rust:build`, `rust:debugging` and `rust:testing`.
 
-[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md) · [Testing](docs/quality/Testing.md)
+[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md) · [SQL](docs/quality/SQL.md) · [Testing](docs/quality/Testing.md)
 
 - No package is published. Change names and formats without a compatibility path, and update every consumer in the same change
 - Remove the code and guidance your change replaces
@@ -34,7 +34,7 @@ Use the language guides for implementation, package design and expressions.
 |  [04]   | [JavaScript](docs/javascript/JavaScript.md) | [Modules](docs/architecture/TypeScript.md) | [TypeScript](docs/functional/TypeScript.md) |
 |  [05]   | [.NET](docs/dotnet/DotNet.md)               | [Assemblies](docs/architecture/CSharp.md)  | [C#](docs/functional/CSharp.md)             |
 
-Use [MSBuild](docs/dotnet/MSBuild.md) for project files, [Bash](docs/functional/Bash.md) for shell commands and [jq](docs/functional/Jq.md) for JSON filters.
+Use [MSBuild](docs/dotnet/MSBuild.md) for project files, [Bash](docs/functional/Bash.md) for shell commands, [jq](docs/functional/Jq.md) for JSON filters and [SQL](docs/quality/SQL.md) for schemas and queries.
 
 ## [04]-[DOCUMENTS]
 

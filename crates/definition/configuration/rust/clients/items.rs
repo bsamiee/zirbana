@@ -35,10 +35,7 @@ impl Lines {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<F> Reply<F> {
-    pub async fn lines<T: DeserializeOwned + Send + 'static>(
-        self,
-        media_type: &str,
-    ) -> Result<Items<T>, F> {
+    pub async fn lines<T: DeserializeOwned + Send + 'static>(self, media_type: &str) -> Result<Items<T>, F> {
         let decode = |line: Vec<u8>| {
             let is_blank = line.trim_ascii().is_empty();
             let decoded = (!is_blank).then(|| serde_json::from_slice(&line))?;
@@ -47,10 +44,7 @@ impl<F> Reply<F> {
         self.items(media_type, decode).await
     }
 
-    pub async fn events<T: Send + 'static>(
-        self,
-        read: fn(&str, &str) -> serde_json::Result<T>,
-    ) -> Result<Items<Event<T>>, F> {
+    pub async fn events<T: Send + 'static>(self, read: fn(&str, &str) -> serde_json::Result<T>) -> Result<Items<Event<T>>, F> {
         let mut message = Event { name: String::new(), id: String::new(), data: Vec::new() };
         let decode = move |line: Vec<u8>| {
             let text = String::from_utf8_lossy(&line);
@@ -63,11 +57,7 @@ impl<F> Reply<F> {
         self.items("text/event-stream", decode).await
     }
 
-    async fn items<T: Send + 'static>(
-        self,
-        media_type: &str,
-        mut decode: impl FnMut(Vec<u8>) -> Option<Decoded<T>> + Send + 'static,
-    ) -> Result<Items<T>, F> {
+    async fn items<T: Send + 'static>(self, media_type: &str, mut decode: impl FnMut(Vec<u8>) -> Option<Decoded<T>> + Send + 'static) -> Result<Items<T>, F> {
         let response = self.streamed(media_type).await?;
         let (status, headers) = (response.status(), response.headers().clone());
         let chunks = stream::unfold(Some((response, Lines::default())), |state| async move {

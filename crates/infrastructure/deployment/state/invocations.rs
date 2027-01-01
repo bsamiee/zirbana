@@ -3,24 +3,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana::daemon::HostDuty;
 use zirbana::reference::{Address, ComputeTarget, Kind, Renames, Renaming};
+use zirbana_service_manager::runs::Exit;
 use zirbana_state::{Claim, Holder, Partition, Scope, Snapshot, StateFailure};
 
 use super::renames::conflict;
 use super::work::registration::Registration;
 use super::work::{Infrastructure, Rewrite};
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [RUNS]
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Rewrite)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, Rewrite)]
 pub struct WorkloadRun {
     pub id: Uuid,
     pub workload: Address,
@@ -48,11 +48,9 @@ impl fmt::Display for WorkloadRun {
             Status::Stopping { reason, .. } => write!(out, "stopping ({reason})"),
             Status::Skipped { reason } => write!(out, "skipped ({reason})"),
             Status::Unknown { reason, .. } => write!(out, "outcome unknown ({reason})"),
-            Status::Exited { ended, code, signal, timed_out, reason, .. } => {
+            Status::Exited { ended, exit, reason, .. } => {
                 write!(out, "ended at {ended}")?;
-                code.iter().try_for_each(|code| write!(out, " · exit {code}"))?;
-                signal.iter().try_for_each(|signal| write!(out, " · signal {signal}"))?;
-                timed_out.then(|| write!(out, " · timed out")).transpose()?;
+                exit.iter().try_for_each(|exit| write!(out, " · {exit}"))?;
                 reason.iter().try_for_each(|reason| write!(out, " · {reason}"))
             }
         }?;
@@ -61,8 +59,8 @@ impl fmt::Display for WorkloadRun {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
+#[serde(tag = "state")]
 pub enum Status {
     Queued,
     Starting {
@@ -81,9 +79,7 @@ pub enum Status {
     Exited {
         #[schemars(with = "String")]
         ended: Timestamp,
-        code: Option<u32>,
-        signal: Option<i32>,
-        timed_out: bool,
+        exit: Option<Exit>,
         output: Option<String>,
         reason: Option<String>,
     },
@@ -112,9 +108,8 @@ impl Status {
     const fn output(&self) -> Option<&String> { if let Self::Exited { output, .. } | Self::Unknown { output, .. } = self { output.as_ref() } else { None } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[report(Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
-#[serde(rename_all = "camelCase")]
 pub enum Skip {
     Missed,
     Overlap,
@@ -122,8 +117,7 @@ pub enum Skip {
     Withdrawn(Withdrawal),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Stop {
     #[display("time limit")]
     Timeout,
@@ -131,8 +125,7 @@ pub enum Stop {
     Withdrawn(Withdrawal),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Withdrawal {
     #[display("removal")]
     Removed,
@@ -199,20 +192,11 @@ pub(crate) struct Receipt {
     pub(crate) batch: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Rewrite)]
+#[derive(Debug, Clone, Serialize, Deserialize, Rewrite, strum::EnumTryAs)]
 pub(crate) enum Entry {
     Active(Timeline),
     Completed(Receipt),
     Archived(WorkloadRun),
-}
-
-impl Entry {
-    pub(crate) const fn timeline(&self) -> Option<&Timeline> {
-        match self {
-            Self::Active(timeline) => Some(timeline),
-            Self::Completed(_) | Self::Archived(_) => None,
-        }
-    }
 }
 
 // --- [STORAGE]
@@ -252,7 +236,7 @@ impl Ledger {
     }
 
     pub(super) async fn rename(&self, renames: &Renames, holder: &Holder, prepare: impl AsyncFnOnce() -> Result<(), StateFailure>) -> Result<(), StateFailure> {
-        let moving = self.0.claim::<Key, Entry>(Scope::everything(), holder).until(sleep(self.0.lease)).during(async |claim| {
+        let moving = self.0.claim_until::<Key, Entry>(Scope::everything(), holder, sleep(self.0.lease)).await?.during(async |claim| {
             let (next, _) = renames.apply(|renaming| renamed(claim.found(), renames, renaming)).map_err(conflict)?;
             let next = next?;
             prepare().await?;

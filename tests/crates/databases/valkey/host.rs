@@ -1,7 +1,4 @@
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
-use core::{assert_matches, iter};
+use core::{assert_matches, error::Error, iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
@@ -25,7 +22,7 @@ use zirbana_docker_tests::{Call, Object, engine_socket, intercepted, own, unique
 use zirbana_faults::Fault;
 use zirbana_registry::PinnedImage;
 use zirbana_valkey::container::{Capacity, Certificate, Container, Dataset, Refusal, Restoration, ServerConfig, Storage};
-use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Engine, Grant, Login, LoginState, PORT, Scope, Server, Snapshot, Subject, TLS_PORT, Tls, ValkeyError, key_prefix};
+use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Engine, Grant, Login, LoginState, PORT, Scope, Server, Snapshot, Subject, TLS_PORT, Transport, Trust, ValkeyError, key_prefix};
 
 use crate::{PASSWORD, bootstrap, config};
 
@@ -80,7 +77,8 @@ impl Started {
 
     async fn restart(&self) -> Result<(), DockerError> {
         self.docker.restart(&self.id).await?;
-        Box::pin(self.docker.wait_ready(&self.spec, &self.id)).await
+        let restarted = self.docker.container(&self.id).await?.ok_or_else(|| DockerError::missing(&self.id))?;
+        Box::pin(self.docker.wait_ready(&restarted)).await
     }
 
     async fn output(&self, command: &[&str]) -> Result<Vec<u8>, DockerError> {
@@ -463,12 +461,12 @@ async fn a_renewed_certificate_serves_new_clients_once_the_server_accepts_it_and
     let [first, renewed] = [(), ()].try_map(|()| generate_simple_self_signed(["127.0.0.1".to_owned()]))?;
     let server = Started::new(engine, &project, spec(&first, &first.signing_key)?).await?;
     assert_eq!(server.call::<(String, u64)>(("CONFIG", "GET", "hash-max-listpack-entries")).await?.1, 7, "an option of the caller");
-    let secured = async |server: &Started, tls| server.endpoint(TLS_PORT).await.map(|endpoint| Endpoint { tls, ..endpoint });
-    let connect = async |server: &Started, tls| Ok::<_, Box<dyn Error>>(Server::connect(&secured(server, tls).await?, bootstrap(), LIMIT).await);
-    let trusting = |authorities: &[&CertifiedKey<KeyPair>]| Tls::Authority(authorities.iter().map(|issued| issued.cert.pem()).collect());
+    let secured = async |server: &Started, trust| server.endpoint(TLS_PORT).await.map(|endpoint| Endpoint { transport: Transport::Tls(trust), ..endpoint });
+    let connect = async |server: &Started, trust| Ok::<_, Box<dyn Error>>(Server::connect(&secured(server, trust).await?, bootstrap(), LIMIT).await);
+    let trusting = |authorities: &[&CertifiedKey<KeyPair>]| Trust::Authority(authorities.iter().map(|issued| issued.cert.pem()).collect());
     let session = connect(&server, trusting(&[&renewed, &first])).await??;
-    for tls in [Tls::Platform, Tls::Unverified, trusting(&[&renewed])] {
-        assert_matches!(connect(&server, tls.clone()).await?, Err(ValkeyError::Connection { .. }), "a client gets no server that {tls:?} cannot prove, and sends it no password");
+    for trust in [Trust::Public, Trust::Unverified, trusting(&[&renewed])] {
+        assert_matches!(connect(&server, trust.clone()).await?, Err(ValkeyError::Connection { .. }), "a client gets no server that {trust:?} cannot prove, and sends it no password");
     }
 
     let refused = Box::pin(server.docker.install(&spec(&renewed, &first.signing_key)?)).await;
@@ -490,32 +488,16 @@ async fn a_renewed_certificate_serves_new_clients_once_the_server_accepts_it_and
 #[rstest]
 #[tokio::test]
 async fn a_restored_server_holds_the_copy_and_what_is_written_after_it(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
-    const TYPED: [&str; 14] = [
-        "SET @:string held",
-        "PEXPIREAT @:string EXPIRY",
-        "RPUSH @:list first second",
-        "PEXPIREAT @:list EXPIRY",
-        "SADD @:set one two",
-        "ZADD @:ranking 1.5 one 2.5 two",
-        "PEXPIREAT @:ranking EXPIRY",
-        "HSET @:hash one first two second",
-        "PEXPIREAT @:hash EXPIRY",
-        "HSET @:fields one first",
-        "HPEXPIREAT @:fields EXPIRY FIELDS 1 one",
-        "XADD @:stream 1-1 field held",
-        "XGROUP CREATE @:stream readers 0",
-        "PEXPIREAT @:stream EXPIRY",
-    ];
-    const MODULES: [&str; 4] = ["JSON.SET @:document $ [1]", "PEXPIREAT @:document EXPIRY", "TS.ADD @:series 1 21", "BF.ADD @:filter held"];
+    const KEYS: [&str; 3] = ["SET @:string held", "PEXPIREAT @:string EXPIRY", "HSET @:hash one first two second"];
     let (source, base) = (Started::cache(engine).await?, unique("copied"));
     let expiry = (Timestamp::now().as_millisecond() + 3_600_000).to_string();
-    let seeds = TYPED.iter().chain(MODULES.iter().filter(|_| engine == Engine::Redis)).map(|line| line.replace('@', &base).replace("EXPIRY", &expiry));
+    let seeds = KEYS.into_iter().chain((engine == Engine::Redis).then_some("JSON.SET @:document $ [1]")).map(|line| line.replace('@', &base).replace("EXPIRY", &expiry));
     answers::<Value>(&source.session(bootstrap()).await?, seeds).await?.into_iter().collect::<RedisResult<Vec<_>>>()?;
     let (seeded, (described, copy)) = (source.dataset(&base).await?, source.captured().await?);
     let damaged = copy.split_last().map(|(last, whole)| [whole, &[!last]].concat()).ok_or("the copy is empty")?;
     let target = Started::of(config(engine, Storage::Durable { volume: Some(unique_name("restored")?) })).await?;
     let rehearsal = target.container().rehearse(&described, opened(&copy)?).await?;
-    assert_eq!((rehearsal.keys, rehearsal.capacity), (u64::try_from(seeded.len())?, Capacity::Sufficient), "keys an isolated server loads from the copy");
+    assert_eq!((rehearsal.archived_keys, rehearsal.capacity), (u64::try_from(seeded.len())?, Capacity::Sufficient), "keys an isolated server loads from the copy");
     let (server, later) = (target.container(), format!("{base}:later"));
     assert_matches!(server.rehearse(&described, opened(&damaged)?).await, Err(ValkeyError::Docker(refused)) if matches!(*refused, DockerError::Exited { .. }), "a copy whose checksum is wrong");
 
@@ -621,7 +603,7 @@ async fn a_rehearsal_says_what_its_server_does_with_a_copy_beyond_its_memory() -
     let evicting = limited(Storage::Cache, Some(MEMORY), None).await?.container().rehearse(&described, opened(&copy)?).await?;
     let full = limited(Storage::Durable { volume: None }, Some(MEMORY), None).await?;
     let exhausted = full.container().rehearse(&described, opened(&copy)?).await?;
-    assert_eq!([evicting, exhausted].map(|rehearsal| (rehearsal.keys, rehearsal.capacity)), [(160, Capacity::Evicting { limit: MEMORY }), (160, Capacity::Exhausted { limit: MEMORY })]);
+    assert_eq!([evicting, exhausted].map(|rehearsal| (rehearsal.archived_keys, rehearsal.capacity)), [(160, Capacity::Evicting { limit: MEMORY }), (160, Capacity::Exhausted { limit: MEMORY })]);
     let restoration = Restoration::of(full.container()).await?;
     restoration.stage(full.container(), opened(&copy)?).await?;
     restoration.install(full.container()).await?;

@@ -1,5 +1,5 @@
 use core::{convert, num::NonZero, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,21 +12,20 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::api;
-use zirbana::app::process::{Live, Probed, Process, UnknownPort};
+use zirbana::app::process::{AppProcess, Live, UnknownPort};
 use zirbana::app::source::Source;
 use zirbana::declaration::Lookup;
 use zirbana::errors::grouped;
 use zirbana::quantities::Cpus;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_docker::containers::health::check;
-use zirbana_kubernetes::program::{Exposure, File, Listener, Login, Mount, Probe, Program, Protocol, User, Workload};
+use zirbana_kubernetes::Namespace;
+use zirbana_kubernetes::program::{Exposure, File, Listener, Login, Mount, Probe, Program, Protocol, User};
 use zirbana_kubernetes::tasks::{Attempt, Progress};
 use zirbana_kubernetes::versions::{self, PodStatus};
-use zirbana_kubernetes::{KubernetesError, Namespace, ObjectName};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Run;
 use zirbana_registry::{Client, PinnedImage};
-use zirbana_reverse_proxy::traefik;
 use zirbana_service_manager::runs::{Dispatch, Outcome};
 use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::ServiceIdentity;
@@ -34,19 +33,18 @@ use zirbana_telemetry::ServiceIdentity;
 use super::image::Runnable;
 use super::{Attempts, Presence, Resumed, Runtime, Version};
 use crate::DeploymentError;
-use crate::clusters::{claim_name, named_version, service_name, version};
+use crate::clusters::claim_name;
 use crate::containers::volumes::claims;
 use crate::definition::values::Inputs;
 use crate::errors::refused;
-use crate::host::ownership::Component;
+use crate::host::ownership::{Component, named_version, service_name, version};
 use crate::network::connectivity::{self, Connectivity};
-use crate::network::ingress::Backend;
 use crate::observation::workload;
 use crate::operator::{Claimed, Operator};
+use crate::state::Claim;
 use crate::state::release::ReleaseVersion;
 use crate::state::replicas::{Copies, Member};
 use crate::state::volumes::{StoredVolume, VolumeSource, Volumes};
-use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -110,12 +108,6 @@ impl Runtime for PodRuntime<'_> {
         Ok(name.to_owned())
     }
 
-    fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, _: &BTreeSet<NonZero<u16>>, _: &Snapshot) -> Vec<(String, Member)> {
-        let counted = Copies { wanted: copies, ready: 0, .. };
-        let name = version(&self.namespace, &run.process, release).name;
-        vec![(name, Member::starting(run, release, self.cluster.clone().into(), counted, BTreeMap::new()))]
-    }
-
     async fn room(&self, copy: Option<&String>, run: &Run<()>, release: &ReleaseVersion<'_>) -> Result<Option<usize>, DeploymentError> {
         let Some(image) = release.published(&self.cluster.clone().into()) else { return Ok(None) };
         let version = copy.map_or_else(|| Ok(version(&self.namespace, &run.process, release.release)), |name| self.version(name))?;
@@ -126,7 +118,7 @@ impl Runtime for PodRuntime<'_> {
     async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError> {
         let rollout = self.version(copy)?.observe().await?;
         let started = |pods: &[PodStatus]| pods.first().map_or_else(Timestamp::now, |pod| pod.created);
-        Ok(rollout.map(|rollout| Presence { is_active: rollout.available > 0, started: Some(started(&rollout.pods)), id: copy.to_owned() }))
+        Ok(rollout.map(|rollout| Presence { is_active: rollout.available > 0, started: Some(started(&rollout.pods)) }))
     }
 
     async fn resume(&self, copy: &str, member: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError> {
@@ -139,22 +131,11 @@ impl Runtime for PodRuntime<'_> {
     async fn adopt(&self, version: &Version, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError> {
         let (running, program) = (self.version(name)?, self.program(version, Some(member)).await?);
         let (current, rollout) = (running.workload(&program), running.observe().await?);
-        let runs = |workload: &Workload| rollout.as_ref().is_some_and(|rollout| rollout.runs(workload));
-        if runs(&current) {
-            return Ok(true);
-        }
-        let turned = |listener: Listener| Listener { exposure: if listener.exposure == Exposure::Cluster { Exposure::Nodes } else { Exposure::Cluster }, ..listener };
-        let fits = runs(&running.workload(&Program { listener: program.listener.map(turned), ..program }));
+        let fits = rollout.is_some_and(|rollout| rollout.runs(&current));
         if fits && applies {
             running.apply(current, wanted(member)).await?;
         }
         Ok(fits)
-    }
-
-    async fn backend(&self, copy: &str, listener: (NonZero<u16>, traefik::Protocol), places: &BTreeSet<ComputeTarget>, connectivity: &Connectivity<'_>) -> Result<Backend, DeploymentError> {
-        let missing = || KubernetesError::Absent { object: ObjectName { kind: "Service".to_owned(), name: copy.to_owned() } };
-        let backends = self.version(copy)?.backends().await?.ok_or_else(missing)?;
-        Backend::clustered(copy, &self.cluster, listener, &backends.nodes, places, connectivity)
     }
 
     async fn discard(&self, copy: &str) -> Result<(), DeploymentError> {
@@ -182,8 +163,8 @@ impl Operator<'_> {
         let processes = clustered.flat_map(|(run, cluster)| {
             let app = self.document.apps.find(&run.process.app);
             let is_built = app.is_some_and(|app| !matches!(app.source, Source::Image(_)));
-            let files = app.and_then(|app| Some((app, app.process(&run.process.process)?))).into_iter();
-            let files = files.flat_map(|(app, process)| app.files.iter().filter(|(path, _)| !process.files.contains_key(*path)).chain(&process.files));
+            let files = app.and_then(|app| app.process(&run.process.process)).into_iter();
+            let files = files.flat_map(|AppProcess { app, process, .. }| app.files.iter().filter(|(path, _)| !process.files.contains_key(*path)).chain(&process.files));
             let is_owned = |owner: &str| !owner.split(':').all(|name| matches!(name, "0" | "root"));
             let owned = files.filter_map(|(path, file)| Some((path, file.owner.as_ref()?))).find(|(_, owner)| is_owned((*owner).as_ref()));
             let reasons = [
@@ -202,12 +183,26 @@ impl Operator<'_> {
 // --- [PROGRAMS]
 
 pub(crate) fn outline(app: &App, run: &Run<()>, image: PinnedImage, config: &ImageConfig, exposure: Exposure, volumes: &Volumes) -> Result<Program, DeploymentError> {
-    let protocol = match app.process(&run.process.process).map(Process::protocol) {
+    const INTERVAL: Duration = Duration::from_secs(2);
+    let protocol = match app.process(&run.process.process).map(|process| process.protocol()) {
         Some(api::Protocol::Http1) | None => Protocol::Http1,
         Some(api::Protocol::Http2) => Protocol::Http2,
     };
-    let lasting = (!run.trigger.is_task()).then_some(run);
     let unasked = |unknown: UnknownPort| refused(&run.address(), unknown);
+    let lasting = (!run.trigger.is_task()).then_some(&run.keep);
+    let readiness = lasting.and_then(|keep| match &keep.ready {
+        Some(ready) => Some(ready.check(run.port).map(|check| Probe { check, interval: INTERVAL, .. })),
+        None => check(config).map(|check| {
+            let HealthConfig { timeout, retries, .. } = config.healthcheck.clone().unwrap_or_default();
+            let timeout = timeout.and_then(|nanoseconds| u64::try_from(nanoseconds).ok()).filter(|nanoseconds| *nanoseconds > 0);
+            let failures = retries.and_then(|retries| NonZero::new(u16::try_from(retries).ok()?));
+            Ok(Probe { check, interval: INTERVAL, timeout: timeout.map_or(Duration::from_secs(30), Duration::from_nanos), failures: failures.unwrap_or(const { NonZero::new(3).unwrap() }), .. })
+        }),
+    });
+    let liveness = lasting.and_then(|keep| Some((keep.live.as_ref()?, keep.start_timeout))).map(|(Live { probe, every, within, failures }, delay)| {
+        let failures = NonZero::<u16>::try_from(*failures).unwrap_or(NonZero::<u16>::MAX);
+        probe.check(run.port).map(|check| Probe { check, interval: (*every).into(), delay: delay.into(), timeout: (*within).into(), failures })
+    });
     let mounts = run.mounts.iter().map(|(path, volume)| {
         let source = volumes.declared(volume).map_or_else(|| VolumeSource::whole(claim_name(volumes, volume)), StoredVolume::source);
         (path.to_string(), Mount { claim: source.volume, folder: source.subpath, read_only: source.read_only })
@@ -216,9 +211,9 @@ pub(crate) fn outline(app: &App, run: &Run<()>, image: PinnedImage, config: &Ima
         image,
         command: run.command(&app.source)?,
         listener: run.port.map(|port| Listener { port, protocol, exposure, drain: run.keep.drains_within().into() }),
-        readiness: lasting.map(|run| readiness(run, config)).transpose().map_err(unasked)?.flatten(),
-        ready_within: lasting.map(|run| run.keep.starts_within().into()),
-        liveness: lasting.map(liveness).transpose().map_err(unasked)?.flatten(),
+        readiness: readiness.transpose().map_err(unasked)?,
+        ready_within: lasting.map(|keep| keep.start_timeout.into()),
+        liveness: liveness.transpose().map_err(unasked)?,
         stop: Stop { signal: run.keep.stop.signal, within: run.keep.stop.within.into() },
         user: user(config),
         memory: run.memory.map(|memory| memory.0),
@@ -227,27 +222,6 @@ pub(crate) fn outline(app: &App, run: &Run<()>, image: PinnedImage, config: &Ima
         mounts: mounts.collect(),
         ..
     })
-}
-
-fn readiness(Run { keep, port, .. }: &Run<()>, image: &ImageConfig) -> Result<Option<Probe>, UnknownPort> {
-    const INTERVAL: Duration = Duration::from_secs(2);
-    Ok(match &keep.ready {
-        Some(ready) => Some(Probe { check: ready.probe.check(*port)?, interval: INTERVAL, .. }),
-        None => check(image).map(|check| {
-            let HealthConfig { timeout, retries, .. } = image.healthcheck.clone().unwrap_or_default();
-            let timeout = timeout.and_then(|nanoseconds| u64::try_from(nanoseconds).ok()).filter(|nanoseconds| *nanoseconds > 0);
-            let failures = retries.and_then(|retries| NonZero::new(u16::try_from(retries).ok()?));
-            Probe { check, interval: INTERVAL, timeout: timeout.map_or(Duration::from_secs(30), Duration::from_nanos), failures: failures.unwrap_or(const { NonZero::new(3).unwrap() }), .. }
-        }),
-    })
-}
-
-fn liveness(Run { keep, port, .. }: &Run<()>) -> Result<Option<Probe>, UnknownPort> {
-    let live = keep.live.as_ref().map(|Probed { probe, times: Live { every, within, failures } }| {
-        let failures = NonZero::<u16>::try_from(*failures).unwrap_or(NonZero::<u16>::MAX);
-        Ok(Probe { check: probe.check(*port)?, interval: (*every).into(), delay: keep.starts_within().into(), timeout: (*within).into(), failures })
-    });
-    live.transpose()
 }
 
 fn user(image: &ImageConfig) -> Option<User> {

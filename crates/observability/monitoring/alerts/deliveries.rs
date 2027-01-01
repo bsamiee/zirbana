@@ -1,10 +1,8 @@
 use core::cmp::max_by_key;
-use core::{fmt, iter, slice, time::Duration};
+use core::{fmt, future::ready, iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::join_all;
-use futures::stream::{self, Stream};
-use itertools::Itertools;
+use futures::stream::{self, Stream, TryStreamExt};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
@@ -13,15 +11,14 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 use zirbana_telemetry::storage::{StoreError, UnixNanos};
 
-use super::AlertIdentity;
-use super::occurrences::{Occurrence, named, revise};
+use super::occurrences::{Occurrence, merge, stored};
 use super::receivers::{DeliveryError, Notification, Receiver};
+use super::{AlertIdentity, Evaluation};
 use crate::storage::{MonitoringStore, contents};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Recipient {
     pub receiver: String,
     pub firing: Delivery,
@@ -34,16 +31,15 @@ impl Recipient {
     pub(super) fn merged(self, other: Self) -> Self { Self { firing: self.firing.merged(other.firing), recovery: self.recovery.into_iter().chain(other.recovery).reduce(Delivery::merged), ..self } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Delivery {
     #[serde(rename = "delivery")]
     pub id: Uuid,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub queued: Timestamp,
     pub state: DeliveryState = DeliveryState::Pending,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub at: Timestamp,
     pub attempts: u32 = 0,
     pub in_doubt: bool = false,
@@ -94,10 +90,9 @@ impl fmt::Display for Delivery {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display(rename_all = "lowercase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum DeliveryState {
     #[display("sending until")]
     Sending,
@@ -109,9 +104,8 @@ pub enum DeliveryState {
     Accepted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Withheld {
     #[display("acknowledged")]
     Acknowledged,
@@ -130,9 +124,8 @@ pub struct DeliveryReport {
     pub failures: Vec<DeliveryFailure>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("`{receiver}` may have had delivery {delivery} for occurrence {occurrence} before. Sending it again may have caused a duplicate.")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Resend {
     pub receiver: String,
     pub delivery: Uuid,
@@ -150,62 +143,45 @@ pub struct DeliveryFailure {
 }
 
 impl DeliveryFailure {
-    pub fn retry_at(&self) -> Option<Timestamp> {
-        let is_displaced = matches!(self.source, DeliveryError::Unrecorded { source: None, .. });
-        (self.delivery.is_owed() && !is_displaced).then_some(self.delivery.at)
-    }
+    pub fn retry_at(&self) -> Option<Timestamp> { self.delivery.is_owed().then_some(self.delivery.at) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
-    pub async fn deliver_to(&self, definition: &str, receivers: &[Receiver], now: Timestamp) -> Result<DeliveryReport, StoreError> {
-        let reports = join_all(receivers.iter().map(|receiver| self.deliver(definition, receiver, now))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(reports.into_iter().fold(DeliveryReport::default(), |DeliveryReport { accepted, resent, failures }, next| DeliveryReport {
-            accepted: accepted + next.accepted,
-            resent: iter::chain(resent, next.resent).collect(),
-            failures: iter::chain(failures, next.failures).collect(),
-        }))
-    }
-
     pub fn deliver_when_due(&self, definition: &str, receiver: &Receiver) -> impl Stream<Item = Result<DeliveryReport, StoreError>> {
         const RESOLUTION: Duration = Duration::from_secs(1);
-        stream::unfold(Duration::ZERO, async move |pause| {
+        let reports = stream::unfold(Duration::ZERO, async move |pause| {
             sleep(pause).await;
-            let delivering = async {
-                while due(&self.database.reader().await?, definition, receiver, Timestamp::now()).await?.is_none() {
-                    sleep(RESOLUTION).await;
-                }
-                self.deliver_to(definition, slice::from_ref(receiver), Timestamp::now()).await
-            };
-            let report = delivering.await;
-            let pause = if report.is_ok() { Duration::ZERO } else { 60 * RESOLUTION };
+            let report = self.deliver_to(definition, receiver, Timestamp::now()).await;
+            let pause = if report.is_ok() { RESOLUTION } else { 60 * RESOLUTION };
             Some((report, pause))
-        })
+        });
+        reports.try_filter(|DeliveryReport { accepted, failures, .. }| ready(*accepted > 0 || !failures.is_empty()))
     }
 
-    async fn deliver(&self, definition: &str, receiver: &Receiver, since: Timestamp) -> Result<DeliveryReport, StoreError> {
+    pub async fn deliver_to(&self, definition: &str, receiver: &Receiver, since: Timestamp) -> Result<DeliveryReport, StoreError> {
         let started = Instant::now();
         let now = || since.saturating_add(started.elapsed()).unwrap_or(Timestamp::MAX);
         let (mut report, mut sending) = (DeliveryReport::default(), Duration::ZERO);
         while sending < receiver.timeout
-            && let Some((claimed, notification)) = self.claim(definition, receiver, now()).await?
+            && let Some((notification, alert, claimed)) = self.claim(definition, receiver, now()).await?
         {
             let resend = || Resend { receiver: receiver.name.clone(), delivery: claimed.id, occurrence: notification.occurrence };
             report.resent.extend((claimed.in_doubt && !receiver.deduplicates()).then(resend));
             let sent = Instant::now();
             let outcome = receiver.send(&notification).await;
             sending += sent.elapsed();
-            let settled = self.settle(&notification, claimed.attempts, &outcome, now()).await;
+            let settled = self.settle(alert, claimed.settled(&outcome, now())).await;
             let failed = |delivery, source| DeliveryFailure { alert: notification.alert, occurrence: notification.occurrence, receiver: receiver.name.clone(), delivery, source };
             match (settled, outcome) {
-                (Ok(Some(_)), Ok(_)) => {
+                (Ok(_), Ok(_)) => {
                     report.accepted += 1;
-                    sleep(receiver.pause()).await;
+                    sleep(receiver.pause).await;
                 }
-                (Ok(Some(delivery)), Err(source)) => report.failures.push(failed(delivery, source)),
-                (unrecorded, outcome) => {
-                    report.failures.push(failed(claimed, DeliveryError::Unrecorded { outcome: outcome.map_err(Box::new), source: unrecorded.err() }));
+                (Ok(delivery), Err(source)) => report.failures.push(failed(delivery, source)),
+                (Err(source), outcome) => {
+                    report.failures.push(failed(claimed, DeliveryError::Unrecorded { outcome: outcome.map_err(Box::new), source }));
                     break;
                 }
             }
@@ -213,36 +189,38 @@ impl MonitoringStore {
         Ok(report)
     }
 
-    async fn claim(&self, definition: &str, receiver: &Receiver, now: Timestamp) -> Result<Option<(Delivery, Notification)>, StoreError> {
-        let mut transaction = self.begin().await?;
+    async fn claim(&self, definition: &str, receiver: &Receiver, now: Timestamp) -> Result<Option<(Notification, Occurrence, Delivery)>, StoreError> {
+        if due(&self.database.reader().await?, definition, receiver, now).await?.is_none() {
+            return Ok(None);
+        }
+        let mut transaction = self.database.begin().await?;
         let Some(notification) = due(&mut *transaction, definition, receiver, now).await? else { return Ok(None) };
+        let Some(alert) = stored(&mut *transaction, notification.occurrence).await? else { return Ok(None) };
+        let Some(owed) = alert.deliveries().find(|delivery| delivery.id == notification.delivery).cloned() else { return Ok(None) };
         let until = now.saturating_add(receiver.timeout.saturating_add(Duration::from_secs(5))).unwrap_or(Timestamp::MAX);
-        let claimed = advance(&mut transaction, &notification, |delivery| {
-            let in_doubt = delivery.in_doubt || delivery.state == DeliveryState::Sending;
-            Some(Delivery { state: DeliveryState::Sending, at: until, attempts: delivery.attempts.saturating_add(1), in_doubt, ..delivery.clone() })
-        });
-        let claimed = claimed.await?;
+        let in_doubt = owed.in_doubt || owed.state == DeliveryState::Sending;
+        let claimed = Delivery { state: DeliveryState::Sending, at: until, attempts: owed.attempts.saturating_add(1), in_doubt, ..owed };
+        let claimed = advance(&mut transaction, alert.clone(), claimed).await?;
         transaction.commit().await?;
-        Ok(claimed.map(|delivery| (delivery, notification)))
+        Ok(Some((notification, alert, claimed)))
     }
 
-    async fn settle(&self, notification: &Notification, attempt: u32, outcome: &Result<String, DeliveryError>, now: Timestamp) -> Result<Option<Delivery>, StoreError> {
-        let mut transaction = self.begin().await?;
-        let is_own = |delivery: &Delivery| (delivery.state, delivery.attempts) == (DeliveryState::Sending, attempt);
-        let settled = advance(&mut transaction, notification, |delivery| is_own(delivery).then(|| delivery.settled(outcome, now))).await?;
+    async fn settle(&self, alert: Occurrence, settled: Delivery) -> Result<Delivery, StoreError> {
+        let mut transaction = self.database.begin().await?;
+        let settled = advance(&mut transaction, alert, settled).await?;
         transaction.commit().await?;
         Ok(settled)
     }
 
-    pub async fn accepted(&self, alerts: &[AlertIdentity]) -> Result<BTreeSet<AlertIdentity>, StoreError> {
+    pub async fn accepted<Evidence>(&self, evaluation: &Evaluation<Evidence>) -> Result<BTreeSet<AlertIdentity>, StoreError> {
         let accepted = sqlx::query_scalar(
             "
-            SELECT value FROM json_each(?1) AS asked WHERE EXISTS (
-                SELECT 1 FROM monitoring_occurrence AS alert CROSS JOIN json_each(alert.record, '$.recipients') AS recipient
-                WHERE (definition, rule, subject) = (asked.value ->> 'definition', asked.value ->> 'rule', asked.value -> 'subject') AND recipient.value ->> '$.firing.state' = 'accepted'
+            select value from json_each(?1) as asked where exists (
+                select 1 from monitoring_occurrence cross join json_each(record, '$.recipients') as recipient where alert = asked.value and recipient.value ->> '$.firing.state' = 'accepted'
             )
             ",
         );
+        let alerts = evaluation.alerts.iter().map(|alert| evaluation.identity(alert)).collect::<Vec<_>>();
         Ok(contents(accepted.bind(Json(alerts)).fetch_all(&self.database.reader().await?).await?).into_iter().collect())
     }
 
@@ -250,10 +228,10 @@ impl MonitoringStore {
         let latest = |receiver: &Receiver| UnixNanos::from(now.saturating_sub(within.saturating_add(receiver.delay)).unwrap_or(Timestamp::MIN));
         let unaccepted = sqlx::query_scalar(
             "
-            SELECT record FROM monitoring_occurrence
-            WHERE occurrence IN (SELECT occurrence FROM monitoring_queue JOIN json_each(?1) AS asked ON receiver = asked.key AND permitted <= asked.value - hold)
-                AND record ->> '$.acknowledged' IS NULL AND NOT EXISTS (SELECT 1 FROM json_each(record, '$.recipients') WHERE 'accepted' IN (value ->> '$.firing.state', value ->> '$.recovery.state'))
-            ORDER BY opened, occurrence
+            select record from monitoring_occurrence
+            where queue <> '{}' and record ->> 'acknowledged' is null and exists (select 1 from json_each(?1) where queue -> key ->> 'permitted' <= value - (queue -> key ->> 'hold'))
+                and not exists (select 1 from json_each(record, '$.recipients') where 'accepted' in (value ->> '$.firing.state', value ->> '$.recovery.state'))
+            order by opened, occurrence
             ",
         );
         let asked = receivers.iter().map(|receiver| (receiver.id, latest(receiver))).collect::<BTreeMap<_, _>>();
@@ -261,45 +239,26 @@ impl MonitoringStore {
     }
 }
 
-pub(super) async fn hold_back(connection: &mut SqliteConnection, alerts: &[Occurrence]) -> Result<(), StoreError> {
-    let deliveries = alerts.iter().flat_map(|alert| &alert.recipients).flat_map(|(receiver, recipient)| recipient.deliveries().map(move |delivery| (receiver, delivery)));
-    let throttled = deliveries.filter(|(_, delivery)| delivery.state == DeliveryState::Throttled).map(|(receiver, delivery)| (receiver, UnixNanos::from(delivery.at))).into_grouping_map().max();
-    let throttle =
-        sqlx::query("INSERT INTO monitoring_throttle (receiver, until) SELECT key, value FROM json_each(?) WHERE TRUE ON CONFLICT (receiver) DO UPDATE SET until = max(until, excluded.until)");
-    throttle.bind(Json(throttled)).execute(connection).await?;
-    Ok(())
-}
-
 async fn due(connection: impl SqliteExecutor<'_>, definition: &str, receiver: &Receiver, now: Timestamp) -> Result<Option<Notification>, StoreError> {
     let due = sqlx::query_scalar::<_, Json<Notification>>(
         "
-        SELECT next.notification FROM monitoring_queue AS next JOIN monitoring_occurrence AS alert USING (occurrence)
-        WHERE next.receiver = ?1 AND next.due <= ?2 - next.hold AND substr(alert.definition || '/', 1, length(?3) + 1) = ?3 || '/'
-            AND NOT EXISTS (SELECT 1 FROM monitoring_throttle WHERE receiver = ?1 AND until > ?2 - next.hold)
-            AND NOT EXISTS (
-                SELECT 1 FROM monitoring_queue AS earlier JOIN monitoring_occurrence AS former USING (occurrence)
-                WHERE earlier.receiver = ?1 AND (former.definition, former.rule, former.subject) = (alert.definition, alert.rule, alert.subject)
-                    AND (former.opened, former.occurrence) < (alert.opened, alert.occurrence)
-            )
-        ORDER BY next.due, alert.through LIMIT 1
+        with queued as (
+            select opened, occurrence, through, definition, alert, queue -> ?1 as next from monitoring_occurrence where queue <> '{}' and next is not null
+        )
+        select next ->> 'notification' from queued as own
+        where max(next ->> 'permitted', next ->> 'attempt', ifnull((select until from monitoring_throttle where receiver = ?1), 0)) <= ?2 - (next ->> 'hold')
+            and substr(definition || '/', 1, length(?3) + 1) = ?3 || '/'
+            and not exists (select 1 from queued as former where former.alert = own.alert and (former.opened, former.occurrence) < (own.opened, own.occurrence))
+        order by max(next ->> 'permitted', next ->> 'attempt'), through limit 1
         ",
     );
     let due = due.bind(receiver.id.to_string()).bind(UnixNanos::from(now.saturating_sub(receiver.delay).unwrap_or(Timestamp::MIN))).bind(definition);
     Ok(due.fetch_optional(connection).await?.map(|Json(notification)| notification))
 }
 
-async fn advance(
-    connection: &mut SqliteConnection,
-    &Notification { occurrence, delivery, .. }: &Notification,
-    next: impl FnOnce(&Delivery) -> Option<Delivery>,
-) -> Result<Option<Delivery>, StoreError> {
-    let advanced = revise(&mut *connection, named(occurrence), Duration::ZERO, |stored| {
-        let mut alert = stored.into_iter().next()?;
-        let current = alert.recipients.values_mut().flat_map(|recipient| iter::once(&mut recipient.firing).chain(&mut recipient.recovery)).find(|current| current.id == delivery)?;
-        *current = next(current)?;
-        Some(alert)
-    });
-    let advanced = advanced.await?;
-    hold_back(connection, &advanced).await?;
-    Ok(advanced.iter().flat_map(Occurrence::deliveries).find(|current| current.id == delivery).cloned())
+async fn advance(connection: &mut SqliteConnection, mut alert: Occurrence, next: Delivery) -> Result<Delivery, StoreError> {
+    let deliveries = alert.recipients.values_mut().flat_map(|recipient| iter::once(&mut recipient.firing).chain(&mut recipient.recovery));
+    deliveries.filter(|delivery| delivery.id == next.id).for_each(|delivery| delivery.clone_from(&next));
+    let advanced = merge(connection, [alert], Duration::ZERO).await?;
+    Ok(advanced.iter().flat_map(Occurrence::deliveries).find(|delivery| delivery.id == next.id).cloned().unwrap_or(next))
 }

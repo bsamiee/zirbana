@@ -127,3 +127,16 @@ async fn a_host_behind_a_jump_host_follows_it_to_another_address() -> Result<(),
     assert_eq!((are_closed, [&former, &current, &web].map(Server::accepted)), ([false; 2], [1, 2, 4]), "the jump host is opened again where it was last, once for both");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_refused_jump_host_is_the_reason_why_the_host_behind_it_is_not_opened() -> Result<(), Box<dyn Error>> {
+    let (passage, web) = (server(HOST_KEY).await?, server(OTHER_KEY).await?);
+    let pool = Pool::default();
+    let jump = pool.open("jump", destination(&passage.config, None)).await?;
+    let behind = pool.open("web", destination(&web.config, Some(&jump))).await?;
+    pool.disconnect().await;
+    passage.present(key(OTHER_KEY), None);
+    assert_matches!(behind.reconnect().await, Err(SshError::Jump { source, .. }) if matches!(*source, SshError::HostKey { .. }));
+    assert_eq!([&passage, &web].map(Server::accepted), [2, 1]);
+    Ok(())
+}

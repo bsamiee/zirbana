@@ -16,7 +16,7 @@ const web = app(
         secrets: { NPM_TOKEN: secret(), DATABASE_URL: secret('STAGING_DB') },
     }),
 );
-const one = machine('one', ssh({ host: '203.0.113.7' }));
+const one = machine('one', ssh('203.0.113.7'));
 const production = environment('production', one, ingress(one, acme('ops@example.com')), route(api, { subdomain: 'api' }), {
     zone: cloudflare.zone('example.com'),
 });
@@ -181,7 +181,7 @@ MSBuild reads projects in temporary containers during planning. With declared [b
 `builds` in an environment, or in the backend for all of them, names where images are built:
 
 ```ts
-const builder = machine('builder', ssh({ host: '203.0.113.9' }));
+const builder = machine('builder', ssh('203.0.113.9'));
 const production = environment('production', one, builder, { builds: { builders: ['local', { machine: builder }], cache: 'ghcr.io/acme/shop-cache' } });
 ```
 
@@ -272,7 +272,7 @@ Without a registry, Docker retains the image on its builder. Other machines rece
 
 `builds.cache` names a repository in which builders keep finished steps for each other. An empty runner then runs only the steps whose inputs changed. Each app has a tag there for its backend, its environment and each platform, and a build reads those of the other declared environments too. The tag of a preview is read by that preview alone. The cache can contain source files.
 
-[`zirbana promote`](releases.md#021-promotion) copies the image one environment tested into the repository of another, with its capture, provenance and recorded inputs, and builds nothing. Machines pull it from the repository of their own environment. The plan reads both repositories and writes to none. It refuses an app whose build arguments, or those of an app it reads as a context, differ in the target, by name, one without an image for a platform of the target, and a target without a `registry`.
+[`zirbana promote`](releases.md#021-promotion) copies the image one environment tested into the repository of another, with its capture, provenance and recorded inputs, and builds nothing. It gets the tag for all its platforms there and the one for each of them, so a later `apply` for fewer platforms finds the tested digest. Machines pull it from the repository of their own environment. The plan reads both repositories and writes to none. It refuses an app whose build arguments, or those of an app it reads as a context, differ in the target, by name, one without an image for a platform of the target, and a target without a `registry`.
 
 Rust callers can add a stream of their own to the builders of an image, also of one for Docker without a registry. `Capture::promote` copies an image with its capture to another repository, and `Capture::retained` says what a cleanup has to keep for the images in use.
 
@@ -293,7 +293,7 @@ Each of these images stays with its platforms, its attestations and its capture.
 
 Images carry the name of their backend in the label `zirbana.backend`. Those without it stay, as somebody else made them, and the report counts them. In an environment with `backup` and a `registry`, `apply` copies the images of its PostgreSQL, Valkey and Redis servers into that registry, under the name of the backend and their digest. Machines pull such an image from its publisher and, when that fails, from the copy. So a server starts on another machine also while its publisher is out of reach or after it removed the image. Archives name the image they were made with, and `backup test` and the loading of sanitized archives find it there too. A copy stays until no archive names it and the engine runs a newer one.
 
-In the repository of `builds.cache`, the steps of apps and environments that no longer exist leave too.
+In the repository of `builds.cache`, the steps of apps and environments that no longer exist, or that keep theirs in another repository now, leave too.
 
 `--apply` removes nothing as long as one of these holds, and the report names each:
 - Somebody deploys to an environment or saves a plan for it, which can need images that no state names yet

@@ -1,4 +1,3 @@
-use core::iter;
 use core::net::{IpAddr, SocketAddr};
 use core::{num::NonZero, pin::pin, time::Duration};
 use std::collections::{BTreeSet, HashMap};
@@ -6,20 +5,21 @@ use std::path::PathBuf;
 
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
-use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum, ContainerUpdateBody, RestartPolicyNameEnum, Volume};
-use bollard::query_parameters::{ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, RestartPolicyNameEnum};
+use bollard::query_parameters::{KillContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::{TryStreamExt, future};
 use itertools::Itertools;
 use jiff::Timestamp;
+use serde::de::DeserializeOwned;
+use tokio::time::{sleep, timeout};
 
-use crate::client::{Docker, ProjectClient, filters, run_bounded};
-use crate::errors::{DockerError, allow_missing};
+use crate::client::{Docker, ProjectClient, run_bounded};
+use crate::errors::{DockerError, allow_missing, decode};
 use crate::ownership::{Label, Namespace};
 use crate::ports::{self, ContainerPort, PublishedPort};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod attachment;
 pub mod commands;
 pub mod comparison;
 pub mod connections;
@@ -61,6 +61,11 @@ impl Container {
         self.inspection.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique()
     }
 
+    pub(crate) fn recorded<T: DeserializeOwned>(&self, namespace: &Namespace, label: Label) -> Result<Option<T>, DockerError> {
+        let subject = || format!("label `{}` of container {}", namespace.key(label), self.name);
+        namespace.value(self.labels(), label).map(|recorded| decode(&subject(), recorded.as_bytes())).transpose()
+    }
+
     // --- [LIFECYCLE]
 
     pub fn stop_timeout(&self) -> Option<Duration> { u64::try_from(self.inspection.config.as_ref()?.stop_timeout?).ok().map(Duration::from_secs) }
@@ -68,7 +73,6 @@ impl Container {
     pub const fn is_active(&self) -> bool { matches!(self.state, State::Running | State::Paused | State::Restarting(_)) }
     pub fn is_completed(&self) -> bool { self.has_ended() && self.exit().is_some_and(Exit::is_success) }
     pub const fn has_restarted(&self) -> bool { self.restarts > 0 || self.finished.is_some() }
-    pub fn restarts_since(&self, earlier: &Self) -> u64 { self.restarts.checked_sub(earlier.restarts).unwrap_or(self.restarts) }
 
     pub const fn exit(&self) -> Option<&Exit> {
         match &self.state {
@@ -118,8 +122,7 @@ impl TryFrom<ContainerInspectResponse> for Container {
         let id = inspection.id.clone().ok_or_else(|| missing("ID"))?;
         let recorded = inspection.state.as_ref().ok_or_else(|| missing("state"))?;
         let state = State::read(recorded).ok_or_else(|| missing("status"))?;
-        let moment = |fact: &str, text: Option<&str>| instant(text).map_err(|source| DockerError::malformed(format!("{fact} of container {name}"), source));
-        let (started, finished) = (moment("start time", recorded.started_at.as_deref())?, moment("end time", recorded.finished_at.as_deref())?);
+        let [started, finished] = [&recorded.started_at, &recorded.finished_at].try_map(|at| instant(&format!("container {name}"), at.as_deref()))?;
         let restarts = inspection.restart_count.and_then(|count| u64::try_from(count).ok()).unwrap_or_default();
         Ok(Self { id, name, state, restarts, started, finished, inspection })
     }
@@ -174,11 +177,8 @@ impl Docker {
     pub async fn occupied_ports(&self) -> Result<BTreeSet<NonZero<u16>>, DockerError> {
         const REQUESTS: NonZero<usize> = NonZero::new(8).unwrap();
         let listed = self.containers(HashMap::new()).await?;
-        let publishes = |summary: &&ContainerSummary| matches!(summary.state, Some(ContainerSummaryStateEnum::RUNNING | ContainerSummaryStateEnum::PAUSED));
-        let (publishing, idle): (Vec<_>, Vec<_>) = listed.iter().partition(publishes);
-        let inspected = run_bounded(idle.into_iter().map(async |summary| self.container(summary_id(summary)?).await).collect(), REQUESTS).await?.into_iter().flatten().collect::<Vec<_>>();
-        let published = publishing.into_iter().flat_map(|summary| summary.ports.iter().flatten()).filter_map(|port| NonZero::new(port.public_port?));
-        Ok(published.chain(published_ports(&inspected)).collect())
+        let inspecting = listed.iter().map(async |summary| self.container(summary_id(summary)?).await);
+        Ok(published_ports(&run_bounded(inspecting.collect(), REQUESTS).await?.into_iter().flatten().collect::<Vec<_>>()))
     }
 }
 
@@ -189,19 +189,18 @@ pub(crate) fn summary_id(summary: &ContainerSummary) -> Result<&str, DockerError
     summary.id.as_deref().ok_or_else(|| DockerError::missing(format!("ID of container {}", names(summary).format(", "))))
 }
 
-pub(crate) fn instant(text: Option<&str>) -> Result<Option<Timestamp>, jiff::Error> {
-    let at = text.filter(|text| !text.is_empty()).map(str::parse::<Timestamp>).transpose()?;
+pub(crate) fn instant(subject: &str, text: Option<&str>) -> Result<Option<Timestamp>, DockerError> {
+    let at = text.filter(|text| !text.is_empty()).map(str::parse::<Timestamp>).transpose().map_err(|source| DockerError::malformed(format!("time of {subject}"), source))?;
     Ok(at.filter(|at| *at > Timestamp::UNIX_EPOCH))
 }
 
 pub(crate) fn recorded_exit(state: &ContainerState) -> Exit {
     let killed = (state.oom_killed == Some(true)).then_some(ExitCause::OutOfMemory);
-    exit(state.exit_code.unwrap_or_default(), killed.or_else(|| reported(state.error.clone())))
+    exit(state.exit_code.unwrap_or_default(), killed.or_else(|| state.error.clone().filter(|reason| !reason.is_empty()).map(ExitCause::Runtime)))
 }
 
 fn exit_code(status: i64) -> u32 { u32::try_from(status).unwrap_or(u32::MAX) }
 fn exit(status: i64, cause: Option<ExitCause>) -> Exit { Exit { status: exit_code(status), cause: cause.filter(|_| status != 0) } }
-fn reported(reason: Option<String>) -> Option<ExitCause> { reason.filter(|reason| !reason.is_empty()).map(ExitCause::Runtime) }
 
 // --- [CHANGES]
 
@@ -230,39 +229,32 @@ impl Docker {
         }
     }
 
-    async fn recover_request<T>(&self, operation: &'static str, container: &str, answer: Result<T, Error>, recovered: impl FnOnce(&Container) -> Option<T>) -> Result<T, DockerError> {
-        match answer {
-            Ok(done) => Ok(done),
-            Err(refused) => {
-                let current = self.container(container).await.ok().flatten();
-                let subject = current.as_ref().map_or(container, |current| &current.name);
-                current.as_ref().and_then(recovered).ok_or_else(|| DockerError::operation(operation, subject)(refused))
-            }
+    pub async fn terminate(&self, container: &str, within: Duration, is_idle: impl AsyncFn() -> bool) -> Result<(), DockerError> {
+        const PAUSE: Duration = Duration::from_secs(1);
+        match self.api().kill_container(container, Some(KillContainerOptions { signal: Signal::Term.to_string() })).await {
+            Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => return Ok(()),
+            asked => asked?,
         }
-    }
-}
-
-// --- [EXIT]
-
-impl Docker {
-    pub async fn wait_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
-        loop {
-            let exit = self.wait_once(container, options.clone()).await?;
-            match self.container(container).await? {
-                Some(current) if current.is_active() => (),
-                current => break Ok(current.and_then(|current| current.exit().cloned()).unwrap_or(exit)),
+        let ending = async {
+            loop {
+                sleep(PAUSE).await;
+                if !self.container(container).await?.is_some_and(|current| current.is_active()) || is_idle().await {
+                    break Ok::<_, DockerError>(());
+                }
             }
-        }
-    }
-
-    async fn wait_once(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
-        let (status, error) = match pin!(self.api().wait_container(container, options)).try_next().await {
-            Ok(Some(ended)) => (ended.status_code, ended.error.and_then(|error| error.message)),
-            Err(Error::DockerContainerWaitError { error, code }) => (code, Some(error)),
-            Ok(None) => return Err(DockerError::missing(container)),
-            Err(source) => return Err(source.into()),
         };
-        Ok(exit(status, reported(error)))
+        timeout(within, ending).await.unwrap_or(Ok(()))?;
+        self.kill(container).await
+    }
+
+    async fn recover_request<T>(&self, operation: &'static str, container: &str, answer: Result<T, Error>, recovered: impl FnOnce(&Container) -> Option<T>) -> Result<T, DockerError> {
+        let refused = match answer {
+            Ok(done) => return Ok(done),
+            Err(refused) => refused,
+        };
+        let current = self.container(container).await.ok().flatten();
+        let subject = current.as_ref().map_or(container, |current| &current.name);
+        current.as_ref().and_then(recovered).ok_or_else(|| DockerError::operation(operation, subject)(refused))
     }
 }
 
@@ -271,12 +263,8 @@ impl Docker {
 impl Docker {
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
         let Some(current) = self.container(container).await? else { return Ok(()) };
-        let (docker, id, (anonymous, _)) = (self.clone(), current.id.clone(), self.volumes_of(&current).await?);
-        let removing = async move {
-            docker.stop(&id).await?;
-            docker.remove_beside(&id, &anonymous).await
-        };
-        self.finishing(Box::pin(removing)).await
+        let docker = self.clone();
+        self.finishing(Box::pin(async move { docker.remove_after(&current, docker.stop(&current.id)).await })).await
     }
 
     pub async fn remove_stopped(&self, id: &str) -> Result<(), DockerError> {
@@ -293,16 +281,25 @@ impl Docker {
     }
 
     pub async fn wait_removed(&self, container: &str) -> Result<(), DockerError> {
-        let exit = match self.wait_once(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
+        match self.woken(container, "removed").await {
             Err(gone) if gone.status() == Some(404) => return Ok(()),
             woken => woken?,
-        };
+        }
         match self.container(container).await? {
-            Some(Container { name, state: State::Dead(_), .. }) => {
+            Some(Container { name, state: State::Dead(exit), .. }) => {
                 let failed = Error::DockerContainerWaitError { error: "another removal of it failed".to_owned(), code: exit.status.into() };
                 Err(DockerError::operation("remove container", name)(failed))
             }
             Some(_) | None => Ok(()),
+        }
+    }
+
+    async fn woken(&self, container: &str, condition: &str) -> Result<(), DockerError> {
+        let options = WaitContainerOptions { condition: condition.to_owned() };
+        match pin!(self.api().wait_container(container, Some(options))).try_next().await {
+            Ok(Some(_)) | Err(Error::DockerContainerWaitError { .. }) => Ok(()),
+            Ok(None) => Err(DockerError::missing(container)),
+            Err(source) => Err(source.into()),
         }
     }
 
@@ -313,33 +310,34 @@ impl Docker {
         }
     }
 
-    async fn remove_beside(&self, id: &str, anonymous: &[Volume]) -> Result<(), DockerError> {
-        self.remove(id).await?;
-        let removing = anonymous.iter().map(async |volume| match self.remove_observed_volume(volume).await {
-            Err(in_use) if in_use.status() == Some(409) => Ok(()),
-            removed => removed,
-        });
-        future::join_all(removing).await.into_iter().collect()
-    }
-
-    async fn volumes_of(&self, container: &Container) -> Result<(Vec<Volume>, Vec<Volume>), DockerError> {
+    async fn remove_after(&self, container: &Container, stopping: impl Future<Output = Result<(), DockerError>>) -> Result<(), DockerError> {
         let volumes = future::join_all(container.volumes().map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(volumes.into_iter().flatten().partition(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL)))
+        stopping.await?;
+        let (docker, id) = (self.clone(), container.id.clone());
+        let removing = async move {
+            docker.remove(&id).await?;
+            let anonymous = volumes.iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL));
+            let removing = anonymous.map(async |volume| match docker.remove_observed_volume(volume).await {
+                Err(in_use) if in_use.status() == Some(409) => Ok(()),
+                removed => removed,
+            });
+            future::join_all(removing).await.into_iter().collect::<Result<(), DockerError>>()
+        };
+        self.finishing(Box::pin(removing)).await
     }
 }
 
 impl ProjectClient {
+    pub async fn drain_and_remove(&self, container: &str) -> Result<(), DockerError> {
+        let Some(current) = self.container(container).await? else { return Ok(()) };
+        self.remove_after(&current, Box::pin(self.drain_and_stop(&current.id, Duration::MAX))).await
+    }
+
     pub(crate) async fn retire(&self, container: &str) -> Result<(), DockerError> {
         let Some(former) = self.container(container).await? else { return Ok(()) };
-        let (anonymous, named) = self.volumes_of(&former).await?;
-        self.drain_and_stop(&former.id, Duration::MAX).await?;
-        self.remove_beside(&former.id, &anonymous).await?;
-        let names = named.into_iter().map(|volume| volume.name).collect::<Vec<_>>();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let unused = iter::chain(filters("dangling", vec!["true".to_owned()]), filters("name", names.clone())).collect();
-        let left = self.volumes(unused).await?.into_iter().map(|volume| volume.name).filter(|name| names.contains(name)).join(" ");
+        self.drain_and_remove(&former.id).await?;
+        let looking = former.volumes().map(async |name| Ok((self.volume(name).await?.is_some() && self.volume_consumers(name).await?.is_empty()).then_some(name)));
+        let left = DockerError::gather(future::join_all(looking).await)?.into_iter().flatten().join(" ");
         if !left.is_empty() {
             tracing::warn!(container = former.name, volumes = left, "the new version stores elsewhere, so these volumes keep what the previous one stored until `docker volume rm` removes them");
         }

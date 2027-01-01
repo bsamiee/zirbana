@@ -330,21 +330,19 @@ internal static class Handlers
         (JsonElement source, JsonElement worker) = (opening.GetProperty("source"), opening.GetProperty("worker"));
         (string url, string pool, string name) = (source.GetProperty("url").GetString()!, source.GetProperty("pool_url").GetString()!, source.GetProperty("name").GetString()!);
         string message = worker.GetProperty("message").GetRawText();
-        IEnumerable<JsonProperty> stated = [.. worker.GetProperty("origin").EnumerateObject(), .. worker.EnumerateObject().Where(static part => part.NameEquals("replica"))];
-        Dictionary<string, string> environment = stated.ToDictionary(static part => $"ZIRBANA_{part.Name.ToUpperInvariant()}", static part => part.Value.GetString()!);
-        Engine engine = new() { Directory = folder, Executable = "node", Environment = environment };
+        Engine engine = new() { Directory = folder, Executable = "node" };
         try
         {
             if (row.RootElement.TryGetProperty("group", out JsonElement group))
             {
                 string[] reader = group.GetProperty("name").GetString()!.Split('/');
-                InitialPosition from = InitialPosition.At(group.GetProperty("from").GetProperty("at").GetInt64());
+                InitialPosition from = InitialPosition.At(long.Parse(group.GetProperty("from").GetString()!));
                 await engine.SubscribeAsync(
                     new StreamConnection<JsonElement>(new("postgres", url, pool, name, reader[0], false), message), reader[1], play.HandleAsync, (SubscribeOptions)Configure(new SubscribeOptions { From = from }), stop.Token);
             }
             else
             {
-                Schedule[] schedules = row.RootElement.TryGetProperty("schedules", out JsonElement planned) ? planned.Deserialize<Schedule[]>(JsonSerializerOptions.Web)! : [];
+                Schedule[]? schedules = row.RootElement.TryGetProperty("schedules", out JsonElement planned) ? planned.Deserialize<Schedule[]>(JsonSerializerOptions.Web) : null;
                 await engine.WorkAsync(
                     new QueueReceiverConnection<JsonElement>(new("postgres", url, pool, name, false), message), play.HandleAsync, (WorkOptions)Configure(new WorkOptions { Schedules = schedules }), stop.Token);
             }

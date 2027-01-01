@@ -3,8 +3,7 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build } from "#values";
-import type * as values from "#values";
+import * as values from "#values";
 
 /** Smallest and largest compute of a Neon server. */
 export type Autoscaling = { readonly min: definition.ComputeUnits; readonly max: definition.ComputeUnits };
@@ -28,12 +27,9 @@ export type PostgresOptions = {
 };
 
 /** PostgreSQL in a Neon project of its own. Its compute follows the load and suspends while nobody uses it. New servers run PostgreSQL 18 unless the instance states `major`, take queues and streams from PostgreSQL 19, and require databases without schema files. A database with queues or streams keeps its compute running. */
-export interface Postgres extends values.Declared<"neon.postgres"> {}
-
-/** PostgreSQL in a Neon project of its own. Its compute follows the load and suspends while nobody uses it. New servers run PostgreSQL 18 unless the instance states `major`, take queues and streams from PostgreSQL 19, and require databases without schema files. A database with queues or streams keeps its compute running. */
-function postgres(options: PostgresOptions): Postgres;
+function postgres(options: PostgresOptions): definition.HostedService;
 function postgres(...stated: unknown[]): unknown {
-    return build({"builder":"neon.postgres","kind":"HostedService","tag":"neon.postgres"}, stated);
+    return values.build({"builder":"neon.postgres","kind":"HostedService","tag":"neon.postgres"}, stated);
 }
 
 export const neon = { postgres };

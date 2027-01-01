@@ -14,9 +14,8 @@ use zirbana::hosting::HostedService;
 use zirbana::machine::{Capacity, Machine};
 use zirbana::provider;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Origin, Segment};
-use zirbana_accounts::Supplier;
 use zirbana_managed_databases::public_address;
-use zirbana_managed_databases::servers::{self, Capabilities, Server, Source, SourceChange};
+use zirbana_managed_databases::servers::{self, Capabilities, Source, SourceChange};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Share};
 
@@ -27,9 +26,9 @@ use crate::machines::hosts::Facts;
 use crate::network::connectivity::Connectivity;
 use crate::network::connectivity::hosts::Reported;
 use crate::operator::{Claimed, Operator};
-use crate::services::postgres::queues::exchange::messaging;
+use crate::services::postgres::queues::messaging;
 use crate::state::availability::Availability;
-use crate::state::release::{Contents, Running};
+use crate::state::release::ReleaseVersion;
 use crate::state::work::Supplied;
 use crate::state::work::servers::{AdmittedMachine, HostedDetails, HostedServer};
 use crate::state::{Identities, Snapshot};
@@ -66,9 +65,9 @@ pub(super) fn consumers(operator: &Operator<'_>, placement: &Placement, instance
     let former = state.hosted_server(&instance.address().child(Segment::Runtime)).map_or_default(|server| server.consumers.clone());
     let owing = messaging(&state.services).flat_map(|database| state.services.members(&database.instance)).filter_map(|member| member.machine.cloned()).map(ComputeTarget::from);
     let owing = owing.filter(|machine| former.contains(machine)).collect::<BTreeSet<_>>();
-    let returnable = state.released().filter_map(|(_, request)| Some((request.work_of::<Contents>()?, Running::read(request)?)));
-    let returnable = returnable.filter(|(contents, _)| contents.app.processes().any(|(name, _)| consumes(&Address::from(&contents.app.id).child(Segment::Process(name.clone())))));
-    let returnable = returnable.flat_map(|(_, running)| running.images.keys().cloned());
+    let returnable = state.released().filter_map(|(_, request)| ReleaseVersion::read(request));
+    let returnable = returnable.filter(|version| version.contents.app.processes().any(|process| consumes(&process.address())));
+    let returnable = returnable.flat_map(|version| version.images.keys().cloned());
     let present = state.copies().filter(|(owner, ..)| consumes(owner)).map(|(.., member)| member.on.clone()).chain(returnable);
     let is_declared = |target: &ComputeTarget| match target {
         ComputeTarget::Machine(id) => environment.machines.find(id).is_some(),
@@ -93,12 +92,7 @@ impl HostedServer {
         environment.machines.iter().filter(move |machine| members.contains(&machine.id) || self.consumers.contains(&machine.id.clone().into()))
     }
 
-    pub(super) fn ranges(&self) -> impl Iterator<Item = &IpNet> {
-        self.provider.terms().admits.into_iter().flatten().filter_map(|admit| match admit {
-            provider::Admission::Range(range) => Some(range),
-            provider::Admission::Runner => None,
-        })
-    }
+    pub(super) fn ranges(&self) -> impl Iterator<Item = &IpNet> { self.provider.terms().admits.into_iter().flatten().filter_map(provider::Admission::try_as_range_ref) }
 
     pub(super) async fn firewall(
         &self,
@@ -140,13 +134,15 @@ impl HostedServer {
     }
 
     fn lists_machines(&self) -> bool {
-        let is_shut = self.provider.terms().admits.is_some() && !self.ranges().any(|range| Source::Network(*range) == Source::EVERYONE);
-        is_shut && !matches!((&self.origin, &self.provider), (Origin::Existing(_), _) | (_, HostedService::AwsRds(_)))
+        !matches!(self.origin, Origin::Existing(_)) && self.provider.terms().admits.is_some() && !self.ranges().any(|range| Source::Network(*range) == Source::EVERYONE)
     }
 
     fn shared_sources(&self, environment: &Environment, state: &Snapshot) -> Result<BTreeSet<Source>, DeploymentError> {
-        let (granted, clusters) = (state.sources(self.name()), DeploymentError::collected::<_, Vec<_>>(self.clusters(environment).map(|cluster| self.cluster_ranges(cluster)))?);
-        Ok(self.ranges().copied().map(Source::Network).chain(public(&granted)).chain(clusters.into_iter().flatten()).collect())
+        let clusters = self.clusters(environment).filter_map(|cluster| if let Distribution::Kubernetes(kubernetes) = &cluster.distribution { Some((cluster, &kubernetes.egress)) } else { None });
+        let (unnamed, named): (Vec<_>, Vec<_>) = clusters.partition(|(_, egress)| egress.is_empty() && self.ranges().next().is_none());
+        DeploymentError::all(unnamed.into_iter().map(|(cluster, _)| self.unnamed(&(&cluster.id).into(), "declares no `egress`")))?;
+        let egress = named.into_iter().flat_map(|(_, egress)| egress).filter(|range| matches!(range, IpNet::V4(_)));
+        Ok(self.ranges().chain(egress).copied().map(Source::Network).chain(public(&state.sources(self.name()))).collect())
     }
 
     async fn admission(
@@ -167,14 +163,6 @@ impl HostedServer {
         Ok(sources.map(|sources| AdmittedMachine { server, sources }))
     }
 
-    fn cluster_ranges(&self, cluster: &Cluster) -> Result<Vec<Source>, DeploymentError> {
-        match &cluster.distribution {
-            Distribution::K3s(_) => Ok(Vec::new()),
-            Distribution::Kubernetes(kubernetes) if kubernetes.egress.is_empty() && self.ranges().next().is_none() => Err(self.unnamed(&(&cluster.id).into(), "declares no `egress`")),
-            Distribution::Kubernetes(kubernetes) => Ok(kubernetes.egress.iter().filter(|range| matches!(range, IpNet::V4(_))).copied().map(Source::Network).collect()),
-        }
-    }
-
     fn unnamed(&self, consumer: &Address, reason: &str) -> DeploymentError {
         refused(consumer, format!("{reason}, by which `{}` could admit it. State the address it connects from in `admits` of the server", self.instance))
     }
@@ -185,7 +173,7 @@ impl HostedServer {
 impl Operator<'_> {
     async fn machine_egress(&self, connectivity: Option<&Connectivity<'_>>, machine: &Machine, identities: Identities<'_>) -> Result<Option<BTreeSet<IpNet>>, DeploymentError> {
         let address = Address::from(&machine.id);
-        let known = connectivity.filter(|_| identities.object(&address) == identities.state.object(&address)).and_then(|connectivity| connectivity.egress(&machine.id));
+        let known = connectivity.filter(|_| identities.object(&address) == identities.state.object(&address)).and_then(|connectivity| connectivity.hosts.host(&address)?.egress.as_ref());
         match (known, &machine.capacity) {
             (Some(known), _) => Ok(Some(known.clone())),
             (None, Capacity::Ssh(login)) => {
@@ -197,14 +185,14 @@ impl Operator<'_> {
     }
 
     async fn observed_egress(&self, machine: &Machine, state: &Snapshot) -> Result<Option<BTreeSet<IpNet>>, DeploymentError> {
-        let (facts, _) = Box::pin(self.observe_host(self.open(machine, state.into()).await?, None)).await?;
+        let facts = Box::pin(self.observe_host(self.open(machine, state.into()).await?, None)).await?;
         self.supplied_egress(machine, Some(&facts), state.into()).await
     }
 
     async fn supplied_egress(&self, machine: &Machine, facts: Option<&Facts>, identities: Identities<'_>) -> Result<Option<BTreeSet<IpNet>>, DeploymentError> {
         let server = self.server(machine, identities).await?;
         let reported = Reported { facts, server: server.as_ref() };
-        let translating = self.nat_gateways(machine, reported.public(machine).as_ref()).map(|(key, _)| key).collect_vec();
+        let translating = self.nat_gateways(machine, &reported.public(machine)).map(|(key, _)| key).collect_vec();
         let is_private = translating.is_empty() && reported.is_located();
         let observed = OptionFuture::from((!translating.is_empty()).then(async || Ok::<_, DeploymentError>(self.topology(identities.state).open(identities).await?.observe(translating).await?)));
         let observed = observed.await.transpose()?.unwrap_or_default();
@@ -272,12 +260,11 @@ impl Claimed<'_> {
             return Ok(());
         }
         let service = server.service(&self.accounts).await?;
-        let servers: &dyn Supplier<Server> = &*service;
-        let is_opened = servers.capabilities().admits_everyone(&(&(sources | &arriving) - &former));
+        let is_opened = service.capabilities().admits_everyone(&(&(sources | &arriving) - &former));
         let leaving = if is_opened { BTreeSet::new() } else { former };
         self.claim.admit().await?;
-        let change = servers::Change { sources: Some(SourceChange::Adjust { admit: &arriving, withdraw: &leaving }), .. };
-        servers.settle(object, &change, Uuid::new_v4(), servers.limits().step).await?;
+        let change = servers::Change { sources: Some(SourceChange::Adjust { admit: &arriving, withdraw: &leaving }), ..servers::Change::<SourceChange<'_>>::default() };
+        service.change(object, &change, Uuid::new_v4(), service.limits().step).await?;
         let recording = self.claim.update(|state| {
             if let Some(HostedDetails { sources: Some(sources), machines, .. }) = state.serving_mut(&address, object).map(|serving| &mut serving.details) {
                 *sources = &(&*sources | &arriving) - &leaving;

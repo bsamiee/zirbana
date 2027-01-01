@@ -55,7 +55,7 @@ Programs need the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchai
 |  [03]   | `Accepted` | Provider took them. `operation` can be pending | Asks the provider about it, then the name servers |
 |  [04]   | `Served`   | Every name server answers with them            | None                                              |
 
-Programs with a scheduler of their own call `ZoneClient::advance`, which performs the step of one stage. It returns the publication to store before the next call, and a `Progress`: `Stage` to go on at once, `Wait` with the `reason` and, when the provider knows it, how long to wait, or `Done`. `collect` joins the `Progress` of many publications into the next one to act on.
+Programs with a scheduler of their own call `ZoneClient::advance`, which performs the step of one stage. It returns the publication to store before the next call, and a `Progress`: `Stage` to go on at once, `Wait` with the `reason` and, when the provider knows it, how long to wait, `Rejected` with the error of a change that the provider refused, or `Done`. After `Rejected`, the returned publication is `Unsent` again. `collect` joins the `Progress` of many publications into the next one to act on.
 
 ### [01.2]-[PROOFS_FOR_CERTIFICATES]
 
@@ -114,6 +114,8 @@ Azure DNS refuses `TXT` values outside UTF-8, and more than 4,096 characters in 
 
 `ZoneClient::records` returns what a zone holds, and `Record::content` says what each record is. `Content::Set` can be written at another provider. `Alias`, `Routed`, `Managed` and `Signing` are records that their provider alone can answer: an address of its own resource, a routing policy or health check, a record of another product or the `SOA`, and the keys of a signed zone. `Routed` names each policy as the provider does, such as `Weight` or `geo`. `Record::set` returns the record set or an error that names which of them stands there.
 
+`ZoneClient::values` gives each value at the names and types of some records, with its TTL. Without a provider, it asks the name servers of the zone.
+
 ### [02.2]-[CAPACITY]
 
 `ZoneClient::check` answers for one record set without a request: name, type, TTL, proxy, a `CNAME` at the apex, and the number and form of its values. Before an address is known, `ZoneClient::check_ttl` does so for the TTL. `Ttl::Proxied` puts addresses or a `CNAME` behind the proxy of Cloudflare, which then chooses the TTL.
@@ -142,7 +144,7 @@ Zones on Cloudflare Enterprise accept 30 seconds, and no request says which zone
 
 Cloud DNS uses the project’s change quotas. Route 53 and Cloudflare also limit the size of each change. When the records at one name exceed a transaction limit, the client refuses the whole publication before the first write. At Cloudflare, a proxy at one address applies to both address families. A publication that would leave them with different proxy settings is refused.
 
-Records at other names or of other types are never changed. If your name and type hold a value you did not publish, `publish` refuses, even when it is the value you want. The same happens when somebody edited your record. `ZoneClient::changes` compares without writing and returns each change, or that refusal.
+Records at other names or of other types are never changed. If your name and type hold a value you did not publish, `publish` refuses, even when it is the value you want. The same happens when somebody edited your record. `ZoneClient::changes` compares without writing and returns each change, or that refusal. It returns none once the zone holds the records, and none for a zone that `external` opened, as you write its records yourself.
 
 Delete such a record at the provider, or pass it to `Publication::new` as already published to take it over. State its value and TTL, with one set for each TTL at Cloudflare and DigitalOcean. At Cloudflare and Azure, a record that names another `owner` cannot be taken over. One that names none can.
 
@@ -156,7 +158,7 @@ Publications are served when every server the parent zone delegates to answers w
 
 `Delegation::read` returns what each server of the parent answers, silent ones included. `serves_zone` marks a server that holds the zone itself and answers from it, as when one provider holds parent and child on the same servers. `share` says whether the servers of a zone get all of the delegation, a part of it or none.
 
-`lifetime` is the longest time a resolver can hold that answer. It keeps the `NS` records of the parent and their addresses for their TTL. Just before that ends it can ask the zone for its own `NS` records and keep those for their TTL too, so `lifetime` is the sum of both. It is an error while a server that could state a longer one has not answered. `ds_ttl` is the TTL of a `DS` record, which has to run out as well after you removed that record.
+`lifetime` asks for the longest time a resolver can hold that answer. It keeps the `NS` records of the parent and their addresses for their TTL. Just before that ends it can ask the zone for its own `NS` records and keep those for their TTL too, so `lifetime` is the sum of both. It is an error while a server that could state a longer one has not answered. `ds_ttl` asks the parent for the TTL of a `DS` record, which has to run out as well after you removed that record.
 
 ### [04.1]-[PROXIED_ANSWERS]
 
@@ -168,7 +170,7 @@ Behind its proxy, Cloudflare answers with addresses of its own. Any that your re
 
 After `publish`, every name server is right, but resolvers and browsers can keep the former answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response. A browser can ask just before the TTL ends, and keeps the answer for at least a minute whatever its TTL, so that minute is included. For a record that leaves Cloudflare's proxy, your server has to stay reachable through the proxy for six minutes.
 
-`ZoneClient::convergence` is the report for a person. It asks each name server once, prints which one answers what, and lists each former answer with the time until which it can live.
+`ZoneClient::proofs` asks each name server of a publication once. Each `Propagation` prints which server answers what. `former_answers` of the publication lists what resolvers can still answer, with the time until which they can.
 
 If you lower the TTL before a move, wait until the old, longer one has passed. A new name can stay unknown for a while to a resolver that asked for it before.
 
@@ -176,13 +178,13 @@ If you lower the TTL before a move, wait until the old, longer one has passed. A
 
 `publish` has one deadline for everything. A failed call leaves the stored publication at the stage that is true, so the next call needs to know nothing else.
 
-If `is_rejected()` is true, the step that failed wrote nothing. A change the provider rejects goes back to `Unsent`. After any other error, some records can be written:
+If `is_rejected()` is true, the step that failed wrote nothing. A change the provider rejects goes back to `Unsent` when none of its records stand. After any other error, some records can be written:
 - `Unconfirmed` lists the records still awaiting proof with the answer of each name server, or holds the failure that kept them from being asked
-- `Partial` lists the records already written in `completed`, or says that one copy of a moving zone was written and the other one failed
+- `Partial` says that some records of the change stand, or those of one copy of a moving zone, and holds the failure of the others
 
 `kind()` tells whether to repeat the call (`TimedOut`, `ResourceBusy`), to get a right (`PermissionDenied`) or to change the records (`InvalidInput`).
 
-When somebody writes between the comparison and the write, Route 53, Cloud DNS and Azure DNS reject the change, and `publish` compares again. Cloudflare and DigitalOcean accept it, so such an edit of the same record is lost.
+After a write that failed, `publish` compares again, and goes on by itself if the zone has changed since. That is so when a part was written or an answer was lost. It is also so when somebody writes between the comparison and the write, as Route 53, Cloud DNS and Azure DNS then reject the change. Cloudflare and DigitalOcean accept it, so such an edit of the same record is lost.
 
 Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
 
@@ -192,30 +194,32 @@ To create a zone:
 1. Call `create` of the account with the domain and your owner
 2. Open the zone with the returned ID, and read its name servers with `Zone::delegation`
 3. Enter them at your registrar, or publish them in the parent zone if it is yours
-4. Wait until `Zone::share` returns `Share::Whole`, which means that every server of the parent names servers of this zone alone
+4. Wait until `Delegation::share` returns `Share::Whole`, which means that every server of the parent names servers of this zone alone
 
 For `create`, Cloudflare needs `Zone Write`, and the ID in `Account` unless the token lists one alone.
 
 If the reply to `create` is lost, call it again with the same owner at AWS, Azure and Google, and it returns the zone it made. Cloudflare and DigitalOcean record no owner, so look for the domain yourself and store its ID.
 
-Name servers of a public zone answer before the parent delegates to them. `ZoneClient::listed` asks them instead of the delegated ones, so you can fill and prove a zone first. Public name servers never answer for a private zone. Open it by its ID, and check a record with `private_resolution`. `ZoneClient::external` opens a zone whose records you write by hand at another provider.
+Name servers of a public zone answer before the parent delegates to them. `ZoneClient::listed` asks them instead of the delegated ones, so you can fill and prove a zone first. Public name servers never answer for a private zone. Open it by its ID. `publish` then ends once the provider has finished the change, as only a resolver inside its network can answer. `ZoneClient::external` opens a zone whose records you write by hand at another provider.
 
 ### [06.1]-[APEX]
 
 Resolvers can hold the delegation of a zone for the TTL of its own `NS` records, which is up to 2 days. Lower it that long before you move the domain to other name servers:
 
 ```rust
-use zirbana_dns::zones::ApexTtls;
+use std::collections::BTreeMap;
+
+use zirbana_dns::records::RecordType;
 use zirbana_dns::{DnsError, ZoneClient};
 
-pub async fn shorten_delegation(zone: &ZoneClient) -> Result<ApexTtls, DnsError> {
+pub async fn shorten_delegation(zone: &ZoneClient) -> Result<BTreeMap<RecordType, u32>, DnsError> {
     let former = zone.apex_ttls().await?;
-    zone.set_apex_ttls(ApexTtls { name_servers: 300, ..former }).await?;
+    zone.set_apex_ttls(&BTreeMap::from([(RecordType::NS, 300)])).await?;
     Ok(former)
 }
 ```
 
-`apex_ttls` reads the TTL of the `NS` and `SOA` records at the provider. `set_apex_ttls` sends the TTLs that differ and leaves the values of the records. Pass the former value to undo it. `start_of_authority` is `None` when the provider does not state it. Cloudflare changes the TTL of `NS` for zones with Foundation DNS and refuses it for others.
+`apex_ttls` reads the TTL of the `NS` and `SOA` records at the provider. `set_apex_ttls` sends the TTLs you name, as far as they differ, and leaves the values of the records. Pass the former TTLs to undo it. What the provider does not state is missing from them. Cloudflare changes the TTL of `NS` for zones with Foundation DNS and refuses it for others.
 
 ### [06.2]-[REMOVAL]
 
@@ -343,7 +347,7 @@ pub async fn point(client: &MoveClient, current: &Move, publication: Publication
 - Nothing is sent before both copies were compared
 - What was sent to one copy counts as yours in the other, as the move can bring it there without your mark
 - `challenge` gives a proof the longest TTL either copy asks for. Ask the authority once `publish` succeeded, as it can reach either
-- `is_current` is true once both copies hold the records
+- `changes` returns what is left to write in both copies
 - `Publication::carried` gives the one to go on with in another copy, such as `zones.destination` of a `Move` that has ended
 
 ### [07.6]-[TURNING_BACK]

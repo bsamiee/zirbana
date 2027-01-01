@@ -1,5 +1,5 @@
 use core::{iter, num::NonZero, pin::pin, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use axum::{Router, body::Bytes, extract::State, routing::post};
@@ -43,7 +43,7 @@ struct BatchState {
     text: &'static str,
     received: u64,
     asked: BTreeSet<&'static str>,
-    owed: BTreeMap<&'static str, usize>,
+    owed: BTreeSet<&'static str>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -81,7 +81,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 #[tokio::test]
 async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
-    let write = async |position: &str, second| store.record_journal("journal", &[entry(position, "record")], at(second), &["collector"]).await;
+    let write = async |position: &str, second| store.with_destinations(["collector"]).record_journal("journal", &[entry(position, "record")], at(second)).await;
     write("first", NOW).await?;
     let queue = async || store.read(&Query::from(QueueFilter::default()), at(NOW + 1)).await.map(|page| page.records);
     let bytes = queue().await?.first().ok_or("missing initial export queue")?.bytes;
@@ -111,7 +111,7 @@ async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_l
     let [first, second, fourth, fifth] = [1, 2, 4, 5].map(|seed| incompressible(seed, 50));
     let entries = [entry("1", &first), entry("2", &second), entry("3", &incompressible(3, 400)), entry("4", &fourth), entry("5", &fifth)];
     for read in [&entries[..4], &entries[1..]] {
-        store.record_journal("journal", read, at(NOW), &[]).await?;
+        store.record_journal("journal", read, at(NOW)).await?;
     }
     assert_eq!(store.position("journal").await?.as_deref(), Some("5"));
     let want = [vec![first, second], vec![StoreError::Oversized { signal: Signal::Logs, limit: 2_500 }.to_string()], vec![fourth], vec![fifth]];
@@ -124,10 +124,10 @@ async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_l
 async fn entries_read_before_a_failure_are_stored_and_reading_goes_on_behind_them() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     let (first, second) = (entry("1", "first"), entry("2", "second"));
-    let failed = store.follow_journal::<Failure>("journal", stream::iter([Ok(first.clone()), Err("the reader ended".into())]), &[]).await;
+    let failed = store.follow_journal::<Failure>("journal", stream::iter([Ok(first.clone()), Err("the reader ended".into())])).await;
     assert_eq!(failed.map_err(|failure| failure.to_string()), Err("the reader ended".to_owned()));
     assert_eq!(store.position("journal").await?.as_deref(), Some("1"));
-    store.follow_journal::<Failure>("journal", stream::iter([Ok(first), Ok(second)]), &[]).await?;
+    store.follow_journal::<Failure>("journal", stream::iter([Ok(first), Ok(second)])).await?;
     let want = ["first", "second"].map(|text| texts(&logs(&[], vec![line(NOW, text)])));
     assert_eq!(stored(&store).await?, want);
     Ok(())
@@ -145,36 +145,36 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
         let store = empty_store().await?;
         store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), .. })], at(0)).await?;
         let (mut now, mut held) = (NOW, Vec::<BatchState>::new());
-        for (turn, step) in steps.iter().enumerate() {
+        for step in &steps {
             match step {
                 Step::Wait(seconds) => {
                     now += seconds;
                     store.expire(at(now)).await?;
                 }
                 Step::Record { identity, text, receivers } => {
-                    let sequence = store.record(&note(text), at(now), identity.map(Uuid::from_u128), receivers).await?;
+                    let sequence = store.with_destinations(receivers.iter().copied()).record(&note(text), at(now), identity.map(Uuid::from_u128)).await?;
                     let repeated = held.iter_mut().find(|batch| (batch.identity, batch.text) == (*identity, *text));
                     assert_eq!(sequence.is_none(), repeated.is_some(), "{step:?}");
                     if let Some(batch) = repeated {
-                        batch.owed.extend(receivers.iter().filter(|receiver| !batch.asked.contains(*receiver)).map(|receiver| (*receiver, turn)));
+                        batch.owed.extend(receivers.iter().filter(|receiver| !batch.asked.contains(*receiver)));
                         batch.asked.extend(receivers);
                         batch.received = now;
                     } else {
                         held.retain(|batch| identity.is_none() || batch.identity != *identity);
-                        let (asked, owed) = (receivers.iter().copied().collect(), receivers.iter().map(|receiver| (*receiver, turn)).collect());
+                        let (asked, owed) = (receivers.iter().copied().collect(), receivers.iter().copied().collect());
                         held.push(BatchState { identity: *identity, text, received: now, asked, owed });
                     }
                 }
                 Step::Deliver(receiver) => {
                     let export = store.deliver(&exporter, receiver, at(now)).await?;
-                    let owed = held.iter_mut().filter_map(|batch| Some((batch.owed.remove(receiver)?, texts(&note(batch.text))))).collect::<BTreeMap<_, _>>().into_values().collect::<Vec<_>>();
+                    let owed = held.iter_mut().filter_map(|batch| batch.owed.remove(receiver).then(|| texts(&note(batch.text)))).collect::<Vec<_>>();
                     let sent = arrived.lock().drain(..).map(|batch| texts(&batch)).collect::<Vec<_>>();
                     assert_eq!((export.accepted, sent), (owed.len() as u64, owed), "{receiver} is sent what it is owed, oldest first");
                 }
                 Step::Abandon(receiver) => {
                     store.abandon(receiver, at(now)).await?;
                     for batch in &mut held {
-                        if batch.owed.remove(receiver).is_some() {
+                        if batch.owed.remove(receiver) {
                             batch.asked.remove(receiver);
                         }
                     }
@@ -194,7 +194,7 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
 async fn a_batch_that_arrives_again_is_a_repeat_where_its_records_state_a_time(#[case] second: u64, #[case] copies: usize) -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     for arrival in [NOW, NOW + 1] {
-        store.record(&logs(&[], vec![line(second, "started")]), at(arrival), None, &[]).await?;
+        store.record(&logs(&[], vec![line(second, "started")]), at(arrival), None).await?;
     }
     assert_eq!(stored(&store).await?.len(), copies);
     Ok(())
@@ -204,7 +204,7 @@ async fn a_batch_that_arrives_again_is_a_repeat_where_its_records_state_a_time(#
 async fn a_correction_takes_the_place_of_a_batch_that_waits_and_drops_it_where_it_is_not_sent() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     for (text, receivers) in [("first", &RECEIVERS[..]), ("corrected", &RECEIVERS[..1])] {
-        store.record(&note(text), at(NOW), Some(Uuid::nil()), receivers).await?;
+        store.with_destinations(receivers.iter().copied()).record(&note(text), at(NOW), Some(Uuid::nil())).await?;
     }
     let queues = store.read(&Query::from(QueueFilter::default()), at(NOW)).await?.records;
     let read = queues.iter().map(|queue| (queue.destination.as_str(), queue.pending, queue.dropped)).collect::<Vec<_>>();
@@ -218,7 +218,7 @@ async fn a_correction_takes_the_place_of_a_batch_that_waits_and_drops_it_where_i
 async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Failure> {
     let ((folder, store), batch) = (temporary_store()?, note("written"));
     for text in ["first", "second", "third"] {
-        store.record(&note(text), at(NOW), None, &[]).await?;
+        store.record(&note(text), at(NOW), None).await?;
     }
     let whole = [stored(&store).await?, vec![texts(&batch)]].concat();
     let mut kept = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
@@ -229,9 +229,9 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
                 let (copied, next) = temporary_store()?;
                 let path = copied.path().join("history.sqlite");
                 fs_err::copy(folder.path().join("history.sqlite"), &path)?;
-                let is_written = cancel_after(polls, TelemetryStore::new(&path).record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS)).await.is_some();
+                let is_written = cancel_after(polls, TelemetryStore::new(&path).with_destinations(RECEIVERS).record(&batch, at(NOW), Some(Uuid::nil()))).await.is_some();
                 assert!([whole.get(..3), whole.get(..)].contains(&Some(&*stored(&next).await?)), "half a batch after {polls} polls");
-                next.record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS).await?;
+                next.with_destinations(RECEIVERS).record(&batch, at(NOW), Some(Uuid::nil())).await?;
                 assert_eq!(stored(&next).await?, whole, "repeated after {polls} polls");
 
                 let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
@@ -256,13 +256,13 @@ async fn an_open_store_answers_whole_after_another_process_emptied_its_index() -
     let (folder, store) = temporary_store()?;
     let failed = |second, text| LogRecord { severity_number: 17, ..line(second, text) };
     for batch in [note("first"), logs(&[], vec![failed(NOW, "declined"), line(NOW, "paid"), failed(NOW + 1, "expired")]), note("third")] {
-        store.record(&batch, at(NOW), None, &[]).await?;
+        store.record(&batch, at(NOW), None).await?;
     }
     let failures = async || Ok::<_, Failure>(store.read(&everything(ErrorFilter::default()), at(10 * NOW)).await?.records.into_iter().filter_map(|group| group.exception.message).collect::<Vec<_>>());
     let whole = stored(&store).await?;
     assert_eq!(failures().await?, ["expired", "declined"], "a batch has more than one failure");
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
-    for table in ["source", "text", "record", "error", "resource", "usage"] {
+    for table in ["source", "text", "record", "resource"] {
         sqlx::raw_sql(AssertSqlSafe(format!("DELETE FROM telemetry_{table}"))).execute(&mut file).await?;
     }
     assert_eq!((stored(&store).await?, failures().await?), (whole, vec!["expired".to_owned(), "declined".to_owned()]));
@@ -290,8 +290,8 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_cannot_pl
     let (path, later) = (folder.path().join("history.sqlite"), NOW + 2 * AGE);
     store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), .. })], at(0)).await?;
     let thrown = |second, text| LogRecord { attributes: attributes(&[("exception.type", "Declined")]), trace_id: vec![7; 16], ..line(second, text) };
-    store.record(&logs(&[], vec![thrown(NOW, "forgotten")]), at(NOW), None, &[]).await?;
-    store.record(&logs(&[], vec![thrown(later, "written"), line(later, "beside it")]), at(later), None, &RECEIVERS).await?;
+    store.record(&logs(&[], vec![thrown(NOW, "forgotten")]), at(NOW), None).await?;
+    store.with_destinations(RECEIVERS).record(&logs(&[], vec![thrown(later, "written"), line(later, "beside it")]), at(later), None).await?;
     let known = async |opened: &TelemetryStore| {
         let (trace, contains) = (Some(Uuid::from_bytes([7; 16])), Some("written".to_owned()));
         let batches = Query::from(BatchFilter { trace, contains: contains.clone(), ..BatchFilter::default() });
@@ -328,7 +328,7 @@ async fn the_database_reclaims_pages_after_expiration() -> Result<(), Failure> {
     let empty = pages().await?;
     for index in 0..64_u128 {
         let noise = (0..64).map(|entry| line(NOW, &Uuid::from_u128(((index << 64) | entry).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835)).to_string())).collect();
-        store.record(&logs(&[], noise), at(NOW), None, &[]).await?;
+        store.record(&logs(&[], noise), at(NOW), None).await?;
     }
     let full = pages().await?;
     store.expire(at(NOW + 2 * AGE)).await?;

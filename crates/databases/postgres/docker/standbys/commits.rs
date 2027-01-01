@@ -43,12 +43,6 @@ struct Committed {
     at: Timestamp,
 }
 
-#[derive(Clone, Deserialize)]
-struct Change {
-    transaction: u32,
-    file: File,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 struct File {
     tablespace: u32,
@@ -92,7 +86,7 @@ LC_ALL=C pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --end="
     match($0, /tx: +([0-9]+),/, transaction) && transaction[1] in is_wanted {
         sub(/desc: CREATE base\//, "rel 1663/")
         for (rest = $0; match(rest, /rel ([0-9]+)\/([0-9]+)\/([0-9]+)/, file); rest = substr(rest, RSTART + RLENGTH)) {
-            line = sprintf("{\"transaction\":%s,\"file\":{\"tablespace\":%s,\"database\":%s,\"node\":%s}}", transaction[1], file[1], file[2], file[3])
+            line = sprintf("[%s,{\"tablespace\":%s,\"database\":%s,\"node\":%s}]", transaction[1], file[1], file[2], file[3])
             if (!is_printed[line]++) print line
         }
     }'
@@ -107,13 +101,12 @@ LC_ALL=C pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --end="
     let transactions = committed.iter().flat_map(|commit| &commit.transactions).map(|transaction| format!("{transaction}\n")).join("");
     let reading = written.iter().map(async |(timeline, span)| {
         let entered = Segment { timeline: *timeline, number: Segment::number_of(span.start) };
-        let first = session.run("bash", &["-ec", FIRST, "bash", &entered.to_string(), &oldest.to_string()], None).await?;
-        let first = String::from_utf8_lossy(&first).trim().parse::<Segment>().map_or(span.start, Segment::start);
-        decoded::<Change>("pg_waldump", &read(CHANGES, *timeline, first.min(span.start)..span.end, transactions.as_bytes()).await?)
+        let first = session.script(FIRST, &[&entered.to_string(), &oldest.to_string()]).await?.trim().parse::<Segment>().map_or(span.start, Segment::start);
+        decoded::<(u32, File)>("pg_waldump", &read(CHANGES, *timeline, first.min(span.start)..span.end, transactions.as_bytes()).await?)
     });
     let changes = join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
-    let relations = relations(session, &changes.iter().map(|change| change.file).collect()).await?;
-    let files = changes.into_iter().map(|change| (change.transaction, change.file)).into_group_map();
+    let relations = relations(session, &changes.iter().map(|&(_, file)| file).collect()).await?;
+    let files = changes.into_iter().into_group_map();
     let commit = |Committed { transactions, position, at }: Committed| {
         let written = transactions.iter().filter_map(|transaction| files.get(transaction)).flatten().filter(|file| file.database != 0).unique();
         let (named, unnamed) = written.partition::<Vec<_>, _>(|&file| relations.contains_key(file));

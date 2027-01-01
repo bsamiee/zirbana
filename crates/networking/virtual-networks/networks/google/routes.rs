@@ -13,8 +13,7 @@ use uuid::Uuid;
 use zirbana_accounts::google::compute_engine::{Native, identified, last, resource_path};
 use zirbana_accounts::google::{Mutation, PROVIDER, Project};
 use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier,
-    SyncStatus, uncontended,
+    Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier, uncontended,
 };
 
 use super::{discover_by_network, insert, linked, list_in_network, mark, remove};
@@ -45,7 +44,7 @@ impl Supplier<RouteTable> for Project {
     fn list(&self) -> Discovery<'_, RouteTable> {
         discover_by_network(self, |network, natives: Vec<model::Route>| {
             let owners = natives.iter().map(|native| mark(native.description.as_deref())).unique();
-            owners.map(|owner| table(network, &natives, owner, Timestamp::now())).collect()
+            owners.map(|owner| table(network, &natives, owner)).collect()
         })
     }
 
@@ -59,43 +58,33 @@ impl Supplier<RouteTable> for Project {
         let diverts = |native: &model::Route| matches!(desired(native), Some(Some(hop)) if next_hop(native).as_ref() != Some(hop));
         let rival = natives.iter().find(|native| native.tags.is_empty() && priority(native) == PRIORITY && diverts(native));
         let rival = rival.map(|native| format!("{} leads elsewhere with the highest priority", native.name.as_deref().unwrap_or_default()));
-        let found = table(wanted.network, &natives, Some(owner), Timestamp::now());
+        let found = table(wanted.network, &natives, Some(owner));
         let is_served = taggings.iter().all(Option::is_none);
         let found = found.map(|table| RouteTable { subnets: is_served.then(|| wanted.subnet.to_owned()).into_iter().collect(), ..table });
         let condition = refused.into_iter().chain(rival).next().map_or(Condition::Ready, Condition::Failed);
-        let found = Observation { condition, ..found };
-        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, ()).status() == SyncStatus::Synced))
+        Ok(Some(Observation { condition, ..found }))
     }
 
-    async fn create(&self, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let table = table(wanted.network, &[], None, Timestamp::now()).observed;
-        Ok(Submission::new(named(owner), write(self, &wanted, owner, &table).await?))
-    }
-
-    async fn apply(&self, found: &Observation<RouteTable>, wanted: &RouteTableRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        write(self, wanted, PROVIDER.owner(found)?, &found.observed).await
+    async fn apply(&self, found: &Observation<RouteTable>, request: &RouteTableRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let (owner, tag) = (request.owner, named(request.owner));
+        let (left, led): (Vec<_>, Vec<_>) = found.observed.changes(request).partition_map(|change| match change {
+            RouteChange::Delete(route) => Either::Left(route),
+            RouteChange::Write { destination, next_hop, former } => Either::Right((destination, next_hop, former.and_then(|route| route.next_hop.as_ref()))),
+        });
+        let led = led.into_iter().filter(|(_, next_hop, former)| *former != Some(*next_hop)).map(|(destination, next_hop, _)| {
+            let address = next_hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a static route needs the address of its next hop")))?;
+            let body = model::Route::new().set_description(owner).set_network(request.network).set_tags([&tag]).set_priority(PRIORITY);
+            Ok((part_name(owner, format_args!("{destination} via {address}")), body.set_dest_range(destination.to_string()).set_next_hop_ip(address.to_string())))
+        });
+        match (led.collect::<Result<Vec<_>, ProviderError>>()?.as_slice(), left.as_slice()) {
+            ([], []) => Mutations::new().then(request.members.iter().map(|machine| assign(self, machine, request.subnet, &tag))).await,
+            ([], left) => Mutations::new().then(left.iter().map(|route| remove::<model::Route>(self, &route.id))).await,
+            (led, _) => Mutations::new().then(led.iter().map(|(name, body)| insert(self, name, body.clone()))).await,
+        }
     }
 
     async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Operation, ProviderError> {
         Mutations::new().then(found.observed.routes.iter().filter(|route| route.owned).map(|route| remove::<model::Route>(self, &route.id))).await
-    }
-}
-
-async fn write(project: &Project, request: &RouteTableRequest<'_>, owner: Uuid, table: &RouteTable) -> Result<Operation, ProviderError> {
-    let tag = named(owner);
-    let (left, led): (Vec<_>, Vec<_>) = table.changes(request).partition_map(|change| match change {
-        RouteChange::Delete(route) => Either::Left(route),
-        RouteChange::Write { destination, next_hop, former } => Either::Right((destination, next_hop, former.and_then(|route| route.next_hop.as_ref()))),
-    });
-    let led = led.into_iter().filter(|(_, next_hop, former)| *former != Some(*next_hop)).map(|(destination, next_hop, _)| {
-        let address = next_hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a static route needs the address of its next hop")))?;
-        let body = model::Route::new().set_description(owner).set_network(request.network).set_tags([&tag]).set_priority(PRIORITY);
-        Ok((part_name(owner, format_args!("{destination} via {address}")), body.set_dest_range(destination.to_string()).set_next_hop_ip(address.to_string())))
-    });
-    match (led.collect::<Result<Vec<_>, ProviderError>>()?.as_slice(), left.as_slice()) {
-        ([], []) => Mutations::new().then(request.members.iter().map(|machine| assign(project, machine, request.subnet, &tag))).await,
-        ([], left) => Mutations::new().then(left.iter().map(|route| remove::<model::Route>(project, &route.id))).await,
-        (led, _) => Mutations::new().then(led.iter().map(|(name, body)| insert(project, name, body.clone()))).await,
     }
 }
 
@@ -120,13 +109,13 @@ async fn tagging(project: &Project, machine: &Machine, subnet: &str, tag: &str) 
     Ok(Some(call.set_body(tags)))
 }
 
-fn table(network: &str, natives: &[model::Route], owner: Option<Uuid>, now: Timestamp) -> Observation<RouteTable> {
+fn table(network: &str, natives: &[model::Route], owner: Option<Uuid>) -> Observation<RouteTable> {
     let is_own = |native: &model::Route| mark(native.description.as_deref()) == owner;
     let read = |native: &model::Route| {
         let at = destination(native)?;
         let is_beside = |other: &model::Route| other.name != native.name && other.dest_range == native.dest_range && (other.tags.is_empty() || other.tags == native.tags);
         let made = native.creation_timestamp.as_deref().and_then(|made| made.parse::<Timestamp>().ok());
-        let is_spreading = made.is_some_and(|made| now.duration_since(made) < SignedDuration::from_mins(1));
+        let is_spreading = made.is_some_and(|made| Timestamp::now().duration_since(made) < SignedDuration::from_mins(1));
         let gives_way = |other: &model::Route| priority(other) > priority(native) || is_own(other) && !is_spreading;
         let is_active = native.warnings.is_empty() && native.route_status.as_ref().is_none_or(|status| *status == RouteStatus::Active);
         let ready = is_active && natives.iter().filter(|other| is_beside(other)).all(gives_way);

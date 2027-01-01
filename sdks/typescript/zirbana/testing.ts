@@ -1,27 +1,14 @@
-import { realpathSync } from 'node:fs';
-import { connectionFields, read, type Reading, type Values } from '#connections';
+import { setInterval } from 'node:timers';
+import { connectionFields, type Fixture, read, type Reading, type Values } from '#connections';
 import { Engine } from '#engine';
-import { createRequests, exchange, untilAborted } from '#exchange';
+import { exchange, untilAborted } from '#exchange';
+import { EngineError } from '#failure';
 import type { FailureClass } from '#operations';
 import { type Declared, declared, mapped, shown } from '#values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [SOURCES]
-
-interface Reader<Connection extends object = object> {
-    /** Name in the definition, such as `db`. The record a test asks for can give it another. */
-    readonly key: string;
-    /** Makes a connection from the values of a lease, such as `HOST` and `PORT`. */
-    readonly read: (values: Values) => Connection;
-}
-
-/** A resource that `zirbana generate` wrote for an app, such as `fixtures.db`. */
-interface Fixture<Connection extends object = object> extends Reader<Connection> {
-    readonly request: object;
-    /** What the definition states under `local` about servers. */
-    readonly local?: object | undefined;
-}
 
 /** An app that `zirbana generate` wrote, as `fixtures.app`. */
 interface AppFixture {
@@ -30,11 +17,11 @@ interface AppFixture {
     readonly processes: Readers;
 }
 
-type Readers = Readonly<Record<string, Reader>>;
+type Readers = Readonly<Record<string, Pick<Fixture<object>, 'key' | 'read'>>>;
 
 type Builder = keyof typeof connectionFields;
 
-type Resource = Fixture | Declared<Builder>;
+type Resource = Fixture<object> | Declared<Builder>;
 
 type Resources = Readonly<Record<string, Resource>>;
 
@@ -56,13 +43,13 @@ type Control = (options?: Pick<FixtureOptions, 'signal'>) => Promise<void>;
 
 /** What a fixture gives for its source: a connection, or a record with one per member. */
 type Leased<Source, Members = unknown> =
-    Source extends Reader<infer Connection> ? Connection & Members
+    Source extends { readonly read: (values: Values) => infer Connection } ? Connection & Members
     : Source extends Declared<infer Name extends Builder> ? Reading<(typeof connectionFields)[Name]> & Members
     : Source extends AppFixture ? { readonly resources: Leased<Source['resources'], Members>; readonly processes: Leased<Source['processes'], Controls> }
     : { readonly [Name in keyof Source]: Leased<Source[Name], Members> };
 
 interface FixtureOptions<Instance extends 'shared' | 'own' = 'shared' | 'own'> {
-    /** Engine to ask. Fixtures whose engines have the same settings share one process, which ends with the program. */
+    /** Engine to ask. Each fixture starts a process of it, which ends with the fixture or the program. */
     readonly engine?: Engine | undefined;
     /** `shared` uses servers that other fixtures use too, and is the default. `own` starts servers for this fixture alone, with `stop`, `crash` and `start` on each. */
     readonly instance?: Instance | undefined;
@@ -79,7 +66,7 @@ interface Plan {
 
 interface Lease {
     readonly handle: number;
-    readonly values: { readonly [Part in 'resources' | 'processes']?: Readonly<Record<string, Values>> } & { readonly variables: Readonly<Record<string, string>> };
+    readonly values: Readonly<Record<'resources' | 'processes', Readonly<Record<string, Values>>>> & { readonly variables: Readonly<Record<string, string>> };
 }
 
 interface Refusal {
@@ -88,7 +75,7 @@ interface Refusal {
     readonly data?: string | { readonly class: FailureClass };
 }
 
-type Reply = { readonly id: number; readonly result: unknown } | { readonly id: number | null; readonly error: Refusal };
+type Reply = { readonly result: unknown } | { readonly error: Refusal };
 
 /** The engine refused a fixture, an operation on it or its release. */
 class FixtureError extends Error {
@@ -107,57 +94,34 @@ class FixtureError extends Error {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [SESSIONS]
+// --- [ENGINE]
 
-const openSession = async (engine: Engine, forget: () => void) => {
-    const { child, closed, messages, write } = await exchange(engine, 'hold').catch((error: unknown) => {
-        forget();
-        throw error;
-    });
-    const end = new AbortController();
-    const requests = createRequests<unknown>(end.signal);
-    const updateReferences = (): void => {
-        const refer = requests.isWaiting() ? process.ref : process.unref;
-        for (const handle of [child, child.stdout]) refer(handle);
-    };
-    updateReferences();
-    const readReplies = async (): Promise<never> => {
-        for await (const reply of messages as AsyncIterable<Reply>) {
-            if ('result' in reply) requests.answer(reply.id, reply.result);
-            else {
-                const refusal = new FixtureError(reply.error);
-                if (!requests.refuse(reply.id, refusal)) throw refusal;
+/** Start the engine of one fixture. It answers requests in their order, and gives back what it leased once its input ends. */
+const hold = async (engine: Engine) => {
+    const { child, closed, messages, write } = await exchange(engine, 'hold');
+    for (const handle of [child, child.stdout]) process.unref(handle);
+    return {
+        ask: async (method: 'acquire' | 'perform' | 'release', params: object): Promise<unknown> => {
+            using _waiting = setInterval(() => {}, 60_000);
+            write({ jsonrpc: '2.0', id: 1, method, params });
+            const { value: reply } = await messages.next() as IteratorResult<Reply, undefined>;
+            if (reply === undefined) {
+                child.kill();
+                await closed;
+                throw new EngineError('The engine of this fixture', child);
             }
-        }
-        throw new Error(`The engine ended with ${await closed}. It wrote the cause to standard error`);
+            if ('error' in reply) throw new FixtureError(reply.error);
+            return reply.result;
+        },
+        end: (): void => { child.stdin.end(); },
     };
-    void readReplies().catch((cause: unknown) => {
-        forget();
-        child.stdin.end();
-        end.abort(cause);
-    });
-    let last = 0;
-    return (method: 'acquire' | 'perform' | 'release', params: object): Promise<unknown> => {
-        const id = ++last;
-        const reply = requests.ask(id, () => { write({ jsonrpc: '2.0', id, method, params }); });
-        updateReferences();
-        return reply.finally(updateReferences);
-    };
-};
-
-const sessions = new Map<string, ReturnType<typeof openSession>>();
-
-const findSession = (engine: Engine): ReturnType<typeof openSession> => {
-    const environment = Object.entries(engine.environment).toSorted(([left], [right]) => (left < right ? -1 : 1));
-    const settings = JSON.stringify([engine.executable, realpathSync.native(engine.directory), environment]);
-    return sessions.getOrInsertComputed(settings, () => openSession(engine, () => { sessions.delete(settings); }));
 };
 
 // --- [REQUESTS]
 
-const describe = (name: string, resource: Resource): Fixture => {
+const describe = (name: string, resource: Resource): Fixture<object> => {
     const request = declared(resource)?.record as object | undefined;
-    if (request === undefined) return resource as Fixture;
+    if (request === undefined) return resource as Fixture<object>;
     const [[builder, { message, queue }]] = Object.entries(request) as [[Builder, { readonly message?: object; readonly queue?: { readonly message?: object } }]];
     const schema = message ?? queue?.message;
     return { key: name, request, read: (values) => read('fixture', ['', { ...connectionFields[builder], ...schema && { message: schema } }], values) };
@@ -205,30 +169,23 @@ async function fixture<const Source extends FixtureSource, Instance extends 'sha
 async function fixture(source: FixtureSource, { engine = new Engine(), instance, signal }: FixtureOptions = {}): Promise<object> {
     signal?.throwIfAborted();
     const { request, resources, processes, arrange } = plan(source);
-    const ask = await untilAborted(signal, findSession(engine));
-    const leasing = ask('acquire', { ...request, instance }) as Promise<Lease>;
-    const release = async (): Promise<void> => {
-        const { handle } = await leasing;
-        await ask('release', { handle });
-    };
-    try {
-        const { handle, values } = await untilAborted(signal, leasing);
-        const connect = (part: 'resource' | 'process', readers: Readers, leased: Lease['values']['resources'] = {}): Readonly<Record<string, object>> =>
-            Object.fromEntries(Object.entries(readers).map(([name, reader]) => {
-                const control = (operation: keyof Controls): { readonly value: Control } =>
-                    ({ value: async (options) => { await untilAborted(options?.signal, ask('perform', { handle, action: { [part]: reader.key, operation } })); } });
-                const controls = part === 'process' || instance === 'own' ? { stop: control('stop'), crash: control('crash'), start: control('start') } : {};
-                return [name, extend(reader.read(leased[reader.key] ?? {}), controls)];
-            }));
-        let releasing: Promise<void> | undefined;
-        const connected = arrange(connect('resource', resources, values.resources), connect('process', processes, values.processes));
-        const leased = extend(connected, { [Symbol.asyncDispose]: { value: () => (releasing ??= release()) } });
-        environments.set(leased, values.variables);
-        return leased;
-    } catch (cause) {
-        void release().catch(() => {});
-        throw cause;
-    }
+    await using scope = new AsyncDisposableStack();
+    const { ask, end } = await hold(engine);
+    scope.defer(end);
+    const { handle, values } = await untilAborted(signal, ask('acquire', { ...request, instance })) as Lease;
+    const connect = (part: 'resource' | 'process', readers: Readers, leased: Lease['values']['resources']): Readonly<Record<string, object>> =>
+        Object.fromEntries(Object.entries(readers).map(([name, reader]) => {
+            const control = (operation: keyof Controls): { readonly value: Control } =>
+                ({ value: async (options) => { await untilAborted(options?.signal, ask('perform', { handle, action: { [part]: reader.key, operation } })); } });
+            const controls = part === 'process' || instance === 'own' ? { stop: control('stop'), crash: control('crash'), start: control('start') } : {};
+            return [name, extend(reader.read(leased[reader.key] ?? {}), controls)];
+        }));
+    const connected = arrange(connect('resource', resources, values.resources), connect('process', processes, values.processes));
+    scope.defer(async () => { await ask('release', { handle }); });
+    const lease = scope.move();
+    const leased = extend(connected, { [Symbol.asyncDispose]: { value: () => lease.disposeAsync() } });
+    environments.set(leased, values.variables);
+    return leased;
 }
 
 /**
@@ -246,4 +203,4 @@ const variables = (leased: AsyncDisposable): Readonly<Record<string, string>> =>
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { type AppFixture, type Controls, type Fixture, fixture, FixtureError, type FixtureOptions, type FixtureSource, type Leased, type Reader, variables };
+export { type AppFixture, type Controls, fixture, FixtureError, type FixtureOptions, type FixtureSource, type Leased, variables };

@@ -8,9 +8,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
-use url::Host;
+use zirbana_reachability::paths::{Transport, Trust, unbracketed};
 
-use super::{Endpoint, Tls};
+use super::Endpoint;
 use crate::ValkeyError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,35 +27,27 @@ impl Endpoint {
     pub(crate) fn unreachable(&self, source: io::Error) -> ValkeyError { ValkeyError::Connection { host: self.host.clone(), port: self.port, source } }
 
     async fn stream(&self) -> io::Result<Pin<Box<dyn ByteStream>>> {
-        let host = match &self.host {
-            Host::Domain(name) => name.clone(),
-            Host::Ipv4(address) => address.to_string(),
-            Host::Ipv6(address) => address.to_string(),
-        };
-        let connector = self.tls.connector()?;
+        let host = unbracketed(&self.host);
         let socket = TcpStream::connect((host.as_str(), self.port.get())).await?;
         socket.set_nodelay(true)?;
-        match connector {
-            None => Ok(Box::pin(socket)),
-            Some(connector) => Ok(Box::pin(connector.connect(ServerName::try_from(host).map_err(io::Error::other)?, socket).await?)),
+        match &self.transport {
+            Transport::Plain => Ok(Box::pin(socket)),
+            Transport::Tls(trust) => Ok(Box::pin(connector(trust)?.connect(ServerName::try_from(host).map_err(io::Error::other)?, socket).await?)),
         }
     }
 }
 
-impl Tls {
-    fn connector(&self) -> io::Result<Option<TlsConnector>> {
-        let versions = || ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions().map_err(io::Error::other);
-        let trusting = match self {
-            Self::Disabled => return Ok(None),
-            Self::Platform => versions()?.with_platform_verifier().map_err(io::Error::other)?,
-            Self::Authority(bundle) => {
-                let mut roots = RootCertStore::empty();
-                CertificateDer::pem_slice_iter(bundle.as_bytes()).try_for_each(|certificate| roots.add(certificate.map_err(io::Error::other)?).map_err(io::Error::other))?;
-                (!roots.is_empty()).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "the certificate authority holds no certificate in PEM"))?;
-                versions()?.with_root_certificates(roots)
-            }
-            Self::Unverified => return Err(io::Error::new(ErrorKind::InvalidData, "no authority is known that could verify the certificate of this server. State it as `Tls::Authority`")),
-        };
-        Ok(Some(TlsConnector::from(Arc::new(trusting.with_no_client_auth()))))
-    }
+fn connector(trust: &Trust) -> io::Result<TlsConnector> {
+    let versions = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions().map_err(io::Error::other)?;
+    let trusting = match trust {
+        Trust::Public => versions.with_platform_verifier().map_err(io::Error::other)?,
+        Trust::Authority(bundle) | Trust::Server(bundle) => {
+            let mut roots = RootCertStore::empty();
+            CertificateDer::pem_slice_iter(bundle.as_bytes()).try_for_each(|certificate| roots.add(certificate.map_err(io::Error::other)?).map_err(io::Error::other))?;
+            (!roots.is_empty()).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "the certificate authority holds no certificate in PEM"))?;
+            versions.with_root_certificates(roots)
+        }
+        Trust::Unverified => return Err(io::Error::new(ErrorKind::InvalidData, "no authority is known that could verify the certificate of this server. State it as `Trust::Authority`")),
+    };
+    Ok(TlsConnector::from(Arc::new(trusting.with_no_client_auth())))
 }

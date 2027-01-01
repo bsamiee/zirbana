@@ -13,12 +13,13 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{ListParams, PostParams};
 use nonempty_collections::nev;
 use tokio::time::sleep;
+use zirbana_faults::Fault;
 use zirbana_kubernetes::claims::{AccessMode, Claim};
 use zirbana_kubernetes::program::{Mount, Probe, Program};
 use zirbana_kubernetes::proposal::Finding;
-use zirbana_kubernetes::versions::{PodState, Progress, Version};
+use zirbana_kubernetes::versions::{Progress, Version};
 use zirbana_kubernetes::{KubernetesError, Obstacle};
-use zirbana_kubernetes_tests::{SharedCluster, cut_after, deadline, eventually, project, start, unique, wait_for};
+use zirbana_kubernetes_tests::{SharedCluster, behind, deadline, eventually, project, start, unique, wait_for};
 use zirbana_service_manager::supervision::{Check, Stop};
 
 use crate::host::{claim, give_word};
@@ -52,8 +53,8 @@ async fn copies_that_leave_have_stopped_once_the_version_is_smaller_or_gone() ->
     let version = namespace.version("worker", "r1");
     let slow = Program { stop: Stop { signal: None, within: Duration::from_secs(20) }, ..shared.program("trap 'sleep 2; exit 0' TERM; sleep 300 & wait") };
     start(&version, version.workload(&slow), 3).await?;
-    let started = version.observe().await?.map_or_default(|rollout| rollout.pods.into_iter().map(|pod| (pod.node.is_some(), pod.state)).collect::<Vec<_>>());
-    assert_eq!(started, vec![(true, PodState::Ready); 3]);
+    let started = version.observe().await?.map_or_default(|rollout| rollout.pods.into_iter().map(|pod| (pod.node.is_some(), pod.progress)).collect::<Vec<_>>());
+    assert_eq!(started, vec![(true, Progress::Ready); 3]);
 
     version.resize(1).await?;
     version.wait_ready(deadline()).await?;
@@ -87,7 +88,7 @@ async fn a_copy_makes_way_for_the_next_one_where_one_pod_alone_can_mount_their_c
 #[tokio::test]
 async fn every_right_a_login_lacks_is_known_before_its_namespace_exists() -> Result<(), Box<dyn Error + Send + Sync>> {
     let shared = SharedCluster::of_this_run().await?;
-    let namespace = shared.login("limited").await?.namespace(unique("later"), project("shop")?);
+    let namespace = shared.login("limited")?.namespace(unique("later"), project("shop"));
     let version = namespace.version("web", "r1");
     let program = Program { variables: [("GREETING".to_owned(), b"hello".to_vec().into())].into(), ..shared.web("page") };
 
@@ -112,9 +113,9 @@ async fn a_quota_too_small_for_all_copies_is_known_before_the_start() -> Result<
     let program = Program { memory: NonZero::new(64 << 20), ..shared.web("page") };
     let refused = version.propose(&version.workload(&program), 2).await?;
     let quotas = refused.iter().filter_map(|finding| if let Finding::Limited(room) = finding { Some((room.object.name.as_str(), room.copies)) } else { None });
-    assert_eq!((quotas.collect::<Vec<_>>(), refused.iter().any(Finding::prevents_start)), (vec![(QUOTA, 1)], true));
+    assert_eq!(quotas.collect::<Vec<_>>(), [(QUOTA, 1)]);
     let accepted = version.propose(&version.workload(&program), 1).await?;
-    assert!(!accepted.iter().any(Finding::prevents_start), "{accepted:?}");
+    assert_eq!([&refused, &accepted].map(|findings| findings.iter().any(Finding::prevents_start)), [true, false], "{refused:?} for 2 copies, {accepted:?} for 1");
 
     let room = async || Ok::<_, KubernetesError>(next.room(&next.workload(&program)).await?.map(|room| room.copies));
     let before = room().await?;
@@ -143,7 +144,7 @@ async fn whoever_asks_later_learns_why_a_version_never_starts_and_waits_for_one_
     broken.resize(1).await?;
     let image = format!("127.0.0.1:9/missing@sha256:{:064x}", 1).parse()?;
     missing.apply(missing.workload(&Program { image, ..shared.web("page") }), 1).await?;
-    let interrupted = cut_after(&namespace, 1).version(&cut.program, &cut.id);
+    let interrupted = behind(&namespace, &Fault::Unreachable.at(1)).version(&cut.program, &cut.id);
     assert_matches!(interrupted.apply(cut.workload(&probed("true")), 1).await, Err(KubernetesError::Fenced(_)));
     let progress = join_all(versions.iter().map(concluded)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
     assert_matches!(&*progress, [
@@ -175,10 +176,10 @@ async fn a_start_that_was_cut_at_any_request_is_finished_by_the_next() -> Result
     let program = Program { variables: BTreeMap::from([("GREETING".to_owned(), b"hello".to_vec().into())]), ..shared.web("page") };
     let starts = (0..8).map(async |changes| {
         let version = namespace.version("web", format!("r{changes}"));
-        let cut = cut_after(&namespace, changes).version(&version.program, &version.id);
+        let cut = behind(&namespace, &Fault::Unreachable.at(changes)).version(&version.program, &version.id);
         let is_whole = start(&cut, cut.workload(&program), 1).await.is_ok();
         start(&version, version.workload(&program), 1).await?;
-        let backends = version.backends().await?.ok_or("the version has no service")?;
+        let backends = version.backends().await?;
         Ok::<_, Box<dyn Error + Send + Sync>>((is_whole, backends.cluster.is_empty()))
     });
     let started = join_all(starts).await.into_iter().collect::<Result<Vec<_>, _>>()?;

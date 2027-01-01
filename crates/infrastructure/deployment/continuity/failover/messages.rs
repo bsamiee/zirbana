@@ -2,26 +2,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana_jobs::postgres::restoration::{Conflict, Participant, RelayProgress, SentMessage, conflicts};
+use zirbana_jobs::postgres::restoration::{Conflict, Replacement, SentMessage, conflicts};
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_postgres::docker::{Divergence, OfflineServer};
+use zirbana_postgres::docker::{Divergence, IsolatedServer};
 
 use crate::DeploymentError;
-use crate::continuity::recovery::queues::{partners, recorded, relays_in};
+use crate::continuity::recovery::queues::{partners, relays_in};
+use crate::errors::failure::report;
 use crate::operator::Operator;
-use crate::services::postgres::queues::exchange::homes;
+use crate::services::postgres::queues::homes;
 use crate::state::Snapshot;
 use crate::state::work::continuity::Database;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq, derive_more::Display)]
+#[serde(tag = "kind")]
 #[schemars(rename = "DivergedMessages")]
 pub enum Messages {
     #[display("{receiver} accepted messages {} for {queue} from {database}, whose rows only the former writer has", ranges(positions))]
@@ -38,36 +36,40 @@ pub enum Messages {
     },
 }
 
-struct Former {
-    progress: RelayProgress,
-    sent: Vec<SentMessage>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    pub(super) async fn compare_messages(&self, state: &Snapshot, instance: &Name, divergence: &Divergence, server: OfflineServer<'_>) -> Result<Vec<Messages>, DeploymentError> {
+    pub(super) async fn compare_messages(&self, state: &Snapshot, instance: &Name, divergence: &Divergence, server: IsolatedServer<'_>) -> Result<Vec<Messages>, DeploymentError> {
         let placement = state.intent(self)?;
         let is_own = |database: &Database| *database.instance == *instance;
-        let (own, others) = (recorded(state).filter(is_own).collect(), partners(&placement, state, is_own));
+        let (own, others) = (state.services.databases().map(|(database, _)| database).filter(is_own).map(|database| database.name).collect::<BTreeSet<_>>(), partners(&placement, state, is_own));
         let transactions = divergence.commits.iter().map(|commit| commit.transaction).collect::<Vec<_>>();
-        let formers = if transactions.is_empty() { BTreeMap::new() } else { formers(server, instance, own, &transactions).await? };
-        if formers.is_empty() {
+        let relays = if transactions.is_empty() { BTreeMap::new() } else { relays_in(server, |name| own.contains(name)).await? };
+        if relays.is_empty() {
             return Ok(Vec::new());
         }
+        let sent_since = Schema::default().sent_since_statement(&transactions);
+        let reading = stream::iter(relays).then(async |(name, progress)| {
+            let sent = server.read::<SentMessage>(&name, &sent_since).await?;
+            Ok::<_, DeploymentError>((Database { instance: instance.clone().into(), name }, (progress, sent)))
+        });
+        let formers = reading.try_collect::<BTreeMap<_, _>>().await?;
         let (mut serving, mut unread) = (BTreeMap::new(), Vec::new());
-        for database in formers.keys().chain(&others) {
+        for database in others.iter().chain(formers.keys()) {
             match self.relay_progress(state, database).await {
                 Ok(progress) => serving.extend(progress.map(|progress| (database.clone(), progress))),
                 Err(silent) => unread.push(Messages::Unread { database: Some(database.clone()), reason: silent.to_string() }),
             }
         }
 
-        let replaced = formers.iter().map(|(database, former)| (database.clone(), Participant::Restored { former: Some(former.progress.clone()), copy: serving.get(database) }));
-        let others = serving.iter().filter(|(database, _)| !formers.contains_key(*database)).map(|(database, progress)| (database.clone(), Participant::Serving(progress.clone())));
-        let participants = replaced.chain(others).collect::<BTreeMap<_, _>>();
+        let holders = serving.keys().cloned().collect::<Vec<_>>();
+        let replacing = formers.into_iter().map(|(database, (progress, sent))| {
+            let (origin, after) = (progress.origin, serving.remove(&database));
+            ((database.clone(), Replacement { before: Some(progress), after }), (database, origin, sent))
+        });
+        let (replaced, sent): (BTreeMap<_, _>, Vec<_>) = replacing.unzip();
         let homes = homes(&placement.resources.instances);
-        let found = conflicts(&participants, &homes).into_iter().filter_map(|(database, conflict)| {
+        let found = conflicts(&replaced, &serving, &homes).into_iter().filter_map(|(database, conflict)| {
             let database = database.clone();
             Some(match conflict {
                 Conflict::Unsent { queue, receiver, positions } =>
@@ -79,30 +81,15 @@ impl Operator<'_> {
         });
         let found = found.collect::<Vec<_>>();
 
-        let unsent = stream::iter(formers.iter().filter(|(_, former)| !former.sent.is_empty())).then(async |(database, former)| {
-            let ids = former.sent.iter().map(|message| message.id).collect::<Vec<_>>();
-            let known = stream::iter(serving.keys()).then(async |holder| self.known_messages(state, holder, former.progress.origin, &ids).await);
-            let known = known.try_collect::<Vec<_>>().await?.into_iter().flatten().collect::<BTreeSet<_>>();
-            let lost = grouped::<_, _, Vec<_>>(former.sent.iter().filter(|message| !known.contains(&message.id)).map(|message| (message.queue.clone(), [message.position])));
+        let unsent = stream::iter(sent.into_iter().filter(|(.., sent)| !sent.is_empty())).then(async |(database, origin, sent)| {
+            let ids = sent.iter().map(|message| message.id).collect::<Vec<_>>();
+            let known = stream::iter(&holders).then(async |holder| self.with_queues(state.into(), holder, async |connection, schema| schema.known_messages(connection, origin, &ids).await).await);
+            let known = known.try_collect::<Vec<_>>().await?.into_iter().flatten().flatten().collect::<BTreeSet<_>>();
+            let lost = grouped::<_, _, Vec<_>>(sent.into_iter().filter(|message| !known.contains(&message.id)).map(|message| (message.queue, [message.position])));
             Ok::<_, DeploymentError>(lost.into_iter().map(|(queue, positions)| Messages::Unsent { database: database.clone(), queue, positions: joined(positions) }).collect::<Vec<_>>())
         });
         Ok(unread.into_iter().chain(found).chain(unsent.try_collect::<Vec<_>>().await?.into_iter().flatten()).collect())
     }
-
-    async fn known_messages(&self, state: &Snapshot, database: &Database, origin: Uuid, messages: &[Uuid]) -> Result<BTreeSet<Uuid>, DeploymentError> {
-        let known = self.with_queues(state.into(), database, async |connection, schema| schema.known_messages(connection, None, origin, messages).await).await?;
-        Ok(known.unwrap_or_default())
-    }
-}
-
-async fn formers(server: OfflineServer<'_>, instance: &Name, own: Vec<Database>, transactions: &[u32]) -> Result<BTreeMap<Database, Former>, DeploymentError> {
-    let sent_since = Schema::default().sent_since_statement(transactions);
-    let relays = relays_in(server, |name| own.iter().any(|database| database.name == name)).await?;
-    let reading = stream::iter(relays).then(async |(name, progress)| {
-        let sent = server.read::<SentMessage>(&name, &sent_since).await?;
-        Ok::<_, DeploymentError>((Database { instance: instance.clone().into(), name }, Former { progress, sent }))
-    });
-    reading.try_collect().await
 }
 
 fn joined(positions: Vec<i64>) -> Vec<[i64; 2]> {

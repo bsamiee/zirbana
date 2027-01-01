@@ -7,9 +7,9 @@ use serde::Deserialize;
 
 use super::observation::by_subject;
 use super::{Acquisition, Claim, Contents, Database, DatabaseSpec, LiveState, Retirement, SchemaState, ServerSpec, Settings, Subject, Tenancy, Tenants};
-use crate::extensions::{self, ExtensionChange};
+use crate::extensions::ExtensionChange;
 use crate::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
-use crate::roles::{Client, IssuedLogin, LoginState, Role, RoleChange, RoleUse, connection_limits::ConnectionLimits, privileges::Grantees, privileges::PrivilegeScope};
+use crate::roles::{IssuedLogin, LoginState, Role, RoleChange, RoleUse, connection_limits::ConnectionLimits, privileges::Grantees, privileges::PrivilegeScope};
 use crate::schema::{Declaration, Desired, execution::Approved};
 use crate::{errors::PostgresError, server::Server};
 
@@ -23,6 +23,8 @@ pub enum Refusal {
     Connections { available: i32 },
     #[display("does not exist on the server")]
     Absent,
+    #[display("exists without this owner's comment")]
+    Unowned,
     #[display("is created or adopted by more than one declaration, where one alone can own it")]
     Repeated,
     #[display("needs the name `{name}`, which PostgreSQL cuts at {MAX_IDENTIFIER_LENGTH} bytes")]
@@ -37,8 +39,6 @@ pub enum Refusal {
     OwnPrincipal { login: String },
     #[display("cannot gain or lose a declared schema once it holds objects")]
     SchemaManagement,
-    #[display("declares `{}`, where a schema reads the `.sql` files at the top of its folder alone", path.display())]
-    SchemaFile { path: PathBuf },
     #[display("declares `{statement}` in `{}`, where a schema changes no {effect}", path.display())]
     SchemaStatement { path: PathBuf, statement: String, effect: Effect },
 }
@@ -74,7 +74,7 @@ impl<Schema> DatabasePlan<'_, Schema> {
 
 impl<'spec> DatabasePlan<'spec, Declaration<'spec>> {
     fn approved(self, name: &str, schema: Option<Approved<'spec>>, tenants: Option<&Tenants<'spec>>, observed: &LiveState) -> DatabasePlan<'spec> {
-        let is_owned = tenants.and_then(|tenants| tenants.manager).is_some_and(|manager| manager.owned().is_some());
+        let is_owned = tenants.and_then(|tenants| tenants.manager).is_some_and(|manager| manager.is_owned());
         let alters_sessions = schema.as_ref().is_some_and(|schema| !schema.steps.is_empty()) || self.changes.iter().any(DatabaseChange::alters_sessions);
         let renewal = (is_owned && !self.is_created() && alters_sessions).then_some(DatabaseChange::RenewSessions);
         let sharing = tenants.into_iter().flat_map(|tenants| tenants.sharing(observed.databases.get(name)));
@@ -151,16 +151,10 @@ impl<'spec, Schema> ServerPlan<'spec, Schema> {
         self
     }
 
-    fn without_refused(mut self, refused: impl IntoIterator<Item = (Subject, PostgresError)>) -> Self {
-        self.refused.extend(refused);
-        let is_refused = |role: &str| self.refused.contains_key(&Subject::Role(role.to_owned()));
-        self.roles.retain(|role, _| !is_refused(role));
-        let databases = self.refused.keys().filter_map(|subject| match subject {
-            Subject::Database(name) => Some(name.clone()),
-            Subject::Role(_) | Subject::Pooler => None,
-        });
-        let databases = databases.collect::<BTreeSet<_>>();
-        self.without(|database| databases.contains(database))
+    fn without_refused(self, refused: BTreeMap<Subject, PostgresError>) -> Self {
+        let plan = self.without(|database| refused.contains_key(&Subject::Database(database.to_owned())));
+        let roles = plan.roles.into_iter().filter(|(role, _)| !refused.contains_key(&Subject::Role((*role).to_owned()))).collect();
+        Self { roles, refused: plan.refused.into_iter().chain(refused).collect(), ..plan }
     }
 }
 
@@ -169,65 +163,53 @@ impl<'spec, Schema> ServerPlan<'spec, Schema> {
 // --- [DECLARATION]
 
 impl<'spec> ServerSpec<'spec> {
-    pub fn plan(&'spec self, mut observed: LiveState, concurrency: NonZero<usize>) -> ServerPlan<'spec, Declaration<'spec>> {
+    pub fn plan(&self, mut observed: LiveState, concurrency: NonZero<usize>) -> ServerPlan<'spec, Declaration<'spec>> {
         let (limits, tenancy) = (ConnectionLimits::divide(self, observed.capacity, concurrency), Tenancy::new(self));
-        let is_supplied = |role: &str| observed.administrator.as_deref() == Some(role) && matches!(observed.roles.get(role), Some(Err(_)));
-        let changing = tenancy.roles.keys().filter(|role| !is_supplied(role)).map(|&role| {
-            let planned = RoleChange::between(role, observed.roles.get(role), limits.roles.get(role).copied(), self.credentials.get(role).copied());
-            planned.map(|changes| (role, changes)).map_err(|refusal| (role, refusal))
-        });
-        let (changed, unusable): (Vec<_>, Vec<_>) = changing.partition_result();
-        let is_deferred = self.retirement == Retirement::Deferred;
-        let is_due = |(role, change): &(&str, RoleChange<'_>)| !is_deferred || limits.roles.contains_key(role) && !matches!(change, RoleChange::LeaveDatabase(_));
-        let (due, later): (Vec<_>, Vec<_>) = changed.into_iter().flat_map(|(role, changes)| changes.into_iter().map(move |change| (role, change))).partition(is_due);
-        let is_admitted = |login: &IssuedLogin<'_>| !limits.roles.contains_key(login.sharing()) && observed.role(login.user).is_some_and(|role| role.login != LoginState::Disabled);
-        let defers = !later.is_empty() || is_deferred && self.issued.iter().any(is_admitted);
-
-        let adopter = |role: &str, changes: &[RoleChange<'_>]| {
-            let database = *tenancy.roles.get(role)?.iter().exactly_one().ok()?;
-            let is_adopted = tenancy.manager(database)?.adopts(observed.databases.get(database)?);
-            (is_adopted && changes.iter().any(RoleChange::ends_former_login)).then_some(database)
-        };
         let settled = tenancy.databases.iter().filter(|(_, tenants)| tenants.is_settled);
         let databases = settled.map(|(&name, tenants)| (name, tenants.plan(name, &limits, &observed))).collect::<BTreeMap<_, _>>();
-        let (logins, unissued): (Vec<_>, Vec<_>) = self.login_plans(&tenancy, &databases, &limits, &observed).partition_result();
-        let roles = due.into_iter().into_group_map().into_iter().map(|(role, changes)| (role, RolePlan { stage: adopter(role, &changes).map_or(Stage::First, Stage::During), changes, .. }));
-        let roles = roles.chain(logins).collect();
+
+        let is_deferred = self.retirement == Retirement::Deferred;
+        let is_supplied = |role: &str| observed.administrator == role && matches!(observed.roles.get(role), Some(Err(_)));
+        let is_adopted = |database: &str| tenancy.manager(database).zip(observed.databases.get(database)).is_some_and(|(manager, current)| manager.adopts(current));
+        let planning = tenancy.roles.iter().filter(|(name, role)| role.is_managed && !is_supplied(name)).map(|(&name, role)| {
+            let connections = limits.roles.get(role.issued.map_or(name, |login| login.sharing())).copied();
+            let is_served = |login: &IssuedLogin<'_>| login.principal.group().is_some() || tenancy.manages(login.principal.role()) && databases.contains_key(login.database);
+            let following = role.issued.filter(is_served).zip(connections);
+            let changes = match (role.issued, following) {
+                (None, _) => RoleChange::between(name, observed.roles.get(name), connections, role.password),
+                (Some(_), Some((login, connections))) => {
+                    let changes = databases.get(login.database).map_or(&[][..], |plan| plan.changes.as_slice());
+                    limits.admits(name).and_then(|()| login_changes(&login, connections, changes, &observed))
+                }
+                (Some(login), None) => {
+                    let is_leaving = connections.is_none() && observed.role(name).is_some() && (is_deferred || tenancy.settles(login.database));
+                    Ok(is_leaving.then_some(RoleChange::Remove).into_iter().collect())
+                }
+            };
+            let is_due = |change: &RoleChange<'_>| !is_deferred || connections.is_some() && !matches!(change, RoleChange::LeaveDatabase(_));
+            let (changes, later): (Vec<_>, Vec<_>) = changes.map_err(|refusal| (name, refusal))?.into_iter().partition(is_due);
+            let ends_login = changes.iter().any(|change| matches!(change, RoleChange::ResetLogin(_) | RoleChange::Disable));
+            let stage = match (role.issued, role.databases.iter().copied().exactly_one()) {
+                (Some(_), Ok(database)) if following.is_some() => Stage::During(database),
+                (None, Ok(database)) if ends_login && is_adopted(database) => Stage::During(database),
+                (None, _) => Stage::First,
+                (Some(_), _) => Stage::Last,
+            };
+            let plan = (following.is_some() || !changes.is_empty()).then_some(RolePlan { stage, changes, login: role.issued });
+            Ok::<_, (&str, Refusal)>((name, plan, !later.is_empty()))
+        });
+        let (planned, unusable): (Vec<_>, Vec<_>) = planning.partition_result();
+        let defers = planned.iter().any(|(.., is_unfinished)| *is_unfinished);
+        let roles = planned.into_iter().filter_map(|(name, plan, _)| Some((name, plan?))).collect();
 
         let unusable = unusable.into_iter().flat_map(|(role, refusal)| {
             let users = tenancy.users(role).into_iter().map(|database| Subject::Database(database.to_owned()));
             users.pad_using(1, |_| Subject::Role(role.to_owned())).map(move |subject| (subject, refusal.clone())).collect::<Vec<_>>()
         });
-        let refused = chain!(self.refused_databases(&tenancy, &limits, &observed), unusable, unissued).map(|(subject, refusal)| (subject.clone(), refusal.of(subject))).collect::<Vec<_>>();
+        let refused = self.refused_databases(&tenancy, &limits, &observed).chain(unusable).map(|(subject, refusal)| (subject.clone(), refusal.of(subject))).collect::<Vec<_>>();
         let refused = mem::take(&mut observed.unread).into_iter().chain(refused);
-        let refused = refused.filter(|(subject, _)| !matches!(subject, Subject::Database(name) if !tenancy.settles(name)));
-        let refused = by_subject(refused);
+        let refused = by_subject(refused.filter(|(subject, _)| !matches!(subject, Subject::Database(name) if !tenancy.settles(name))));
         ServerPlan { tenancy, observed, limits, roles, databases, defers, .. }.without_refused(refused)
-    }
-
-    fn login_plans(
-        &self,
-        tenancy: &Tenancy<'spec>,
-        databases: &BTreeMap<&str, DatabasePlan<'spec, Declaration<'spec>>>,
-        limits: &ConnectionLimits<'_>,
-        observed: &LiveState,
-    ) -> impl Iterator<Item = Result<(&'spec str, RolePlan<'spec>), (Subject, Refusal)>> {
-        let crowded = self.clients.iter().filter(|client| limits.pooled.get(client.login.user) == Some(&0)).flat_map(Client::logins).map(|login| login.user).collect::<BTreeSet<_>>();
-        self.issued_logins().filter_map(move |&login| {
-            let IssuedLogin { user, principal, database, .. } = login;
-            let Some(connections) = limits.roles.get(login.sharing()).copied() else {
-                let is_leaving = observed.role(user).is_some() && self.retirement == Retirement::Due && tenancy.settles(database);
-                return is_leaving.then(|| Ok((user, RolePlan { stage: Stage::Last, changes: vec![RoleChange::Remove], login: Some(login) })));
-            };
-            let is_served = principal.group().is_some() || !tenancy.preserved.contains(principal.role()) && databases.contains_key(database);
-            let planned = is_served.then(|| {
-                (!crowded.contains(user)).ok_or(Refusal::Connections { available: limits.available })?;
-                let changes = login_changes(&login, connections, databases.get(database).map_or(&[][..], |plan| plan.changes.as_slice()), observed)?;
-                Ok::<_, Refusal>((user, RolePlan { stage: principal.group().map_or(Stage::During(database), |_| Stage::Last), changes, login: Some(login) }))
-            })?;
-            let subject = || principal.group().map_or_else(|| Subject::Database(database.to_owned()), |_| Subject::Role(user.to_owned()));
-            Some(planned.map_err(|refusal| (subject(), refusal)))
-        })
     }
 
     fn refused_databases(&self, tenancy: &Tenancy<'_>, limits: &ConnectionLimits<'_>, observed: &LiveState) -> impl Iterator<Item = (Subject, Refusal)> {
@@ -236,22 +218,21 @@ impl<'spec> ServerSpec<'spec> {
         let unfit = selected.flat_map(|database| {
             let (DatabaseSpec { name, roles, .. }, current) = (*database, observed.databases.get(database.name));
             let schema = database.contents().and_then(|contents| contents.schema);
-            let state = match (current, database.owned()) {
+            let state = match (current, database.is_owned()) {
                 (None, _) => {
                     let is_created = tenancy.manager(name).is_some_and(|manager| matches!(manager.acquisition, Acquisition::Create(_)));
                     (!is_created || matches!(schema, Some(Desired::Unchanged))).then_some(Refusal::Absent)
                 }
-                (Some(Database { schema: SchemaState::Empty, .. }), _) | (Some(_), None) => None,
-                (Some(current), Some(_)) => (!database.adopts(current) && current.schema.is_managed() != schema.is_some()).then_some(Refusal::SchemaManagement),
+                (Some(Database { schema: SchemaState::Empty, .. }), _) | (Some(_), false) => None,
+                (Some(current), true) => (!database.adopts(current) && current.schema.is_managed() != schema.is_some()).then_some(Refusal::SchemaManagement),
             };
-            let unserved = (limits.pooled.get(roles.writer.as_str()) == Some(&0)).then_some(Refusal::Connections { available: limits.available });
+            let unserved = limits.admits(&roles.writer).err();
             let long = (name.len() > MAX_IDENTIFIER_LENGTH).then(|| Refusal::LongName { name: name.to_owned() });
-            let visitor = schema.filter(|_| database.owned().is_none()).map(|_| roles.owner.as_str());
+            let visitor = schema.filter(|_| !database.is_owned()).map(|_| roles.owner.as_str());
             let unsigned = visitor.filter(|owner| !self.credentials.contains_key(owner)).map(|owner| Refusal::MissingPassword { role: owner.to_owned() });
-            let misplaced = schema.and_then(Desired::declaration).into_iter().flat_map(Declaration::ordered).filter_map(Result::err).map(|path| Refusal::SchemaFile { path: path.clone() });
             let owners = current.filter(|current| database.adopts(current)).into_iter().flat_map(|current| &current.owners);
             let foreign = owners.filter(|(_, is_represented)| !**is_represented).map(|(role, _)| Refusal::ForeignOwner { role: role.clone() });
-            chain!(unserved, long, state, unsigned, misplaced, foreign).map(|refusal| (name, refusal)).collect::<Vec<_>>()
+            chain!(unserved, long, state, unsigned, foreign).map(|refusal| (name, refusal)).collect::<Vec<_>>()
         });
         repeated.chain(unfit).map(|(name, refusal)| (Subject::Database(name.to_owned()), refusal))
     }
@@ -266,20 +247,20 @@ fn login_changes<'spec>(login: &IssuedLogin<'spec>, connections: i32, changes: &
         (None, _) => None,
     };
     let current = observed.role(user);
-    let gains_principal = current.is_none_or(|role| role.login == LoginState::MembershipMismatch).then_some(RoleChange::GrantPrincipal);
     let is_limited = |change: &DatabaseChange<'_>| matches!(change, DatabaseChange::LimitTempFiles { roles, .. } if roles.contains(&principal.role()));
     let is_altered = changes.iter().any(|change| matches!(change, DatabaseChange::Grant { .. }) || is_limited(change));
-    let takes_settings = current.is_none_or(|role| role.settings_drifted) || group.is_some() || is_altered;
-    Ok(chain!(group, own, gains_principal, takes_settings.then_some(RoleChange::CopySettings)).collect())
+    let has_drifted = current.is_none_or(|role| role.login == LoginState::MembershipMismatch || role.settings_drifted);
+    let following = (has_drifted || group.is_some() || is_altered).then_some(RoleChange::FollowPrincipal);
+    Ok(chain!(group, own, following).collect())
 }
 
 impl<'spec> Tenants<'spec> {
     fn plan(&self, name: &str, limits: &ConnectionLimits<'_>, observed: &LiveState) -> DatabasePlan<'spec, Declaration<'spec>> {
-        let owned = self.manager.and_then(|manager| Some((manager, manager.owned()?)));
+        let contents = self.manager.and_then(|manager| Some((manager, manager.contents()?)));
         DatabasePlan {
-            changes: owned.map_or_default(|(manager, contents)| manager.changes(contents, limits, observed)),
-            preparation: self.manager.filter(|_| owned.is_none()).map_or_default(|_| observed.preparation(name)),
-            schema: self.manager.and_then(|manager| manager.contents()?.schema?.declaration()),
+            changes: contents.filter(|(manager, _)| manager.is_owned()).map_or_default(|(manager, contents)| manager.changes(&contents, limits, observed)),
+            preparation: contents.filter(|(manager, _)| !manager.is_owned()).map_or_default(|_| observed.preparation(name)),
+            schema: contents.and_then(|(_, contents)| contents.schema?.declaration()),
             grants: self.readers.iter().filter(|roles| !observed.grants(name, roles)).map(|roles| observed.grantees(roles, PrivilegeScope::Access)).collect(),
         }
     }
@@ -307,7 +288,6 @@ impl<'spec> DatabaseSpec<'spec> {
         let former_owners = current.owners.keys().chain(&current.adopted_from).filter(|former| is_adopted && roles.iter().all(|role| role != **former)).cloned().collect();
         let is_extended = observed.extension_changes.get(name).is_some_and(|changes| !changes.is_empty());
         let is_granted = current.claim == Claim::Own && current.granted_writers.contains(&roles.writer);
-        let library_path = |path: &str| contents.setting(path).or_else(|| observed.library_paths.get(path)).map(|value| (path.to_owned(), value.clone()));
         let temp_files = match contents.setting("temp_file_limit") {
             Some(_) => Some(None),
             None => limits.temp_files.get(roles.writer.as_str()).copied().map(Some),
@@ -319,7 +299,7 @@ impl<'spec> DatabaseSpec<'spec> {
             is_reowned.then_some(DatabaseChange::Transfer { owner, adopted_from }),
             current.outdated_collation.as_ref().map(|_| DatabaseChange::RefreshCollations),
             current.lacks_wal_positions.then_some(DatabaseChange::InstallWalPositions),
-            is_extended.then(|| DatabaseChange::UpdateExtensions { extensions, library_paths: extensions::PATHS.into_iter().filter_map(library_path).collect() }),
+            is_extended.then(|| DatabaseChange::UpdateExtensions { extensions, library_paths: contents.library_paths(&observed.library_paths) }),
             (is_reowned || is_extended || !is_granted || is_adopted).then_some(DatabaseChange::Grant { grantees, former_owners }),
             (current.settings_drifted || is_extended && settings.keys().any(|setting| setting.contains('.'))).then_some(DatabaseChange::Configure(contents.configuration())),
             temp_files.filter(|&limit| !current.temp_file_limit.satisfies(limit)).map(|kibibytes| DatabaseChange::LimitTempFiles { roles: limited, kibibytes }),
@@ -346,9 +326,9 @@ impl LiveState {
 // --- [COMPARISON]
 
 impl Server<'_> {
-    pub async fn plan<'spec>(&self, spec: &'spec ServerSpec<'spec>) -> Result<ServerPlan<'spec>, PostgresError> { Ok(self.propose(spec, self.observe(spec).await?).await) }
+    pub async fn plan<'spec>(&self, spec: &ServerSpec<'spec>) -> Result<ServerPlan<'spec>, PostgresError> { Ok(self.propose(spec, self.observe(spec).await?).await) }
 
-    pub async fn propose<'spec>(&self, spec: &'spec ServerSpec<'spec>, observed: LiveState) -> ServerPlan<'spec> {
+    pub async fn propose<'spec>(&self, spec: &ServerSpec<'spec>, observed: LiveState) -> ServerPlan<'spec> {
         let plan = spec.plan(observed, self.concurrency);
         let mut proposed = cfg_select! {
             feature = "docker" => Box::pin(self.compare_schemas(spec, &plan)).await,
@@ -360,7 +340,7 @@ impl Server<'_> {
                 declared.collect::<BTreeMap<&str, Result<Option<Approved<'_>>, PostgresError>>>()
             }}
         };
-        let (databases, unapproved): (BTreeMap<_, _>, Vec<_>) = plan.databases.into_iter().partition_map(|(database, planned)| match proposed.remove(database).transpose() {
+        let (databases, unapproved): (BTreeMap<_, _>, BTreeMap<_, _>) = plan.databases.into_iter().partition_map(|(database, planned)| match proposed.remove(database).transpose() {
             Ok(schema) => Either::Left((database, planned.approved(database, schema.flatten(), plan.tenancy.databases.get(database), &plan.observed))),
             Err(failure) => Either::Right((Subject::Database(database.to_owned()), failure)),
         });

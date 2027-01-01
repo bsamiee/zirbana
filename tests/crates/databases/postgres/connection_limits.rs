@@ -95,7 +95,7 @@ fn wherever_copies_stand_their_poolers_open_no_more_than_the_role_may(
     let spec = ServerSpec {
         clients: vec![Client { login: login("guest", Principal::Editor(&names[0])), reader: Some(login("guest_read", Principal::Viewer(&names[0]))), demand }],
         issued: vec![login("shop_db_next", Principal::Role("shop_db"))],
-        logins: vec![LoginSpec { role: "sender", direct_connections, pooled_clients: ["shop_db", "blog_db"].into_iter().take(queues).map(|database| (database, 9)).collect(), poolers: machines }],
+        logins: vec![LoginSpec { role: "sender", direct_connections, databases: ["shop_db", "blog_db"].into_iter().take(queues).collect(), poolers: machines }],
         ..demanding(&names, [demand, Demand { replicas: 2, poolers: machines, .. }])
     };
     let max_connections = divided(&spec, 0).required + beyond;

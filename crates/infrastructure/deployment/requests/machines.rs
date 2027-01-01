@@ -98,5 +98,5 @@ operations! {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use crate::clusters::reports::{ClusterReport, ClusterStatus, MemberStatus, Recovery, Rotation, TakenSnapshot};
+pub use crate::clusters::k3s::{ClusterReport, ClusterStatus, MemberStatus, Recovery, Rotation, TakenSnapshot};
 pub use crate::controller::machines::{ClosedEntrance, MachineReport, MachineStatus, MountStatus, NextServer, Replacement, SelectedArchive, SelectedSource};

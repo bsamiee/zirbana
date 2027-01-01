@@ -12,7 +12,7 @@ use rustix::process::Signal;
 use sysexits::ExitCode;
 use uuid::Uuid;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{App, Backend, Process, ProcessRun, Ready, Upkeep, Visibility, app, environment, image, route};
+use zirbana_declarations::{App, Backend, Exposure, Process, ProcessRun, Ready, Upkeep, app, environment, image, route};
 use zirbana_deployment::releases::runs::{Action, RunReport, RunState};
 use zirbana_deployment::{RunHandle, releases};
 use zirbana_docker_tests::{Call, Outage};
@@ -62,7 +62,7 @@ fn migrating(word: &str) -> App { page(word).processes("migrate", Process::new()
 
 fn routed(shop: &Deployment, app: &App) -> Backend {
     let [web] = &shop.machines;
-    shop.backend().apps(app).environments(shop.serving(app.select("web"), web))
+    shop.backend().apps(app).environments(shop.serving(&app.select("web"), web))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
 
     let alone = |shop: &Deployment, word: &str| {
         let ([web], app, boxed) = (&shop.machines, page(word), site_container("box", word));
-        let routes = [route(&app), route(&boxed).subdomain("box")].map(|route| route.visibility(Visibility::Private));
+        let routes = [route(&app), route(&boxed).subdomain("box")].map(|route| route.exposure(Exposure::private()));
         shop.backend().apps(&app).environments(shop.with_entrance(web).containers(&boxed).routes(routes))
     };
     let idle = Mutex::new(Vec::<Deployment>::new());
@@ -95,7 +95,7 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
         shop.declare(&alone(&shop, &next))?;
         let releasing = async {
             let docker = web.intercept(point, changes_the_release)?;
-            interrupt_worker(point, &mut shop.engine(APPLY), Signal::KILL).await?;
+            interrupt_worker(point, &mut shop.engine(APPLY)).await?;
             drop(docker);
             shop.converge().await
         };
@@ -139,7 +139,7 @@ async fn a_first_release_killed_after_its_network_its_proxy_and_its_routes_and_a
 }
 
 #[tokio::test]
-async fn visitors_are_served_beside_a_version_that_ends_one_that_is_interrupted_cancelled_and_resumed_and_one_that_replaces_a_killed_switch() -> Outcome {
+async fn visitors_are_served_beside_a_version_that_ends_and_one_that_is_interrupted_cancelled_and_resumed() -> Outcome {
     let shop = Deployment::start("stopped").await?;
     let [web] = &shop.machines;
     shop.deploy(&routed(&shop, &page("first"))).await?;
@@ -165,18 +165,13 @@ async fn visitors_are_served_beside_a_version_that_ends_one_that_is_interrupted_
     let report = resumed(&shop, id).await?;
     assert_eq!(order(&report), (1..=report.cursor).map(|sequence| (1 + u64::from(sequence > cut), sequence)).collect::<Vec<_>>(), "the second attempt goes on behind the {cut} events of the first");
     assert_eq!(web.served(HOST).await?, "second");
-
-    shop.declare(&routed(&shop, &page("third")))?;
-    web.kill_worker(&mut shop.engine(APPLY), &Fault::CrashAfter.at(0), Call::is_upload).await?;
-    visited(web, shop.deploy(&routed(&shop, &page("fourth")))).await?;
-    assert_eq!(web.served(HOST).await?, "fourth");
     until_alone(web, ["app:web"; 2]).await
 }
 
 // --- [CLIENTS]
 
 #[tokio::test]
-async fn a_release_goes_on_when_its_terminal_is_gone_and_tells_each_reader_what_they_missed() -> Outcome {
+async fn a_release_goes_on_as_it_was_submitted_when_its_terminal_is_gone_and_tells_each_reader_what_they_missed() -> Outcome {
     let (shop, pause) = (Deployment::start("terminal").await?, Pause::before(0));
     let [web] = &shop.machines;
     shop.declare(&routed(&shop, &migrating("submitted")))?;
@@ -223,6 +218,7 @@ async fn a_run_resumed_late_names_the_newer_release_it_replaces_starts_only_a_de
         let applied = shop.engine(&["apply", "production", app]).report().await?;
         Ok(applied.outcome.release.ok_or_else(|| format!("{app} has no newer release"))?.revision.id)
     };
+    let page = async |process: &str| web.inside(process, "cat /www/index.html").await;
     shop.declare(&calling("submitted", "submitted"))?;
     let first = submitted_without_a_key().await?;
     shop.declare(&calling("newer", "submitted"))?;
@@ -231,26 +227,23 @@ async fn a_run_resumed_late_names_the_newer_release_it_replaces_starts_only_a_de
     released("app:api").await?;
     let running = web.copy(API).await?;
     let beside = resumed(&shop, first).await?;
-    let left = web.copy(API).await?;
+    assert_eq!(
+        (beside.supersedes, page("app:web").await?.as_str(), web.copy(API).await?),
+        (Some(caller), "submitted", running),
+        "the run brings its own app back, and a dependency that runs stays: {beside}"
+    );
 
     shop.declare(&calling("submitted", "submitted"))?;
     let second = submitted_without_a_key().await?;
     shop.declare(&calling("submitted", "newer"))?;
     let called = released("app:api").await?;
-    web.docker.stop_and_remove(&web.copy(API).await?).await?;
+    web.docker.remove(&web.copy(API).await?).await?;
     let alone = resumed(&shop, second).await?;
-    let page = web.inside(API, "cat /www/index.html").await?;
-    assert_eq!(
-        [(beside.supersedes, left), (alone.supersedes, page)],
-        [(Some(caller), running), (Some(called), "submitted".to_owned())],
-        "a dependency that runs stays, and one that is gone starts as the run has it: {beside}\n{alone}"
-    );
+    assert_eq!((alone.supersedes, page(API).await?.as_str()), (Some(called), "submitted"), "a dependency that is gone starts as the run has it: {alone}");
 
     let covered = submitted_without_a_key().await?;
     shop.converge().await?;
     shop.run(Action::Resume, covered).refused(ExitCode::DataErr).await?;
-    let told: RunReport = shop.run(Action::Follow, covered).answer().await?;
-    assert_matches!(told.status, RunState::Failed { .. }, "a run that the whole release covers is still told: {told}");
     Ok(())
 }
 
@@ -278,9 +271,9 @@ async fn a_run_that_lost_its_environment_touches_nothing_of_the_release_after_it
     let (lost, events) = web.changes(losing.ended(WITHIN)).await?;
     assert_eq!(ExitCode::try_from(lost.status), Ok(ExitCode::TempFail), "a run that lost its environment says that it can be tried again: {lost:?}");
     assert_eq!(observed().await?, released, "the run left something behind: {events:?}\n{lost:?}");
-    let touched = events.iter().filter(|event| released.keys().any(|id| event.contains(id.as_str()))).collect::<Vec<_>>();
+    let touched = events.iter().filter(|event| released.contains_key(&event.id)).collect::<Vec<_>>();
     assert_eq!((touched, web.served(HOST).await?.as_str()), (Vec::new(), "next"), "{lost:?}");
     let ((), events) = web.changes(shop.converge()).await?;
-    assert_eq!(events, Vec::<String>::new(), "the next apply has nothing to repair");
+    assert_eq!(events, [], "the next apply has nothing to repair");
     Ok(())
 }

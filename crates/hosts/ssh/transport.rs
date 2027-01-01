@@ -27,7 +27,7 @@ pub(crate) struct Transport {
     pub(crate) tasks: TaskTracker,
     pub(crate) remote_listeners: Mutex<HashMap<Endpoint, RemoteListener>>,
     trust: HostKeys,
-    host_key: OnceLock<PublicKey>,
+    pub(crate) host_key: OnceLock<PublicKey>,
     cause: OnceLock<Arc<SshError>>,
 }
 
@@ -36,8 +36,6 @@ impl Transport {
         let (ended, tasks, remote_listeners) = (CancellationToken::new(), TaskTracker::new(), Mutex::default());
         Self { host: host.clone(), ended, tasks, remote_listeners, trust: trust.clone(), host_key: OnceLock::new(), cause: OnceLock::new() }
     }
-
-    pub(crate) fn host_key(&self) -> Result<PublicKey, SshError> { Ok(self.host_key.get().cloned().ok_or(russh::Error::UnknownKey)?) }
 
     pub(crate) fn handshake_failure(&self, error: SshError) -> SshError {
         match (error, self.cause.get()) {
@@ -66,14 +64,9 @@ impl Transport {
 }
 
 pub(crate) struct RemoteListener {
-    pub(crate) connections: mpsc::UnboundedSender<IncomingConnection>,
+    pub(crate) connections: mpsc::UnboundedSender<(Channel<Msg>, ChannelOpenHandle)>,
     pub(crate) closing: CancellationToken,
     pub(crate) released: DropGuard,
-}
-
-pub(crate) struct IncomingConnection {
-    pub(crate) channel: Channel<Msg>,
-    pub(crate) reply: ChannelOpenHandle,
 }
 
 pub(crate) struct Handler {
@@ -90,7 +83,7 @@ impl Handler {
             let listeners = transport.remote_listeners.lock().await;
             let on_port = |port| listeners.iter().filter(move |(address, _)| address.port() == Some(port)).map(|(_, listener)| listener).exactly_one().ok();
             if let Some(listener) = listeners.get(&connected).or_else(|| connected.port().and_then(on_port)) {
-                drop(listener.connections.send(IncomingConnection { channel, reply }));
+                drop(listener.connections.send((channel, reply)));
             }
         });
         ready(Ok(()))

@@ -34,7 +34,7 @@ const shop = app('shop', node('./shop'), {
     processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
 });
 
-export default backend('studio', shop, environment('production', machine('web', ssh({ host: '203.0.113.7' }))));
+export default backend('studio', shop, environment('production', machine('web', ssh('203.0.113.7'))));
 ```
 
 Database clients can read `DATABASE_URL` from the environment. Builders return handles, and a handle has a member for each [value](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#041-program_values) its object supplies, such as `db.host` or `shop.processes.web.url`. Give the handle to other builders where they take the object itself.
@@ -183,7 +183,7 @@ export const placeOrder = (id: string) => sql.begin(async transaction => {
 });
 ```
 
-`send` takes the transaction of Postgres.js or PGlite, or the `pg` client that ran `BEGIN`, also when Drizzle uses it. Other clients fit with a `query` function that returns `rows`. If you pass a pool, the job stays when your transaction rolls back.
+`send` returns the ID of the job. It takes the transaction of Postgres.js or PGlite, or the `pg` client that ran `BEGIN`, also when Drizzle uses it. Other clients fit with a `query` function that returns `rows`. If you pass a pool, the job stays when your transaction rolls back.
 
 `deadline: '2h'` limits a job from its send, over all attempts, delays and pauses. Past it the job is a dead letter with the cause `expired`. `job.deadline` tells the handler the time, and `signal.reason` is `'expired'` when it passes during an attempt.
 
@@ -218,7 +218,7 @@ Jobs run at least once, and attempts of one job can overlap. Pass `job.id` to a 
 
 On the first SIGTERM or SIGINT, the SDK drains workers that use its signal listeners and removes those listeners. To control one worker yourself, pass `{ signal: controller.signal }` to `work` or `subscribe` and call `controller.abort()` to drain it.
 
-Draining stops new leases and gives active handlers `gracePeriod` to finish (eight seconds by default). The drain itself aborts their signal only after that. For a longer wait use [`sleep` or `wait`](#022-workflows), which suspend the job and let the worker go. The engine can release a delivery and signal cancellation while the handler still runs. Both worker calls wait for active handlers to return. A handler that ignores cancellation can delay shutdown indefinitely and overlap a retry. An unexpected engine exit rejects the call after cleanup.
+Draining stops new leases and gives active handlers `gracePeriod` to finish (eight seconds by default). The drain itself aborts their signal only after that. For a longer wait use [`sleep` or `wait`](#022-workflows), which suspend the job and let the worker go. The engine can release a delivery and signal cancellation while the handler still runs. Both worker calls wait for active handlers to return. A handler that ignores cancellation can delay shutdown indefinitely and overlap a retry. If the engine ends by itself, the call rejects after cleanup with an `EngineError` from `zirbana/engine`, whose `status` says [what helps](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results), such as 75 for another try.
 
 ### [02.2]-[WORKFLOWS]
 
@@ -448,8 +448,9 @@ await db.start();
 ```
 
 - `FixtureError` names what the engine refused. `data` has the path of an invalid field, or the `class` of a failure, such as `retry`
+- `EngineError` from `zirbana/engine` says that the engine of the fixture ended, and what it leased goes back
 - Tests that start outside the project pass `{ engine: new Engine({ directory: '/srv/studio' }) }`
-- `new Engine({ environment: { STRIPE_KEY: 'sk_test' } })` sets a variable for a leased app, which otherwise has those of your first fixture
+- `new Engine({ environment: { STRIPE_KEY: 'sk_test' } })` sets a variable for a leased app, which otherwise has those your test has when it begins
 - [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) states what fixtures contain and cannot test
 
 ## [04]-[COMMANDS]
@@ -461,7 +462,7 @@ await db.start();
 Start a deployment and follow its receipt. If the follow reply is lost, this example reconnects once to the same run.
 
 ```ts
-import { Engine, OperationError } from 'zirbana/engine';
+import { Engine, EngineError } from 'zirbana/engine';
 import type { RunFollowInput } from 'zirbana/operations';
 
 const engine = new Engine({ directory: '/srv/studio' });
@@ -470,7 +471,7 @@ const started = await engine.invoke('apply', { environment: 'production', submis
 if (started.status === 'failed') console.error(started.failure);
 else if (started.result.kind === 'receipt') {
     const followed = await follow(started.result.value).catch((error: unknown) => {
-        if (error instanceof OperationError && error.follow) return follow(error.follow);
+        if (error instanceof EngineError && error.follow) return follow(error.follow);
         throw error;
     });
     console.log(followed.status === 'completed' ? followed.result.status : followed.failure);
@@ -492,9 +493,9 @@ else if (started.result.kind === 'receipt') {
 
 Return a promise from `onProgress` for asynchronous work. The SDK awaits each callback before advancing `after` to the `runEvent` sequence. Save that sequence with `id` and `environment` when processing the event. Keep large sequences as `bigint`.
 
-Events the SDK does not know arrive as the engine sent them. If an event is unreadable, later ones still arrive, and `OperationError.follow` stays before it. The SDK still returns a complete final reply, even if an abort raced with it. Without a readable reply, an aborted call rejects with the signal's reason. If a callback throws, the call rejects with that error. Reconnect from the position you saved.
+Events the SDK does not know arrive as the engine sent them. If an event is unreadable, later ones still arrive, and `EngineError.follow` stays before it. The SDK still returns a complete final reply, even if an abort raced with it. Without a readable reply, an aborted call rejects with the signal's reason. If a callback throws, the call rejects with that error. Reconnect from the position you saved.
 
-When `run-follow`, `run-cancel` or `run-resume` loses its reply, `OperationError.follow` keeps the original position or the last processed one. Pass it to `run-follow`. On `apply`, `onProgress` lets the SDK capture the run ID and environment from a `run` event. If the receipt is lost, use `OperationError.follow` when available. Resubmitting can start another run.
+When `run-follow`, `run-cancel` or `run-resume` loses its reply, `EngineError.follow` keeps the original position or the last processed one. Pass it to `run-follow`. On `apply`, `onProgress` lets the SDK capture the run ID and environment from a `run` event. If the receipt is lost, use `EngineError.follow` when available. Resubmitting can start another run.
 
 ### [04.2]-[DEAD_LETTERS]
 

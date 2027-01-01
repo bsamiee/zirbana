@@ -21,13 +21,14 @@ use zirbana_accounts::aws_sdk::SafeMutationRetries;
 use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Location, Lookup, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier, http, present};
 use zirbana_costs::Partial;
 use zirbana_costs::prices::{PriceList, Product, Quantity, Query};
+use zirbana_reachability::paths::Trust;
 
+use super::DatabaseService;
 use super::instances::{capacity, expiry, marks};
-use super::{DatabaseService, Trust};
 use crate::offers::{Offer, Terms};
 use crate::servers::{
     AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Firewall, Login, Network, Origin, Point, Request, Role, Server,
-    Setting, Software, Source, major_version,
+    Software, Source, SourceChange, major_version,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -110,23 +111,18 @@ impl Supplier<Server> for Account {
 
     async fn mark(&self, server: &Observation<Server>, owner: Uuid) -> Result<Operation, ProviderError> { add_tags(self, server, [(Owner::KEY, owner.to_string())]).await }
 
-    async fn apply(&self, server: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let lacking = change.lacking(Some(&server.observed));
-        if let [Setting::ExpiresAt(at), ..] = *lacking {
+    async fn apply(&self, server: &Observation<Server>, change: &Change<SourceChange<'_>>, _: Uuid) -> Result<Operation, ProviderError> {
+        let Change { expires_at, sources, capacity, administrator } = change.lacking(Some(&server.observed));
+        if let Some(at) = expires_at {
             return add_tags(self, server, marks(PROVIDER.owner(server)?, Some(at))).await;
         }
-        let native = current(self, server).await?;
+        let (native, groups) = (current(self, server).await?, sources.as_ref().map(security_groups).transpose()?);
+        let (size, nodes, storage) = capacity.map_or_default(|Capacity { size, nodes, storage_bytes, .. }| (Some(size), nodes, storage_bytes));
+        let grown = storage.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
         let call = write_client(self, &server.location).modify_db_instance().db_instance_identifier(&server.identity.id).apply_immediately(true);
-        let call = lacking.into_iter().try_fold(call, |call, setting| match setting {
-            Setting::Sources(sources) => Ok::<_, ProviderError>(call.set_vpc_security_group_ids(Some(security_groups(&sources)?))),
-            Setting::Capacity(Capacity { size, nodes, storage_bytes, .. }) => {
-                let grown = storage_bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
-                Ok(call.db_instance_class(size).set_multi_az(nodes.map(|nodes| nodes.get() > 1)).set_allocated_storage(grown).set_iops(grown.and(provisioned(&native).0)))
-            }
-            Setting::Administrator(_) => Ok(call.manage_master_user_password(true)),
-            Setting::ExpiresAt(_) => Ok(call),
-        });
-        call?.send().await.map(|_| Operation::default()).map_err(|failure| {
+        let call = call.set_db_instance_class(size).set_multi_az(nodes.map(|nodes| nodes.get() > 1)).set_allocated_storage(grown).set_iops(grown.and(provisioned(&native).0));
+        let call = call.set_vpc_security_group_ids(groups).set_manage_master_user_password(administrator.map(|_| true));
+        call.send().await.map(|_| Operation::default()).map_err(|failure| {
             let is_changing = server.failure().is_none() && failure.as_service_error().is_some_and(ModifyDBInstanceError::is_invalid_db_instance_state_fault);
             let refusal = write_error(failure);
             if is_changing { refusal.unconfirmed() } else { refusal }
@@ -153,12 +149,12 @@ impl DatabaseService for Account {
         self.cache.get(&region, async || certificate_authorities(&region).await).await
     }
 
-    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
+    async fn administrator_password(&self, server: &Observation<Server>, _: &str) -> Result<Option<SecretString>, ProviderError> {
         let native = current(self, server).await?;
         let Some(managed) = native.master_user_secret() else { return Ok(None) };
         let refuse = |reason| PROVIDER.refuse(&server.identity.id, Refusal::State(reason));
         let arn = managed.secret_arn().filter(|_| is_issued(managed)).ok_or_else(|| refuse("the administrator login is not ready"))?;
-        let secret = secret(&self.at(&server.location), arn, None).await?.ok_or_else(|| refuse("the secret of its administrator no longer exists"))?;
+        let secret = present(secret(&self.at(&server.location), arn, None).await)?.ok_or_else(|| refuse("the secret of its administrator no longer exists"))?;
         let Credentials { password } = http::parse(secret.value.expose_secret()).map_err(ProviderError::sdk(PROVIDER, "decode the RDS login"))?;
         Ok(Some(password))
     }
@@ -176,7 +172,7 @@ impl DatabaseService for Account {
     fn copying(&self, server: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError> {
         server.observed.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a copy with an end has no backups. Copy its source")))?;
         let includes_creation = !matches!(point, Point::Backup(_));
-        Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation, minimum_seconds: 10 * 60, .. }, .. })
+        Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation, minimum: SignedDuration::from_mins(10), .. }, .. })
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
@@ -218,23 +214,21 @@ impl DatabaseService for Account {
         let Some(major) = terms.major.or_else(|| orderable.iter().filter_map(release).max()) else { return Ok(None) };
         let options = orderable.iter().filter(|row| release(row) == Some(major)).collect::<Vec<_>>();
         let supported = |feature: fn(&OrderableDbInstanceOption) -> Option<bool>| options.iter().copied().map(feature).all_equal_value().ok().flatten();
-        let replicas = supported(OrderableDbInstanceOption::read_replica_capable);
         let attribute = |name: &str| products.as_deref().unwrap_or_default().iter().map(|product| product.attribute(name)).all_equal_value().ok().flatten();
         let is_single = |product: &&Product| product.attribute("group").is_none() && product.has("deploymentOption", "Single-AZ");
         let (extensions, unread) = extensions(&client, major).await.map_or_else(|error| (None, Some(Report::new(error).to_string())), |names| (names, None));
-        let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
         Ok((!orderable.is_empty()).then(|| Offer {
             engine: terms.engine,
             versions: Some(orderable.iter().filter_map(|row| row.engine_version().map(str::to_owned)).collect()),
             zones: options.iter().flat_map(|row| row.availability_zones()).filter_map(|zone| zone.name().map(str::to_owned)).collect(),
             storage: options.iter().filter_map(|row| row.storage_type().map(str::to_owned)).collect(),
             high_availability: supported(OrderableDbInstanceOption::multi_az_capable),
-            replicas,
+            replicas: supported(OrderableDbInstanceOption::read_replica_capable),
             memory_bytes: attribute("memory").and_then(|size| size.parse::<ByteSize>().ok()).map(|size| size.as_u64()),
             vcpus: attribute("vcpu").and_then(|count| count.parse().ok()),
             extensions,
             estimate: products.as_ref().map(|products| Partial::of(terms.size, products.iter().filter(is_single), Quantity::ONE)).into(),
-            notes: unread.into_iter().chain(unreported).collect(),
+            notes: unread.into_iter().collect(),
             ..
         }))
     }
@@ -274,7 +268,7 @@ async fn certificate_authorities(region: &str) -> Result<Trust, ProviderError> {
         "eusc-de-east-1" => "https://rds-truststore.s3.eusc-de-east-1.amazonaws.eu",
         "us-gov-west-1" => "https://truststore.pki.us-gov-west-1.rds.amazonaws.com",
         "us-east-1" => "https://truststore.pki.rds.amazonaws.com",
-        _ => return Ok(Trust::Unknown),
+        _ => return Ok(Trust::Unverified),
     };
     let store = http::Client::hosted(PROVIDER, store)?;
     let bundle = store.send(store.request(Method::GET, [region, &format!("{region}-bundle.pem")])?).await?.body;

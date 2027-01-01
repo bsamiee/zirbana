@@ -2,19 +2,19 @@ use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use zirbana_service_manager::supervision::{Attempts, OnChange, Restart, Scope, ServiceReload};
+use zirbana_service_manager::supervision::{Attempts, OnChange, Restart, Scope};
 
 use crate::app::api::Api;
-use crate::app::process::{Lifecycle, Probe, Process, Trigger, UnknownPort};
+use crate::app::process::{AppProcess, Lifecycle, Probe, Process, Trigger, UnknownPort};
 use crate::app::source::{Dockerfile, Source};
-use crate::container::{Container, Lifetime};
-use crate::daemon::{Binary, Daemon, HostDuty, Liveness, Readiness, Supervision};
+use crate::container::Container;
+use crate::daemon::{Daemon, HostDuty, Notify};
 use crate::errors::{Refusal, Site, circular};
 use crate::file;
 use crate::program::{Destination, Program, ProgramKind, Wait};
 use crate::reference::Address;
 use crate::rules::Place;
-use crate::values::View;
+use crate::view::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -36,24 +36,24 @@ fn unfit(view: &View<'_>, Program { address, at, kind, mounts, scope, trigger, .
     let (task, endless) = (task.as_deref(), (!trigger.is_task()).then_some("runs continuously, and only a program that ends has a time limit. State when it runs, or leave the limit out"));
     let unknown = UnknownPort.to_string();
     let unasked = |probe: &Probe, port| probe.check(port).is_err().then_some(unknown.as_str());
-    let kept = |Lifecycle { ready, live, reload, drain, .. }: &Lifecycle, port: Option<NonZero<u16>>| {
+    let kept = |Lifecycle { ready, start_timeout, live, reload, drain, .. }: &Lifecycle, port: Option<NonZero<u16>>| {
         [
-            (keep.key("ready"), ready.as_ref().and_then(|ready| task.or_else(|| unasked(&ready.probe, port)))),
+            (keep.key("ready"), ready.as_ref().and_then(|probe| task.or_else(|| unasked(probe, port)))),
+            (keep.key("startTimeout"), task.filter(|_| *start_timeout != Lifecycle::START_TIMEOUT)),
             (keep.key("live"), live.as_ref().and_then(|live| task.or_else(|| unasked(&live.probe, port)))),
             (keep.key("reload"), reload.as_ref().and(task)),
             (keep.key("drain"), drain.and(task.or(port.is_none().then_some("listens on no `port`, so nobody is connected when it leaves")))),
         ]
     };
     let rows: Vec<(Site, Option<&str>)> = match *kind {
-        ProgramKind::Process(app, _, process) => {
-            let Process { entry, port, api, run, timeout, inputs, develop, keep, .. } = process;
+        ProgramKind::Process(running @ AppProcess { app, process: Process { entry, port, api, run, timeout, inputs, develop, keep, .. }, .. }) => {
             let served = matches!(app.source, Source::Files(_)).then_some("is a file server, and only an app with a program of its own takes this. Leave it out");
             let image = matches!(app.source, Source::Image(_)).then_some("runs an existing image, which has no program here to start in its place");
             let packed =
                 matches!(app.source, Source::Dockerfile(Dockerfile { develop: None, .. })).then_some("keeps its source in the image. State in `develop.sync` of the Dockerfile where edits go");
             let unprinted =
                 if let Some(Api::Openapi { document, print: Some(_) }) = api { image.or_else(|| document.extension().is_none_or(|extension| extension != "json").then_some(PRINTED)) } else { None };
-            let unseeded = matches!(run, Trigger::Seed(key) if !app.databases().contains(&key));
+            let unseeded = matches!(run, Trigger::Seed(key) if app.connection(key).is_none_or(|connection| connection.request.try_as_postgres_ref().is_none()));
             let read = assignments.iter().filter(|assignment| matches!(assignment.destination, Destination::File(..))).map(|assignment| (assignment.at.clone(), served));
             let own = [
                 (at.key("entry"), entry.as_ref().and(served)),
@@ -66,43 +66,41 @@ fn unfit(view: &View<'_>, Program { address, at, kind, mounts, scope, trigger, .
                 (at.keys(&["api", "openapi", "print"]), unprinted),
                 (at.key("develop"), develop.as_ref().and(task.or(served).or(image).or(packed))),
             ];
-            own.into_iter().chain(kept(keep, app.serving_port(process))).chain(read).collect()
+            own.into_iter().chain(kept(keep, running.serving_port())).chain(read).collect()
         }
         ProgramKind::Container(Container { run, port, timeout, lifetime, keep, .. }) => {
             let own = [
                 (at.key("run"), task.filter(|_| *run != Trigger::Manual).and(Some("is no process of an app, which alone has releases and schedules. State `continuous` or `manual`"))),
                 (at.key("timeout"), timeout.and(endless)),
                 (at.key("port"), port.and(task)),
-                (at.key("lifetime"), task.filter(|_| *lifetime != Lifetime::Stable)),
+                (at.key("lifetime"), lifetime.and(task)),
             ];
             own.into_iter().chain(kept(keep, *port)).collect()
         }
-        ProgramKind::Daemon(Daemon { id, command, binary, user, files, timeout, keep: Supervision { restart, attempts, ready, live, reload, .. }, .. }) => {
+        ProgramKind::Daemon(Daemon { id, command, binary, user, files, timeout, restart, attempts, notify, watchdog, keep: declared @ Lifecycle { ready, live, reload, .. }, .. }) => {
             let (is_own, is_local) = (*scope == Some(Scope::User), view.environment.is_local());
             let (owned, rooted) = (is_own.then_some(SIGNED_IN), (!is_own).then_some("has no home folder in system scope. State a path from `/`"));
-            let uploaded = if let Binary::File(file) = binary { Some(file) } else { None };
             let is_duty = HostDuty::try_from(id.name()).is_ok_and(|duty| !is_local || duty == HostDuty::Workloads);
-            let asked = if let Some(Readiness::Probe(ready)) = ready { unasked(&ready.probe, None) } else { None };
-            let watched = if let Some(Liveness::Probe(live)) = live { Some(&live.probe) } else { None };
-            let lasting = (*restart == Some(Restart::Never)).then_some("stays down after a hang. State `restart` as `on-failure` or `always`, or omit `live`");
-            let reached = watched
-                .filter(|_| is_own && !is_local)
-                .map(|_| "needs system scope, as its machine probes and restarts services of the system alone. State `notify` in place of a probe to stay in user scope");
-            let untold = (*reload == Some(ServiceReload::Notify) && *ready != Some(Readiness::Notify))
-                .then_some("tells systemd of the end of a reload, and systemd waits for the same message at its start. State `ready` as `notify` too");
-            let pathed =
-                uploaded.filter(|_| command.program.bare().is_none()).map(|_| "uploads its `binary` under the name its command starts with. State a name in place of a path, or omit `binary`");
+            let lasting = (*restart == Some(Restart::Never)).then_some("stays down after a hang. State `restart` as `on-failure` or `always`, or leave this out");
+            let unreached =
+                (is_own && !is_local).then_some("needs system scope, as its machine probes and restarts services of the system alone. State `watchdog` in place of a probe to stay in user scope");
+            let answered = notify.map(|_| "tells systemd itself when it is ready. State either this probe or `notify`");
+            let reloaded = (*notify == Some(Notify::Reload)).then_some("gets a signal from systemd and tells it of the end of the reload. State either this or `notify` as `reload`");
+            let pathed = binary.as_ref().filter(|_| command.program.bare().is_none());
+            let pathed = pathed.map(|_| "uploads its `binary` under the name its command starts with. State a name in place of a path, or omit `binary`");
             let own = [
                 (at.key("id"), is_duty.then_some("has the name of a daemon that the engine installs itself. Choose another one")),
                 (at.key("command").index(0), pathed),
-                (at.keys(&["binary", "file"]), uploaded.filter(|file| file.file_name().is_none()).map(|_| "uploads its `binary` from a path that names no file")),
+                (at.key("binary"), binary.as_ref().filter(|file| file.file_name().is_none()).map(|_| "uploads its `binary` from a path that names no file")),
                 (at.key("user"), user.as_ref().and(owned)),
                 (at.key("timeout"), timeout.and(endless)),
-                (keep.key("restart"), task.filter(|_| restart.is_some_and(|restart| restart != Restart::Never))),
-                (keep.key("attempts"), task.filter(|_| *attempts != Attempts::Unlimited)),
-                (keep.key("ready"), ready.as_ref().and(task.or(asked))),
-                (keep.key("live"), live.as_ref().and(task.or(lasting).or(reached)).or_else(|| unasked(watched?, None))),
-                (keep.key("reload"), reload.as_ref().and(task.or(untold))),
+                (at.key("restart"), task.filter(|_| restart.is_some_and(|restart| restart != Restart::Never))),
+                (at.key("attempts"), task.filter(|_| *attempts != Attempts::Unlimited)),
+                (at.key("notify"), notify.and(task)),
+                (at.key("watchdog"), watchdog.and(task.or(lasting))),
+                (keep.key("ready"), ready.as_ref().and(answered)),
+                (keep.key("live"), live.as_ref().and(lasting.or(unreached))),
+                (keep.key("reload"), reload.as_ref().and(reloaded)),
             ];
             let files = files.iter().flat_map(|(path, file)| {
                 let at = at.keys(&["files", path.as_ref()]);
@@ -112,11 +110,12 @@ fn unfit(view: &View<'_>, Program { address, at, kind, mounts, scope, trigger, .
                     (at, rooted.filter(|_| AsRef::<str>::as_ref(path).starts_with('~'))),
                 ]
             });
-            own.into_iter().chain(files).collect()
+            kept(declared, None).into_iter().chain(own).chain(files).collect()
         }
         ProgramKind::Command(_) | ProgramKind::Build(_) => return Vec::new(),
     };
-    let refused = rows.into_iter().filter_map(|(field, reason)| Some(field.refuse(format!("`{address}` {}", reason?))));
+    let refused = rows.into_iter().filter_map(|(field, reason)| Some((field, reason?))).unique_by(|(field, _)| field.clone());
+    let refused = refused.map(|(field, reason)| field.refuse(format!("`{address}` {reason}")));
     refused.chain(file::check(assignments.iter().cloned(), mounts)).collect()
 }
 
@@ -126,7 +125,7 @@ fn unready(view: &View<'_>, program: &Program<'_>, running: &BTreeMap<&Address, 
             Err(reason) => reason,
             Ok((None, false)) => "is not declared".to_owned(),
             Ok((None, true)) if matches!(program.kind, ProgramKind::Process(..)) => return None,
-            Ok((None, true)) => format!("{} does not run. Declare it there too, or leave it out of `after`", view.site().subject),
+            Ok((None, true)) => format!("`{}` does not run. Declare it there too, or leave it out of `after`", view.environment.id),
             Ok((Some(other), _)) if other.trigger.is_deferred() => format!("runs {} and is never ready", other.trigger),
             Ok((Some(other), _)) => {
                 let (scope, separate) = program.scope.zip(other.scope).filter(|(scope, separate)| scope != separate)?;

@@ -2,33 +2,15 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Zirbana.Operations;
 
 namespace Zirbana;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-public sealed class OperationException : EngineException
-{
-    internal OperationException(string operation, ProcessExitStatus exitStatus, string diagnostics, RunFollowInput? follow, Exception source)
-        : base($"Operation {operation} ended with {exitStatus} before returning a result{(string.IsNullOrWhiteSpace(diagnostics) ? "" : $"\n{diagnostics.TrimEnd()}")}", source) =>
-        (Operation, ExitStatus, Diagnostics, Follow) = (operation, exitStatus, diagnostics, follow);
-
-    public string Operation { get; }
-
-    public ProcessExitStatus ExitStatus { get; }
-
-    public string Diagnostics { get; }
-
-    public RunFollowInput? Follow { get; }
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 public sealed partial class Engine
 {
-    private static readonly JsonDocumentOptions ProgressOptions = new() { MaxDepth = int.MaxValue };
-
     public async Task<OperationResult<TOutput>> InvokeAsync<TInput, TOutput>(
         Operation<TInput, TOutput> operation, TInput input, IProgress<Progress>? progress = null, Backend? definition = null, CancellationToken cancellationToken = default)
     {
@@ -53,7 +35,7 @@ public sealed partial class Engine
         }
         catch (Exception unread) when (unread is JsonException or NotSupportedException)
         {
-            OperationException failure = new(operation.Name, status, diagnostics, follow, unsent is null ? unread : new AggregateException(unsent, unread));
+            EngineException failure = new($"Operation {operation.Name}", status, unsent is null ? unread : new AggregateException(unsent, unread), diagnostics.TrimEnd(), follow);
             throw cancellationToken.IsCancellationRequested ? new OperationCanceledException(failure.Message, failure, cancellationToken) : failure;
         }
     }
@@ -80,10 +62,9 @@ public sealed partial class Engine
         {
             await using (engine)
             {
-                await JsonSerializer.SerializeAsync(engine, input, OperationJson.Default.Options.GetTypeInfo<TInput>(), cancellationToken).ConfigureAwait(false);
-                if (definition is null) return null;
-                await engine.WriteAsync("\n"u8.ToArray(), cancellationToken).ConfigureAwait(false);
-                await JsonSerializer.SerializeAsync(engine, definition, OperationJson.Default.Options.GetTypeInfo<Backend>(), cancellationToken).ConfigureAwait(false);
+                JsonNode request = JsonSerializer.SerializeToNode(input, OperationJson.Default.Options.GetTypeInfo<TInput>())!;
+                if (definition is not null) (request["in"] ??= new JsonObject())["definition"] = JsonSerializer.SerializeToNode(definition, OperationJson.Default.Options.GetTypeInfo<Backend>());
+                await engine.WriteAsync(System.Text.Encoding.UTF8.GetBytes(request.ToJsonString()), cancellationToken).ConfigureAwait(false);
                 return null;
             }
         }
@@ -104,7 +85,7 @@ public sealed partial class Engine
             while (await engine.ReadLineAsync(CancellationToken.None).ConfigureAwait(false) is { } line)
             {
                 if (!line.StartsWith(OperationJson.ProgressPrefix, StringComparison.Ordinal)) diagnostics.AppendLine(line);
-                else if (ParseChange(line.AsSpan(OperationJson.ProgressPrefix.Length)) is { } change) follow = Follow(follow, change, TryReport(progress, change, cancellationToken));
+                else if (ReadChange(line.AsSpan(OperationJson.ProgressPrefix.Length)) is { } change) follow = Follow(follow, change, TryReport(progress, change, cancellationToken));
             }
 
             return (diagnostics.ToString(), follow);
@@ -123,19 +104,18 @@ public sealed partial class Engine
         _ => null,
     };
 
-    private static RunFollowInput? Follow(RunFollowInput? follow, JsonElement change, bool isReported) => (change.GetProperty("kind"u8).GetString(), follow) switch
+    private static RunFollowInput? Follow(RunFollowInput? follow, Progress change, bool isReported) => (change, follow) switch
     {
-        ("run", _) => new() { Id = change.GetProperty("id"u8).GetGuid(), Environment = change.GetProperty("environment"u8).GetString(), After = follow?.After },
-        ("runEvent", { } run) when isReported && change.GetProperty("id"u8).GetGuid() == run.Id
-            && change.GetProperty("sequence"u8).GetUInt64() is var sequence && sequence == run.After.GetValueOrDefault() + 1 => run with { After = sequence },
+        (ProgressRun run, _) => new() { Id = run.Id, Environment = run.Environment, After = follow?.After },
+        (ProgressRunEvent entry, { } run) when isReported && entry.Id == run.Id && entry.Sequence == run.After.GetValueOrDefault() + 1 => run with { After = entry.Sequence },
         _ => follow,
     };
 
-    private static bool TryReport(IProgress<Progress> progress, JsonElement change, CancellationToken cancellationToken)
+    private static bool TryReport(IProgress<Progress> progress, Progress change, CancellationToken cancellationToken)
     {
         try
         {
-            if (ReadChange(change) is { } known) progress.Report(known);
+            progress.Report(change);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -144,25 +124,13 @@ public sealed partial class Engine
         }
     }
 
-    private static JsonElement? ParseChange(ReadOnlySpan<char> line)
+    private static Progress? ReadChange(ReadOnlySpan<char> line)
     {
         try
         {
-            return JsonElement.Parse(line, ProgressOptions);
+            return JsonSerializer.Deserialize(line, OperationJson.Default.Progress);
         }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
-
-    private static Progress? ReadChange(JsonElement change)
-    {
-        try
-        {
-            return change.Deserialize(OperationJson.Default.Progress);
-        }
-        catch (Exception unknown) when (unknown is JsonException or NotSupportedException)
+        catch (Exception unread) when (unread is JsonException or NotSupportedException)
         {
             return null;
         }

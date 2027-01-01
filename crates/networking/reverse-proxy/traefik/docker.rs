@@ -27,9 +27,8 @@ impl Container {
     const ROOT: FileOwner = FileOwner::Ids(0, 0);
 
     pub fn endpoint(backend: &containers::Container, network: &str, port: NonZero<u16>) -> Option<Endpoint> {
-        const SHORT_ID: usize = 12;
         let attached = backend.inspection.network_settings.as_ref()?.networks.as_ref()?.get(network)?;
-        let short = attached.dns_names.as_ref()?.iter().find(|name| name.len() == SHORT_ID && backend.id.starts_with(name.as_str()))?;
+        let short = attached.dns_names.as_ref()?.iter().filter(|name| backend.id.starts_with(name.as_str())).max_by_key(|name| name.len())?;
         Some(Endpoint::Name { host: format!("{short}.{network}"), port })
     }
 
@@ -84,7 +83,7 @@ impl Host for Container {
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> {
         let removed = files.iter().filter(|(_, contents)| contents.is_none()).map(|(path, _)| path.clone()).collect();
         let uploads = files.iter().filter_map(|(path, contents)| Some(Upload { path: path.clone(), owner: Self::ROOT, bytes: contents.clone()?, .. })).collect();
-        Ok(self.docker.update_files(&self.id, &FileUpdate { uploads, removed, .. }).await?)
+        Ok(self.docker.update_files(&self.id, FileUpdate { uploads, removed, .. }).await?)
     }
 
     async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> {
@@ -92,7 +91,7 @@ impl Host for Container {
         Ok(self.docker.restart_with(&self.id, uploads).await?)
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { Ok(self.docker.commands(&self.id).exec(["wget", "-qO", "-", url]).await?) }
+    async fn get(&self, urls: &[String]) -> Result<Vec<u8>, RouteError> { Ok(self.docker.commands(&self.id).exec(["wget", "-qO", "-"].into_iter().chain(urls.iter().map(String::as_str))).await?) }
 
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> {
         let helper = temporary::Container::beside(&self.docker, &self.id).await?;
@@ -120,21 +119,12 @@ impl<K: Clone + Ord> Proxies<'_, K, Container> {
         let failures = if let Failure::Proxies(failures) = failure { Some(failures) } else { None };
         let asking = failures.into_iter().flatten().map(async |(name, failure)| {
             let proxy = self.members.get(name);
-            let is_back = async || OptionFuture::from(proxy.map(|proxy| proxy.answering(self.loads_within))).await.is_some_and(|answer| answer.is_ok());
-            match failure {
-                RouteError::Path { .. }
-                | RouteError::Duplicate { .. }
-                | RouteError::Revision { .. }
-                | RouteError::Unready(_)
-                | RouteError::Uncertified { .. }
-                | RouteError::Overlapping { .. }
-                | RouteError::ResolverAbsent => None,
-                RouteError::Host(_) | RouteError::Docker(_) if is_back().await => None,
-                RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Unanswered { .. } | RouteError::LeftOut | RouteError::Host(_) | RouteError::Docker(_) => {
-                    let outage = OptionFuture::from(proxy.map(|proxy| proxy.outage(failure))).await;
-                    Some((name.clone(), outage.unwrap_or_else(|| Ok(failure.to_string()))))
-                }
+            let asked = proxy.filter(|_| !matches!(failure, RouteError::Unloaded { .. })).map(|proxy| proxy.answering(self.loads_within));
+            if OptionFuture::from(asked).await.is_some_and(|answer| answer.is_ok()) {
+                return None;
             }
+            let outage = OptionFuture::from(proxy.map(|proxy| proxy.outage(failure))).await;
+            Some((name.clone(), outage.unwrap_or_else(|| Ok(failure.to_string()))))
         });
         join_all(asking).await.into_iter().flatten().collect()
     }

@@ -1,4 +1,5 @@
-use core::{ops::RangeInclusive, time::Duration};
+use core::ops::{Deref, RangeInclusive};
+use core::time::Duration;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -6,6 +7,7 @@ use jiff::Timestamp;
 use secrecy::SecretString;
 use uuid::Uuid;
 use zirbana_accounts::{Observation, Operation, ProviderError, Refusal, Supplier};
+use zirbana_reachability::paths::Trust;
 
 use crate::offers::{Offer, Terms};
 use crate::pools::Pool;
@@ -33,8 +35,8 @@ mod neon;
 
 #[async_trait]
 pub trait DatabaseService: Supplier<Server> {
-    async fn trust(&self, _: &Observation<Server>) -> Result<Trust, ProviderError> { Ok(Trust::PublicRoots) }
-    async fn administrator_password(&self, _: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> { Ok(None) }
+    async fn trust(&self, _: &Observation<Server>) -> Result<Trust, ProviderError> { Ok(Trust::Public) }
+    async fn administrator_password(&self, _: &Observation<Server>, _: &str) -> Result<Option<SecretString>, ProviderError> { Ok(None) }
 
     async fn identity_login(&self, server: &Observation<Server>, _: &Endpoint, _: &str) -> Result<Login, ProviderError> {
         Err(self.provider().refuse(&server.identity.id, Refusal::Unsupported("its roles sign in with passwords alone")))
@@ -69,6 +71,13 @@ pub trait DatabaseService: Supplier<Server> {
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError>;
 }
 
+#[expect(deref_into_dyn_supertrait, reason = "the operations of a supplier are inherent to its trait object, and no method call coerces to it")]
+impl<'account> Deref for dyn DatabaseService + 'account {
+    type Target = dyn Supplier<Server> + 'account;
+
+    fn deref(&self) -> &Self::Target { self }
+}
+
 impl dyn DatabaseService + '_ {
     pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
         let unavailable = || {
@@ -78,14 +87,6 @@ impl dyn DatabaseService + '_ {
         self.capabilities().engines.contains(&terms.engine).ok_or_else(unavailable)?;
         Ok(self.find_offer(terms).await?.ok_or_else(unavailable)?.reviewed(terms))
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trust {
-    Authority(String),
-    Server(String),
-    PublicRoots,
-    Unknown,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

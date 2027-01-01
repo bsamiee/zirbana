@@ -29,7 +29,7 @@ async fn prepare(machine: Machine) -> Result<Host, Box<dyn Error>> {
 |  [04]   | `while_locked` over SSH              | `flock` and `timeout`, or `lockf` on a Mac                              |
 |  [05]   | `packages`                           | APT, DNF, `apk`, `pacman` or `zypper`, and `flock` for changes          |
 |  [06]   | `Software`                           | APT or DNF: Debian, Ubuntu, Fedora, RHEL and what is built on them      |
-|  [07]   | `Interface`, `Route`, `BlockDevice`  | `ip` from iproute2, `lsblk` from util-linux 2.37, `udevadm`             |
+|  [07]   | `Interface`, `BlockDevice`           | `ip` from iproute2, `lsblk` from util-linux 2.37, `udevadm`             |
 
 `detached`, and what uses it, needs `mktemp`, and `setsid` from util-linux or busybox except on a Mac. Writes need a `dd` that reads whole blocks (`iflag=fullblock`), which macOS has from 12.3. macOS before 15 has `shasum` alone. Tests run on Debian 13 and macOS 27.
 
@@ -93,11 +93,11 @@ async fn install(machine: &Machine) -> Result<(), MachineError> { TAILSCALE.inst
 
 `packages` lists what is installed, with architecture and version, and `Package::is_installed_as` says whether it is the installed package of a name, with or without its architecture. A package that dpkg unpacked and never configured is listed as such, and counts as missing.
 
-`package_versions` says before a change which version each package has afterwards: the installed one, or the one its distribution offers. A name without an entry is neither. The package manager refreshes its lists for it. Lists that cannot be refreshed are an error, and `ResourceBusy` while another package manager holds them.
+`package_version` says before a change which version a package has afterwards: the installed one, or the one its distribution offers. `None` is neither. The package manager refreshes its lists for it. Lists that cannot be refreshed are an error, and `ResourceBusy` while another package manager holds them.
 
 ## [03]-[COMMANDS]
 
-`run` returns stdout, stderr and status. `exec` requires status zero, as do `text`, which answers with text, and `json`, which decodes it. `lines` streams the output by line. `open` returns the running [`Process`](../terminal/README.md#03-run_with_pipes), which takes input, and `hold` does so for a command that stays. `batch` runs independent commands side by side and answers each with its output or its failure.
+`run` returns stdout, stderr and status. `exec` requires status zero, as do `text`, which answers with text, `json`, which decodes it, and `parse`, which reads a value from it with your function. `lines` streams the output by line. `open` returns the running [`Process`](../terminal/README.md#03-run_with_pipes), which takes input, and `hold` does so for a command that stays. `batch` runs independent commands side by side and answers each with its output or its failure.
 
 `records` runs a command that ends each field it prints with NUL, and returns the fields in groups of the size you state. `record` expects one group. `split_records` reads such a reply that you have already, and `decode` reads one in JSON.
 
@@ -145,7 +145,7 @@ async fn renew(machine: &Machine, key: Vec<u8>) -> Result<(), MachineError> {
 - `Source::File` streams a regular file of this computer, and fails when its length changes
 - `Content::File` takes an `Owner`, parsed from `user` or `user:group` by name or number. The file has it before it appears at its path
 - Users without a group bring their login group. Numbers that no account has count as they are, with group 0
-- `install` has the host fetch a program and compares its SHA-256
+- `install` has the host fetch a program and compares its SHA-256. A file there with that SHA-256 stays and only gets its mode
 - `Content::Copy` shares content through hard links where it can, so replace such a file and do not write into it
 - Over SSH, a replaced folder is missing for a moment
 - When the host or the script dies in that moment, move the folder back from the hidden `.<random>.gone` beside its path
@@ -196,7 +196,7 @@ Commands get no input, and print text without NUL bytes. If the shell ends or it
 
 ## [06]-[FACTS]
 
-`Host::observe` reads the platform, processors, memory, load, disks, filesystems and network counters. Each fact holds its own failure, so an unreadable source hides nothing else. Network filesystems are left out. [`zirbana-volumes`](../../storage/volumes/README.md) mounts disks and NFS and keeps directories on them. A Mac is read as this computer alone.
+`Host::observe` reads the platform, processors, memory, load, disks, filesystems and network counters. Each fact holds its own failure, so an unreadable source hides nothing else. `Fact<T, E>` does the same for a result of yours, and serializes as its value or as an object with the `error`. Network filesystems are left out. [`zirbana-volumes`](../../storage/volumes/README.md) mounts disks and NFS and keeps directories on them. A Mac is read as this computer alone.
 
 `Platform::observe` and `Distribution::observe` read one of them alone, such as the architecture for a download.
 

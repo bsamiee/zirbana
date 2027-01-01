@@ -7,55 +7,23 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use url::{Host, ParseError, Url};
 
+#[cfg(feature = "docker")]
+use crate::docker::Container;
 use crate::installation::ADMINISTRATOR;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Tls {
-    Disabled,
-    Require,
-    PublicRoots,
-    Authority(String),
-    Server(String),
-}
-
-impl Tls {
-    pub fn authority(&self) -> Option<&str> {
-        match self {
-            Self::Authority(certificates) | Self::Server(certificates) => Some(certificates),
-            Self::Disabled | Self::Require | Self::PublicRoots => None,
-        }
-    }
-
-    pub(crate) const fn roots<'file>(&self, authority_file: &'file str) -> Option<&'file str> {
-        match self {
-            Self::PublicRoots => Some("system"),
-            Self::Authority(_) | Self::Server(_) => Some(authority_file),
-            Self::Disabled | Self::Require => None,
-        }
-    }
-
-    pub(crate) const fn ssl_mode(&self) -> &'static str {
-        match self {
-            Self::Disabled => "disable",
-            Self::Require => "require",
-            Self::Server(_) => "verify-ca",
-            Self::PublicRoots | Self::Authority(_) => "verify-full",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Connection<'connection> {
     pub host: &'connection Host<String> = LOOPBACK,
     pub address: Option<SocketAddr> = None,
     pub port: NonZero<u16>,
-    pub tls: &'connection Tls = UNENCRYPTED,
+    pub tls: &'connection Transport = UNENCRYPTED,
     pub user: &'connection str = ADMINISTRATOR,
     pub password: &'connection SecretString,
     pub database: &'connection str = ADMINISTRATOR,
+    #[cfg(feature = "docker")]
+    pub container: Option<Container<'connection>> = None,
 }
 
 impl<'connection> Connection<'connection> {
@@ -74,7 +42,7 @@ impl<'connection> Connection<'connection> {
 
     pub(crate) fn without_password(&self, authority_file: &str) -> Result<Url, ParseError> {
         let address = self.address.map(|address| address.ip().to_string());
-        let parameters = [("sslmode", Some(self.tls.ssl_mode())), ("sslrootcert", self.tls.roots(authority_file)), ("hostaddr", address.as_deref())];
+        let parameters = [("sslmode", Some(ssl_mode(self.tls))), ("sslrootcert", roots(self.tls, ["system", authority_file])), ("hostaddr", address.as_deref())];
         let parameters = parameters.into_iter().filter_map(|(name, value)| Some(format!("{name}={}", encoded(value?)))).join("&");
         let mut url = Url::parse(&format!("postgresql://{}:{}", self.host, self.reached_port()))?;
         let username = encoded(self.user).to_string();
@@ -119,7 +87,7 @@ pub struct NamedPool {
     pub database: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pool {
     PgBouncer { host: Host<String>, port: NonZero<u16> },
     Shared { host: Host<String>, port: NonZero<u16> },
@@ -128,14 +96,14 @@ pub enum Pool {
 }
 
 impl Pool {
-    pub fn connection<'connection>(&'connection self, direct: Connection<'connection>, principal: &str) -> Option<Connection<'connection>> {
-        match self {
-            Self::PgBouncer { host, port } | Self::Shared { host, port } => Some(Connection { host, address: None, port: *port, ..direct }),
-            Self::Routed => Some(direct),
-            Self::Named(databases) => {
-                let NamedPool { host, port, database } = databases.get(direct.database)?.get(principal)?;
-                Some(Connection { host, address: None, port: *port, database, ..direct })
-            }
+    pub fn connection<'connection>(&'connection self, direct: Connection<'connection>, access: Access, named: &'connection str, principal: &str) -> Option<Connection<'connection>> {
+        let pooled = |host, port: &NonZero<u16>, database| Connection { host, address: None, port: *port, database, ..direct };
+        match (self, access) {
+            (Self::Routed, _) => Some(Connection { database: named, ..direct }),
+            (Self::Shared { host, port }, Access::Transaction | Access::Reading) => Some(pooled(host, port, named)),
+            (Self::PgBouncer { host, port }, Access::Transaction) => Some(pooled(host, port, direct.database)),
+            (Self::Named(databases), Access::Transaction) => databases.get(direct.database)?.get(principal).map(|NamedPool { host, port, database }| pooled(host, port, database)),
+            (Self::Shared { .. }, Access::Session) | (Self::PgBouncer { .. } | Self::Named(_), Access::Session | Access::Reading) => Some(direct),
         }
     }
 }
@@ -143,11 +111,32 @@ impl Pool {
 // --- [VALUES] --------------------------------------------------------------------------
 
 const LOOPBACK: &Host<String> = &Host::Ipv4(Ipv4Addr::LOCALHOST);
-const UNENCRYPTED: &Tls = &Tls::Disabled;
+const UNENCRYPTED: &Transport = &Transport::Plain;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) const fn ssl_mode(transport: &Transport) -> &'static str {
+    match transport {
+        Transport::Plain => "disable",
+        Transport::Tls(Trust::Unverified) => "require",
+        Transport::Tls(Trust::Server(_)) => "verify-ca",
+        Transport::Tls(Trust::Public | Trust::Authority(_)) => "verify-full",
+    }
+}
+
+pub(crate) const fn roots<'file>(transport: &Transport, [public, authority]: [&'file str; 2]) -> Option<&'file str> {
+    match transport {
+        Transport::Tls(Trust::Public) => Some(public),
+        Transport::Tls(Trust::Authority(_) | Trust::Server(_)) => Some(authority),
+        Transport::Tls(Trust::Unverified) | Transport::Plain => None,
+    }
+}
 
 fn encoded(text: &str) -> PercentEncode<'_> {
     const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~').remove(b'/');
     utf8_percent_encode(text, RESERVED)
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_reachability::paths::{Transport, Trust};

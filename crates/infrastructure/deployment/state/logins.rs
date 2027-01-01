@@ -9,17 +9,23 @@ use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zirbana::machine::Machine;
+use zirbana::names::UserName;
 use zirbana::reference::Address;
 use zirbana_accounts::aws_sdk;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection;
 use zirbana_placement::postgres::{EngineRole, engine_role, role_names};
 use zirbana_placement::services::Share;
 use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::roles::{Service, ServiceLogin};
+use zirbana_postgres::roles::{self, Service};
 use zirbana_provisioning::outputs::Secret;
+use zirbana_reachability::paths;
+use zirbana_state::records::Fingerprint;
 
+use super::Snapshot;
 use super::generations::login_roles;
-use super::record::{Engine, Instance};
+use super::record::Instance;
 use super::work::{Rewrite, stored};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -37,12 +43,7 @@ pub enum Credential {
 }
 
 impl Credential {
-    pub(crate) const fn user(&self) -> Option<&str> {
-        match self {
-            Self::Password(login) => Some(login.user.as_str()),
-            Self::Key(_) => None,
-        }
-    }
+    pub(crate) fn user(&self) -> Option<&str> { Some(self.try_as_password_ref()?.user.as_str()) }
 
     fn successor(&self, user: Option<String>) -> Self {
         match self {
@@ -73,16 +74,12 @@ impl PasswordLogin {
     pub(crate) fn random() -> Self { Self::generate(format!("login_{}", Uuid::new_v4().simple())) }
 }
 
-impl<'login> From<&'login PasswordLogin> for zirbana_postgres::roles::Login<'login> {
-    fn from(PasswordLogin { user, password }: &'login PasswordLogin) -> Self { Self { user, password } }
-}
-
-impl<'login> From<&'login PasswordLogin> for zirbana_valkey::Login<'login> {
+impl<'login> From<&'login PasswordLogin> for paths::Login<'login> {
     fn from(PasswordLogin { user, password }: &'login PasswordLogin) -> Self { Self { user, password } }
 }
 
 impl<'login> From<&'login PasswordLogin> for connection::Credential<'login> {
-    fn from(PasswordLogin { user, password }: &'login PasswordLogin) -> Self { Self::Login { user, password } }
+    fn from(login: &'login PasswordLogin) -> Self { Self::Login(login.into()) }
 }
 
 #[stored]
@@ -99,6 +96,21 @@ impl AccessKey {
 
 impl<'login> From<&'login AccessKey> for connection::Credential<'login> {
     fn from(AccessKey { id, secret }: &'login AccessKey) -> Self { Self::Key { id, secret } }
+}
+
+#[stored]
+pub(crate) struct ManagedKey {
+    identity: Fingerprint,
+    pub(crate) user: UserName,
+    pub(crate) secret: Secret,
+}
+
+impl ManagedKey {
+    pub(crate) fn new(machine: &Machine, user: UserName, secret: SecretString) -> Result<Self, serde_json::Error> { Ok(Self { identity: Self::identity(machine)?, user, secret: secret.into() }) }
+    pub(crate) fn of<'state>(machine: &Machine, state: &'state Snapshot) -> Option<&'state Self> { state.ssh_keys.get(machine.id.name()).filter(|key| key.accepts(machine)) }
+    pub(crate) fn accepts(&self, machine: &Machine) -> bool { Self::identity(machine).is_ok_and(|identity| identity == self.identity) }
+
+    fn identity(machine: &Machine) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(&machine.connection.identity, machine.reach().login().map(|login| login.user))) }
 }
 
 // --- [PHASES]
@@ -119,13 +131,8 @@ pub enum Phase {
 
 impl Phase {
     pub(crate) const fn is_open(self) -> bool { !matches!(self, Self::Complete | Self::Withdrawn) }
-
-    pub(crate) const fn direction(self) -> Direction {
-        match self {
-            Self::Issuing | Self::Moving | Self::Retiring | Self::Complete => Direction::Forward,
-            Self::Returning | Self::Withdrawing | Self::Withdrawn => Direction::Back,
-        }
-    }
+    pub(crate) fn direction(self) -> Direction { if self <= Self::Complete { Direction::Forward } else { Direction::Back } }
+    pub(crate) fn current(self) -> Direction { if self == Self::Issuing { Direction::Back } else { self.direction() } }
 
     pub(crate) const fn next(self) -> Self {
         match self {
@@ -134,13 +141,6 @@ impl Phase {
             Self::Retiring | Self::Complete => Self::Complete,
             Self::Returning => Self::Withdrawing,
             Self::Withdrawing | Self::Withdrawn => Self::Withdrawn,
-        }
-    }
-
-    pub(crate) const fn current(self) -> Direction {
-        match self {
-            Self::Moving | Self::Retiring | Self::Complete => Direction::Forward,
-            Self::Issuing | Self::Returning | Self::Withdrawing | Self::Withdrawn => Direction::Back,
         }
     }
 
@@ -235,9 +235,7 @@ pub struct MemberCredentials {
 impl MemberCredentials {
     pub(crate) fn generate() -> Self { Self { replication: PasswordLogin::random(), router: PasswordLogin::random() } }
 
-    pub(crate) fn services(&self) -> [ServiceLogin<'_>; 2] {
-        [(Service::Replication, &self.replication), (Service::Routing, &self.router)].map(|(service, login)| ServiceLogin { service, login: login.into() })
-    }
+    pub(crate) fn services(&self) -> [(Service, roles::Login<'_>); 2] { [(Service::Replication, (&self.replication).into()), (Service::Routing, (&self.router).into())] }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -269,6 +267,7 @@ impl Instance {
             member_logins: self.member_logins.clone(),
             logins: lasting.map(|(role, login)| (role.clone(), login.settled())).collect(),
             ownership: self.ownership.clone(),
+            cluster: self.cluster.clone(),
             ..
         }
     }
@@ -297,10 +296,7 @@ impl Instance {
         roles
     }
 
-    pub(crate) fn engine_roles(&self, role: EngineRole) -> BTreeSet<String> {
-        let databases = self.ownership.iter().filter(|_| self.is_database()).flat_map(|held| held.shares.keys());
-        databases.map(|database| engine_role(database, role)).collect()
-    }
+    pub(crate) fn engine_roles(&self, role: EngineRole) -> BTreeSet<String> { self.shares().filter(|_| self.is_database()).map(|(database, _)| engine_role(database, role)).collect() }
 
     pub(crate) fn rotating(&self) -> impl Iterator<Item = (&str, &Login)> { self.logins.iter().filter(|(_, login)| login.is_rotating()).map(|(role, login)| (role.as_str(), login)) }
     pub(crate) fn rotating_mut(&mut self) -> impl Iterator<Item = &mut Login> { self.logins.values_mut().chain(&mut self.administrator).filter(|login| login.is_rotating()) }
@@ -318,9 +314,11 @@ impl Instance {
     }
 
     pub(crate) fn pass(&mut self, share: &Share) {
-        self.succeed(share, |login, role| passed(login, role, &share.owner));
-        self.logins_of(&share.native_name).filter(|login| login.is_revoked).for_each(Login::settle);
-        self.ownership.iter_mut().for_each(|held| drop(held.former.remove(&share.native_name)));
+        if self.passes(share) {
+            self.succeed(share, |login, role| passed(login, role, &share.owner));
+            self.logins_of(&share.native_name).filter(|login| login.is_revoked).for_each(Login::settle);
+            self.ownership.iter_mut().for_each(|held| drop(held.former.remove(&share.native_name)));
+        }
     }
 
     pub(crate) fn renew(&mut self, share: &Share, restore: Uuid) { self.succeed(share, |_, role| Uuid::new_v5(&restore, role.as_bytes())); }
@@ -339,7 +337,7 @@ impl Instance {
         self.logins.retain(|role, _| !roles.contains(role));
     }
 
-    fn is_database(&self) -> bool { matches!(self.engine(), Some(Engine::Postgres(_))) }
+    pub(super) fn is_database(&self) -> bool { self.engine() == Some(ServiceEngine::Postgres) }
 
     fn logins_of(&mut self, share: &str) -> impl Iterator<Item = &mut Login> {
         let roles = self.roles(share);
@@ -348,8 +346,8 @@ impl Instance {
 
     fn credential(&self, role: &str) -> Credential {
         match self.engine() {
-            Some(Engine::ObjectStorage(_)) => Credential::Key(AccessKey::generate()),
-            Some(Engine::Postgres(_) | Engine::KeyValue(_) | Engine::ReverseProxy) | None => Credential::Password(PasswordLogin::generate(role.to_owned())),
+            Some(ServiceEngine::ObjectStorage(_)) => Credential::Key(AccessKey::generate()),
+            _ => Credential::Password(PasswordLogin::generate(role.to_owned())),
         }
     }
 

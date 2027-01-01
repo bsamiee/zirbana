@@ -1,4 +1,4 @@
-use core::{fmt, iter, slice};
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsUpperCamelCase;
@@ -6,9 +6,9 @@ use http::{Method, StatusCode};
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::reference::ProcessReference;
-use zirbana::resource::message::{Reference, Subschema};
+use zirbana::resource::message::{Reference, Scalar, Subschema};
 use zirbana_bindings::messages::{Contract, Direction};
-use zirbana_bindings::types::{self, Declaration, Others, Shape, Type, Types};
+use zirbana_bindings::types::{Shape, Type, Types};
 use zirbana_bindings::{pascal, unique_name, unique_names};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -44,37 +44,33 @@ pub(crate) struct Operation {
     pub(crate) method: Method,
     pub(crate) path: String,
     pub(crate) parameters: Vec<Parameter>,
-    pub(crate) body: Option<Body>,
-    pub(crate) accept: Option<String>,
-    pub(crate) results: Results,
+    pub(crate) required_form: Option<Location>,
+    pub(crate) stream: Option<Stream>,
+    pub(crate) results: Vec<Case>,
     pub(crate) failures: Vec<Case>,
 }
 
 impl Operation {
-    pub(crate) fn table(&self, arguments: &[Argument<'_>]) -> Value {
-        let parameters = iter::zip(arguments, &self.parameters);
-        let parameters = parameters.map(|(argument, Parameter { name, location, encoding, .. })| json!([argument.field.key, location.into_str(), name, encoding.into_str()]));
-        let body = self.body.as_ref().map(|Body { media_type, content, .. }| {
-            let (kind, fields) = match content {
-                RequestContent::Whole(content) => (content.into_str(), &[][..]),
-                RequestContent::Form(form, fields) => (form.into_str(), fields.as_slice()),
-            };
-            let fields = fields.iter().map(|Field { name, content, is_repeated, media_type, .. }| json!([name, content.into_str(), is_repeated, media_type]));
-            json!({ "kind": kind, "mediaType": media_type, "fields": fields.collect_vec() })
+    pub(crate) fn accept(&self) -> Option<String> {
+        let answers = self.results.iter().chain(&self.failures).filter_map(|case| case.media_type.as_ref());
+        let media_types = self.stream.iter().map(|stream| &stream.media_type).chain(answers);
+        Some(media_types.unique().join(", ")).filter(|accept| !accept.is_empty())
+    }
+
+    pub(crate) fn table(&self, arguments: &[(String, Type, &Parameter)]) -> Value {
+        let parameters = arguments.iter().map(|(argument, _, Parameter { name, location, encoding, media_type, .. })| json!([argument, location.into_str(), name, encoding.into_str(), media_type]));
+        let kinds = |cases: &[Case]| cases.iter().filter_map(|case| if let Key::Status(status) = case.key { Some((status.to_string(), case.kind())) } else { None }).collect::<Value>();
+        let stream = self.stream.as_ref().map(|Stream { status, media_type }| {
+            let events = self.results.iter().filter(|case| case.key != Key::UnrecognizedEvent).map(|case| json!([case.key.label(), case.kind()]));
+            json!({ "status": status.to_string(), "mediaType": media_type, "events": self.results.iter().all(|case| case.key != Key::Line).then(|| events.collect_vec()) })
         });
-        let kinds = |cases: &[Case]| cases.iter().map(|case| (case.key.to_string(), case.kind())).collect::<Value>();
-        let (results, stream) = match &self.results {
-            Results::One(case) => (kinds(slice::from_ref(case)), None),
-            Results::Several(cases) => (kinds(cases), None),
-            Results::Stream { key, media_type, items } => (kinds(&[]), Some(json!({ "status": key.to_string(), "mediaType": media_type, "events": items.rows() }))),
-        };
         json!({
             "method": self.method.as_str(),
             "path": self.path,
             "parameters": parameters.collect_vec(),
-            "body": body,
-            "accept": self.accept,
-            "results": results,
+            "requiredForm": self.required_form.as_ref().map(Location::into_str),
+            "accept": self.accept(),
+            "results": kinds(&self.results),
             "failures": kinds(&self.failures),
             "stream": stream,
         })
@@ -93,22 +89,6 @@ impl Omission {
     fn without(self, operation: &str) -> Self { Self { operation: Some(operation.to_owned()), ..self } }
 }
 
-// --- [VALUES]
-
-#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "lowercase", const_into_str)]
-pub(crate) enum Content {
-    Json(Schema),
-    Text(Schema),
-    Bytes,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Schema {
-    direction: Direction,
-    reference: Reference,
-}
-
 // --- [REQUESTS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +99,7 @@ pub(crate) struct Parameter {
     pub(crate) description: Option<String>,
     pub(crate) is_required: bool,
     pub(crate) encoding: Encoding,
-    pub(crate) schema: Schema,
+    pub(crate) media_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::EnumString, strum::IntoStaticStr)]
@@ -129,113 +109,90 @@ pub(crate) enum Location {
     Query,
     Header,
     Cookie,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "lowercase", const_into_str)]
-pub(crate) enum Encoding {
-    Delimited,
-    Exploded,
-    Verbatim,
-    Json,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Body {
-    pub(crate) description: Option<String>,
-    pub(crate) is_required: bool,
-    pub(crate) media_type: String,
-    pub(crate) content: RequestContent,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RequestContent {
-    Whole(Content),
-    Form(FormEncoding, Vec<Field>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "lowercase", const_into_str)]
-pub(crate) enum FormEncoding {
     Form,
     Multipart,
+    Body,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Field {
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) is_required: bool,
-    pub(crate) is_repeated: bool,
-    pub(crate) media_type: Option<String>,
-    pub(crate) content: Content,
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
+pub(crate) enum Encoding {
+    Delimited(Reference),
+    Exploded(Reference),
+    Verbatim(Reference),
+    Json(Reference),
+    Items(Reference),
+    Bytes { is_repeated: bool },
 }
 
 // --- [ANSWERS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Results {
-    One(Case),
-    Several(Vec<Case>),
-    Stream { key: Key, media_type: String, items: Items },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Items {
-    Lines(Schema),
-    Events(Content),
-    Cases(Vec<Case>),
-}
-
-impl Items {
-    fn rows(&self) -> Value {
-        match self {
-            Self::Lines(_) => Value::Null,
-            Self::Events(content) => json!([[null, content.into_str()]]),
-            Self::Cases(cases) => {
-                let described = cases.iter().filter(|case| case.key != Key::UnrecognizedEvent);
-                described.map(|case| json!([if let Key::Event(name) = &case.key { Some(name) } else { None }, case.kind()])).collect()
-            }
-        }
-    }
+pub(crate) struct Stream {
+    pub(crate) status: Status,
+    pub(crate) media_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Case {
     pub(crate) key: Key,
     pub(crate) description: String,
+    pub(crate) media_type: Option<String>,
     pub(crate) content: Option<Content>,
 }
 
 impl Case {
-    pub(crate) fn name(&self) -> String {
-        match &self.key {
-            Key::Status(status) => status.name(),
-            Key::Event(name) => pascal(name),
-            Key::OtherEvent => "Default".to_owned(),
-            Key::UnrecognizedEvent => "Unrecognized".to_owned(),
-        }
+    fn item(key: Key, content: Content) -> Self {
+        let description = key.description();
+        Self { key, description, media_type: None, content: Some(content) }
     }
-
     fn kind(&self) -> &'static str { self.content.as_ref().map_or("none", Content::into_str) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
     Status(Status),
+    Line,
     Event(String),
     OtherEvent,
     UnrecognizedEvent,
 }
 
-impl fmt::Display for Key {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Key {
+    pub(crate) fn name(&self) -> String {
         match self {
-            Self::Status(status) => write!(out, "{status}"),
-            Self::Event(name) => out.write_str(name),
-            Self::OtherEvent | Self::UnrecognizedEvent => out.write_str("message"),
+            Self::Status(status) => status.name(),
+            Self::Event(name) => pascal(name),
+            Self::Line | Self::OtherEvent => "Default".to_owned(),
+            Self::UnrecognizedEvent => "Unrecognized".to_owned(),
         }
     }
+
+    pub(crate) fn label(&self) -> Option<String> {
+        match self {
+            Self::Status(status) => Some(status.to_string()),
+            Self::Event(name) => Some(name.clone()),
+            Self::Line | Self::OtherEvent | Self::UnrecognizedEvent => None,
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Status(status) => format!("Answer {status}."),
+            Self::Line => "Line of the answer.".to_owned(),
+            Self::Event(name) => format!("Event `{name}`."),
+            Self::OtherEvent => "Event of any other name, whose data the description states.".to_owned(),
+            Self::UnrecognizedEvent => "Event of a name that the description does not state.".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase", const_into_str)]
+pub(crate) enum Content {
+    Json(Reference),
+    Text,
+    Bytes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -290,22 +247,7 @@ impl fmt::Display for Status {
 pub(crate) struct Spelling {
     pub(crate) taken: &'static [&'static str] = &[],
     pub(crate) name: fn(&str) -> String,
-    pub(crate) body: &'static str,
-    pub(crate) field: &'static str,
-    pub(crate) file: &'static str,
-    pub(crate) list: Option<&'static str> = None,
-    pub(crate) has_flat_forms: bool = false,
-}
-
-pub(crate) struct Argument<'api> {
-    pub(crate) field: types::Field,
-    pub(crate) described: Described<'api>,
-}
-
-pub(crate) enum Described<'api> {
-    Parameter(&'api Parameter),
-    Body(&'api Body),
-    Field(FormEncoding, &'api Field),
+    pub(crate) bytes: fn(Location) -> &'static str,
 }
 
 #[derive(Debug)]
@@ -324,65 +266,30 @@ impl Client {
         Self { requests, answers, taken, types }
     }
 
-    pub(crate) fn annotation(&self, Schema { direction, reference }: &Schema) -> &Type {
-        let annotations = match direction {
-            Direction::Sent => &self.requests,
-            Direction::Received => &self.answers,
-        };
-        annotations.get(reference).unwrap_or(&Type(Shape::Any))
-    }
-
-    pub(crate) fn value(&self, content: &Content, bytes: &str) -> Type {
-        match content {
-            Content::Json(schema) | Content::Text(schema) => self.annotation(schema).clone(),
-            Content::Bytes => Type(Shape::Named(bytes.to_owned())),
-        }
-    }
-
     pub(crate) fn name(&mut self, name: &str) -> String { unique_name(&mut self.taken, name) }
 
-    pub(crate) fn arguments<'api>(&mut self, operation: &'api Operation, spelling: &Spelling) -> Vec<Argument<'api>> {
-        let sent = operation.body.as_ref().map_or_default(|body| self.sent(&operation.name, body, spelling));
-        let parameters = operation.parameters.iter().map(|parameter| {
-            let Parameter { argument, description, is_required, schema, .. } = parameter;
-            let field = types::Field::new(argument.clone(), description.clone(), *is_required, self.annotation(schema).clone());
-            Argument { field, described: Described::Parameter(parameter) }
+    pub(crate) fn arguments<'api>(&self, operation: &'api Operation, Spelling { taken, name, bytes }: &Spelling) -> Vec<(String, Type, &'api Parameter)> {
+        let names = unique_names(taken.iter().copied(), operation.parameters.iter().map(|parameter| name(&parameter.argument)));
+        let arguments = iter::zip(names, &operation.parameters).map(|(argument, parameter)| {
+            let annotation = match &parameter.encoding {
+                Encoding::Delimited(schema) | Encoding::Exploded(schema) | Encoding::Verbatim(schema) | Encoding::Json(schema) | Encoding::Items(schema) =>
+                    self.requests.get(schema).cloned().unwrap_or(Type(Shape::Any)),
+                Encoding::Bytes { is_repeated } => {
+                    let content = Type(Shape::Named(bytes(parameter.location).to_owned()));
+                    if *is_repeated { Type(Shape::List { item: Box::new(content), is_filled: false }) } else { content }
+                }
+            };
+            (argument, annotation, parameter)
         });
-        let arguments = parameters.chain(sent).collect_vec();
-        let names = unique_names(spelling.taken.iter().copied(), arguments.iter().map(|argument| (spelling.name)(&argument.field.key)));
-        iter::zip(names, arguments).map(|(key, Argument { field, described })| Argument { field: types::Field { key, ..field }, described }).collect()
+        arguments.collect()
     }
 
-    fn sent<'api>(&mut self, operation: &str, body: &'api Body, spelling: &Spelling) -> Vec<Argument<'api>> {
-        let Body { description, is_required, content, .. } = body;
-        let annotation = match content {
-            RequestContent::Whole(content) => self.value(content, spelling.body),
-            RequestContent::Form(encoding, fields) if spelling.has_flat_forms => {
-                let fields = fields.iter().map(|described| (self.field(*encoding, described, spelling), Described::Field(*encoding, described)));
-                return fields.map(|(field, described)| Argument { field: types::Field { is_required: *is_required && field.is_required, ..field }, described }).collect();
-            }
-            RequestContent::Form(encoding, fields) => {
-                let record = types::Body::Record { fields: fields.iter().map(|field| self.field(*encoding, field, spelling)).collect(), others: Others::Allowed };
-                let name = self.name(&format!("{}Form", pascal(operation)));
-                self.types.declarations.insert(name.clone(), Declaration { description: description.clone(), is_generic: false, union: None, body: record });
-                Type(Shape::Named(name))
-            }
-        };
-        let field = types::Field::new("body".to_owned(), description.clone(), *is_required, annotation);
-        vec![Argument { field, described: Described::Body(body) }]
-    }
-
-    fn field(&self, encoding: FormEncoding, Field { name, description, is_required, is_repeated, content, .. }: &Field, spelling: &Spelling) -> types::Field {
-        let item = match encoding {
-            FormEncoding::Form => self.value(content, spelling.field),
-            FormEncoding::Multipart => self.value(content, spelling.file),
-        };
-        let annotation = match spelling.list {
-            _ if !is_repeated => item,
-            Some(name) => Type(Shape::Applied { name: name.to_owned(), argument: Box::new(item) }),
-            None => Type(Shape::List { item: Box::new(item), is_filled: false }),
-        };
-        types::Field::new(name.clone(), description.clone(), *is_required, annotation)
+    pub(crate) fn answer(&self, content: &Content, bytes: &str) -> Type {
+        match content {
+            Content::Json(schema) => self.answers.get(schema).cloned().unwrap_or(Type(Shape::Any)),
+            Content::Text => Type(Shape::Scalar(Scalar::String)),
+            Content::Bytes => Type(Shape::Named(bytes.to_owned())),
+        }
     }
 }
 

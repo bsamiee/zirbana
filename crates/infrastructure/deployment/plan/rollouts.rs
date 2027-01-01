@@ -2,10 +2,9 @@ use core::fmt;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{AllEqualValueError, EitherOrBoth, Itertools};
-use serde::{Deserialize, Serialize};
+use itertools::{AllEqualValueError, Either, EitherOrBoth, Itertools};
 use uuid::Uuid;
-use zirbana::errors::{Refusal, Site, prefixed};
+use zirbana::errors::{Site, prefixed};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
@@ -15,13 +14,12 @@ use zirbana_provisioning::graph::Action;
 use zirbana_rollouts::copies::{Member, Place, Split, Version, Versions, Weight, Workload};
 use zirbana_rollouts::rollout::{Bake, Limits, Strategy};
 
-use super::graph::Assignment;
-use super::inventory::{Findings, Inventory};
-use super::notes::Note;
+use super::graph::Planning;
+use super::inventory::Findings;
 use crate::DeploymentError;
-use crate::host::each;
-use crate::observation::collection;
-use crate::state::Snapshot;
+use crate::errors::failure::report;
+use crate::host::{boxed, each};
+use crate::notes::Note;
 use crate::state::release::Contents;
 use crate::state::work::Work;
 use crate::state::work::observed::Observed;
@@ -32,8 +30,8 @@ use crate::state::work::workloads::{Exclusive, Process};
 
 // --- [SCHEDULE]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
+#[serde(tag = "kind")]
 pub enum Rollout {
     Unchanged,
     First { copies: BTreeMap<Name, usize> },
@@ -56,19 +54,6 @@ impl Rollout {
             }
         }
     }
-
-    fn refusal(&self, app: &Name) -> Option<Refusal> {
-        let Self::Replacement(Replacement { steps, conflicts, .. }) = self else { return None };
-        let incompatible = conflicts.iter().filter_map(|(database, conflict)| match conflict {
-            SchemaConflict::Incompatible(obstacles) => Some(format!("{database}: {}", obstacles.iter().format(", "))),
-            SchemaConflict::Unrecorded => None,
-        });
-        let incompatible = incompatible.collect_vec();
-        (steps.len() > 1 && !incompatible.is_empty()).then(|| {
-            let reason = "cannot be released in steps, as the version that runs does not work with the changed schema beside the new one";
-            Site::from(Segment::App(app.clone())).refuse(format!("{reason} ({}). Leave out `steps`, or keep what that version uses", incompatible.iter().format("; ")))
-        })
-    }
 }
 
 impl fmt::Display for Rollout {
@@ -81,16 +66,12 @@ impl fmt::Display for Rollout {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
 pub struct Replacement {
     pub steps: Vec<Step>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bake: Option<Bake<Duration>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub interrupted: BTreeMap<Name, BTreeSet<Contention>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub conflicts: BTreeMap<Address, SchemaConflict>,
+    pub bake: Option<Bake<Duration>> = None,
+    pub interrupted: BTreeMap<Name, BTreeSet<Contention>> = BTreeMap::new(),
+    pub conflicts: BTreeMap<Address, SchemaConflict> = BTreeMap::new(),
 }
 
 impl fmt::Display for Replacement {
@@ -114,13 +95,11 @@ impl fmt::Display for Replacement {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
 pub struct Step {
     pub weight: Weight,
     pub copies: BTreeMap<Name, Versions<usize>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub undecided: Option<Undecided>,
+    pub undecided: Option<Undecided> = None,
 }
 
 impl fmt::Display for Step {
@@ -131,8 +110,7 @@ impl fmt::Display for Step {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Undecided {
     #[display("its limits need {_0} at the present traffic")]
     Until(Duration),
@@ -140,12 +118,7 @@ pub enum Undecided {
     Forever,
 }
 
-impl From<Option<core::time::Duration>> for Undecided {
-    fn from(needed: Option<core::time::Duration>) -> Self { needed.and_then(|needed| Duration::try_from(needed).ok()).map_or(Self::Forever, Self::Until) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Contention {
     #[display("no place has room for one more")]
     Capacity,
@@ -156,21 +129,10 @@ pub enum Contention {
     Exclusive(Exclusive),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq)]
 pub enum SchemaConflict {
     Unrecorded,
     Incompatible(Vec<String>),
-}
-
-impl SchemaConflict {
-    fn of(compatibility: &Compatibility) -> Option<Self> {
-        match compatibility {
-            Compatibility::Compatible { .. } => None,
-            Compatibility::Incompatible(obstacles) => Some(Self::Incompatible(obstacles.iter().map(ToString::to_string).collect())),
-            Compatibility::Unrecorded => Some(Self::Unrecorded),
-        }
-    }
 }
 
 // --- [FORECASTING]
@@ -183,17 +145,22 @@ struct Program<'plan> {
     workload: Workload<ComputeTarget, ()>,
 }
 
-struct Forecast<'plan> {
-    assignment: &'plan Assignment<'plan>,
-    inventory: &'plan Inventory,
-    state: &'plan Snapshot,
-}
+impl Planning<'_> {
+    pub(super) async fn rollouts(self) -> Result<(BTreeMap<Name, Rollout>, Findings), DeploymentError> {
+        let forecasts = each(&self.contents, self.run.parallel, async |(name, contents)| {
+            let (rollout, findings) = self.rollout(contents).await?;
+            Ok((rollout.map(|rollout| (name.clone(), rollout)), findings))
+        });
+        let (rollouts, mut findings): (Vec<_>, Findings) = DeploymentError::collected(forecasts.await)?;
+        let rollouts = rollouts.into_iter().flatten().collect();
+        findings.extend([boxed(|| self.cluster_answers(&rollouts)).await]);
+        Ok((rollouts, findings))
+    }
 
-impl<'plan> Forecast<'plan> {
-    async fn app(&self, contents: &Contents) -> Result<(Option<Rollout>, Findings), DeploymentError> {
+    async fn rollout(&self, contents: &Contents) -> Result<(Option<Rollout>, Findings), DeploymentError> {
         let app = &contents.app.id;
         let released = self.state.work_of::<Contents>(&Address::from(app).child(Segment::Release));
-        let strategy = self.assignment.environment.rollout(app).cloned().unwrap_or_default();
+        let strategy = contents.strategy().cloned().unwrap_or_default();
         let programs = self.programs(app, &strategy)?;
         let (undecided, unread) = match self.undecided(app, &programs, &strategy).await {
             Ok(undecided) => (undecided, None),
@@ -203,99 +170,86 @@ impl<'plan> Forecast<'plan> {
             let Some(Observed::Database(database)) = &self.inventory.observations.get(owner)?.observed else { return None };
             Some((owner, database.compatibility.get(digest)?))
         });
-        let compared = compared.collect_vec();
-        let conflicts = compared.iter().filter_map(|&(owner, compatibility)| Some((owner.clone(), SchemaConflict::of(compatibility)?)));
-        let rollout = Rollout::new(&programs, &strategy, &undecided, conflicts.collect());
-        let rollout = (released != Some(contents) || rollout != Rollout::Unchanged).then_some(rollout);
-        let widened = compared.iter().filter(|_| rollout.is_some()).filter_map(|&(owner, compatibility)| match compatibility {
-            Compatibility::Compatible { widened } if !widened.is_empty() =>
-                Some(Note::WidenedSchema { app: app.into(), database: owner.clone(), objects: widened.iter().map(ToString::to_string).collect() }),
-            Compatibility::Compatible { .. } | Compatibility::Incompatible(_) | Compatibility::Unrecorded => None,
+        let (conflicts, widened): (BTreeMap<_, _>, Vec<_>) = compared.partition_map(|(owner, compatibility)| match compatibility {
+            Compatibility::Compatible { widened } => Either::Right((owner, widened)),
+            Compatibility::Incompatible(obstacles) => Either::Left((owner.clone(), SchemaConflict::Incompatible(obstacles.iter().map(ToString::to_string).collect()))),
+            Compatibility::Unrecorded => Either::Left((owner.clone(), SchemaConflict::Unrecorded)),
         });
-        let refused = rollout.as_ref().and_then(|rollout| rollout.refusal(app.name())).map(DeploymentError::from);
+        let incompatible = conflicts.iter().filter_map(|(database, conflict)| match conflict {
+            SchemaConflict::Incompatible(obstacles) => Some(format!("{database}: {}", obstacles.iter().format(", "))),
+            SchemaConflict::Unrecorded => None,
+        });
+        let incompatible = incompatible.collect_vec();
+        let rollout = Rollout::new(&programs, &strategy, &undecided, conflicts);
+        let rollout = (released != Some(contents) || rollout != Rollout::Unchanged).then_some(rollout);
+        let widened = widened.into_iter().filter(|(_, objects)| rollout.is_some() && !objects.is_empty());
+        let widened = widened.map(|(owner, objects)| Note::WidenedSchema { app: app.into(), database: owner.clone(), objects: objects.iter().map(ToString::to_string).collect() });
+        let is_stepped = matches!(&rollout, Some(Rollout::Replacement(Replacement { steps, .. })) if steps.len() > 1);
+        let refused = (is_stepped && !incompatible.is_empty()).then(|| {
+            let reason = "cannot be released in steps, as the version that runs does not work with the changed schema beside the new one";
+            DeploymentError::from(Site::from(app).refuse(format!("{reason} ({}). Leave out `steps`, or keep what that version uses", incompatible.iter().format("; "))))
+        });
         let findings = widened.chain(unread).map(Findings::from).chain(refused.map(Findings::from)).collect();
         Ok((rollout, findings))
     }
 
-    fn programs(&self, app: &Id<{ Kind::App }>, strategy: &Strategy<Duration>) -> Result<Vec<Program<'plan>>, DeploymentError> {
+    fn programs(&self, app: &Id<{ Kind::App }>, strategy: &Strategy<Duration>) -> Result<Vec<Program<'_>>, DeploymentError> {
         let recorded = self.state.records.iter().filter_map(|(address, record)| Some((address, &record.current.as_ref().filter(|request| request.action != Action::Remove)?.work)));
-        let (next, former) = (processes(self.assignment.works.iter(), app.name()), processes(recorded, app.name()));
+        let (next, former) = (processes(self.works.iter(), app.name()), processes(recorded, app.name()));
         let versions = next.iter().merge_join_by(&former, |(name, _), (other, _)| name.cmp(other));
-        let programs = versions.filter_map(|pair| {
+        let programs = versions.map(|pair| {
             let (&name, _) = pair.reduce(|next, _| next);
-            self.program(app, name, pair.map_any(|(_, &next)| next, |(_, &former)| former), strategy).transpose()
+            let (serving, only, former) = match pair.map_any(|(_, &next)| next, |(_, &former)| former) {
+                EitherOrBoth::Both(next, former) if !next.replaces(former) => return Ok(None),
+                EitherOrBoth::Both(next, former) => (&next.run, None, Some(&former.run)),
+                EitherOrBoth::Left(next) => (&next.run, Some(Version::Candidate), None),
+                EitherOrBoth::Right(former) => (&former.run, Some(Version::Stable), Some(&former.run)),
+            };
+            let address = Address::from(app).child(Segment::Process(name.clone()));
+            let desired = serving.on.copies();
+            let surge = strategy.surge(desired);
+            let replaced = former.filter(|_| only.is_none() && desired > 0);
+            let is_beside = |former: &&Run| serving.on.running().any(|(on, _)| matches!(on, ComputeTarget::Machine(_)) && former.on.on(on).is_some());
+            let exclusive = replaced.filter(is_beside).map_or_default(|former| {
+                let of = |run: &Run| Exclusive::of(run, |volume| self.environment.is_shared(volume));
+                let kept = self.state.volumes.mounted_by(&address).map(|(point, _)| Exclusive::ImageVolume(point.path.clone()));
+                (&of(serving) & &of(former)).into_iter().chain(kept).collect::<BTreeSet<_>>()
+            });
+            let is_observed = |target: &ComputeTarget| target.try_as_machine_ref().is_none_or(|machine| self.inventory.host(machine.name()).is_some());
+            let is_placeable = replaced.is_some() && surge > 0 && exclusive.is_empty() && serving.on.0.keys().all(is_observed);
+            let beside = is_placeable.then(|| self.placement.surge(&address, surge, None)).transpose()?;
+            let standing = former.map_or_default(|former| {
+                let replicas = self.state.replicas.get(&address);
+                replicas.map_or_else(|| former.on.clone(), |replicas| replicas.present().map(|member| (member.on.clone(), member.copies.count())).collect())
+            });
+            let places = serving.on.0.keys().chain(standing.0.keys()).collect::<BTreeSet<_>>().into_iter().map(|target| {
+                let [desired, present] = [&serving.on, &standing].map(|copies| copies.on(target).map_or(0, NonZero::get));
+                let room = if desired > 0 && exclusive.is_empty() { beside.as_ref().map(|beside| beside.on(target).map_or(0, NonZero::get)) } else { Some(0) };
+                (target.clone(), Place { desired, room, is_exclusive: !exclusive.is_empty(), members: Versions { candidate: Vec::new(), stable: vec![Member { id: (), .. }; present] } })
+            });
+            let workload = Workload { desired, surge, only, places: places.collect() };
+            let is_full = beside.is_some_and(|beside| beside.copies() == 0).then_some(Contention::Capacity);
+            let is_alone = replaced.filter(|_| surge == 0).map(|_| Contention::Surge);
+            let release = self.state.current(&address).and_then(|request| request.release);
+            Ok(Some(Program { name, address, release, contentions: exclusive.into_iter().map(Contention::Exclusive).chain(is_full).chain(is_alone).collect(), workload }))
         });
-        programs.collect()
-    }
-
-    fn program(
-        &self,
-        app: &Id<{ Kind::App }>,
-        name: &'plan Name,
-        versions: EitherOrBoth<&'plan Process, &'plan Process>,
-        strategy: &Strategy<Duration>,
-    ) -> Result<Option<Program<'plan>>, DeploymentError> {
-        let (serving, only, former) = match versions {
-            EitherOrBoth::Both(next, former) if !next.replaces(former) => return Ok(None),
-            EitherOrBoth::Both(next, former) => (&next.run, None, Some(&former.run)),
-            EitherOrBoth::Left(next) => (&next.run, Some(Version::Candidate), None),
-            EitherOrBoth::Right(former) => (&former.run, Some(Version::Stable), Some(&former.run)),
-        };
-        let address = Address::from(app).child(Segment::Process(name.clone()));
-        let desired = serving.on.copies();
-        let surge = strategy.surge(desired);
-        let replaced = former.filter(|_| only.is_none() && desired > 0);
-        let is_beside = |former: &&Run| serving.on.running().any(|(on, _)| matches!(on, ComputeTarget::Machine(_)) && former.on.on(on).is_some());
-        let exclusive = replaced.filter(is_beside).map_or_default(|former| self.exclusive(&address, serving, former));
-        let is_observed = |target: &ComputeTarget| target.try_as_machine_ref().is_none_or(|machine| self.inventory.machines.get(machine.name()).is_some_and(|machine| machine.host.is_some()));
-        let is_placeable = replaced.is_some() && surge > 0 && exclusive.is_empty() && serving.on.0.keys().all(is_observed);
-        let beside = is_placeable.then(|| self.assignment.placement.surge(&address, surge, None)).transpose()?.map(Option::unwrap_or_default);
-        let standing = former.map_or_default(|former| {
-            let replicas = self.state.replicas.get(&address);
-            replicas.map_or_else(|| former.on.clone(), |replicas| replicas.present().map(|member| (member.on.clone(), member.copies.count())).collect())
-        });
-        let places = serving.on.0.keys().chain(standing.0.keys()).collect::<BTreeSet<_>>().into_iter().map(|target| {
-            let [desired, present] = [&serving.on, &standing].map(|copies| copies.on(target).map_or(0, NonZero::get));
-            let room = if desired > 0 && exclusive.is_empty() { beside.as_ref().map(|beside| beside.on(target).map_or(0, NonZero::get)) } else { Some(0) };
-            (target.clone(), Place { desired, room, is_exclusive: !exclusive.is_empty(), members: Versions { candidate: Vec::new(), stable: vec![Member { id: (), .. }; present] } })
-        });
-        let workload = Workload { desired, surge, only, places: places.collect() };
-        let is_full = beside.is_some_and(|beside| beside.copies() == 0).then_some(Contention::Capacity);
-        let is_alone = replaced.filter(|_| surge == 0).map(|_| Contention::Surge);
-        let release = self.state.current(&address).and_then(|request| request.release);
-        Ok(Some(Program { name, address, release, contentions: exclusive.into_iter().map(Contention::Exclusive).chain(is_full).chain(is_alone).collect(), workload }))
-    }
-
-    fn exclusive(&self, address: &Address, next: &Run, former: &Run) -> BTreeSet<Exclusive> {
-        let of = |run: &Run| Exclusive::of(run.published, run.gpus, run.mounts.values().filter(|volume| !self.assignment.environment.is_shared(volume)));
-        let kept = self.state.volumes.mounted_by(address).map(|(point, _)| Exclusive::ImageVolume(point.path.clone()));
-        (&of(next) & &of(former)).into_iter().chain(kept).collect()
+        programs.filter_map(Result::transpose).collect()
     }
 
     async fn undecided(&self, app: &Id<{ Kind::App }>, programs: &[Program<'_>], strategy: &Strategy<Duration>) -> Result<BTreeMap<Weight, Undecided>, DeploymentError> {
-        let Assignment { planner, placement, .. } = self.assignment;
         let is_compared = strategy.bake.is_some_and(|bake| bake.limits().errors.is_some() || bake.limits().latency.is_some());
-        let judged = programs.iter().filter(|program| is_compared && program.workload.only.is_none() && placement.is_routed(&program.address)).collect_vec();
+        let judged = programs.iter().filter(|program| is_compared && program.workload.only.is_none() && self.placement.is_routed(&program.address)).collect_vec();
         let releases = judged.iter().filter_map(|program| program.release).unique();
-        let read = each(releases, planner.run.parallel, async |release| Ok((release, planner.serving(app, release).await?))).await;
+        let read = each(releases, self.run.parallel, async |release| Ok((release, self.serving(app, release).await?))).await;
         let read = DeploymentError::collected::<_, BTreeMap<_, _>>(read)?;
         let samples = judged.iter().map(|program| program.release.and_then(|release| read.get(&release)?.get(&program.address)).cloned().unwrap_or_default()).collect_vec();
-        let undecidable = strategy.undecidable(judged.iter().map(|program| &program.workload), &samples, collection::period(planner.environment));
-        Ok(undecidable.into_iter().map(|(weight, needed)| (weight, needed.into())).collect())
+        let undecidable = strategy.undecidable(judged.iter().map(|program| &program.workload), &samples, self.environment.effective_collection().every.into());
+        let decided = |needed: Option<core::time::Duration>| needed.and_then(|needed| Duration::try_from(needed).ok()).map_or(Undecided::Forever, Undecided::Until);
+        Ok(undecidable.into_iter().map(|(weight, needed)| (weight, decided(needed))).collect())
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn forecast(assignment: &Assignment<'_>, inventory: &Inventory, state: &Snapshot) -> Result<(BTreeMap<Name, Rollout>, Findings), DeploymentError> {
-    let forecast = Forecast { assignment, inventory, state };
-    let forecasts = each(&assignment.contents, assignment.run.parallel, async |(name, contents)| {
-        let (rollout, findings) = forecast.app(contents).await?;
-        Ok((rollout.map(|rollout| (name.clone(), rollout)), findings))
-    });
-    let (rollouts, findings): (Vec<_>, Findings) = DeploymentError::collected(forecasts.await)?;
-    Ok((rollouts.into_iter().flatten().collect(), findings))
-}
 
 fn processes<'plan>(works: impl Iterator<Item = (&'plan Address, &'plan Work)>, app: &Name) -> BTreeMap<&'plan Name, &'plan Process> {
     let processes = works.filter_map(|(address, work)| match StepKind::of(address)? {

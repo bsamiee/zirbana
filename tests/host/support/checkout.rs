@@ -22,15 +22,16 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, LOCAL};
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{App, Backend, Container, ProcessHandle, app, backend, files};
+use zirbana_declarations::{App, Backend, Container, ProgramReference, app, backend, files};
 use zirbana_deployment::development::sessions::{SessionKey, SessionProcess};
+use zirbana_deployment::host::docker::LocalEngine;
 use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::ownership::{NAMESPACE, checkout, home_identity};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::progress::{Component, Current, Serving, Session};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_docker_tests::{Object, Proxy};
+use zirbana_docker_tests::{BUSYBOX, Catalog, Object, Proxy, pull};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::pool::Occupancy;
 use zirbana_leases::server::wait_ready;
@@ -38,8 +39,7 @@ use zirbana_state::{Files, Scope};
 use zirbana_state_tests::holder;
 
 use super::containers::Containers;
-use super::endpoint::local_docker;
-use super::fixtures::{engine_at, eventually, settles};
+use super::fixtures::{eventually, settles};
 use super::{ENGINE, Invocation, Report, Running, WITHIN, home, link_sdk, own, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -112,6 +112,13 @@ impl Workspace {
     }
 
     pub(crate) async fn answer<T: DeserializeOwned>(&self, arguments: &[&str]) -> Outcome<T> { self.engine(arguments).answer().await }
+    pub(crate) async fn apply(&self) -> Outcome<Report> { self.engine(&["apply", self.environment.as_ref()]).report().await }
+    pub(crate) async fn converge(&self) -> Outcome { self.apply().await?.whole().map_err(|failure| format!("{}: {failure}", self.project).into()) }
+
+    pub(crate) async fn deploy(&self, backend: &Backend) -> Outcome {
+        self.declare(backend)?;
+        self.converge().await
+    }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn resolve_through(&mut self, resolver: core::net::Ipv4Addr) -> io::Result<()> {
@@ -140,7 +147,7 @@ pub(crate) struct Checkout {
 }
 
 impl Checkout {
-    pub(crate) async fn new(purpose: &str) -> Outcome<Self> { Self::of_backend(Name::try_new(unique(purpose))?).await }
+    pub(crate) async fn new(purpose: &str) -> Outcome<Self> { Self::of_backend(unique(purpose).parse()?).await }
 
     pub(crate) async fn of_backend(backend: Name) -> Outcome<Self> {
         let (docker, home) = (local_docker().await?, home()?);
@@ -173,12 +180,9 @@ impl Checkout {
 
     // --- [COMMANDS]
 
-    pub(crate) async fn apply(&self) -> Outcome<Report> { self.engine(&["apply"]).report().await }
-    pub(crate) async fn converge(&self) -> Outcome { self.apply().await?.whole() }
     pub(crate) async fn up(&self) -> Outcome<Up> { Up::start(&mut self.engine(&["up"])).await }
     pub(crate) fn proxy(&self) -> Outcome<Proxy> { Ok(Proxy::new(self.socket()?)?) }
-
-    fn socket(&self) -> Outcome<&Path> { Ok(self.docker.host().local_socket().ok_or("the engine has no local socket")?) }
+    pub(crate) fn socket(&self) -> Outcome<&Path> { Ok(self.docker.host().local_socket().ok_or("the engine has no local socket")?) }
 
     // --- [SESSIONS]
 
@@ -197,7 +201,11 @@ impl Checkout {
         Ok(process)
     }
 
-    pub(crate) fn fixtures(&self) -> io::Result<zirbana_fixtures::Engine> { engine_at(self.home.path(), self.root.path()) }
+    pub(crate) fn fixtures(&self) -> zirbana_fixtures::Engine {
+        let environment = iter::chain([("HOME", self.home.path().into())], self.settings.iter().cloned()).map(|(name, value)| (name.into(), value)).collect();
+        zirbana_fixtures::Engine { executable: ENGINE.into(), directory: self.root.path().to_owned(), environment }
+    }
+
     pub(crate) async fn sessions(&self) -> Outcome<Endpoint> { Ok(SessionProcess::connect(self.home.path(), &Engine::read(ENGINE.into())?, &self.docker).await?.endpoint()) }
 
     pub(crate) async fn occupancy(&self, sessions: &Endpoint) -> Outcome<Option<Occupancy>> {
@@ -294,22 +302,22 @@ pub(crate) fn whole(session: &Session) -> Outcome {
 
 pub(crate) fn component<'session>(session: &'session Session, address: &str) -> Option<&'session Component> { session.components.get(&address.parse::<Address>().ok()?) }
 
-pub(crate) fn serving(session: &Session, process: impl Into<ProcessHandle>) -> Outcome<&Serving> {
-    let address = process.into().address()?;
-    match component(session, &address) {
+pub(crate) fn serving(session: &Session, process: impl Into<ProgramReference>) -> Outcome<&Serving> {
+    let address = process.into().document()?;
+    match component(session, address.as_str().unwrap_or_default()) {
         Some(Component { current: Current::Serving(serving), .. }) => Ok(serving),
         other => Err(format!("{address} does not serve: {other:?}").into()),
     }
 }
 
-pub(crate) fn container(session: &Session, process: impl Into<ProcessHandle>) -> Outcome<&str> {
+pub(crate) fn container(session: &Session, process: impl Into<ProgramReference>) -> Outcome<&str> {
     let serving = serving(session, process)?;
     Ok(serving.container.as_deref().ok_or_else(|| format!("the session names no container in {serving:?}"))?)
 }
 
-pub(crate) fn served(session: &Session, process: impl Into<ProcessHandle>) -> Outcome<SocketAddr> { Ok(serving(session, process)?.ports.first().ok_or("the process serves no port")?.host) }
+pub(crate) fn served(session: &Session, process: impl Into<ProgramReference>) -> Outcome<SocketAddr> { Ok(serving(session, process)?.ports.first().ok_or("the process serves no port")?.host) }
 
-pub(crate) async fn page(session: &Session, process: impl Into<ProcessHandle>) -> Outcome<String> {
+pub(crate) async fn page(session: &Session, process: impl Into<ProgramReference>) -> Outcome<String> {
     let address = served(session, process)?;
     Ok(timeout(WITHIN, fetched(&format!("http://{address}/"))).await.map_err(|_| format!("nothing ever answered at {address}"))??)
 }
@@ -325,9 +333,10 @@ pub(crate) async fn revise<T>(store: &ClaimStore, environment: &Name, change: im
 
 pub(crate) fn module(document: &Value) -> String { format!("export default {document};\n") }
 
-pub(crate) fn with(mut declared: Value, fields: &Value) -> Value {
-    declared.as_object_mut().into_iter().for_each(|object| object.extend(fields.as_object().cloned().unwrap_or_default()));
-    declared
+async fn local_docker() -> Outcome<Docker> {
+    pull(&[Catalog::Engine.references()?, vec![BUSYBOX.to_owned()]].concat())?;
+    let home = env::var_os("HOME").map(PathBuf::from).ok_or("no home holds the Docker configuration")?;
+    Ok(LocalEngine::find(EngineHome::User(&home))?.connect().await?)
 }
 
 fn resolving(resolver: &Path) -> Command {

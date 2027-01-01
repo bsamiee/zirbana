@@ -20,11 +20,10 @@ pub fn nuget_config(scratch: &Path) -> io::Result<String> {
     Ok(format!(
         r#"<configuration>
   <packageSources><clear /><add key="definition" value="{}" /></packageSources>
-  <config><add key="globalPackagesFolder" value="{}" /></config>
+  <config><add key="globalPackagesFolder" value="packages" /></config>
 </configuration>
 "#,
-        source.display(),
-        folder.join("packages").display()
+        source.display()
     ))
 }
 

@@ -1,8 +1,10 @@
 use core::{iter, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::sync::Arc;
 
+use serde::Deserialize;
+use serde_json::Deserializer;
 use serde_json::value::RawValue;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{Acquire, PgConnection};
@@ -59,20 +61,35 @@ impl OutboxRelay {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Answer {
+    Served,
+    Busy,
+    Moved,
+    Missing,
+    Foreign,
+}
+
+#[derive(Debug, Deserialize)]
+struct Route {
+    queue: String,
+    answer: Answer,
+}
+
+#[derive(Debug)]
 pub(super) struct Reply {
-    text: String,
-    serves: bool,
-    is_busy: bool,
-    missing: Vec<String>,
-    foreign: Vec<String>,
+    text: Box<RawValue>,
+    routes: Vec<Route>,
 }
 
 impl Reply {
-    pub(super) fn pause(&self) -> Duration { RETRY_INTERVAL * u32::from(self.is_busy) }
+    fn answered(&self, answer: Answer) -> impl Iterator<Item = &str> { self.routes.iter().filter(move |route| route.answer == answer).map(|route| route.queue.as_str()) }
+
+    pub(super) fn pause(&self) -> Duration { RETRY_INTERVAL * u32::from(self.answered(Answer::Busy).next().is_some()) }
 
     pub(super) fn unserved(&self, destination: &str, is_asked: impl Fn(&str) -> bool) -> Option<JobsError> {
-        let [foreign, missing] = [&self.foreign, &self.missing].map(|queues| queues.iter().filter(|queue| is_asked(queue)).cloned().collect::<Vec<_>>());
+        let [foreign, missing] = [Answer::Foreign, Answer::Missing].map(|answer| self.answered(answer).filter(|queue| is_asked(queue)).map(str::to_owned).collect::<Vec<_>>());
         let destination = destination.to_owned();
         match (foreign.as_slice(), missing.as_slice()) {
             ([_, ..], _) => Some(JobsError::UnexpectedReceiver { destination, queues: foreign }),
@@ -91,74 +108,69 @@ struct Source {
 }
 
 impl Source {
-    async fn supervise(self: Arc<Self>, mut logins: watch::Receiver<BTreeMap<String, Arc<Login>>>) -> ! {
+    async fn supervise(self: Arc<Self>, logins: watch::Receiver<BTreeMap<String, Arc<Login>>>) -> ! {
         let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(with_application_name(&self.login.options));
-        let (routes, mut routed) = watch::channel(None);
-        let assigning = async {
-            let mut deliveries = BTreeMap::new();
-            loop {
-                let (current, destinations) = (logins.borrow_and_update().clone(), routed.borrow_and_update().clone());
-                if let Some(destinations) = destinations {
-                    self.assign(&mut deliveries, destinations, &current).await;
-                }
-                tokio::select! {
-                    _ = logins.changed() => {}
-                    _ = routed.changed() => {}
-                }
-            }
-        };
+        let (routes, routed) = watch::channel(BTreeMap::new());
         tokio::select! {
             never = Reconnection { .. }.run(|| Box::pin(self.follow_routes(&routes)), |error| self.interrupted(&self.address, error)) => never,
-            never = assigning => never,
+            never = self.assign(&logins, routed) => never,
             never = self.login.schema.keep_maintained(&maintained) => never,
         }
     }
 
-    async fn follow_routes(&self, routes: &watch::Sender<Option<BTreeMap<String, Option<Vec<String>>>>>) -> Result<!, JobsError> {
+    async fn follow_routes(&self, routes: &watch::Sender<BTreeMap<String, Option<Vec<String>>>>) -> Result<!, JobsError> {
         let Login { options, schema } = &self.login;
         let mut listener = connect_listener(options).await?;
         subscribe_channels(schema, &mut listener, &[Some(String::new())]).await?;
         loop {
-            let destinations = sqlx::query_as::<_, (String, Option<Vec<String>>)>(schema.sql("SELECT destination, sending FROM jobs.destinations()"));
-            let destinations = with_request_timeout(destinations.fetch_all(&mut listener)).await?;
+            let destinations = with_request_timeout(async { Ok::<_, JobsError>(ask!(schema, &mut listener, "jobs.destinations()")) }).await?;
             self.report(&self.address, None);
-            routes.send_replace(Some(destinations.into_iter().collect()));
+            routes.send_replace(destinations);
             drop(receive_notification(&mut listener).await?);
         }
     }
 
-    async fn assign(self: &Arc<Self>, deliveries: &mut BTreeMap<String, Delivery>, destinations: BTreeMap<String, Option<Vec<String>>>, logins: &BTreeMap<String, Arc<Login>>) {
-        let is_replaced = |destination: &String, delivery: &mut Delivery| {
-            let is_current = |login: &Arc<Login>| destinations.contains_key(destination) && Arc::ptr_eq(login, &delivery.login);
-            !logins.get(destination).is_some_and(is_current)
-        };
-        for (_, Delivery { delivering, .. }) in deliveries.extract_if(.., is_replaced).collect::<Vec<_>>() {
-            delivering.abort();
-            drop(delivering.await);
-        }
-        let is_gone = |destination: &String, _: &mut JobsError| *destination != self.address && !deliveries.contains_key(destination) && !destinations.contains_key(destination);
-        self.failures.send_if_modified(|failures| failures.extract_if(.., is_gone).count() > 0);
-        for (destination, sending) in destinations {
-            match (logins.get(&destination), sending) {
-                (Some(login), _) => {
-                    deliveries.entry(destination).or_insert_with_key(|destination| {
-                        self.report(destination, None);
-                        let delivering = self.deliveries.spawn(Arc::clone(self).deliver(destination.clone(), Arc::clone(login)));
-                        Delivery { login: Arc::clone(login), delivering: AbortOnDropHandle::new(delivering) }
-                    });
-                }
-                (None, Some(queues)) => {
-                    let error = JobsError::UnknownDestination { destination: destination.clone(), queues };
-                    tracing::warn!(destination, error = %Report::new(&error), "Outbox messages wait for a login to their destination");
-                    self.report(&destination, Some(error));
-                }
-                (None, None) => self.report(&destination, None),
+    async fn assign(self: &Arc<Self>, logins: &watch::Receiver<BTreeMap<String, Arc<Login>>>, mut routed: watch::Receiver<BTreeMap<String, Option<Vec<String>>>>) -> ! {
+        let mut deliveries = BTreeMap::<String, AbortOnDropHandle<!>>::new();
+        loop {
+            let destinations = routed.borrow_and_update().keys().cloned().collect::<BTreeSet<_>>();
+            for (destination, delivering) in deliveries.extract_if(.., |destination, _| !destinations.contains(destination)).collect::<Vec<_>>() {
+                delivering.abort();
+                drop(delivering.await);
+                self.report(&destination, None);
             }
+            for destination in destinations {
+                deliveries.entry(destination).or_insert_with_key(|destination| {
+                    let delivering = Arc::clone(self).deliver(destination.clone(), logins.clone(), routed.clone());
+                    AbortOnDropHandle::new(self.deliveries.spawn(delivering))
+                });
+            }
+            drop(routed.changed().await);
         }
     }
 
-    async fn deliver(self: Arc<Self>, destination: String, login: Arc<Login>) -> ! {
-        Reconnection { .. }.run(|| Box::pin(self.exchange(&destination, &login)), |error| self.interrupted(&destination, error)).await
+    async fn deliver(self: Arc<Self>, destination: String, mut logins: watch::Receiver<BTreeMap<String, Arc<Login>>>, mut routed: watch::Receiver<BTreeMap<String, Option<Vec<String>>>>) -> ! {
+        loop {
+            let login = logins.borrow_and_update().get(&destination).cloned();
+            let is_replaced = |logins: &BTreeMap<String, Arc<Login>>| logins.get(&destination).map(Arc::as_ptr) != login.as_ref().map(Arc::as_ptr);
+            let delivering = async {
+                let Some(login) = &login else {
+                    loop {
+                        let sending = routed.borrow_and_update().get(&destination).cloned().flatten();
+                        let unknown = sending.map(|queues| JobsError::UnknownDestination { destination: destination.clone(), queues });
+                        unknown.iter().for_each(|error| tracing::warn!(destination, error = %Report::new(error), "Outbox messages wait for a login to their destination"));
+                        self.report(&destination, unknown);
+                        drop(routed.changed().await);
+                    }
+                };
+                self.report(&destination, None);
+                Reconnection { .. }.run(|| Box::pin(self.exchange(&destination, login)), |error| self.interrupted(&destination, error)).await
+            };
+            tokio::select! {
+                never = delivering => never,
+                Ok(()) = async { logins.wait_for(is_replaced).await.map(drop) } => {}
+            }
+        }
     }
 
     async fn exchange(&self, destination: &str, Login { options, schema: receiving }: &Login) -> Result<!, JobsError> {
@@ -179,9 +191,10 @@ impl Source {
                 reply = reply.filter(|_| !is_redefined);
                 continue;
             };
-            if reply.as_ref().is_none_or(|former| (&former.missing, &former.foreign) != (&next.missing, &next.foreign)) {
+            let is_changed = |former: &Reply| [Answer::Foreign, Answer::Missing].into_iter().any(|answer| former.answered(answer).ne(next.answered(answer)));
+            if reply.as_ref().is_none_or(is_changed) {
                 let unserved = match next.unserved(destination, |_| true) {
-                    Some(refusal @ JobsError::UnexpectedReceiver { .. }) if !next.serves => break Err(refusal),
+                    Some(refusal @ JobsError::UnexpectedReceiver { .. }) if next.answered(Answer::Served).next().is_none() => break Err(refusal),
                     unserved => unserved,
                 };
                 unserved.iter().for_each(|error| tracing::warn!(destination, error = %Report::new(error), "Outbox messages wait for their queue"));
@@ -210,12 +223,6 @@ impl Source {
     }
 }
 
-#[derive(Debug)]
-struct Delivery {
-    login: Arc<Login>,
-    delivering: AbortOnDropHandle<!>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Schema {
@@ -226,16 +233,17 @@ impl Schema {
     }
 
     pub(super) async fn exchange(&self, source: &mut PgConnection, (receiving, target): (&Self, &mut PgConnection), destination: &str, reply: Option<&Reply>) -> Result<Option<Reply>, JobsError> {
-        let next = sqlx::query_as::<_, (Vec<String>, Option<Box<RawValue>>)>(self.sql("SELECT conflicts, batch FROM jobs.next_batch($1, $2::json)"));
-        let (conflicts, batch) = next.bind(destination).bind(reply.map(|reply| reply.text.as_str())).fetch_one(source).await?;
+        #[derive(Deserialize)]
+        struct Next {
+            conflicts: Vec<String>,
+            batch: Option<Box<RawValue>>,
+        }
+        let Next { conflicts, batch } = ask!(self, source, "jobs.next_batch($1, $2::json)", destination, reply.map(|reply| reply.text.get()));
         conflicts.iter().for_each(|conflict| tracing::error!(destination, conflict, "Outbox message conflicted with an earlier receipt or was refused"));
         let Some(batch) = batch else { return Ok(None) };
-        let accept = sqlx::query_as::<_, Reply>(receiving.sql(
-            "SELECT r::text AS text, (r->>'is_busy')::boolean AS is_busy, a.* FROM jobs.accept_messages($1::json) r CROSS JOIN LATERAL (
-                 SELECT coalesce(bool_or(answer = 'served'), false) AS serves, coalesce(array_agg(queue) FILTER (WHERE answer = 'missing'), '{}') AS missing,
-                        coalesce(array_agg(queue) FILTER (WHERE answer = 'foreign'), '{}') AS \"foreign\" FROM json_populate_recordset(NULL::jobs.route, r->'routes')) a",
-        ));
-        Ok(Some(accept.bind(batch.get()).fetch_one(target).await?))
+        let text: Box<RawValue> = ask!(receiving, target, "jobs.accept_messages($1::json)", batch.get());
+        let routes = serde_path_to_error::deserialize(&mut Deserializer::from_str(text.get()))?;
+        Ok(Some(Reply { text, routes }))
     }
 }
 

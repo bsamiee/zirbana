@@ -6,8 +6,8 @@ use crate::resources::messages::{
     AmountsMessage, AmountsMessageItem, DotnetMessage, DotnetMessageValue, DotnetMessageValueCard, FoldersMessage, InboxMessage, InboxMessageState, MovesMessage, MovesMessageMoved,
     MovesMessageMovedType, MovesMessageNode, PaymentsMessage, PaymentsMessageMoved, PaymentsMessagePaid, PaymentsMessagePaidMethod, PydanticMessage, PydanticMessageCard, ReceiptMessage,
     ReceiptMessageValue, ReceiptsMessage, ReceiptsMessageLinesItem, ReceiptsMessageState, SchemarsMessage, SchemarsMessageCard, SentMessage, SentMessageCard, ShapesMessage, ShapesMessageAmount,
-    ShapesMessageCard, ShapesMessageCardKind, ShapesMessageEffect, ShapesMessageEffectMailFields, ShapesMessageLevel, ShapesMessagePaid, ShapesMessagePaidBank, ShapesMessagePaidBankKind,
-    ShapesMessageStatus, ShapesMessageStatusCode2, ZodMessage, ZodMessageCard,
+    ShapesMessageCard, ShapesMessageCardKind, ShapesMessageCarriers, ShapesMessageEffect, ShapesMessageEffectMailFields, ShapesMessageLevel, ShapesMessagePaid, ShapesMessagePaidBank,
+    ShapesMessagePaidBankKind, ShapesMessageStatus, ShapesMessageStatusCode2, ZodMessage, ZodMessageCard,
 };
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!((card.paid, card.effect, card.amount), (ShapesMessagePaid::Card(first), ShapesMessageEffect::None, ShapesMessageAmount::Number(0.5)));
     let newer = read(r#"{ "kind": "cash", "last4": "", "bills": 3 }"#, r#"{ "Fax": 1 }"#, "0.5")?;
     assert!(matches!((&newer.paid, &newer.effect), (ShapesMessagePaid::Unrecognized(_), ShapesMessageEffect::Unrecognized(_))));
+    assert_eq!(from_str::<ShapesMessageCarriers>(r#"["post"]"#)?, ShapesMessageCarriers::Array(vec!["post".to_owned()]));
 
     let lines = vec![ReceiptsMessageLinesItem { none: Some(false), ..line("pen") }, line("cup")];
     let receipts = ReceiptsMessage { id: 9_007_199_254_740_993, lines, state: ReceiptsMessageState::Open, amounts: None, ledger: None, note: None };

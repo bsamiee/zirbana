@@ -1,12 +1,13 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use uuid::Uuid;
+use zirbana::View;
 use zirbana::app::App;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::connection::Property;
-use zirbana::values::{Field, Supplier, View};
+use zirbana::values::{Field, Supplier};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings, ServiceBinding};
 use zirbana_placement::postgres::{EngineRole, engine_role};
@@ -31,12 +32,12 @@ pub(crate) struct GivenLogin<'document, P> {
 
 impl Snapshot {
     pub(crate) fn generation(&self, instance: &Name, role: String) -> Generation {
-        let rotation = self.services.instances.get(instance).and_then(|held| held.logins.get(&role)?.generation());
+        let rotation = self.services.login(instance, &role).and_then(Login::generation);
         Generation { instance: instance.clone().into(), role, rotation, server: self.restored_server(instance) }
     }
 
     pub(crate) fn rotates_from(&self, credentials: &BTreeSet<Generation>) -> bool {
-        let is_rotating = |login: &&Generation| self.services.instances.get(&login.instance).and_then(|held| held.logins.get(&login.role)).is_some_and(Login::is_rotating);
+        let is_rotating = |login: &&Generation| self.services.login(&login.instance, &login.role).is_some_and(Login::is_rotating);
         credentials.iter().filter(is_rotating).any(|login| *login != self.generation(&login.instance, login.role.clone()))
     }
 
@@ -81,18 +82,14 @@ impl Claim {
         });
         settling.await
     }
-
-    pub(crate) async fn record_copies(&self, instance: &Name, copies: &BTreeMap<Address, usize>) -> Result<(), StateFailure> {
-        self.update(|state| state.services.instances.get_mut(instance).into_iter().for_each(|held| held.copies.clone_from(copies))).await
-    }
 }
 
 pub(crate) fn login_roles(credential: &str, reads: bool) -> impl Iterator<Item = String> + use<> { iter::once(credential.to_owned()).chain(reads.then(|| engine_role(credential, EngineRole::Reader))) }
 
 pub(crate) fn program_logins<'document, P>(view: &View<'document>, bindings: &Bindings<'document, P>, program: &Program<'document>) -> impl Iterator<Item = GivenLogin<'document, P>> {
     program.fields().filter_map(move |Field { output, supplier, .. }| {
-        let Supplier::Connection { app, key, .. } = supplier else { return None };
-        let Binding::Service(binding) = bindings.get(view, app, key).ok()?? else { return None };
+        let Supplier::Connection(connection) = supplier else { return None };
+        let Ok(Binding::Service(binding)) = bindings.get(view, connection) else { return None };
         let role = match output.field {
             Property::ReadUrl => engine_role(binding.login, EngineRole::Reader),
             Property::User | Property::Password | Property::Url | Property::PoolUrl | Property::AccessKeyId | Property::SecretAccessKey => binding.login.to_owned(),
@@ -103,15 +100,15 @@ pub(crate) fn program_logins<'document, P>(view: &View<'document>, bindings: &Bi
 }
 
 pub(crate) fn app_logins<'document, P>(values: Values<'document>, bindings: &Bindings<'document, P>, app: &'document App) -> impl Iterator<Item = Result<GivenLogin<'document, P>, PlanError>> {
-    let connected = bindings.resolve(values.view, app).filter_map(move |(key, connection, binding)| {
+    let connected = bindings.resolve(values.view, app).filter_map(move |(connection, binding)| {
         let binding = match binding {
             Ok(Binding::Service(binding)) => binding,
             Ok(Binding::Process(_) | Binding::Endpoint(_) | Binding::Granted(_)) => return None,
             Err(unbound) => return Some(vec![Err(unbound)]),
         };
-        let (consumer, reads) = (connection.request.address(&app.id, key), connection.fields.iter().any(|field| field.property == Property::ReadUrl));
+        let (consumer, reads) = (connection.address(), connection.fields().any(|field| field.property == Property::ReadUrl));
         Some(login_roles(binding.login, reads).map(|role| Ok(GivenLogin { consumer: consumer.clone(), binding, role })).collect())
     });
-    let referenced = app.processes().flat_map(move |(name, _)| program_logins(values.view, bindings, &values.process(app, name)).map(Ok).collect::<Vec<_>>());
+    let referenced = app.processes().flat_map(move |process| program_logins(values.view, bindings, &values.process(app, process.name)).map(Ok).collect::<Vec<_>>());
     connected.flatten().chain(referenced)
 }

@@ -31,12 +31,6 @@ public sealed record IncusLaunch : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("image", Image), ("network", Network), ("profiles", Profiles), ("remote", Remote)];
 }
 
-/// <summary>Virtual machine in an Incus project. Without <c>launch</c>, the plan reads its capacity and creates nothing.</summary>
-public sealed partial class IncusMachine : Declaration
-{
-    internal IncusMachine(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Incus
 {
@@ -44,6 +38,6 @@ public static class Incus
     /// <param name="launch">Image and network of the VM to create.</param>
     /// <param name="memory">Memory limit of the VM.</param>
     /// <param name="pool">Storage pool of the machine's independent disks.</param>
-    public static IncusMachine Machine(IncusEndpoint endpoint, string project, long? cpus = null, string? credential = null, IncusLaunch? launch = null, string? memory = null, string? pool = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Capacity Machine(IncusEndpoint endpoint, string project, long? cpus = null, string? credential = null, IncusLaunch? launch = null, string? memory = null, string? pool = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Incus.Machine", new(sourceFilePath, sourceLineNumber)) { Tag = "incus.machine", Fields = [("endpoint", endpoint), ("project", project), ("cpus", cpus), ("credential", credential), ("launch", launch), ("memory", memory), ("pool", pool)] });
 }

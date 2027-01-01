@@ -29,7 +29,7 @@ use zirbana_telemetry::{Signal, TelemetryStore};
 
 use super::{Assignment, Moment, Project, choice, describe, operations};
 use crate::DeploymentError;
-use crate::observation::alerts::{AlertAcknowledgeReport, AlertListReport, AlertSilenceReport, Dispatch, ThresholdReport};
+use crate::observation::alerts::{AlertAcknowledgeReport, AlertListReport, AlertSilenceReport, ThresholdReport};
 use crate::observation::{metrics, release};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -143,8 +143,8 @@ pub struct QueryFilters {
     pub step: Option<Duration>,
     #[arg(long, help = "Continue at the returned cursor for an earlier batch")]
     pub before: Option<i64>,
-    #[arg(long, help = "Maximum records per report. Defaults to 100")]
-    pub limit: Option<NonZero<u32>>,
+    #[arg(long, default_value = "100", help = "Maximum records per report")]
+    pub limit: NonZero<u32>,
     #[arg(long, requires = "deployment", help = "Compare timings and errors with this deployment ID")]
     pub baseline: Option<String>,
 }
@@ -225,7 +225,6 @@ operations! {
         source: QuerySource,
     } = |folder, reply| async {
         let kind = kind.unwrap_or_else(|| filters.baseline.as_ref().map_or_default(|_| QueryKind::Services));
-        let filters = QueryFilters { limit: filters.limit.or(NonZero::new(100)), ..filters };
         folder.run.search_history(folder.host, source, kind.query(serde_json::to_value(&filters)?)?, &mut |page| reply.send(page)).await
     } => Page<AnyRecord> as Single, "Read retained OpenTelemetry evidence or project a service or error report";
 
@@ -270,7 +269,7 @@ operations! {
             requests: in_flight.unwrap_or(defaults.requests),
             timeout: request_timeout.map_or(defaults.timeout, Into::into),
         };
-        let ready = |dashboard: &Dashboard| reply.send(dashboard).map(|()| reply.settled());
+        let ready = |dashboard: &Dashboard| reply.send(dashboard).map(|()| reply.settle());
         folder.run.serve_history(&folder.host.history(history.history), bind, limits, otlp, ready).await
     } => Dashboard as Watch { overlaps: false }, "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver";
 
@@ -290,9 +289,8 @@ operations! {
         alerts: Vec<Rule<BurnRate>>,
     } = |folder, reply| async {
         let objective = ServiceLevelObjective::new(objective.to_string(), target, window.into(), identity.every.into(), alerts)?;
-        let receiver = if until.is_none() { receiver.webhook()? } else { None };
         let store = MonitoringStore::new(&folder.host.history(history.history));
-        folder.run.judge_objective(&store, identity.identity(), &objective, until.map(|Moment(at)| at), receiver, &mut |report| reply.send(report)).await
+        folder.run.judge_objective(&store, identity.identity(), &objective, until.map(|Moment(at)| at), receiver.webhook()?, &mut |report| reply.send(report)).await
     } => ObjectiveReport<'answer> as Single, "Evaluate a service level objective against stored independent probes";
 
     telemetry alert: Change Thresholds(environment, "The named environment, whose `alert` rules are judged")[history: History, receiver: Receiver] {
@@ -302,14 +300,9 @@ operations! {
         #[arg(help = "End the alerts of every series with this attribute, such as host.name of a removed machine. Repeat it to name one subject by more attributes")]
         end: Vec<Assignment<String, String>>,
     } = |operator| async {
-        let dispatch = match until {
-            Some(_) => None,
-            None => {
-                let timeout = receiver.webhook_timeout.into();
-                Some(Dispatch { ended: end.into_iter().map(Assignment::into_pair).collect(), receiver: receiver.webhook()?, timeout })
-            }
-        };
-        operator.judge_alerts(&operator.host.history(history.history), until.map_or_else(Timestamp::now, |Moment(at)| at), dispatch).await
+        let ended = end.into_iter().map(|Assignment(name, value)| (name, value)).collect();
+        let (timeout, webhook) = (receiver.webhook_timeout.into(), receiver.webhook()?);
+        operator.judge_alerts(&operator.host.history(history.history), until.map(|Moment(at)| at), ended, webhook, timeout).await
     } => ThresholdReport, "Judge the declared limits of an environment on its stored metrics, and end the alerts of a subject that is gone";
 
     telemetry releases: Change ReleaseImport(environment)[history: History] {
@@ -340,8 +333,8 @@ operations! {
         active: bool,
         #[arg(long, help = "Read alerts evaluated at or after this time")]
         since: Option<Moment>,
-        #[arg(long, help = "Maximum number of alerts per machine. Defaults to 100")]
-        limit: Option<NonZero<u32>>,
+        #[arg(long, default_value = "100", help = "Maximum number of alerts per machine")]
+        limit: NonZero<u32>,
     } = |operator| operator.alerts(machine.as_ref(), active, since.map(|Moment(at)| at), limit) => AlertListReport, "List firing and recovered alerts and active silences";
 
     alert silence: Change SilenceAlerts(environment) {
@@ -360,7 +353,7 @@ operations! {
     } = |operator| {
         let created = Timestamp::now();
         let until = created.saturating_add(core::time::Duration::from(duration)).unwrap_or(Timestamp::MAX);
-        let subject = subject.into_iter().map(Assignment::into_pair).collect();
+        let subject = subject.into_iter().map(|Assignment(name, value)| (name, value)).collect();
         operator.silence_alerts(machine.as_ref(), Silence { definition: scope.unwrap_or_default(), rule, subject, until, created, reason })
     } => AlertSilenceReport, "Silence notifications for matching alerts until a stated time";
 

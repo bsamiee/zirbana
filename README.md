@@ -81,7 +81,7 @@ const api = app('api', node('./api'), {
     processes: { web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } } },
 });
 
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 
 export default backend('guestbook', api, environment('production', web));
 ```

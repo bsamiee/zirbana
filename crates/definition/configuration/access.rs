@@ -1,20 +1,20 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use core::iter;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use itertools::Itertools;
 use serde_json::{Map, Value, json};
 use strum::VariantArray;
 use zirbana::app::App;
-use zirbana::app::source::Source;
+use zirbana::errors::grouped;
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
-use zirbana::resource::connection::{Attributes, Capability, Encoding, Interface, Property};
+use zirbana::resource::connection::{Audience, Capability, Connection, Encoding, Interface};
 
 use crate::descriptions::Calls;
 use crate::messages::Messages;
 use crate::queries::Query;
-use crate::reader::{Inputs, Language, Reader};
+use crate::reader::{Files, Reader};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,26 +32,6 @@ pub enum Library {
     Referenced,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Audience {
-    Server,
-    Browser,
-}
-
-impl Audience {
-    pub(crate) const fn capabilities(self, interface: Interface) -> &'static [Capability] {
-        match self {
-            Self::Server => interface.capabilities(),
-            Self::Browser => &[],
-        }
-    }
-
-    pub(crate) fn fields(self, interface: Interface) -> impl Iterator<Item = (Property, Attributes)> {
-        let fields = interface.properties().iter().map(move |&property| (property, interface.attributes(property)));
-        fields.filter(move |(_, attributes)| self == Self::Server || attributes.encoding.is_public())
-    }
-}
-
 // --- [ENTRIES]
 
 pub(crate) struct Entry<'app> {
@@ -60,24 +40,9 @@ pub(crate) struct Entry<'app> {
     pub(crate) form: Form,
 }
 
-impl Entry<'_> {
-    pub(crate) const fn connection(&self) -> Option<&Connection> {
-        match &self.form {
-            Form::Setting(_) => None,
-            Form::Connection(connection) => Some(connection),
-        }
-    }
-}
-
 pub(crate) enum Form {
     Setting(Encoding),
-    Connection(Connection),
-}
-
-pub(crate) struct Connection {
-    pub(crate) interface: Interface,
-    pub(crate) message: Option<MessageType>,
-    pub(crate) lease: Option<Lease>,
+    Connection { interface: Interface, message: Option<MessageType>, lease: Option<String> },
 }
 
 pub(crate) struct MessageType {
@@ -85,76 +50,78 @@ pub(crate) struct MessageType {
     pub(crate) schema: Value,
 }
 
-pub(crate) struct Lease {
-    pub(crate) interface: Interface,
-    pub(crate) request: String,
-}
-
 // --- [APPS]
 
 pub(crate) struct Access<'app> {
     pub(crate) app: &'app Name,
     pub(crate) audience: Audience,
-    pub(crate) language: Language,
+    pub(crate) reader: &'app Reader,
     pub(crate) library: Library,
     pub(crate) entries: Vec<Entry<'app>>,
     pub(crate) fixtures: Option<Fixtures<'app>>,
     pub(crate) messages: Messages,
-    pub(crate) queries: Option<&'app [Query<'app>]>,
+    pub(crate) queries: Option<BTreeMap<&'app str, Vec<&'app Query<'app>>>>,
     pub(crate) clients: Option<Vec<Client<'app>>>,
-    pub(crate) features: &'app BTreeSet<String>,
 }
 
 impl<'app> Access<'app> {
-    pub(crate) fn new(document: &Document, app: &'app App, Inputs { queries, interfaces, stubs }: Inputs<'app>, reader: &'app Reader) -> Self {
-        let (audience, library) = match app.source {
-            Source::Files(_) => (Audience::Browser, Library::Embedded),
-            Source::Base(_) | Source::Image(_) | Source::Dockerfile(_) => (Audience::Server, reader.library),
+    pub(crate) fn new(document: &Document, app: &'app App, reader: &'app Reader, queries: &'app [Query<'app>], clients: Vec<Client<'app>>) -> Self {
+        let audience = app.source.audience();
+        let library = match audience {
+            Audience::Browser => Library::Embedded,
+            Audience::Server => reader.library,
         };
         let is_leased = audience == Audience::Server && (reader.language.layout().copies_fixtures || library == Library::Referenced);
         let messages = Messages::from(app);
-        let connections = app.connections().map(|(key, connection)| {
-            let (interface, request) = (connection.interface, connection.request);
-            let message = messages.names.get(&request.address(&app.id, key)).zip(request.message()).filter(|_| is_leased);
-            let lease = request.options().filter(|_| is_leased);
-            let form = Form::Connection(Connection {
-                interface,
-                message: message.map(|(name, message)| MessageType { name: name.clone(), schema: json!(message) }),
-                lease: lease.map(|_| Lease { interface: interface.leased(), request: format!("{:#}", json!(app.fixture(request))) }),
-            });
-            Entry { key, variable: connection.variable, form }
+        let connections = app.connections().map(|connection| {
+            let Connection { key, request, .. } = connection;
+            let message = messages.names.get(&connection.address()).zip(request.message()).filter(|_| is_leased);
+            let message = message.map(|(name, message)| MessageType { name: name.clone(), schema: json!(message) });
+            let lease = request.options().filter(|_| is_leased).map(|_| format!("{:#}", json!(connection.fixture())));
+            Entry { key, variable: VariableName::from(key), form: Form::Connection { interface: connection.interface(), message, lease } }
         });
         let encodings = document.settings(app);
         let settings = app.settings.keys().map(|key| Entry { key, variable: VariableName::from(key), form: Form::Setting(encodings.get(key).copied().unwrap_or(Encoding::Secret)) });
         let entries = connections.chain(settings).collect();
         let fixtures = is_leased.then(|| Fixtures {
             local: local_services(document),
-            processes: app.processes().filter(|(_, process)| !process.run.is_task()).map(|(name, process)| (name, app.serving_port(process).map(|_| Interface::Endpoint))).collect(),
+            processes: app.processes().filter(|process| !process.run.is_task()).map(|process| (process.name, process.serving_port().map(|_| Interface::Endpoint))).collect(),
         });
-        let clients = app.resources.iter().filter_map(|(key, request)| {
-            let process = request.try_as_process_ref()?;
-            let (_, interface) = interfaces.iter().find(|(described, _)| described == process)?;
-            let stubs = stubs.iter().find(|(described, _)| described == process).map_or(&[][..], |(_, files)| files.as_slice());
-            Some(Client { key, process, calls: &interface.calls, stubs })
-        });
-        let clients = Some(clients.collect_vec()).filter(|clients| !clients.is_empty());
-        let queries = Some(queries).filter(|queries| !queries.is_empty());
-        Self { app: app.id.name(), audience, language: reader.language, library, entries, fixtures, messages, queries, clients, features: &reader.features }
+        let queries = grouped(queries.iter().filter(|query| query.app == app.id.name().as_ref()).map(|query| (query.resource, [query])));
+        let (queries, clients) = (Some(queries).filter(|queries| !queries.is_empty()), Some(clients).filter(|clients| !clients.is_empty()));
+        Self { app: app.id.name(), audience, reader, library, entries, fixtures, messages, queries, clients }
     }
 
     pub(crate) fn interfaces(&self) -> BTreeSet<Interface> {
-        let connections = self.entries.iter().filter_map(Entry::connection).flat_map(|connection| [Some(connection.interface), connection.lease.as_ref().map(|lease| lease.interface)]);
-        let processes = self.fixtures.iter().flat_map(|fixtures| &fixtures.processes).map(|(_, interface)| *interface);
-        connections.chain(processes).flatten().collect()
+        let connections = self.entries.iter().filter_map(|entry| if let Form::Connection { interface, .. } = entry.form { Some(interface) } else { None });
+        let processes = self.fixtures.iter().flat_map(|fixtures| &fixtures.processes).filter_map(|(_, interface)| *interface);
+        connections.chain(self.leases().map(|(_, interface, ..)| interface)).chain(processes).collect()
     }
 
-    pub(crate) fn leases(&self) -> impl Iterator<Item = (&Entry<'app>, &Connection, &Lease)> {
+    pub(crate) fn message_types(&self) -> impl Iterator<Item = (&Entry<'app>, &MessageType)> {
+        self.entries.iter().filter_map(|entry| if let Form::Connection { message: Some(message), .. } = &entry.form { Some((entry, message)) } else { None })
+    }
+
+    pub(crate) fn leases(&self) -> impl Iterator<Item = (&Entry<'app>, Interface, Option<&MessageType>, &str)> {
         self.entries.iter().filter_map(|entry| {
-            let connection = entry.connection()?;
-            Some((entry, connection, connection.lease.as_ref()?))
+            let Form::Connection { interface, message, lease: Some(request) } = &entry.form else { return None };
+            Some((entry, interface.leased(), message.as_ref(), request.as_str()))
         })
     }
 
+    pub(crate) fn files<const BESIDE: usize>(
+        &self,
+        reader: String,
+        beside: [Option<(PathBuf, String)>; BESIDE],
+        queries: fn(&Access<'_>, &BTreeMap<&str, Vec<&Query<'_>>>) -> Files,
+        clients: fn(&Access<'_>, &[Client<'_>]) -> Files,
+    ) -> Vec<Files> {
+        let resources = iter::once((self.reader.path.clone(), reader)).chain(beside.into_iter().flatten()).collect();
+        let (queries, clients) = (self.queries.as_ref().map(|declared| queries(self, declared)), self.clients.as_ref().map(|called| clients(self, called)));
+        iter::once(Ok(resources)).chain(queries).chain(clients).collect()
+    }
+
+    pub(crate) fn beside(&self, name: impl AsRef<Path>, text: String) -> (PathBuf, String) { (self.reader.path.with_file_name(name.as_ref()), text) }
     pub(crate) fn heading(&self, content: &str) -> String { format!("{content} of app `{}`, {SIGNATURE}. Change the app's definition in place of this file.", self.app) }
     pub(crate) fn description(&self) -> String { format!("Resources and settings of app `{}`.", self.app) }
 }
@@ -168,7 +135,7 @@ pub(crate) struct Client<'app> {
     pub(crate) key: &'app Key,
     pub(crate) process: &'app ProcessReference,
     pub(crate) calls: &'app Calls,
-    pub(crate) stubs: &'app [(PathBuf, String)],
+    pub(crate) stubs: Vec<(PathBuf, String)>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

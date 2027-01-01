@@ -9,7 +9,6 @@ use rustix::process::Signal;
 use sqlx::Connection;
 use sysexits::ExitCode;
 use tokio::process::Command;
-use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
@@ -23,10 +22,12 @@ use zirbana_docker_tests::{Call, events_during};
 use zirbana_faults::{Failpoint, Fault, Pause};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::record::Record;
+use zirbana_service_manager::runs::{Exit, ExitCause};
 
 use crate::support::deployment::{APPLY, Deployment, HOST};
 use crate::support::machines::{Machine, creates_a_component};
-use crate::support::programs::{httpd, idle, site};
+use crate::support::programs::{httpd, idle, site, unrouted};
+use crate::support::stores::Login;
 use crate::support::{BUSYBOX, Invocation, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -51,7 +52,7 @@ fn started(events: &[ContainerEvent]) -> Vec<String> {
 
 pub(super) fn outcome(run: &WorkloadRun) -> Result<(u32, bool, &str), String> {
     match &run.status {
-        Status::Exited { code: Some(code), timed_out, output: Some(output), .. } => Ok((*code, *timed_out, output.trim_end())),
+        Status::Exited { exit: Some(Exit { status, cause }), output: Some(output), .. } => Ok((*status, *cause == Some(ExitCause::TimeLimit), output.trim_end())),
         _ => Err(format!("no outcome of {run:?}")),
     }
 }
@@ -100,10 +101,11 @@ async fn a_requested_command_runs_once_beside_a_deployment_and_keeps_its_outcome
     };
     let (exporting, settling) = tokio::join!(abandoned(&export), abandoned(&settle));
     let (exporting, settling) = (exporting?, settling?);
-    let killed = timeout(WITHIN, web.docker.wait_exit(&settling.1, None)).await??;
+    let exited = async |container: &str| shop.until(WITHIN, async || Ok(web.docker.container(container).await?.and_then(|held| held.exit().cloned())), Option::is_some).await;
+    let killed = exited(&settling.1).await?.ok_or("its exit is unknown")?;
     deploy(&shop, &app.processes("web", httpd("web").port(8080))).await?;
     finish(web, &exporting.1).await?;
-    timeout(WITHIN, web.docker.wait_exit(&exporting.1, None)).await??;
+    exited(&exporting.1).await?;
 
     for (workload, (id, container, receipt), (code, is_late)) in [(&export, &exporting, (37, false)), (&settle, &settling, (killed.status, true))] {
         web.docker.remove(container).await?;
@@ -165,7 +167,7 @@ async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_
     };
 
     killed("first", Fault::CrashBefore.at(SERVER_CONTAINERS), creates_a_component).await?;
-    let mut gate = shop.postgres(web, "web_db").await?;
+    let mut gate = Login::administrator(&shop.state().await?, "web_db", "web_db")?.through(web).await?.database().await?;
     let mut cut_off = async |version: &str, (task, word): (&str, &str), next: &str| -> Outcome {
         sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
         killed(version, Fault::Cancellation.at(0), Call::is_start).await?;
@@ -198,7 +200,7 @@ async fn a_lost_migration_holds_back_its_version_until_it_is_given_up_and_never_
     let migrate = MIGRATE.parse::<Address>()?;
     let migrating = |word: &str, migration: Process| {
         let app = site("web", word).processes("migrate", migration);
-        shop.backend().apps(&app).environments(shop.serving(app.select("web"), web))
+        shop.backend().apps(&app).environments(shop.serving(&app.select("web"), web))
     };
     shop.deploy(&migrating("released", task("true"))).await?;
     let released = web.components().await?;
@@ -244,12 +246,12 @@ async fn a_task_that_fails_or_hangs_holds_back_its_app_alone_until_it_is_correct
     let declare = |line: &str, hanging: App| {
         let seeded = app("seeded", image(BUSYBOX)).resources("db", postgres()).processes("fill", script(line).run(ProcessRun::seed("db")));
         let migrated = app("migrated", image(BUSYBOX)).processes("index", task("true")).processes("migrate", task(line));
-        shop.declare(&shop.backend().apps([seeded, migrated, hanging]).environments(shop.production()))
+        shop.declare(&shop.backend().apps([seeded, migrated, hanging, unrouted("beside", "served")]).environments(shop.production()))
     };
     let ran = async |arguments: &[&str]| -> Outcome<[Vec<&'static str>; 3]> {
         let (report, events) = events_during(&web.docker, shop.engine(arguments).report()).await?;
         let (report, started) = (report?, started(&events));
-        let released = ["hanging", "migrated", "seeded"].into_iter().filter(|app| report.outcome.released.iter().any(|name| name.to_string() == *app));
+        let released = ["beside", "hanging", "migrated", "seeded"].into_iter().filter(|app| report.outcome.released.iter().any(|name| name.to_string() == *app));
         let started = started.iter().filter_map(|component| TASKS.into_iter().find(|task| task == component));
         let failing = TASKS.into_iter().filter(|task| report.failures().iter().any(|failure| failure.contains(task)));
         Ok([released.collect(), started.collect(), failing.collect()])
@@ -258,7 +260,7 @@ async fn a_task_that_fails_or_hangs_holds_back_its_app_alone_until_it_is_correct
     let [again, migrating] = [SEED, MIGRATE].map(|task| ["repeat", task, "production", "--apply"]);
 
     declare("printf 're%s\\n' fused; exit 3", hanging.clone().processes("migrate", task("sleep 600").timeout("3s")))?;
-    assert_eq!(ran(&apply).await?, [NONE, &TASKS, &[HANG, MIGRATE, SEED]], "an app needs all of its tasks");
+    assert_eq!(ran(&apply).await?, [&["beside"][..], &TASKS, &[HANG, MIGRATE, SEED]], "an app needs all of its tasks, and no other one waits for them");
     assert_eq!(ran(&apply).await?, [NONE, NONE, &[HANG, MIGRATE, SEED]], "none runs again by itself, and each is still reported");
     let Repetition { last, output, .. } = shop.answer(&["repeat", SEED, "production"]).await?;
     assert_eq!((last.exit.map(|exit| exit.status), output.as_deref()), (Some(3), Some("refused")), "how the seed ended");
@@ -267,8 +269,6 @@ async fn a_task_that_fails_or_hangs_holds_back_its_app_alone_until_it_is_correct
 
     declare("true", hanging.resources("db", postgres()).processes("migrate", task("true").timeout("5m")))?;
     assert_eq!(ran(&migrating).await?, [&["migrated"][..], &[INDEX, MIGRATE], NONE], "a corrected migration releases its app once it is repeated");
-    let (plan, released) = (shop.review().await?, "app:migrated/release".parse::<Address>()?);
-    assert_eq!(plan.reasons().get(&&released), None, "nothing about the app that was released a moment ago has changed");
     assert_eq!(ran(&apply).await?, [&["hanging"][..], &[HANG], &[SEED]], "the next release runs its own migration, also with a database the failed one had not, and the seed waits to be repeated");
     shop.saved(&["repeat", SEED, "production"]).await?;
     let plan = shop.path("plan.json");

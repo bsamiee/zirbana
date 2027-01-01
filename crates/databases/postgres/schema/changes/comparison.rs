@@ -1,11 +1,11 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use itertools::{EitherOrBoth, Itertools, chain};
 
-use super::{Conflict, Disposition, Live, reach};
+use super::{Conflict, Disposition, Live, dependents, reach};
 use crate::hazards::{Hazard, HazardKind};
-use crate::schema::catalog::{Alteration, Detail, Id, Kind, Object, Origin, Sequence, Type, Work, lineage};
+use crate::schema::catalog::{Alteration, Beside, Detail, Id, Kind, Object, Origin, Rights, Routine, Sequence, Type, Work, lineage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -14,7 +14,7 @@ pub(super) enum Change<'schema> {
     Altered { statements: Vec<Cow<'schema, str>>, work: Work },
     Validated,
     Exchanged,
-    Prepared,
+    Prepared(&'schema Beside),
 }
 
 impl<'schema> From<&'schema Alteration> for Change<'schema> {
@@ -33,7 +33,7 @@ pub(super) struct Comparison<'schema> {
 impl<'schema> Comparison<'schema> {
     pub(super) fn new(live: &'schema Live<'schema>, desired: &'schema BTreeMap<&'schema Id, &'schema Object>, dispositions: BTreeMap<&'schema Id, Disposition>) -> Result<Self, Conflict> {
         let differing = live.objects.iter().merge_join_by(desired, |(held, _), (id, _)| (*held).cmp(id)).filter_map(|entry| match entry {
-            EitherOrBoth::Left((id, _)) => matches!(dispositions.get(id), Some(Disposition::Relaxed | Disposition::Dropped)).then_some((id, Change::Exchanged)),
+            EitherOrBoth::Left((id, _)) => dispositions.contains_key(id).then_some((id, Change::Exchanged)),
             EitherOrBoth::Right((&id, object)) => object.is_declared(|link| live.objects.contains_key(link)).then_some((id, Change::Exchanged)),
             EitherOrBoth::Both((id, held), (_, object)) => {
                 let is_taken_over = held.origin == Origin::Declared && object.inherited().next().is_some();
@@ -77,7 +77,7 @@ impl<'schema> Comparison<'schema> {
         chain!(lost, altered, self.dispositions.values().filter_map(Disposition::hazard).cloned(), self.exposures()).collect()
     }
 
-    fn is_exchanged(&self, id: &Id) -> bool { matches!(self.changes.get(id), Some(Change::Exchanged | Change::Prepared)) }
+    fn is_exchanged(&self, id: &Id) -> bool { matches!(self.changes.get(id), Some(Change::Exchanged | Change::Prepared(_))) }
 
     fn needs(&self, object: Option<&'schema Object>, copy: impl Fn(&Id) -> Option<&'schema Object>) -> BTreeSet<&'schema Id> {
         let givers = |need: &'schema Id| copy(need).filter(|_| !self.changes.contains_key(need)).into_iter().flat_map(Object::givers);
@@ -177,23 +177,45 @@ impl<'schema> Comparison<'schema> {
     }
 
     fn prepare(&mut self) {
-        let prepared = self.changes.iter().filter(|(id, change)| **change == Change::Exchanged && self.is_prepared(id)).map(|(&id, _)| id).collect::<Vec<_>>();
+        let prepared = self.changes.iter().filter(|(_, change)| **change == Change::Exchanged).filter_map(|(&id, _)| Some((id, self.beside(id)?))).collect::<Vec<_>>();
         let live = self.live;
-        let taken = prepared.iter().filter_map(|&id| Some((&self.desired.get(id)?.beside.as_ref()?.place, id))).filter(|(place, _)| live.objects.contains_key(*place)).collect::<BTreeMap<_, _>>();
+        let taken = prepared.iter().map(|&(id, beside)| (&beside.place, id)).filter(|(place, _)| live.objects.contains_key(*place)).collect::<BTreeMap<_, _>>();
         let is_taken = |id: &Id| lineage(|id| live.objects.get(id), id).any(|held| taken.contains_key(held) && (held == id || held.kind != Kind::Index));
         self.changes.retain(|id, _| !is_taken(id));
         self.dispositions.retain(|id, _| !is_taken(id));
-        self.changes.extend(prepared.into_iter().map(|id| (id, Change::Prepared)));
+        self.changes.extend(prepared.into_iter().map(|(id, beside)| (id, Change::Prepared(beside))));
         self.taken = taken;
     }
 
-    fn is_prepared(&self, id: &Id) -> bool {
-        self.desired.get(id).filter(|object| object.beside.is_some()).is_some_and(|object| {
-            let needed = || reach(object.requirements(), |id| self.desired.get(id).into_iter().flat_map(|object| object.requirements()));
-            let is_replaceable = || !needed().into_iter().any(|need| self.changes.contains_key(need));
-            let is_addable = || object.parent.as_ref().is_some_and(|table| !self.arrives(table));
-            if self.live.objects.contains_key(id) { is_replaceable() } else { is_addable() }
-        })
+    fn beside(&self, id: &Id) -> Option<&'schema Beside> {
+        let object = *self.desired.get(id)?;
+        let needed = || reach(object.requirements(), |id| self.desired.get(id).into_iter().flat_map(|object| object.requirements()));
+        let is_replaceable = || !needed().into_iter().any(|need| self.changes.contains_key(need));
+        let is_addable = || object.parent.as_ref().is_some_and(|table| !self.arrives(table));
+        object.beside.as_ref().filter(|_| if self.live.objects.contains_key(id) { is_replaceable() } else { is_addable() })
+    }
+
+    fn exposures(&self) -> Vec<Hazard> {
+        let (live, desired) = (self.live.objects.iter().collect::<BTreeMap<_, _>>(), self.desired);
+        let readers = dependents(desired.iter().map(|(&id, &object)| (id, object)));
+        let holder = |id: &'schema Id, object: &'schema Object| object.parent.as_ref().unwrap_or(id);
+        let shown = live.iter().flat_map(|(&id, &held)| held.opens.iter().map(move |rows| (holder(id, held), rows))).collect::<BTreeSet<_>>();
+        let hidden = desired.iter().flat_map(|(&id, &object)| object.hides.iter().map(move |rows| (holder(id, object), rows))).collect::<BTreeSet<_>>();
+        let is_guarded = |object: &Object| object.parent.as_ref().is_none_or(|table| live.contains_key(&Id { kind: Kind::RowSecurity, path: table.path.clone() }));
+        let is_answering = |id: &&'schema Id| matches!(id.kind, Kind::Routine | Kind::Aggregate | Kind::View | Kind::MaterializedView);
+        let asked = reach(self.changes.keys().copied().filter(is_answering), |id| readers.get(id).into_iter().flatten().copied());
+
+        let revealed = live
+            .iter()
+            .map(|(&id, &held)| (id, held))
+            .filter(|&(id, held)| is_guarded(held) && desired.contains_key(holder(id, held)) && held.hides.iter().any(|rows| !hidden.contains(&(holder(id, held), rows))));
+        let opened = desired.iter().map(|(&id, &object)| (id, object)).filter(|&(id, object)| {
+            let is_recalled = || id.kind == Kind::Policy && live.contains_key(id) && !(object.opens.is_empty() && object.hides.is_empty()) && asked.contains(id);
+            is_guarded(object) && (object.opens.iter().any(|rows| !shown.contains(&(holder(id, object), rows))) || is_recalled())
+        });
+        let before = showing(&live, &self.live.dependents);
+        let bypassed = showing(desired, &readers).into_iter().filter(|id| !before.contains(id) || self.changes.contains_key(id));
+        chain!(chain!(revealed, opened).map(|(id, _)| id), bypassed).map(|id| Hazard { kind: HazardKind::ExposeRows, path: id.path.clone() }).collect()
     }
 }
 
@@ -226,4 +248,12 @@ impl Object {
             })),
         }
     }
+}
+
+fn showing<'schema>(objects: &BTreeMap<&'schema Id, &'schema Object>, dependents: &HashMap<&'schema Id, Vec<&'schema Id>>) -> BTreeSet<&'schema Id> {
+    let protected = objects.iter().filter(|(id, _)| id.kind == Kind::RowSecurity).filter_map(|(_, object)| object.parent.as_ref()).collect::<Vec<_>>();
+    let is_read_by_owner = |id: &Id| objects.get(id).is_some_and(|object| object.rights != Some(Rights::Caller) && !matches!(object.detail, Detail::Routine(_)));
+    let readers = reach(protected.iter().copied(), |id| dependents.get(id).filter(|_| is_read_by_owner(id)).into_iter().flatten().copied());
+    let is_opaque = |object: &Object| !protected.is_empty() && matches!(object.detail, Detail::Routine(Routine { is_opaque: true, .. }));
+    objects.iter().filter(|(id, object)| object.rights == Some(Rights::Owner) && (is_opaque(object) || readers.contains(*id))).map(|(&id, _)| id).collect()
 }

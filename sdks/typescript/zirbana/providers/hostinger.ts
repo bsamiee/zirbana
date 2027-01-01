@@ -2,8 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
-import type * as values from "#values";
+import type * as definition from "#definition";
+import * as values from "#values";
 
 /** Purchase and set up a prepaid VPS in the selected data center. */
 export type Order = {
@@ -25,12 +25,9 @@ export type VpsOptions = {
 };
 
 /** A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing. */
-export interface Vps extends values.Declared<"hostinger.vps"> {}
-
-/** A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing. */
-function vps(options: VpsOptions): Vps;
+function vps(options: VpsOptions): definition.Capacity;
 function vps(...stated: unknown[]): unknown {
-    return build({"builder":"hostinger.vps","kind":"Capacity","tag":"hostinger.vps"}, stated);
+    return values.build({"builder":"hostinger.vps","kind":"Capacity","tag":"hostinger.vps"}, stated);
 }
 
 export const hostinger = { vps };

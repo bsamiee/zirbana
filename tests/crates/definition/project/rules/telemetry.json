@@ -17,7 +17,7 @@
                     { "on": { "refused": "machine:ghost" }, "listen": "10.20.0.5:4318", "endpoint": "http://10.20.0.5:4318" }
                 ]
             },
-            "monitoring": { "probeFrom": { "refused": "machine:quoted" }, "rehearsals": { "refused": { "every": "1d", "freshFor": "72h", "on": { "refused": "machine:ghost" } } } },
+            "monitoring": { "probeFrom": { "refused": "machine:quoted" } },
             "alerts": [
                 { "rule": { "related": "disk=above:0.9:10m:3m" }, "metric": "system.filesystem.utilization" },
                 { "rule": { "refused": "disk=above:0.8:30m:3m" }, "metric": "system.filesystem.utilization" }

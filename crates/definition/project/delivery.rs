@@ -1,15 +1,12 @@
-use core::{num::NonZero, str::FromStr};
+use core::num::NonZero;
 use std::sync::LazyLock;
 
 use croner::parser::CronParser;
 use itertools::Itertools;
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use regex::Regex;
-use schemars::JsonSchema;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::errors::InvalidValue;
-use crate::names::{pattern, text};
+use crate::names::{parsed, pattern, text};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind};
 use crate::schema::{builder, record};
@@ -18,24 +15,11 @@ use crate::secrets::Source;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record(derive_more::From)]
+#[schemars(description = "How a code host promotes revisions and manages previews of a backend.")]
 pub enum Delivery {
     #[serde(rename = "github.delivery")]
     #[schemars(transform = builder(&["production"]))]
     GitHub(GitHub),
-}
-
-impl Delivery {
-    pub(crate) fn targets(&self) -> impl Iterator<Item = (&Id<{ Kind::Environment }>, &'static [&'static str])> {
-        let Self::GitHub(github) = self;
-        core::iter::once((&github.production, ["github.delivery", "production"].as_slice()))
-            .chain(github.preview.as_ref().map(|policy| (&policy.environment, ["github.delivery", "preview", "environment"].as_slice())))
-            .chain(self.preview_data())
-    }
-
-    pub(crate) fn preview_data(&self) -> Option<(&Id<{ Kind::Environment }>, &'static [&'static str])> {
-        let Self::GitHub(github) = self;
-        Some((github.preview.as_ref()?.data.as_ref()?, ["github.delivery", "preview", "data"].as_slice()))
-    }
 }
 
 #[record]
@@ -57,26 +41,19 @@ pub struct GitHub {
     pub engine: Option<EngineRelease> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
-#[schemars(with = "String", rename = "github.Repository", description = "GitHub repository as `<owner>/<name>`.")]
+#[parsed(withheld "a GitHub repository such as `acme/shop`, with no login or token", derive_more::Display)]
+#[schemars(rename = "github.Repository", description = "GitHub repository as `<owner>/<name>`.")]
 #[display("{owner}/{name}")]
 pub struct Repository {
     pub owner: String,
     pub name: String,
 }
 
-impl FromStr for Repository {
-    type Err = InvalidValue;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
+impl Repository {
+    fn read(text: &str) -> Option<Self> {
         let spelled = |name: &&str| !matches!(*name, "" | "." | ".." | ".git") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-        let (owner, name) = value
-            .strip_suffix(".git")
-            .unwrap_or(value)
-            .split_once('/')
-            .filter(|(owner, name)| [owner, name].into_iter().all(spelled))
-            .ok_or_else(|| InvalidValue::withheld("a GitHub repository such as `acme/shop`, with no login or token"))?;
-        Ok(Self { owner: owner.to_owned(), name: name.to_owned() })
+        let (owner, name) = text.strip_suffix(".git").unwrap_or(text).split_once('/').filter(|(owner, name)| [owner, name].into_iter().all(spelled))?;
+        Some(Self { owner: owner.to_owned(), name: name.to_owned() })
     }
 }
 
@@ -113,15 +90,16 @@ text! {
     ReleaseVersion(named "an exact engine version such as `1.2.3` or `1.2.3-alpha.1`") where |version: &str| semver::Version::parse(version).is_ok();
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display, crate::Rewrite)]
-#[schemars(with = "String", rename = "github.Cron", description = "Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`.")]
+#[parsed(
+    named "a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists",
+    derive_more::AsRef, derive_more::Display
+)]
+#[schemars(rename = "github.Cron", description = "Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`.")]
 #[as_ref(str)]
 pub struct CronExpression(String);
 
-impl FromStr for CronExpression {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
+impl CronExpression {
+    fn read(text: &str) -> Option<Self> {
         static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
             let fields = ["[0-5]?[0-9]", "[01]?[0-9]|2[0-3]", "[0-2]?[0-9]|3[01]", "0?[1-9]|1[0-2]|[A-Za-z]{3}", "0?[0-6]|[A-Za-z]{3}"].map(|value| {
                 let entry = format!(r"(?:\*|(?:{value})(?:-(?:{value}))?)(?:/(?:{value}))?");
@@ -131,10 +109,7 @@ impl FromStr for CronExpression {
         });
         let written = text.split_ascii_whitespace().join(" ");
         let schedule = GRAMMAR.is_match(&written).then(|| written.to_ascii_uppercase().replace("SUN", "0"));
-        let parsed = schedule.and_then(|stated| CronParser::builder().sloppy_ranges(true).build().parse(&stated).ok());
-        let occurs = parsed.is_some_and(|cron| cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).is_ok());
-        occurs
-            .then_some(Self(written))
-            .ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
+        let cron = CronParser::builder().sloppy_ranges(true).build().parse(&schedule?).ok()?;
+        cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).is_ok().then_some(Self(written))
     }
 }

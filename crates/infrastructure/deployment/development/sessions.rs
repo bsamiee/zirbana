@@ -10,11 +10,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
-use bollard::models::ContainerSummary;
 use futures::future::{OptionFuture, join, join_all};
 use itertools::Itertools;
-use jiff::Timestamp;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixStream;
@@ -24,16 +22,18 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
-use zirbana::app::process::Ready;
-use zirbana::reference::Address;
+use zirbana::app::process::Lifecycle;
+use zirbana::names::{Key, Name};
+use zirbana::reference::{Address, ProcessReference};
+use zirbana_docker::containers::Container;
 use zirbana_docker::projects::removal::{Reaper, Scope};
 use zirbana_docker::relay::Relay;
-use zirbana_docker::{Daemon, Docker, DockerError, Owner, Project, ProjectClient};
+use zirbana_docker::{Docker, DockerError, Owner, Project, ProjectClient};
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_filesystem::{entries, existing};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::pool::{Drain, Member, Occupancy, Pool, Shared};
-use zirbana_leases::server::{Broker, Lent, Offer, Resource, Unreleased, report_failure};
+use zirbana_leases::server::{self, Broker, Resource};
 use zirbana_leases::{Client, Held, Refusal};
 use zirbana_reverse_proxy::tcp::Upstream;
 use zirbana_telemetry::TelemetryStore;
@@ -44,16 +44,15 @@ use zirbana_telemetry::storage::Forwarding;
 use crate::development::addresses::{Listener, Routes};
 use crate::development::checkouts::enter;
 use crate::development::cleanup::discard_builds;
-use crate::development::fixtures::servers::Servers;
-use crate::development::fixtures::{Fixture, LeasedServers, ResourceRequest, ServerAction};
+use crate::development::copies::Halted;
+use crate::development::fixtures::{Fixture, Operation, ResourceRequest, Servers};
 use crate::development::settings::Settings;
 use crate::development::telemetry::{Receiver, Recording, SessionValues};
-use crate::development::writers::Halted;
 use crate::errors::class::RefusedClass;
 use crate::host::engine::Engine;
-use crate::host::ownership::{Component, NAMESPACE, TELEMETRY_ALIAS, home_identity};
+use crate::host::ownership::{Component, NAMESPACE, TELEMETRY_ALIAS, home_identity, network_alias, process_name};
 use crate::host::paths::{EngineHome, Location, SESSION_NAME, path_digest};
-use crate::host::{Host, boxed, claimant, processors};
+use crate::host::{Run, boxed, processors};
 use crate::state::ClaimStore;
 use crate::state::checkouts::{CheckoutDocker, Records, Writers};
 use crate::{DeploymentError, FailureClass, during};
@@ -92,51 +91,31 @@ pub(super) struct ComponentKey {
     pub(super) component: Address,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LeaseRequest {
-    Session(SessionKey),
-    Fixture(ResourceRequest),
+#[derive(Debug, Deserialize, Serialize)]
+struct LeaseRequest {
+    session: SessionKey,
+    servers: Option<ResourceRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionAction {
+pub(super) enum SessionAction {
     Hold(BTreeSet<Address>),
     Retain(BTreeSet<Address>),
     Listen(BTreeMap<Address, Option<NonZero<u16>>>),
     Lead(Address, Upstream),
     Expose,
-    Substitute(Address, Option<RelayRequest>),
+    Substitute(ProcessReference, Option<NonZero<u16>>),
     Halt(Writers),
     Restore,
-    Operate(ServerAction),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct RelayRequest {
-    pub alias: String,
-    pub port: NonZero<u16>,
-}
-
-impl RelayRequest {
-    async fn open(self, docker: &ProjectClient, target: SocketAddr) -> Result<Relay, DockerError> {
-        let relay = Box::pin(docker.relay(self.port, target)).await?;
-        relay.answer_to(&self.alias).await.map(|()| relay)
-    }
+    Operate { app: Name, resource: Key, operation: Operation },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct SessionReport {
-    pub ports: BTreeMap<Address, NonZero<u16>>,
-    pub program: Option<NonZero<u16>>,
-    pub substituted: BTreeSet<Address>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct ResourceValues {
-    pub(super) servers: LeasedServers,
-    pub(super) session: SessionValues,
+pub(super) struct SessionReport {
+    pub(super) ports: BTreeMap<Address, NonZero<u16>>,
+    pub(super) program: Option<NonZero<u16>>,
+    pub(super) substituted: BTreeSet<Address>,
 }
 
 // --- [SCOPES]
@@ -151,25 +130,10 @@ pub(super) struct SessionScope<'home> {
 impl<'home> SessionScope<'home> {
     const BYTES: usize = 8;
 
-    fn new(home: EngineHome<'home>, engine: &Engine, CheckoutDocker { daemon, socket }: &CheckoutDocker) -> io::Result<Self> {
-        let own = Sha256::new().chain_update(&engine.version).chain_update([0]).chain_update(socket.as_os_str().as_encoded_bytes());
-        Ok(Self { home, identity: home_identity(home)?, name: format!("{}{}", Self::prefix(daemon), Self::digest(own)) })
-    }
-
-    fn parse(home: EngineHome<'home>, identity: &str, name: &str) -> Option<Self> {
-        hex::decode_to_slice(name, &mut [0; 2 * Self::BYTES]).ok()?;
-        Some(Self { home, identity: identity.to_owned(), name: name.to_owned() })
-    }
-
-    async fn recorded(home: EngineHome<'home>) -> io::Result<Vec<Self>> {
+    pub(super) async fn recorded(home: EngineHome<'home>) -> io::Result<Vec<Self>> {
         let (identity, files) = (home_identity(home)?, entries(home.path(Location::Sessions)).await?);
         let names = files.iter().filter(|(path, _)| path.extension().is_some_and(|kind| kind == "sock" || kind == "docker")).filter_map(|(path, _)| path.file_stem()?.to_str());
-        Ok(names.unique().filter_map(|name| Self::parse(home, &identity, name)).collect())
-    }
-
-    pub(super) async fn docker_sockets(home: EngineHome<'home>) -> io::Result<BTreeSet<PathBuf>> {
-        let reading = Self::recorded(home).await?.into_iter().map(async |scope| existing(fs_err::tokio::read_link(scope.path("docker")).await));
-        join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
+        Ok(names.unique().map(|name| Self { home, identity: identity.clone(), name: name.to_owned() }).collect())
     }
 
     pub(super) async fn clear_ended(home: EngineHome<'home>, engines: &BTreeMap<String, Docker>) -> Result<(), DeploymentError> {
@@ -177,7 +141,7 @@ impl<'home> SessionScope<'home> {
         let listing = join_all(engines.values().map(|docker| docker.engines(const { &NAMESPACE }, &identity)));
         let (recorded, listed) = join(Self::recorded(home), listing).await;
         let (labelled, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
-        let labelled = labelled.into_iter().flatten().filter_map(|name| Self::parse(home, &identity, &name));
+        let labelled = labelled.into_iter().flatten().map(|name| Self { home, identity: identity.clone(), name });
         let clearing = recorded?.into_iter().chain(labelled).unique_by(|scope| scope.name.clone()).map(async |scope| {
             let Some(_reclaimed) = scope.endpoint().try_reclaim()? else { return Ok(()) };
             let engine = engines.iter().find(|(daemon, _)| scope.name.starts_with(&Self::prefix(daemon)));
@@ -189,14 +153,9 @@ impl<'home> SessionScope<'home> {
 
     fn digest(hash: Sha256) -> String { hex::encode(&hash.finalize().0[..Self::BYTES]) }
     fn prefix(daemon: &str) -> String { Self::digest(Sha256::new().chain_update(daemon)) }
-    fn path(&self, kind: &str) -> PathBuf { self.home.path(Location::Sessions).join(format!("{}.{kind}", self.name)) }
+    pub(super) fn path(&self, kind: &str) -> PathBuf { self.home.path(Location::Sessions).join(format!("{}.{kind}", self.name)) }
     fn endpoint(&self) -> Endpoint { Endpoint { socket: self.path("sock") } }
     fn objects<'scope>(&'scope self, session: Option<&'scope str>) -> Scope<'scope> { Scope { namespace: const { &NAMESPACE }, home: &self.identity, engine: &self.name, session } }
-
-    async fn remember(&self, docker: &Path) -> io::Result<()> {
-        let recorded = fs_err::tokio::symlink(docker, self.path("docker")).await;
-        recorded.or_else(|error| (error.kind() == io::ErrorKind::AlreadyExists).ok_or(error))
-    }
 
     async fn discard_app(&self, docker: &Docker, app: &str) -> Result<(), DeploymentError> {
         discard_builds(&docker.project(&Project::new(NAMESPACE, app), processors()), self.home).await?;
@@ -228,9 +187,11 @@ pub struct SessionProcess<'engine> {
 }
 
 impl<'engine> SessionProcess<'engine> {
-    pub fn new(home: &'engine Path, engine: &'engine Engine, docker: CheckoutDocker) -> io::Result<Self> {
-        let docker = CheckoutDocker { socket: std::path::absolute(&docker.socket)?, ..docker };
-        Ok(Self { home, scope: SessionScope::new(EngineHome::User(home), engine, &docker)?, engine, docker })
+    pub fn new(folder: &'engine Path, engine: &'engine Engine, docker: CheckoutDocker) -> io::Result<Self> {
+        let (home, docker) = (EngineHome::User(folder), CheckoutDocker { socket: std::path::absolute(&docker.socket)?, ..docker });
+        let own = Sha256::new().chain_update(&engine.version).chain_update([0]).chain_update(docker.socket.as_os_str().as_encoded_bytes());
+        let name = format!("{}{}", SessionScope::prefix(&docker.daemon), SessionScope::digest(own));
+        Ok(Self { home: folder, scope: SessionScope { home, identity: home_identity(home)?, name }, engine, docker })
     }
 
     pub async fn connect(home: &'engine Path, engine: &'engine Engine, docker: &Docker) -> Result<Self, DockerError> {
@@ -249,7 +210,7 @@ impl<'engine> SessionProcess<'engine> {
         Project::new(NAMESPACE, name).owned_by(owner)
     }
 
-    pub async fn client(&self) -> Result<Client<UnixStream>, DeploymentError> {
+    pub(super) async fn client(&self) -> Result<Client<UnixStream>, DeploymentError> {
         let server = async || {
             let home = self.scope.home;
             fs_err::tokio::create_dir_all(home.path(Location::Logs)).await?;
@@ -258,10 +219,12 @@ impl<'engine> SessionProcess<'engine> {
             command.args(["internal", "leases", "--home"]).arg(self.home).arg("--docker-socket").arg(&self.docker.socket).arg("--daemon").arg(&self.docker.daemon).stdin(Stdio::null()).stderr(log);
             Ok::<_, io::Error>(command)
         };
-        self.endpoint().connect_or_start(Ready::within().into(), server).await.map_err(during("start the session process"))
+        self.endpoint().connect_or_start(Lifecycle::START_TIMEOUT.into(), server).await.map_err(during("start the session process"))
     }
 
-    pub async fn session(&self, session: SessionKey) -> Result<(Held<UnixStream>, SessionValues), DeploymentError> { self.lease(&LeaseRequest::Session(session), "hold the session").await }
+    pub(super) async fn session(&self, session: SessionKey) -> Result<(Held<UnixStream>, SessionValues), DeploymentError> {
+        self.lease(session, None, "hold the session").await.map(|(held, (values, IgnoredAny))| (held, values))
+    }
 
     pub async fn serve(&self, grace: Duration, idle: Duration, reaper: Option<Duration>, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
         let Self { scope, docker: CheckoutDocker { daemon, socket }, .. } = self;
@@ -269,7 +232,7 @@ impl<'engine> SessionProcess<'engine> {
             let docker = Docker::connect(zirbana_docker::Host::socket(socket))?;
             self.require(&docker).await?;
             let claim = scope.endpoint().claim().map_err(during("serve sessions"))?;
-            scope.remember(socket).await?;
+            fs_err::tokio::symlink(socket, scope.path("docker")).await.or_else(|error| (error.kind() == io::ErrorKind::AlreadyExists).ok_or(error))?;
             let engines = BTreeMap::from([(daemon.clone(), docker.clone())]);
             let (emptied, others) = join(docker.remove_scope(scope.objects(None), processors()), SessionScope::clear_ended(scope.home, &engines)).await;
             emptied?;
@@ -280,13 +243,13 @@ impl<'engine> SessionProcess<'engine> {
                 None
             });
             let receiver = Receiver::listen(scope.home)?;
-            Ok::<_, DeploymentError>((claim.bind(&mut report).map_err(during("serve sessions"))?, receiver, docker, reaper))
+            Ok::<_, DeploymentError>((claim, receiver, docker, reaper))
         };
         let listening = listening.await.inspect_err(|failure| {
-            let reported = report_failure(&mut report, refusal(failure));
+            let reported = server::report(&mut report, Err(refusal(failure)));
             reported.unwrap_or_else(|unreported| tracing::warn!(error = %Report::new(unreported), "could not report why the session process did not start"));
         });
-        let (listener, (receiver, incoming), docker, mut reaper) = listening?;
+        let (claim, (receiver, incoming), docker, mut reaper) = listening?;
         let routes = Routes::default();
         let (store, ended) = (TelemetryStore::new(&receiver.history), CancellationToken::new());
         let receiving = TelemetryServer::new(store.clone(), Limits::default(), Forwarding::default()).serve(incoming, ended.clone().cancelled_owned());
@@ -297,13 +260,14 @@ impl<'engine> SessionProcess<'engine> {
                 Some(lost) = OptionFuture::from(reaper.as_mut().map(Reaper::lost)) => tracing::warn!(error = %Report::new(lost), "the session reaper ended, so its sessions end with it"),
             }
         };
-        let sessions = Pool::new(Sessions { process: self, docker: &docker, receiver, store }, grace);
-        let components = Pool::new(Components { process: self, docker: &docker, routes: &routes }, grace);
-        let servers = Pool::new(Servers { docker: docker.project(&self.project(&SessionKey::Fixtures), processors()), home: scope.home, .. }, grace);
-        let listeners = Pool::new(routes.clone(), grace);
-        let broker = SessionBroker { sessions: &sessions, components: &components, listeners: &listeners, servers: &servers };
-        let _claim = listener.serve(&broker, idle, stopped).await;
-        let unclosed = timeout(Ready::within().into(), async {
+        let broker = SessionBroker {
+            sessions: Pool::new(Sessions { process: self, docker: &docker, receiver, store }, grace),
+            components: Pool::new(Components { process: self, docker: &docker, routes: &routes }, grace),
+            listeners: Pool::new(routes.clone(), grace),
+            servers: Pool::new(Servers { docker: docker.project(&self.project(&SessionKey::Fixtures), processors()), home: scope.home, .. }, grace),
+        };
+        let _claim = claim.serve(report, &broker, idle, stopped).await.map_err(during("serve sessions"))?;
+        let unclosed = timeout(Lifecycle::START_TIMEOUT.into(), async {
             docker.finished().await;
             broker.drain().await
         });
@@ -318,8 +282,12 @@ impl<'engine> SessionProcess<'engine> {
         DeploymentError::all(unclosed.into_iter().chain(cleared.err()).chain(received.err()))
     }
 
-    pub(super) async fn lease<V: DeserializeOwned>(&self, request: &LeaseRequest, operation: &'static str) -> Result<(Held<UnixStream>, V), DeploymentError> {
-        self.client().await?.lease(request).await.map_err(during(operation))
+    pub(super) async fn lease<V: DeserializeOwned>(&self, session: SessionKey, servers: Option<ResourceRequest>, operation: &'static str) -> Result<(Held<UnixStream>, V), DeploymentError> {
+        self.client().await?.lease(&LeaseRequest { session, servers }).await.map_err(during(operation))
+    }
+
+    async fn holding(&self, session: &SessionKey) -> io::Result<Option<Lock>> {
+        existing(LockFile::existing(self.scope.home.path(Location::CheckoutLock { project: session.name() })).lock_async(Access::Exclusive).await)
     }
 
     async fn require(&self, docker: &Docker) -> Result<(), DeploymentError> {
@@ -335,17 +303,6 @@ struct Session {
     values: SessionValues,
     recording: Mutex<Option<Recording>>,
     relay: sync::Mutex<Option<Relay>>,
-}
-
-impl Session {
-    async fn expose(&self) -> Result<(), DeploymentError> {
-        let mut relay = self.relay.lock().await;
-        if relay.is_none() {
-            let receiver = RelayRequest { alias: TELEMETRY_ALIAS.to_owned(), port: TelemetryServer::PORT };
-            *relay = Some(receiver.open(&self.docker, self.values.receiver.address).await?);
-        }
-        Ok(())
-    }
 }
 
 struct Sessions<'process> {
@@ -370,7 +327,7 @@ impl Sessions<'_> {
 
     async fn settle(&self, checkout: &str) -> Result<Option<Lock>, DeploymentError> {
         let Self { process: SessionProcess { scope: SessionScope { home, .. }, docker: own, .. }, docker, .. } = self;
-        let Some((holding, claim)) = enter(&ClaimStore::checkout(*home, checkout), *home, checkout, &claimant("end a session", Timestamp::now())).await? else { return Ok(None) };
+        let Some((holding, claim)) = enter(&ClaimStore::checkout(*home, checkout), *home, checkout, &Run::new("session").claimant("end a session")).await? else { return Ok(None) };
         if claim.state().checkout.as_ref().and_then(|checkout| checkout.docker.as_ref()).is_some_and(|bound| bound != own) {
             return claim.finish(Ok(None)).await;
         }
@@ -396,7 +353,11 @@ impl Shared for Sessions<'_> {
                 let stopping = async {
                     let running = own.summaries().await?;
                     let ids = running.iter().filter_map(|container| container.id.as_deref());
-                    DeploymentError::settled(ids.map(async |id| Ok(timeout(WITHIN, own.stop(id)).await.unwrap_or(Ok(()))?))).await
+                    let ending = ids.map(async |id| match timeout(WITHIN, own.stop(id)).await {
+                        Ok(stopped) => Ok::<_, DeploymentError>(stopped?),
+                        Err(_) => Ok(own.kill(id).await?),
+                    });
+                    DeploymentError::settled(ending).await
                 };
                 excuse(stopping.await, "could not let the processes of a leased app end, so their containers go at once");
                 None
@@ -430,29 +391,22 @@ struct Components<'process> {
     routes: &'process Routes,
 }
 
-impl Components<'_> {
-    async fn containers(&self, ComponentKey { session, component }: &ComponentKey) -> Result<(Option<Lock>, Vec<ContainerSummary>), DeploymentError> {
-        let (home, own) = (self.process.scope.home, self.process.project(session));
-        let holding = existing(LockFile::existing(home.path(Location::CheckoutLock { project: session.name() })).lock_async(Access::Exclusive).await)?;
-        let mut listed = self.docker.project(&own, processors()).summaries().await?;
-        listed.retain(|container| {
-            let labels = container.labels.as_ref();
-            own.matches(labels) && Component::read(labels).is_some_and(|part| component.contains(&Address::from(&part)))
-        });
-        Ok((holding, listed))
-    }
-}
-
 impl Shared for Components<'_> {
     type Key = ComponentKey;
     type Value = ();
     type Error = DeploymentError;
 
-    async fn close(&self, component: &ComponentKey, _: Option<&()>) -> Result<(), DeploymentError> {
-        self.routes.direct(component, Upstream::Gone);
+    async fn close(&self, key: &ComponentKey, _: Option<&()>) -> Result<(), DeploymentError> {
+        self.routes.direct(key, Upstream::Gone);
         self.process.require(self.docker).await?;
-        let (_holding, containers) = self.containers(component).await?;
-        DeploymentError::settled(containers.iter().filter_map(|container| container.id.as_deref()).map(async |id| Ok(self.docker.stop_and_remove(id).await?))).await
+        let ComponentKey { session, component } = key;
+        let (_holding, own) = (self.process.holding(session).await?, self.process.project(session));
+        let listed = self.docker.project(&own, processors()).summaries().await?;
+        let held = listed.iter().filter(|container| {
+            let labels = container.labels.as_ref();
+            own.matches(labels) && Component::read(labels).is_some_and(|part| component.contains(&Address::from(&part)))
+        });
+        DeploymentError::settled(held.filter_map(|container| container.id.as_deref()).map(async |id| Ok(self.docker.stop_and_remove(id).await?))).await
     }
 }
 
@@ -461,78 +415,73 @@ impl Shared for Components<'_> {
 struct Substitution<'server, 'process> {
     components: &'server Components<'process>,
     docker: ProjectClient,
-    process: ComponentKey,
+    component: ComponentKey,
+    container: String,
     port: Option<NonZero<u16>>,
     program: Option<NonZero<u16>>,
-    relay: Option<Relay>,
-    leading: Option<AbortOnDropHandle<()>>,
+    relay: Option<Relay> = None,
 }
 
 impl<'server, 'process> Substitution<'server, 'process> {
-    async fn start(components: &'server Components<'process>, process: ComponentKey, request: Option<(RelayRequest, SocketAddr)>) -> Result<Self, DeploymentError> {
-        let Components { process: session_process, docker, routes } = components;
-        let (Records { ports: elsewhere, .. }, _) = Records::read(session_process.scope.home).await?;
-        let port = request.as_ref().map(|(relay, _)| relay.port);
-        let reserved = routes.reserve(&process, port, elsewhere)?;
-        let docker = docker.project(&session_process.project(&process.session), processors());
-        let mut substitution = Self { components, docker, process, port, program: None, relay: None, leading: None };
-        match substitution.step_aside(request).await {
-            Ok(()) => {
-                let program = reserved.map(|reservation| reservation.port);
-                let leading = program.map(|port| routes.lead(&substitution.process, port));
-                Ok(Self { program, leading, ..substitution })
+    async fn start(components: &'server Components<'process>, session: SessionKey, process: &ProcessReference, serving: Option<(NonZero<u16>, SocketAddr)>) -> Result<Self, DeploymentError> {
+        let Components { process: own, docker, routes } = components;
+        let (docker, component) = (docker.project(&own.project(&session), processors()), ComponentKey { session, component: process.into() });
+        let (Records { ports: elsewhere, .. }, _) = Records::read(own.scope.home).await?;
+        let (container, port) = (process_name(&docker.project, process, None), serving.map(|(port, _)| port));
+        let reserved = routes.reserve(&component, port, elsewhere)?;
+        let mut substitution = Self { components, docker, component, container, port, program: reserved.as_ref().map(|reservation| reservation.port), .. };
+        let replacing = async {
+            if let Some((port, target)) = serving {
+                let alias = network_alias(&substitution.docker.project, process.hostname());
+                substitution.relay = Some(Box::pin(substitution.docker.relay(&alias, port, target)).await?);
             }
-            Err(failure) => DeploymentError::cleaned(Err(failure), substitution.step_back().await),
+            let Some((_holding, container)) = substitution.current().await? else { return Ok(()) };
+            match &substitution.relay {
+                Some(relay) => Ok::<_, DeploymentError>(relay.stand_in(&container.id).await?),
+                None => Ok(substitution.docker.stop(&container.id).await?),
+            }
+        };
+        if let Err(failure) = replacing.await {
+            return DeploymentError::cleaned(Err(failure), substitution.step_back().await);
         }
+        drop(reserved);
+        substitution.program.into_iter().for_each(|port| routes.lead(&substitution.component, port));
+        Ok(substitution)
     }
 
-    async fn current(&self) -> Result<Option<(Option<Lock>, String)>, DeploymentError> {
-        let (holding, listed) = self.components.containers(&self.process).await?;
-        Ok(listed.into_iter().find(|container| self.docker.project.runs_currently(container)).and_then(|container| Some((holding, container.id?))))
-    }
-
-    async fn step_aside(&mut self, request: Option<(RelayRequest, SocketAddr)>) -> Result<(), DeploymentError> {
-        self.relay = OptionFuture::from(request.map(|(request, target)| request.open(&self.docker, target))).await.transpose()?;
-        match (self.current().await?, &self.relay) {
-            (Some((_holding, container)), Some(relay)) => Ok(relay.stand_in(&container).await?),
-            (Some((_holding, container)), None) => Ok(self.docker.stop(&container).await?),
-            (None, _) => Ok(()),
-        }
+    async fn current(&self) -> Result<Option<(Option<Lock>, Container)>, DeploymentError> {
+        let holding = self.components.process.holding(&self.component.session).await?;
+        let held = self.docker.container(&self.container).await?.filter(|container| self.docker.project.matches(container.labels()));
+        Ok(held.map(|container| (holding, container)))
     }
 
     async fn step_back(&mut self) -> Result<(), DeploymentError> {
-        let routes = self.components.routes;
-        drop(self.leading.take());
-        routes.suspend(&self.process);
-        let resumed = match (self.current().await, self.relay.take()) {
-            (Ok(Some((_holding, container))), relay) => self.resume(relay, &container).await,
+        let (routes, relay) = (self.components.routes, self.relay.take());
+        routes.suspend(&self.component);
+        let resumed = match (self.current().await, relay) {
+            (Ok(Some((_holding, former))), relay) => {
+                let started = match relay {
+                    Some(relay) => relay.step_back(&former.id).await,
+                    None => self.docker.relaunch(&former.id).await,
+                };
+                let leading = started.map(|container| {
+                    let endpoint = self.port.and_then(|port| container.endpoint(port, IpAddr::is_loopback));
+                    endpoint.into_iter().for_each(|endpoint| routes.direct(&self.component, Upstream::At(endpoint)));
+                });
+                leading.map_err(DeploymentError::from)
+            }
             (absent, relay) => {
                 let closed = OptionFuture::from(relay.map(Relay::close)).await.unwrap_or(Ok(()));
                 DeploymentError::cleaned(absent.map(drop), closed.map_err(DeploymentError::from))
             }
         };
-        routes.restore(&self.process);
+        routes.restore(&self.component);
         resumed
-    }
-
-    async fn resume(&self, relay: Option<Relay>, container: &str) -> Result<(), DeploymentError> {
-        let docker = &self.docker;
-        let resumed = match relay {
-            Some(relay) => relay.step_back(container).await,
-            None => docker.relaunch(container).await,
-        };
-        let leading = async {
-            let started = docker.current(container).await?.ok_or_else(|| DockerError::missing(container))?;
-            let endpoint = self.port.and_then(|port| started.endpoint(port, IpAddr::is_loopback));
-            endpoint.into_iter().for_each(|endpoint| self.components.routes.direct(&self.process, Upstream::At(endpoint)));
-            Ok::<_, DeploymentError>(())
-        };
-        DeploymentError::cleaned(resumed.map(drop).map_err(DeploymentError::from), leading.await)
     }
 }
 
 struct SessionLease<'server, 'process> {
-    broker: SessionBroker<'server, 'process>,
+    broker: &'server SessionBroker<'process>,
     session: Option<Member<'server, Sessions<'process>>>,
     servers: Option<Member<'server, Sessions<'process>>> = None,
     components: BTreeMap<Address, Member<'server, Components<'process>>> = BTreeMap::new(),
@@ -578,18 +527,23 @@ impl Resource for SessionLease<'_, '_> {
                 join_missing(listeners, &key, &mut self.listeners, recorded, open).await?;
             }
             SessionAction::Lead(workload, upstream) => self.listeners.get(&workload).into_iter().for_each(|listener| routes.direct(listener.key(), upstream)),
-            SessionAction::Expose => self.servers.as_ref().unwrap_or(session).expose().await?,
-            SessionAction::Substitute(process, relay) => {
+            SessionAction::Expose => {
+                let Session { docker, values, relay, .. } = &***self.servers.as_ref().unwrap_or(session);
+                let mut relay = relay.lock().await;
+                if relay.is_none() {
+                    *relay = Some(Box::pin(docker.relay(TELEMETRY_ALIAS, TelemetryServer::PORT, values.receiver.address)).await?);
+                }
+            }
+            SessionAction::Substitute(process, port) => {
                 self.restore().await?;
-                let published = self.listeners.get(&process).map(|listener| SocketAddr::from((Ipv4Addr::LOCALHOST, listener.port.get())));
-                let process = ComponentKey { session: key.clone(), component: process };
-                self.substitution = Some(Substitution::start(components.shared(), process, relay.zip(published)).await?);
+                let published = self.listeners.get(&Address::from(&process)).map(|listener| SocketAddr::from((Ipv4Addr::LOCALHOST, listener.port.get())));
+                self.substitution = Some(Substitution::start(components.shared(), key.clone(), &process, port.zip(published)).await?);
             }
             SessionAction::Halt(writers) => self.halted = Some(writers.halt(&docker.project(&Project::helper(NAMESPACE), processors()), process.home).await?),
             SessionAction::Restore => self.restore().await?,
-            SessionAction::Operate(action) => {
-                let fixture = self.fixture.as_ref().ok_or_else(|| DeploymentError::refused(&action.resource, "this session leases no servers"))?;
-                fixture.operate(action).await?;
+            SessionAction::Operate { app, resource, operation } => {
+                let fixture = self.fixture.as_ref().ok_or_else(|| DeploymentError::refused(&resource, "this session leases no servers"))?;
+                fixture.operate(&app, &resource, operation).await?;
             }
         }
         Ok(SessionReport {
@@ -599,7 +553,7 @@ impl Resource for SessionLease<'_, '_> {
         })
     }
 
-    async fn release(mut self) -> Result<(), Unreleased<Self, DeploymentError>> {
+    async fn release(&mut self) -> Result<(), DeploymentError> {
         let restored = self.restore().await;
         let ended = match self.session.take_if(|session| matches!(session.key(), SessionKey::App(_))) {
             Some(app) => {
@@ -609,54 +563,37 @@ impl Resource for SessionLease<'_, '_> {
             }
             None => Ok(()),
         };
-        let (fixture, released) = OptionFuture::from(self.fixture.take().map(Fixture::release)).await.unwrap_or((None, Ok(())));
-        let failures = [restored, ended, released].into_iter().filter_map(Result::err);
-        DeploymentError::all(failures).map_err(|error| Unreleased { left: Some(Self { fixture, ..self }), error })
+        let released = OptionFuture::from(self.fixture.as_mut().map(Fixture::release)).await.unwrap_or(Ok(()));
+        DeploymentError::all([restored, ended, released].into_iter().filter_map(Result::err))
     }
 }
 
-#[derive(Clone, Copy)]
-struct SessionBroker<'server, 'process> {
-    sessions: &'server Pool<Sessions<'process>>,
-    components: &'server Pool<Components<'process>>,
-    listeners: &'server Pool<Routes>,
-    servers: &'server Pool<Servers<'process>>,
+struct SessionBroker<'process> {
+    sessions: Pool<Sessions<'process>>,
+    components: Pool<Components<'process>>,
+    listeners: Pool<Routes>,
+    servers: Pool<Servers<'process>>,
 }
 
-impl<'server, 'process> SessionBroker<'server, 'process> {
-    async fn session(self, key: SessionKey) -> Result<(SessionLease<'server, 'process>, SessionValues), DeploymentError> {
-        let session = self.sessions.join(key.clone(), async || self.sessions.shared().open(&key).await).await?;
-        let values = session.values.clone();
-        Ok((SessionLease { broker: self, session: Some(session), .. }, values))
-    }
-
-    async fn fixture(self, request: ResourceRequest, departed: CancellationToken) -> Result<(SessionLease<'server, 'process>, ResourceValues), DeploymentError> {
-        let (own, values) = self.session(SessionKey::Fixtures).await?;
-        let ((lease, session), servers) = match request.session.clone() {
-            Some(app) => (self.session(SessionKey::App(app)).await?, own.session),
-            None => ((own, values), None),
-        };
-        let fixture = Box::pin(Fixture::lease(self.servers, &request, departed)).await?;
-        let values = ResourceValues { servers: fixture.leased.clone(), session };
-        Ok((SessionLease { servers, fixture: Some(fixture), ..lease }, values))
-    }
-}
-
-impl Broker for SessionBroker<'_, '_> {
+impl Broker for SessionBroker<'_> {
     type Request = LeaseRequest;
     type Status = Vec<(SessionKey, Occupancy)>;
     type Error = DeploymentError;
 
-    async fn lend(&self, request: LeaseRequest, offer: Offer<DeploymentError>) -> Lent<DeploymentError> {
-        let departed = offer.departed();
-        match request {
-            LeaseRequest::Session(key) => Box::pin(offer.lend(boxed(|| self.session(key)))).await,
-            LeaseRequest::Fixture(request) => Box::pin(offer.lend(boxed(|| self.fixture(request, departed)))).await,
-        }
+    async fn lend(&self, LeaseRequest { session, servers }: LeaseRequest, departed: CancellationToken) -> Result<(impl Resource<Error = DeploymentError>, impl Serialize), DeploymentError> {
+        let join = async |key: SessionKey| self.sessions.join(key.clone(), async || self.sessions.shared().open(&key).await).await;
+        let leasing = async {
+            let fixtures = OptionFuture::from(servers.as_ref().map(|_| join(SessionKey::Fixtures))).await.transpose()?;
+            let session = join(session).await?;
+            let fixture = OptionFuture::from(servers.map(|request| Box::pin(Fixture::lease(&self.servers, request, departed)))).await.transpose()?;
+            let values = (session.values.clone(), fixture.as_ref().map(|fixture| fixture.leased.clone()));
+            Ok::<_, DeploymentError>((SessionLease { broker: self, session: Some(session), servers: fixtures, fixture, .. }, values))
+        };
+        boxed(|| leasing).await
     }
 
     fn status(&self) -> Self::Status { self.sessions.status().into_iter().collect() }
-    fn pools(&self) -> Vec<&dyn Drain<DeploymentError>> { vec![self.listeners, self.components, self.servers, self.sessions] }
+    fn pools(&self) -> Vec<&dyn Drain<DeploymentError>> { vec![&self.listeners, &self.components, &self.servers, &self.sessions] }
     fn refusal(error: &DeploymentError) -> Refusal { refusal(error) }
 }
 
@@ -670,12 +607,6 @@ pub(super) async fn members(home: EngineHome<'_>, checkout: &str) -> Result<Opti
     let answers = answers.map_err(during("ask the session process for its sessions"))?;
     let sessions = answers.into_iter().flatten().flatten();
     Ok(sessions.filter(|(session, _)| matches!(session, SessionKey::Checkout(project) if project == checkout)).map(|(_, occupancy)| occupancy.members).reduce(usize::saturating_add))
-}
-
-impl Host {
-    pub(super) fn sessions(&self, docker: &Docker, daemon: &Daemon) -> Result<SessionProcess<'_>, DockerError> {
-        Ok(SessionProcess::new(&self.home, &self.engine, CheckoutDocker::reached(docker, daemon.id.clone())?)?)
-    }
 }
 
 async fn join_missing<'server, S: Shared<Key = ComponentKey, Error = DeploymentError>, Stated>(

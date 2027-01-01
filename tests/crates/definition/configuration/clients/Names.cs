@@ -30,7 +30,7 @@ internal static class NameCalls
         Expect.Equal(0, (await names.ListAsync(clients: ["a,b", "c"], self: 1, @class: "x", filter: new() { States = ["e"] })).Count);
         Expect.Equal(("GET /api/clients?clients=a%2Cb,c&self=1&class=x&filter=%7B%22states%22%3A%5B%22e%22%5D%7D", "application/json"), (gateway.Exchanges[0].Request, gateway.Exchanges[0].Headers["Accept"]));
 
-        ImportResult imported = await names.ImportAsync(new ImportBodyLayout.Array([1, 2]), photo: new(new MemoryStream("..."u8.ToArray()), "front.png"), tags: ["a", "b"]);
+        ImportResult imported = await names.ImportAsync(new ImportLayout.Array([1, 2]), photo: new(new MemoryStream("..."u8.ToArray()), "front.png"), tags: ["a", "b"]);
         Expect.Equal<ImportResult>(new ImportResult.Accepted(), imported);
         string boundary = gateway.Exchanges[1].Headers["Content-Type"].Split('"')[1];
         string[] parts =

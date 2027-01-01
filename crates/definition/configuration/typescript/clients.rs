@@ -1,12 +1,11 @@
 use core::iter;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use heck::{AsKebabCase, AsLowerCamelCase, AsUpperCamelCase};
 use http::StatusCode;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::errors::grouped;
-use zirbana_bindings::types;
 use zirbana_bindings::typescript::{documentation, literal_key, text};
 use zirbana_bindings::unique_names;
 
@@ -14,7 +13,7 @@ use super::{CONNECTIONS, SPELLING, exported, extension, join, object, titled};
 use crate::access::{Access, Client, Library};
 use crate::descriptions::Calls;
 use crate::errors::RenderError;
-use crate::openapi::{self, Argument, Case, Content, Description, Items, Key, Operation, Results, Status};
+use crate::openapi::{self, Case, Description, Key, Location, Operation, Status};
 use crate::protobuf::Protos;
 use crate::reader::Files;
 
@@ -37,51 +36,48 @@ struct Methods {
 }
 
 impl Methods {
-    fn method(&mut self, name: String, operation: &Operation) -> Method {
-        const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: camel, body: "Blob | Uint8Array", field: "string", file: "Blob | Uint8Array", .. };
-        let Operation { description, is_deprecated, results, failures, .. } = operation;
+    fn method(&self, name: String, operation: &Operation) -> Method {
+        const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: camel, bytes: |location| if location == Location::Form { "string" } else { "Blob | Uint8Array" }, .. };
+        let Operation { description, is_deprecated, parameters, failures, .. } = operation;
         let arguments = self.client.arguments(operation, &ARGUMENTS);
-        let members = arguments.iter().map(|Argument { field: types::Field { key, is_required, annotation, .. }, .. }| {
-            let (mark, absent) = if *is_required { ("", "") } else { ("?", " | undefined") };
-            format!("readonly {}{mark}: {}{absent}", literal_key(key), SPELLING.annotation(annotation))
+        let members = arguments.iter().map(|(argument, annotation, parameter)| {
+            let (mark, absent) = if parameter.is_required { ("", "") } else { ("?", " | undefined") };
+            format!("readonly {}{mark}: {}{absent}", literal_key(argument), SPELLING.annotation(annotation))
         });
         let members = members.format("; ");
-        let input = match arguments.iter().map(|argument| argument.field.is_required).max() {
+        let input = match parameters.iter().map(|parameter| parameter.is_required).max() {
             None => String::new(),
             Some(true) => format!("input: {{ {members} }}, "),
             Some(false) => format!("input?: {{ {members} }}, "),
         };
 
-        let stated = arguments.iter().filter_map(|Argument { field, .. }| Some(format!("@param input.{} - {}", field.key, field.description.as_deref()?)));
-        let thrown = failures.iter().map(|Case { key, description, .. }| format!("@throws {{{}}} {key}, {description}", self.failure));
+        let stated = arguments.iter().filter_map(|(argument, _, parameter)| Some(format!("@param input.{argument} - {}", parameter.description.as_deref()?)));
+        let thrown = failures.iter().filter_map(|Case { key, description, .. }| Some(format!("@throws {{{}}} {}, {description}", self.failure, key.label()?)));
         let lines = iter::once(description.clone()).chain(stated).chain(thrown).chain(is_deprecated.then(|| "@deprecated".to_owned())).join("\n");
-        let signature = format!("{}    readonly {}: ({input}options?: zirbana.CallOptions) => {};\n", documentation("    ", Some(&lines)), literal_key(&name), self.results(results));
+        let signature = format!("{}    readonly {}: ({input}options?: zirbana.CallOptions) => {};\n", documentation("    ", Some(&lines)), literal_key(&name), self.results(operation));
 
         let row = format!("{}: {},", literal_key(&name), operation.table(&arguments));
-        let failures = iter::zip(statuses(failures), failures).filter_map(|(status, case)| Some((status?, self.received(case, "undefined")))).collect();
+        let failures = failures.iter().filter_map(|case| if let Key::Status(status) = case.key { Some((codes(status, failures)?, self.received(case, "undefined"))) } else { None }).collect();
         Method { name, signature, row, failures }
     }
 
-    fn received(&self, case: &Case, absent: &str) -> String { case.content.as_ref().map_or_else(|| absent.to_owned(), |content| self.annotation(content)) }
-    fn annotation(&self, content: &Content) -> String { SPELLING.annotation(&self.client.value(content, "Uint8Array<ArrayBuffer>")) }
+    fn received(&self, Case { content, .. }: &Case, absent: &str) -> String {
+        content.as_ref().map_or_else(|| absent.to_owned(), |content| SPELLING.annotation(&self.client.answer(content, "Uint8Array<ArrayBuffer>")))
+    }
 
-    fn results(&self, results: &Results) -> String {
-        match results {
-            Results::One(case) => format!("Promise<{}>", self.received(case, "void")),
-            Results::Several(cases) => {
-                let cases = iter::zip(statuses(cases), cases).filter_map(|(status, case)| Some(format!("zirbana.Answer<{}, {}>", status?, self.received(case, "undefined"))));
-                format!("Promise<{}>", cases.format(" | "))
-            }
-            Results::Stream { items: Items::Lines(schema), .. } => format!("AsyncIterable<{}>", SPELLING.annotation(self.client.annotation(schema))),
-            Results::Stream { items: Items::Events(content), .. } => format!("AsyncIterable<zirbana.ServerSentEvent<string, {}>>", self.annotation(content)),
-            Results::Stream { items: Items::Cases(cases), .. } => {
-                let events = cases.iter().map(|case| match &case.key {
-                    Key::Event(name) => format!("zirbana.ServerSentEvent<{}, {}>", text(name), self.received(case, "undefined")),
-                    Key::Status(_) | Key::OtherEvent | Key::UnrecognizedEvent => format!("zirbana.UnrecognizedEvent<{}>", self.received(case, "undefined")),
-                });
-                format!("AsyncIterable<{}>", events.format(" | "))
-            }
-        }
+    fn results(&self, Operation { stream, results, .. }: &Operation) -> String {
+        let is_alone = results.len() == 1;
+        let answers = results.iter().filter_map(|case| {
+            let content = self.received(case, if is_alone { "void" } else { "undefined" });
+            Some(match &case.key {
+                Key::Status(status) if !is_alone => format!("zirbana.Answer<{}, {content}>", codes(*status, results)?),
+                Key::Status(_) | Key::Line => content,
+                Key::Event(name) => format!("zirbana.ServerSentEvent<{}, {content}>", text(name)),
+                Key::OtherEvent if is_alone => format!("zirbana.ServerSentEvent<string, {content}>"),
+                Key::OtherEvent | Key::UnrecognizedEvent => format!("zirbana.UnrecognizedEvent<{content}>"),
+            })
+        });
+        format!("{}<{}>", if stream.is_some() { "AsyncIterable" } else { "Promise" }, answers.format(" | "))
     }
 }
 
@@ -89,21 +85,20 @@ impl Methods {
 
 // --- [FILES]
 
-pub(super) fn render(file: &Path, access: &Access<'_>, clients: &[Client<'_>]) -> Files {
+pub(super) fn render(access: &Access<'_>, clients: &[Client<'_>]) -> Files {
     let modules = clients.iter().map(|client| {
         let (title, source) = match client.calls {
             Calls::OpenApi(description) => ("Client", http(access, client, description)),
             Calls::Grpc(protos) => ("Clients", grpc(access, client, protos)?),
         };
-        Ok((folder(client, file).with_extension("ts"), titled(access, &format!("{title} for `{}`", client.process), &source)))
+        Ok(access.beside(format!("clients/{}.ts", AsKebabCase(client.key.as_ref())), titled(access, &format!("{title} for `{}`", client.process), &source)))
     });
-    let stubs = clients
-        .iter()
-        .flat_map(|client| client.stubs.iter().map(|(path, text)| Ok((folder(client, file).join(path), format!("// {}\n{text}", access.heading(&format!("Stubs for `{}`", client.process)))))));
-    iter::once(Ok((file.to_owned(), titled(access, "Calls", &runtime(access, clients))))).chain(modules).chain(stubs).collect()
+    let stubs = clients.iter().flat_map(|client| {
+        let (folder, heading) = (format!("clients/{}", AsKebabCase(client.key.as_ref())), access.heading(&format!("Stubs for `{}`", client.process)));
+        client.stubs.iter().map(move |(path, text)| Ok(access.beside(Path::new(&folder).join(path), format!("// {heading}\n{text}"))))
+    });
+    iter::once(Ok(access.beside("clients.ts", titled(access, "Calls", &runtime(access, clients))))).chain(modules).chain(stubs).collect()
 }
-
-fn folder(client: &Client<'_>, file: &Path) -> PathBuf { file.with_extension("").join(AsKebabCase(client.key.as_ref()).to_string()) }
 
 fn runtime(access: &Access<'_>, clients: &[Client<'_>]) -> String {
     let (http, grpc) = (clients.iter().any(|client| matches!(client.calls, Calls::OpenApi(_))), clients.iter().any(|client| matches!(client.calls, Calls::Grpc(_))));
@@ -117,7 +112,7 @@ fn runtime(access: &Access<'_>, clients: &[Client<'_>]) -> String {
 }
 
 fn imports(access: &Access<'_>, client: &Client<'_>, values: &str) -> (String, String) {
-    let (reader, extension) = (format!("get{}", AsUpperCamelCase(client.key.as_ref())), extension(access.features));
+    let (reader, extension) = (format!("get{}", AsUpperCamelCase(client.key.as_ref())), extension(&access.reader.features));
     let imports = format!("import {{ {values} }} from \"../clients.{extension}\";\nimport type * as zirbana from \"../clients.js\";\nimport {{ {reader} }} from \"../resources.{extension}\";");
     (reader, imports)
 }
@@ -128,7 +123,7 @@ fn http(access: &Access<'_>, client: &Client<'_>, description: &Description) -> 
     const GLOBALS: [&str; 7] = ["ArrayBuffer", "AsyncIterable", "Blob", "Promise", "ReadonlyArray", "Record", "Uint8Array"];
     let name = AsUpperCamelCase(client.key.as_ref()).to_string();
     let (interface, failure) = (format!("{name}Client"), format!("{name}Failure"));
-    let mut methods = Methods { client: openapi::Client::new(description, iter::chain(GLOBALS, [interface.as_str(), failure.as_str()])), failure: failure.clone() };
+    let methods = Methods { client: openapi::Client::new(description, iter::chain(GLOBALS, [interface.as_str(), failure.as_str()])), failure: failure.clone() };
     let names = unique_names(None, description.operations.iter().map(|operation| camel(&operation.name)));
     let calls = iter::zip(names, &description.operations).map(|(name, operation)| methods.method(name, operation)).collect_vec();
 
@@ -153,20 +148,16 @@ fn http(access: &Access<'_>, client: &Client<'_>, description: &Description) -> 
     join([imports, SPELLING.declarations(&methods.client.types), operations, table, create].into_iter().chain(failures.into_iter().flatten()))
 }
 
-fn statuses(cases: &[Case]) -> Vec<Option<String>> {
-    let stated = cases.iter().filter_map(|case| if let Key::Status(status) = case.key { Some(status) } else { None }).collect_vec();
-    let status = |status: &Status| {
-        let classes = match status {
-            Status::Code(code) => return Some(code.as_str().to_owned()),
-            Status::Class(class) => vec![*class],
-            Status::Default => (3..=5).filter(|class| !stated.contains(&Status::Class(*class))).collect(),
-        };
-        let exact = stated.iter().filter_map(|other| if let Status::Code(code) = other { Some(code) } else { None });
-        let exact = exact.filter(|code| classes.contains(&(code.as_u16() / 100))).map(StatusCode::as_str).join(" | ");
-        let classes = Some(classes.iter().join(" | ")).filter(|classes| !classes.is_empty())?;
-        Some(format!("zirbana.StatusCode<{}>", iter::chain([classes], Some(exact).filter(|exact| !exact.is_empty())).join(", ")))
+fn codes(status: Status, cases: &[Case]) -> Option<String> {
+    let classes = match status {
+        Status::Code(code) => return Some(code.as_str().to_owned()),
+        Status::Class(class) => vec![class],
+        Status::Default => (3..=5).filter(|&class| cases.iter().all(|case| case.key != Key::Status(Status::Class(class)))).collect(),
     };
-    stated.iter().map(status).collect()
+    let exact = cases.iter().filter_map(|case| if let Key::Status(Status::Code(code)) = &case.key { Some(code) } else { None });
+    let exact = exact.filter(|code| classes.contains(&(code.as_u16() / 100))).map(StatusCode::as_str).join(" | ");
+    let classes = Some(classes.iter().join(" | ")).filter(|classes| !classes.is_empty())?;
+    Some(format!("zirbana.StatusCode<{}>", iter::chain([classes], Some(exact).filter(|exact| !exact.is_empty())).join(", ")))
 }
 
 fn camel(name: &str) -> String { AsLowerCamelCase(name).to_string() }
@@ -175,7 +166,7 @@ fn camel(name: &str) -> String { AsLowerCamelCase(name).to_string() }
 
 fn grpc(access: &Access<'_>, client: &Client<'_>, protos: &Protos) -> Result<String, NEVec<RenderError>> {
     const CONNECT: [&str; 3] = ["@bufbuild/protobuf", "@connectrpc/connect", "@connectrpc/connect-node"];
-    let missing = CONNECT.into_iter().filter(|&package| !access.features.contains(package));
+    let missing = CONNECT.into_iter().filter(|&package| !access.reader.features.contains(package));
     let missing = missing.map(|package| RenderError::MissingDependency { process: client.process.clone(), dependency: format!("`{package}`") });
     NEVec::try_from_vec(missing.collect()).map_or(Ok(()), Err)?;
 
@@ -185,8 +176,7 @@ fn grpc(access: &Access<'_>, client: &Client<'_>, protos: &Protos) -> Result<Str
     let clients = unique_names([read.as_str()], descriptions.iter().map(|name| format!("{}Client", AsLowerCamelCase(name))));
     let stubs = iter::zip(&services, &descriptions).map(|(service, name)| {
         let imported = if *name == service.name { name.clone() } else { format!("{} as {name}", service.name) };
-        let file = service.file.strip_suffix(".proto").unwrap_or(&service.file);
-        format!("import {{ {imported} }} from \"./{}/{file}_pb.{}\";", AsKebabCase(client.key.as_ref()), extension(access.features))
+        format!("import {{ {imported} }} from \"./{}/{}_pb.{}\";", AsKebabCase(client.key.as_ref()), service.file, extension(&access.reader.features))
     });
     let bindings = iter::zip(&services, &descriptions).zip(clients).map(|((service, name), binding)| {
         exported(

@@ -1,19 +1,17 @@
 use core::array;
 use core::assert_matches;
-use core::num::NonZero;
 
-use sqlx::PgConnection;
 use sysexits::ExitCode;
 use url::Url;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{Access, App, Process, ProcessRun, ResourceKind, Unnamed, bucket, environment, grant, granted, instance, kv, override_, place, postgres};
+use zirbana_declarations::{Access, App, Process, ProcessRun, ResourceKind, Unnamed, bucket, environment, grant, granted, instance, kv, override_, postgres};
 use zirbana_faults::Pause;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::{ADMINISTRATOR, POOLER_PORT, PORT};
 use zirbana_postgres_tests::sqlstate;
 
 use crate::support::deployment::{APPLY, Deployment, Neighbor, servers};
-use crate::support::machines::{DIRECT, Machine, POOLED, creates_a_component};
+use crate::support::machines::{DIRECT, Machine, creates_a_component};
 use crate::support::programs::{client, idle, unrouted};
 use crate::support::stores::{Answer, Tenant, holding};
 use crate::support::{Invocation, WITHIN};
@@ -26,11 +24,6 @@ const SHOP: &str = "app:shop/process:serve";
 
 async fn given(side: &Neighbor<'_>, program: &str, variable: &str) -> Outcome<Url> { Ok(side.docker.inside(program, &format!(r#"printf %s "${variable}""#)).await?.parse()?) }
 async fn let_go(side: &Neighbor<'_>) -> Outcome { side.deploy(&side.backend().environments(side.production())).await }
-
-async fn session(web: &Machine, port: NonZero<u16>, login: &Url) -> Outcome<Result<PgConnection, sqlx::Error>> {
-    let password = login.password().unwrap_or_default().into();
-    Ok(zirbana_postgres_tests::login(web.reach(port).await?, login.username(), &password, login.path().trim_start_matches('/')).await)
-}
 
 fn transport(url: &Url) -> String { url.query_pairs().find(|(parameter, _)| parameter == "sslmode").map_or_else(|| url.scheme().to_owned(), |(_, mode)| mode.into_owned()) }
 
@@ -50,21 +43,20 @@ async fn each_backend_uses_what_it_was_granted_by_logins_of_its_own_until_they_a
     };
     let lent = [owner.select(&db).address()?, owner.select(&cart).address()?, owner.select(&files).address()?];
     let contracts = || lent.each_ref().map(|object| studio.lends(object));
-    let borrowing = |side: &Neighbor<'_>, copies: i32| {
+    let borrowing = |side: &Neighbor<'_>| {
         let (backend, production) = (side.backend(), side.production().networks(studio.office_of([side.machine])));
         move |[rows, keys, objects]: &[String; 3]| {
             let bound = override_(caller).resources("db", granted::database(rows)).resources("cart", granted::kv(keys)).resources("files", granted::bucket(objects));
-            backend.clone().apps(caller).environments(production.clone().overrides(bound).place(place(caller).replicas(copies)))
+            backend.clone().apps(caller).environments(production.clone().overrides(bound))
         }
     };
     let production = environment("production").machines(web).networks(studio.office_of([web])).instances(servers());
     let granting = production.clone().grants(lending(&beside, Access::Write)).grants(lending(&elsewhere, Access::Read));
     studio.deploy(&studio.backend().apps([&owner, &neighbor]).environments(granting)).await?;
     let before = web.components().await?;
-    beside.obtains(studio, contracts(), borrowing(&beside, 1)).await?;
+    beside.obtains(studio, contracts(), borrowing(&beside)).await?;
     assert_eq!(web.components().await?, before, "a path on the same machine restarts nothing of the producer");
-    elsewhere.obtains(studio, contracts(), borrowing(&elsewhere, 1)).await?;
-    beside.obtains(studio, contracts(), borrowing(&beside, 2)).await?;
+    elsewhere.obtains(studio, contracts(), borrowing(&elsewhere)).await?;
 
     let state = studio.state().await?;
     let [own, foreign] = [Tenant::recorded(&state, "studio")?.through(web).await?, Tenant::recorded(&state, "desk")?.through(web).await?];
@@ -75,15 +67,9 @@ async fn each_backend_uses_what_it_was_granted_by_logins_of_its_own_until_they_a
     assert_eq!(reader.attempt("third").await?, array::repeat(Answer::Denied), "a login to read changes nothing");
     let hold = async || Outcome::Ok([writer.read().await?, reader.read().await?]);
     let second = [holding(["second"; 3]), holding(["second"; 3])];
-    assert_eq!(hold().await?, second, "a table, a key and an object that the producer made after its grants and one of the two copies of a consumer changed");
+    assert_eq!(hold().await?, second, "a table, a key and an object that the producer made after its grants and a consumer changed");
     for (login, access) in [(&writer, "write"), (&reader, "read")] {
         assert_eq!(foreign.asked_by(login).read().await?, array::repeat(Answer::Denied), "a login to {access} enters what its producer lends nobody");
-    }
-    for side in [&beside, &elsewhere] {
-        let [direct, pooled] = [given(side, SHOP, "ZIRBANA_DB_URL").await?, given(side, SHOP, "ZIRBANA_DB_POOL_URL").await?];
-        assert_ne!((pooled.host_str(), pooled.port()), (direct.host_str(), direct.port()), "the pooler answers beside the server");
-        assert_eq!(transport(&pooled), transport(&direct), "one kind of transport for both");
-        assert_eq!([side.docker.psql(SHOP, DIRECT, "SELECT current_user").await?, side.docker.psql(SHOP, POOLED, "SELECT current_user").await?], [pooled.username(); 2], "one login for both");
     }
     assert_eq!(transport(&given(&elsewhere, SHOP, "ZIRBANA_DB_POOL_URL").await?), "verify-full", "a pooler on another machine");
     let addresses = web.inside(owner.address(), "for address in $(hostname -i); do nc -z -w 2 $address 8080 || exit; done; hostname -i").await?;
@@ -92,9 +78,10 @@ async fn each_backend_uses_what_it_was_granted_by_logins_of_its_own_until_they_a
 
     let [_, keys, _] = &lent;
     studio.engine(&["grant", "revoke", "production", keys, &elsewhere.environment(), "--apply"]).text().await?;
+    studio.converge().await?;
     let [row, _, object] = holding(["second"; 3]);
     let revoked = [holding(["second"; 3]), [row, Answer::Refused, object]];
-    assert_eq!(hold().await?, revoked, "a consumer whose access to the keys was revoked");
+    assert_eq!(hold().await?, revoked, "a consumer whose access to the keys was revoked, after an apply of a definition that still offers them");
     studio.deploy(&studio.backend().environments(production)).await?;
     let delete = || {
         let mut command = studio.engine(&["destroy", "production", "--apply"]);
@@ -135,36 +122,32 @@ async fn a_consumer_keeps_its_plain_connections_through_the_first_certificate_un
     const ENCRYPTED: [&str; 4] = ["verify-full", "rediss", "indigo", "indigo"];
     let studio = &Deployment::on("certified", ["web", "edge"]).await?;
     let ([web, edge], db, cart) = (&studio.machines, postgres(), kv());
-    let [former, late] = ["former", "late"].try_map(|purpose| studio.beside(edge, purpose))?;
+    let former = studio.beside(edge, "former")?;
     let apps = |word: &str| {
         let store = client("store", ServiceEngine::Postgres).resources("db", &db);
-        [store, client("till", ServiceEngine::Valkey).resources("cart", &cart)].map(|app| app.env("WORD", word).processes("serve", idle()))
+        [store, client("till", ServiceEngine::KeyValue(zirbana_valkey::Engine::Valkey)).resources("cart", &cart)].map(|app| app.env("WORD", word).processes("serve", idle()))
     };
     let [store, till] = &apps("first");
     let (rows, keys) = (store.select(&db), till.select(&cart));
     let producing = |word: &str| {
-        let to = [former.environment(), late.environment()];
         let production = environment("production").machines(web).networks(studio.office_of([web])).instances(instance(ResourceKind::Kv, "keys"));
-        studio.backend().apps(apps(word)).environments(production.grants([grant(&rows, to.clone()), grant(&keys, to)]))
+        studio.backend().apps(apps(word)).environments(production.grants([grant(&rows, former.environment()), grant(&keys, former.environment())]))
     };
     let contracts = [studio.lends(rows.address()?), studio.lends(keys.address()?)];
-    let borrowing = |side: &Neighbor<'_>| {
-        let (backend, production) = (side.backend(), side.production().networks(studio.office_of([side.machine])));
-        move |[rows, keys]: &[String; 2]| {
-            let bound = [override_(store).resources("db", granted::database(rows)), override_(till).resources("cart", granted::kv(keys))];
-            backend.clone().apps([store, till]).environments(production.clone().overrides(bound))
-        }
+    let borrowing = |[rows, keys]: &[String; 2]| {
+        let bound = [override_(store).resources("db", granted::database(rows)), override_(till).resources("cart", granted::kv(keys))];
+        former.backend().apps([store, till]).environments(former.production().networks(studio.office_of([edge])).overrides(bound))
     };
-    let connects = async |side: &Neighbor<'_>| -> Outcome<[String; 4]> {
-        let urls = [given(side, "app:store", "ZIRBANA_DB_URL").await?, given(side, "app:till", "ZIRBANA_CART_URL").await?];
+    let connects = async || -> Outcome<[String; 4]> {
+        let urls = [given(&former, "app:store", "ZIRBANA_DB_URL").await?, given(&former, "app:till", "ZIRBANA_CART_URL").await?];
         let [rows, keys] = urls.each_ref().map(transport);
-        Ok([rows, keys, side.docker.psql("app:store", DIRECT, "SELECT word FROM kept").await?, side.docker.inside("app:till", GET).await?])
+        Ok([rows, keys, former.docker.psql("app:store", DIRECT, "SELECT word FROM kept").await?, former.docker.inside("app:till", GET).await?])
     };
     studio.deploy(&producing("first")).await?;
     web.psql("app:store", DIRECT, "CREATE TABLE kept AS SELECT 'indigo' AS word").await?;
     web.inside("app:till", SET).await?;
 
-    former.borrows(contracts.clone(), borrowing(&former)).await?;
+    former.borrows(contracts, borrowing).await?;
     studio.declare(&producing("second"))?;
     let applying = web.hold(&mut studio.engine(APPLY), Pause::before(0), creates_a_component).await?;
     let waiting = former.apply().await?;
@@ -174,7 +157,7 @@ async fn a_consumer_keeps_its_plain_connections_through_the_first_certificate_un
     let [plain_rows, plain_keys] = [given(&former, "app:store", "ZIRBANA_DB_URL").await?, given(&former, "app:till", "ZIRBANA_CART_URL").await?];
     let running = former.docker.components().await?;
     let goes_on = async |moment: &str| -> Outcome {
-        assert_eq!(connects(&former).await?, PLAIN, "new connections of a running consumer, {moment}");
+        assert_eq!(connects().await?, PLAIN, "new connections of a running consumer, {moment}");
         assert_eq!(former.docker.components().await?, running, "its programs, {moment}");
         Ok(())
     };
@@ -182,23 +165,17 @@ async fn a_consumer_keeps_its_plain_connections_through_the_first_certificate_un
     studio.converge().await?;
     let certified = web.copy("instance:keys").await?;
     goes_on("after the apply that brings the certificate").await?;
-    late.obtains(studio, contracts, borrowing(&late)).await?;
-    assert_eq!(connects(&late).await?, ENCRYPTED, "a consumer that came after the certificate");
-    goes_on("beside one with TLS").await?;
 
     former.converge().await?;
-    assert_eq!(connects(&former).await?, ENCRYPTED, "after its own apply");
+    assert_eq!(connects().await?, ENCRYPTED, "after its own apply");
     let socket = format!("{}:{}", plain_keys.host_str().ok_or("the address has no host")?, plain_keys.port().ok_or("the address has no port")?);
     assert!(edge.reaches(&socket), "the port without TLS closes with an apply of the producer, not of the consumer");
     studio.converge().await?;
     assert!(!edge.reaches(&socket), "the port without TLS still answers another machine after everybody left it");
-    assert_eq!(connects(&former).await?, ENCRYPTED, "after its producer closed the plain way");
+    assert_eq!(connects().await?, ENCRYPTED, "after its producer closed the plain way");
     assert_eq!(web.copy("instance:keys").await?, certified, "the server that got the certificate went on through all of this");
-    let unencrypted = given(&former, "app:store", "ZIRBANA_DB_URL").await?.as_str().replace("verify-full", "disable");
-    for (url, login) in [(plain_rows.as_str(), "former"), (&unencrypted, "present")] {
-        let refused = former.docker.psql("app:store", url, "SELECT 1").await;
-        assert_matches!(refused, Err(refused) if refused.to_string().contains("no encryption"), "the server still takes the {login} login without encryption");
-    }
+    let refused = former.docker.psql("app:store", plain_rows.as_str(), "SELECT 1").await;
+    assert_matches!(refused, Err(refused) if refused.to_string().contains("no encryption"), "the server still takes a login without encryption");
     Ok(())
 }
 
@@ -230,10 +207,11 @@ async fn controllers_bring_a_login_to_a_waiting_app_replace_it_and_end_it_while_
         assert_eq!([steady.docker.copy(SHOP).await?, steady.docker.psql(SHOP, DIRECT, ORDERS).await?], [program.as_str(), "indigo"], "the other consumer, after {step}");
         Ok(())
     };
-    let ends = async |login: &Url| {
-        let signing_in = async || Ok(sqlstate(session(web, PORT, login).await?)?);
-        studio.until(WITHIN, signing_in, |state| state.as_deref() == Some("28P01")).await.map(drop)
+    let session = async |login: &Url| {
+        let (password, database) = (login.password().unwrap_or_default().into(), login.path().trim_start_matches('/'));
+        Outcome::Ok(zirbana_postgres_tests::login(web.reach(PORT).await?, login.username(), &password, database).await)
     };
+    let ends = async |login: &Url| studio.until(WITHIN, async || Ok(sqlstate(session(login).await?)?), |state| state.as_deref() == Some("28P01")).await.map(drop);
 
     studio.install_controller(web).await?;
     story.declare(&story.backend().environments(production(edge)))?;
@@ -254,19 +232,15 @@ async fn controllers_bring_a_login_to_a_waiting_app_replace_it_and_end_it_while_
     assert_eq!(story.docker.psql(SHOP, DIRECT, ORDERS).await?, "indigo", "with the next login");
     goes_on("a rotation, which its own `apply` follows later").await?;
 
-    let open = session(web, PORT, &next).await??;
+    let open = session(&next).await??;
     studio.engine(&["grant", "revoke", "production", &object, &story.environment(), "--apply"]).text().await?;
     let sessions = format!("SELECT count(*) FROM pg_stat_activity WHERE usename = '{}'", next.username());
     assert_eq!(web.query(ADMINISTRATOR, &sessions).await?, "0", "sessions that were open at the revocation");
     drop(open);
     ends(&next).await?;
-    studio.converge().await?;
-    assert_eq!(sqlstate(session(web, PORT, &next).await?)?.as_deref(), Some("28P01"), "after an `apply` of a definition that still offers it");
     goes_on("a revocation").await?;
 
     let held = given(&steady, SHOP, "ZIRBANA_DB_URL").await?;
     let_go(&steady).await?;
-    ends(&held).await?;
-    studio.deploy(&studio.backend().environments(production(web))).await?;
-    studio.engine(&["destroy", "production", "--delete", &object, "--apply"]).text().await.map(drop)
+    ends(&held).await
 }

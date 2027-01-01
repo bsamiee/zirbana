@@ -8,4 +8,4 @@ mod solutions;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use backends::{Backend, backends};
-pub use solutions::{changed, deployed, observed, scheduled, solved};
+pub use solutions::{deployed, observed, scheduled, solved};

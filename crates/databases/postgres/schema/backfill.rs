@@ -47,7 +47,7 @@ impl<'step> Backfill<'step> {
         }
     }
 
-    pub async fn advance(&mut self, connection: &mut PgConnection) -> Result<Option<Batch>, PostgresError> {
+    pub(crate) async fn pending(&self, connection: &mut PgConnection) -> Result<Option<Pending>, sqlx::Error> {
         const PENDING: &str = "
             WITH tables AS MATERIALIZED (
                 SELECT c.oid, format('%s.%I', c.relnamespace::regnamespace, c.relname) AS name, b.filled, (held.is_same AND b.position = b.blocks) IS TRUE AS is_through,
@@ -64,13 +64,18 @@ impl<'step> Backfill<'step> {
                 WHERE NOT EXISTS (SELECT FROM schema_versions.column_rename r WHERE r.relation = $1::regclass AND r.current = name AND r.is_filled) HAVING count(*) > 0
             ) AS fills, coalesce(others.read, 0)::bigint AS read_blocks, coalesce(others.total, 0)::bigint AS total_blocks
             FROM set_config('search_path', '', true), (SELECT sum(position), sum(blocks) FROM tables WHERE oid IS DISTINCT FROM (SELECT oid FROM pending)) others(read, total)";
+        let (table, fills, read_blocks, total_blocks) =
+            sqlx::query_as::<_, (Option<String>, Option<Json<[String; 2]>>, i64, i64)>(PENDING).bind(self.relation).bind(Json(self.columns)).fetch_one(connection).await?;
+        Ok(table.zip(fills).map(|(table, Json(fills))| Pending { table, fills, read_blocks, total_blocks }))
+    }
+
+    pub async fn advance(&mut self, connection: &mut PgConnection) -> Result<Option<Batch>, PostgresError> {
         if let Some(position) = self.written
             && !is_followed(connection, position).await?
         {
             return Ok(Some(Batch::Waiting(Obstruction::Replication(position))));
         }
-        let Pending { table, fills, read_blocks, total_blocks } = sqlx::query_as::<_, Pending>(PENDING).bind(self.relation).bind(Json(self.columns)).fetch_one(&mut *connection).await?;
-        let Some((table, Json([differs, assigned]))) = table.zip(fills) else { return Ok(None) };
+        let Some(Pending { table, fills: [differs, assigned], read_blocks, total_blocks }) = self.pending(&mut *connection).await? else { return Ok(None) };
         let started = Instant::now();
         let answered = sqlx::raw_sql(AssertSqlSafe(self.batch(&table, &differs, &assigned))).fetch_all(&mut *connection).await.map_err(PostgresError::from);
         let elapsed = started.elapsed();
@@ -162,10 +167,9 @@ impl Obstruction {
     fn holder(&self) -> Option<u32> { if let Self::Rows { oldest, .. } | Self::Table { oldest, .. } = self { oldest.as_ref().map(|session| session.pid) } else { None } }
 }
 
-#[derive(FromRow)]
-struct Pending {
-    table: Option<String>,
-    fills: Option<Json<[String; 2]>>,
+pub(crate) struct Pending {
+    table: String,
+    fills: [String; 2],
     read_blocks: i64,
     total_blocks: i64,
 }

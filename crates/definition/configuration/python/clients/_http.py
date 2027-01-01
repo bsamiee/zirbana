@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from codecs import getincrementaldecoder
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import aclosing, closing
 import copy
 from dataclasses import dataclass
@@ -12,8 +12,8 @@ from json import dumps, loads
 from pathlib import PurePath
 from re import sub
 from ssl import create_default_context, SSLContext
-from typing import Any, cast, ClassVar, IO, override, Self, TypedDict, Unpack
-from urllib.parse import quote, urlencode
+from typing import Any, cast, IO, override, Self, TypedDict, Unpack
+from urllib.parse import quote
 import urllib.request
 import httpx2
 from zirbana.clients import Connection, Event, File, Options, UndocumentedAnswerError, UnrecognizedEvent, Upload
@@ -93,11 +93,11 @@ class Operation[Result]:
         self.classes = classes
 
     def request(self, http: httpx2.Client | httpx2.AsyncClient, address: str, options: Options, arguments: Mapping[str, Any], /) -> httpx2.Request:
-        placed: dict[str, dict[str, str]] = {"cookie": {}, "header": {}, "path": {}, "query": {}}
-        for argument, place, name, style in self.table["parameters"]:
-            if members := _members(arguments[argument], style):
+        placed: dict[str, dict[str, str]] = {"cookie": {}, "form": {}, "header": {}, "path": {}, "query": {}}
+        for argument, place, name, style, _ in self.table["parameters"]:
+            if place in placed and (members := _members(arguments[argument], style)):
                 placed[place][name] = _written(place, name, style, members)
-        media_type, payload = self._payload(arguments.get("body", OMITTED))
+        media_type, payload = self._payload(arguments, placed["form"])
         headers = httpx2.Headers({name: text for name, text in (("Accept", self.table["accept"]), ("Content-Type", media_type)) if text is not None})
         headers.update(placed["header"])
         headers.update(options.get("headers"))
@@ -120,19 +120,18 @@ class Operation[Result]:
                 raise ValueError(f"`{template}` in `{path}` cannot be `{segment}`, which leads to another path")
         return filled
 
-    def _payload(self, value: Any, /) -> tuple[str | None, Payload]:
-        """Encode the body by its kind. One that is omitted sends nothing, and `None` is the `null` of JSON."""
-        match self.table["body"]:
-            case body if body is None or value is OMITTED:
-                return None, {}
-            case {"kind": "form", "mediaType": media_type, "fields": fields}:
-                return media_type, {"content": urlencode([(name, _encoded(kind, item)) for name, kind, _, item in _entries(value, fields)]).encode()}
-            case {"kind": "multipart", "fields": fields}:
-                return None, {"files": [(name, _part(kind, media_type, item)) for name, kind, media_type, item in _entries(value, fields)]}
-            case body:
-                return body["mediaType"], {"content": value if body["kind"] == "bytes" else _encoded(body["kind"], value)}
-
-    # --- [ANSWERS]
+    def _payload(self, arguments: Mapping[str, Any], form: Mapping[str, str], /) -> tuple[str | None, Payload]:
+        """Encode the body, or the fields of a form. A body that is omitted sends nothing, and `None` is the `null` of JSON."""
+        files: list[tuple[str, Part]] = []
+        for argument, place, name, style, media_type in self.table["parameters"]:
+            value = arguments[argument]
+            if place == "multipart":
+                files.extend((name, part) for part in (_files(value, media_type) if style == "bytes" else _texts(value, style, media_type)))
+            elif place == "body" and value is not OMITTED:
+                return media_type, {"content": value if style == "bytes" else _text(value, style).encode()}
+        if form or self.table["requiredForm"] == "form":
+            return "application/x-www-form-urlencoded", {"content": "&".join(form.values()).encode()}
+        return None, {"files": files} if files else {}
 
     def result(self, response: httpx2.Response, /) -> Result:
         """Read the result, or raise the failure. An answer without a documented status is another one, and so is JSON that states another media type."""
@@ -188,17 +187,7 @@ class _Settings(TypedDict):
     timeout: None
 
 
-type _Default = staticmethod[[], Connection]
-
-
 class _Caller[Http: httpx2.Client | httpx2.AsyncClient](ABC):
-    _default: ClassVar[_Default]
-
-    def __init_subclass__(cls, /, default: Callable[[], Connection] | None = None) -> None:
-        super().__init_subclass__()
-        if default is not None:
-            cls._default = staticmethod(default)
-
     def __init__(self, connection: Connection | None = None, /, *, http: Http | None = None, **options: Unpack[Options]) -> None:
         """Call the process at `connection`, by default the one that the environment names.
 
@@ -209,6 +198,9 @@ class _Caller[Http: httpx2.Client | httpx2.AsyncClient](ABC):
         self._options = options
         self._is_owner = http is None
         self.http = self._open(_settings(connection)) if http is None else http
+
+    @abstractmethod
+    def _default(self) -> Connection: ...
 
     @abstractmethod
     def _open(self, settings: _Settings, /) -> Http: ...
@@ -318,56 +310,42 @@ class AsyncClient(_Caller[httpx2.AsyncClient]):
 _escape = partial(quote, safe="")
 
 
-def _json(value: object, /) -> str:
-    return dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+def _text(value: Any, style: str, /) -> Any:
+    """Write a value as JSON. Text and bytes stay as they are, unless the style is JSON as well."""
+    is_plain = isinstance(value, str | bytes) and style not in {"items", "json"}
+    return value if is_plain else dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def _text(value: object, /) -> str:
-    return value if isinstance(value, str) else _json(value)
-
-
-def _encoded(kind: str, value: Any, /) -> bytes:
-    return bytes(value) if kind == "bytes" else (_json if kind == "json" else _text)(value).encode()
-
-
-def _members(value: Any, style: str, /) -> list[tuple[str, ...]]:
+def _members(value: Any, style: str, /) -> list[tuple[Any, ...]]:
     match value:
         case None:
             return []
-        case _ if style == "json":
-            return [(_json(value),)]
-        case Mapping():
-            return [(str(key), _text(item)) for key, item in value.items() if item is not None]
-        case Sequence() if not isinstance(value, str):
-            return [(_text(item),) for item in value if item is not None]
+        case {**fields} if style != "json":
+            return [(str(key), _text(item, style)) for key, item in fields.items() if item is not None]
+        case [*items] if style != "json":
+            return [(_text(item, style),) for item in items if item is not None]
         case _:
-            return [(_text(value),)]
+            return [(_text(value, style),)]
 
 
-def _written(place: str, name: str, style: str, members: list[tuple[str, ...]], /) -> str:
-    """Join the members of a value by its style. In a query that lists them apart, each is a pair of its own."""
-    if (place, style) == ("query", "exploded"):
+def _written(place: str, name: str, style: str, members: list[tuple[Any, ...]], /) -> str:
+    """Join the members of a value by its style. In a query or form that lists them apart, each is a pair of its own."""
+    if place in {"form", "query"} and style != "delimited":
         return "&".join("=".join(map(_escape, (name, *member)[-2:])) for member in members)
     escape, separator = str if place == "header" or style == "verbatim" else _escape, "=" if style == "exploded" else ","
     joined = ",".join(separator.join(map(escape, member)) for member in members)
     return f"{_escape(name)}={joined}" if place == "query" else joined
 
 
-def _entries(values: Mapping[str, Any], fields: Sequence[Sequence[Any]], /) -> Iterator[tuple[str, str, str | None, Any]]:
-    """Take the fields that hold something, with an entry for each item of one that is repeated."""
-    described = {name: field for name, *field in fields}
-    stated = ((name, described.get(name, ("text", False, None)), value) for name, value in values.items() if value is not None)
-    return ((name, kind, media_type, item) for name, (kind, is_repeated, media_type), value in stated for item in (value if is_repeated else (value,)))
+def _texts(value: Any, style: str, media_type: str | None, /) -> Iterator[Part]:
+    return ((None, str(text).encode(), media_type) for (text,) in _members(value, style))
 
 
-def _part(kind: str, media_type: str | None, value: Any, /) -> Part:
-    """Name a file as it was opened from disk. A temporary one has a number, and bytes have nothing."""
-    match value:
-        case File(content, name, own_type):
-            opened = getattr(content, "name", None)
-            return name or (PurePath(opened).name if isinstance(opened, str) else "upload"), content, own_type or media_type
-        case _:
-            return None, _encoded(kind, value), media_type
+def _files(files: File | Iterable[File] | None, media_type: str | None, /) -> Iterator[Part]:
+    """Name each file as it was opened from disk. A temporary one has a number, and bytes have nothing."""
+    for file in [files] if isinstance(files, File) else files or ():
+        opened = getattr(file.content, "name", None)
+        yield file.name or (PurePath(opened).name if isinstance(opened, str) else "upload"), file.content, file.media_type or media_type
 
 
 # --- [DECODING]

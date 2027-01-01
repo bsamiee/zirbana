@@ -5,9 +5,10 @@ use itertools::{Itertools, chain};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use url::Host;
+use zirbana_reachability::paths::Transport;
 
 use super::{MemberName, Mode, Policy};
-use crate::connection::{Connection, Tls};
+use crate::connection::{Connection, roots, ssl_mode};
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
 use crate::pgbackrest::Stanza;
@@ -35,8 +36,9 @@ pub struct Membership {
     pub user: String,
     #[serde(serialize_with = "expose")]
     pub password: SecretString,
-    pub tls: Tls,
+    pub tls: Transport,
     pub policy: Policy,
+    pub votes: bool = true,
     pub stanza: Option<Stanza> = None,
     pub silence: Duration = SILENCE,
 }
@@ -76,8 +78,8 @@ impl Membership {
             ("password", Some(self.password.expose_secret().to_owned())),
             ("dbname", Some(ADMINISTRATOR.to_owned())),
             ("application_name", member.map(ToString::to_string)),
-            ("sslmode", Some(self.tls.ssl_mode().to_owned())),
-            ("sslrootcert", self.tls.roots(AUTHORITY).map(str::to_owned)),
+            ("sslmode", Some(ssl_mode(&self.tls).to_owned())),
+            ("sslrootcert", roots(&self.tls, ["system", AUTHORITY]).map(str::to_owned)),
             ("target_session_attrs", Some(session.to_owned())),
             ("load_balance_hosts", Some("random".to_owned())),
             ("connect_timeout", Some(self.silence.as_secs().max(1).to_string())),

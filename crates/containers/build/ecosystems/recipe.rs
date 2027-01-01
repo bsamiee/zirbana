@@ -8,8 +8,8 @@ use oci_spec::image::Digest;
 use serde::Serialize;
 use zirbana_registry::PinnedImage;
 
-use crate::dockerfile::{Command, FileCopy, Files, Instruction, Mount, Origin, Selection, Sharing, Stage, identity};
-use crate::ecosystems::{Application, BaseImages, EcosystemError, IMAGES, Project, in_repository, install_packages, join, join_within};
+use crate::dockerfile::{Files, Instruction, identity, stage};
+use crate::ecosystems::{Application, EcosystemError, IMAGES, Project, Stages, in_repository, install_packages, join_within};
 use crate::variables::{VariableName, arguments, secrets};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -19,7 +19,7 @@ pub(crate) const SOURCES: &str = "sources";
 pub(crate) const INSTALLATION: &str = "installation.tar";
 pub(crate) const PUBLIC: &str = "/public";
 
-pub(super) const WORKSPACE: &str = "workspace";
+const WORKSPACE: &str = "workspace";
 const BUILD: &str = "build";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,10 +30,6 @@ const BUILD: &str = "build";
 pub enum Purpose {
     Release,
     Development(Reaction),
-}
-
-impl Purpose {
-    pub(crate) const ALL: [Self; 3] = [Self::Release, Self::Development(Reaction::Restart), Self::Development(Reaction::Reload)];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -59,8 +55,7 @@ impl Inputs {
             let nearest = path.ancestors().find(|at| is_in(&self.paths, at) || is_in(&self.omitted, at)).filter(|at| is_in(&self.paths, at))?;
             path.ancestors().take_while(|at| at.starts_with(nearest) && !divided.contains(at)).last().map(Path::to_owned)
         };
-        let files = (!divided.is_empty()).then_some(files).into_iter().flatten();
-        files.filter_map(largest_part).chain(self.paths.iter().map(Path::new).filter_map(largest_part)).collect()
+        files.into_iter().filter_map(largest_part).chain(self.paths.iter().map(Path::new).filter_map(largest_part)).collect()
     }
 }
 
@@ -74,51 +69,51 @@ pub struct Step {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolchain {
-    pub images: BaseImages,
+    pub images: Stages<PinnedImage>,
     pub package_manager: Option<Version>,
-    builder_packages: Option<Instruction>,
     runtime_packages: Option<Instruction>,
-    root: String,
+    setup: Vec<Instruction>,
     arguments: BTreeMap<VariableName, String>,
-    caches: BTreeMap<String, Option<Origin>>,
-    mounts: Vec<Mount>,
+    caches: BTreeMap<String, Option<&'static str>>,
+    mounts: String,
     scope: Digest,
 }
 
 impl Toolchain {
     pub(super) fn new(project: &Project<'_>, [builder, runtime]: [&PinnedImage; 2], package_manager: Option<Version>, downloads: &[&'static str]) -> Result<Self, EcosystemError> {
         let Project { application: Application { project: name, variables, cache, packages, .. }, root, .. } = project;
-        let installing = |packages: &BTreeSet<String>| install_packages(packages).map(|command| command.map(|command| Instruction::Run { command: Command::Shell(command), mounts: Vec::new() }));
+        let installing = |packages: &BTreeSet<String>| install_packages(packages).map(|command| command.map(|command| Instruction::run("", &shell(&command))));
         let tools = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string), &packages.builder);
-        let downloads = downloads.iter().map(|&target| Mount::Cache { target: target.to_owned(), scope: identity(&(&tools, target)), sharing: Sharing::Shared, origin: None });
+        let automatic = [("TARGETPLATFORM", None), ("TARGETARCH", None), ("SOURCE_DATE_EPOCH", Some("315532800"))].map(|(name, default)| Instruction::argument(name, default));
+        let downloads = downloads.iter().map(|target| format!("--mount=type=cache,target={target},id={}-$TARGETPLATFORM,sharing=shared ", identity(&(&tools, target)).digest()));
+        let secrets = secrets(variables).map(|name| format!("--mount=type=secret,id={name},env={name},required=true "));
         Ok(Self {
-            images: BaseImages { builder: builder.clone(), runtime: runtime.clone() },
+            images: Stages { builder: builder.clone(), runtime: runtime.clone() },
             package_manager,
-            builder_packages: installing(&packages.builder)?,
             runtime_packages: installing(&packages.runtime)?,
-            root: in_repository(root),
+            setup: automatic.into_iter().chain(installing(&packages.builder)?).chain([Instruction::folder(&in_repository(root))]).collect(),
             arguments: arguments(variables).map(|(name, value)| (name.clone(), value.to_owned())).collect(),
             caches: cache.iter().map(|path| Ok((in_repository(&join_within("", path)?), None))).collect::<Result<_, EcosystemError>>()?,
-            mounts: downloads.chain(secrets(variables).cloned().map(Mount::Secret)).collect(),
+            mounts: downloads.chain(secrets).collect(),
             scope: identity(&(name, root, &tools)),
         })
     }
 
-    pub(super) fn run(&self, command: String) -> Instruction { Instruction::Run { command: Command::Shell(command), mounts: self.mounts.clone() } }
+    pub(super) fn with(&self, arguments: BTreeMap<VariableName, String>, caches: BTreeMap<String, Option<&'static str>>) -> Self { Self { arguments, caches, ..self.clone() } }
+    pub(super) fn run(&self, line: &str) -> Instruction { Instruction::run(&self.mounts, &shell(line)) }
 
-    pub(super) fn run_with_caches(&self, command: Command, arguments: &BTreeMap<VariableName, String>, caches: impl IntoIterator<Item = (String, Option<Origin>)>) -> Vec<Instruction> {
-        let scope = |folder: &str| identity(&(self.scope.digest(), command.to_string(), arguments, folder));
-        let folders = caches.into_iter().collect::<BTreeMap<_, _>>();
-        let caches = folders.iter().enumerate().map(|(index, (folder, origin))| Mount::Cache { target: format!("${index}"), scope: scope(folder), sharing: Sharing::Locked, origin: *origin });
-        let mounts = self.mounts.iter().cloned().chain(caches).collect();
-        let public = arguments.keys().map(|name| Instruction::Argument { name: name.to_string(), default: None });
-        let places = folders.into_keys().enumerate().map(|(index, folder)| Instruction::Argument { name: index.to_string(), default: Some(folder) });
-        public.chain(places).chain([Instruction::Run { command, mounts }]).collect()
+    pub(super) fn build(&self, command: &[String]) -> Vec<Instruction> {
+        let Self { arguments, caches: folders, .. } = self;
+        let caches = folders.iter().enumerate().map(|(index, (folder, base))| {
+            let (scope, base) = (identity(&(self.scope.digest(), command, arguments, folder)), base.map_or_default(|base| format!(",from={WORKSPACE},source={base}")));
+            format!("--mount=type=cache,target=${index},id={}-$TARGETPLATFORM,sharing=locked{base} ", scope.digest())
+        });
+        let public = arguments.keys().map(|name| Instruction::argument(name.as_ref(), None));
+        let places = folders.keys().enumerate().map(|(index, folder)| Instruction::argument(&index.to_string(), Some(folder)));
+        public.chain(places).chain([Instruction::run(&format!("{}{}", self.mounts, caches.format("")), command)]).collect()
     }
 
-    pub(super) fn build(&self, command: Command) -> Vec<Instruction> { self.run_with_caches(command, &self.arguments, self.caches.clone()) }
-
-    pub(super) fn compile(&self, command: Command, outputs: impl IntoIterator<Item = (String, Option<Origin>)>, affected: &str) -> Vec<Instruction> {
+    pub(super) fn compile(&self, command: impl IntoIterator<Item = String>, outputs: impl IntoIterator<Item = (String, Option<&'static str>)>, affected: &str) -> Vec<Instruction> {
         const RECORD: &str = "/var/cache/sources";
         const SCRIPT: &str = r#"export repository=$1
 record=$2/digests affected=$3
@@ -131,13 +126,9 @@ cp /tmp/unchanged "$record"
 { cat /tmp/changed; sh -c "$affected"; } | tr '\n' '\0' | xargs -0r touch -c
 "$@"
 cp /tmp/sources "$record""#;
-        let words = match command {
-            Command::Shell(line) => Vec::from(["sh", "-ec", &line].map(str::to_owned)),
-            Command::Words(words) => words,
-        };
-        let script = ["sh", "-ec", SCRIPT, "sh", &in_repository(""), RECORD, affected].map(str::to_owned);
-        let caches = self.caches.clone().into_iter().chain(outputs).chain([(RECORD.to_owned(), None)]);
-        self.run_with_caches(Command::Words(script.into_iter().chain(words).collect()), &self.arguments, caches)
+        let script = shell(SCRIPT).into_iter().chain(["sh", &in_repository(""), RECORD, affected].map(str::to_owned));
+        let caches = self.caches.clone().into_iter().chain(outputs).chain([(RECORD.to_owned(), None)]).collect();
+        self.with(self.arguments.clone(), caches).build(&script.chain(command).collect::<Vec<_>>())
     }
 }
 
@@ -153,91 +144,57 @@ pub struct Recipe {
     pub toolchain: Toolchain,
     pub(crate) native: bool = false,
     pub(crate) environment: Vec<Instruction> = Vec::new(),
-    pub(crate) folder: Option<String> = None,
     pub(crate) output: Option<&'static str> = None,
-    pub(crate) files: Option<Vec<FileCopy>> = None,
+    pub(crate) files: Option<Vec<Instruction>> = None,
 }
 
 impl Recipe {
-    pub(super) fn serving(self, application: &Application, folder: &str, served: &Path) -> Result<Self, EcosystemError> {
-        let runtime = match (&application.images, &self.toolchain.runtime_packages) {
-            (Some(images), _) => images.runtime.clone(),
-            (None, None) => IMAGES.static_web_server.clone(),
-            (None, Some(_)) => return Err(EcosystemError::StaticPackages),
-        };
-        let served = from_build(&join(self.output.unwrap_or(folder), &join_within("", served)?), PUBLIC);
-        let packaging = if self.build.instructions.is_empty() { self.packaging } else { Vec::new() };
-        let images = BaseImages { runtime, ..self.toolchain.images };
-        Ok(Self { packaging, toolchain: Toolchain { images, ..self.toolchain }, environment: Vec::new(), files: Some(vec![served]), ..self })
-    }
-
     pub(crate) fn release(&self) -> String {
-        let steps = [&self.installation.instructions, &self.build.instructions, &self.packaging].into_iter().flatten().cloned();
-        let build = Stage { name: BUILD, base: WORKSPACE.to_owned(), instructions: iter::once(context(SOURCES)).chain(steps).collect(), .. };
-        let program = self.program();
-        let copies = self.files.iter().flatten().cloned().map(Instruction::Copy);
-        dockerfile([self.workspace(), build, Stage { instructions: program.instructions.into_iter().chain(copies).collect(), ..program }])
+        let sources = context(SOURCES);
+        let steps = iter::once(&sources).chain(&self.installation.instructions).chain(&self.build.instructions).chain(&self.packaging);
+        [self.workspace(), stage(BUILD, WORKSPACE, steps), self.program(self.files.as_deref().unwrap_or_default())].concat()
     }
 
-    pub(crate) fn environment(&self) -> String { dockerfile(self.files.is_none().then(|| self.workspace()).into_iter().chain([self.program()])) }
+    pub(crate) fn environment(&self) -> String { self.files.is_none().then(|| self.workspace()).into_iter().chain([self.program(&[])]).collect() }
 
     pub(crate) fn installation(&self) -> Option<(String, Files<'static>)> {
-        let Step { instructions, .. } = &self.installation;
-        (!instructions.is_empty()).then(|| {
-            let sources = Stage { name: "sources", base: WORKSPACE.to_owned(), instructions: vec![context(SOURCES)], .. };
-            let installation = Stage { name: "installation", base: "sources".to_owned(), instructions: instructions.clone(), .. };
-            (dockerfile([self.workspace(), sources, installation]), Files::Difference { from: "sources", to: "installation" })
-        })
+        let stages = || [self.workspace(), stage(SOURCES, WORKSPACE, &[context(SOURCES)]), stage("installation", SOURCES, &self.installation.instructions)];
+        (!self.installation.instructions.is_empty()).then(|| (stages().concat(), Files::Difference { from: SOURCES, to: "installation" }))
     }
 
     pub(crate) fn revision(&self) -> Option<(String, Files<'static>)> {
-        let installed = (!self.installation.instructions.is_empty()).then_some(Instruction::Archive(INSTALLATION));
-        let instructions = installed.into_iter().chain([context(SOURCES)]).chain(self.build.instructions.iter().cloned()).collect();
-        let build = Stage { name: BUILD, base: WORKSPACE.to_owned(), instructions, .. };
+        let installed = (!self.installation.instructions.is_empty()).then(|| Instruction::archive(INSTALLATION));
+        let build = stage(BUILD, WORKSPACE, installed.iter().chain([&context(SOURCES)]).chain(&self.build.instructions));
         match &self.files {
             None if self.build.instructions.is_empty() => None,
-            None => Some((dockerfile([self.workspace(), build]), Files::Difference { from: WORKSPACE, to: BUILD })),
-            Some(files) => {
-                let files = Stage { name: "files", base: "scratch".to_owned(), instructions: files.iter().cloned().map(Instruction::Copy).collect(), .. };
-                Some((dockerfile([self.workspace(), build, files]), Files::Stage))
-            }
+            None => Some(([self.workspace(), build].concat(), Files::Difference { from: WORKSPACE, to: BUILD })),
+            Some(files) => Some(([self.workspace(), build, stage("files", "scratch", files)].concat(), Files::Stage)),
         }
     }
 
-    fn workspace(&self) -> Stage {
-        let Self { toolchain: Toolchain { images, builder_packages, root, .. }, setup, dependencies: Step { inputs, instructions }, .. } = self;
-        let arguments = [("TARGETPLATFORM", None), ("TARGETARCH", None), ("SOURCE_DATE_EPOCH", Some("315532800"))];
-        let arguments = arguments.map(|(name, default)| Instruction::Argument { name: name.to_owned(), default: default.map(str::to_owned) });
-        let files = (*inputs != Inputs { .. }).then(|| context(DEPENDENCIES));
-        let before = arguments.into_iter().chain(builder_packages.clone()).chain([Instruction::Folder(root.clone())]);
-        let instructions = before.chain(setup.iter().cloned()).chain(files).chain(instructions.iter().cloned()).collect();
-        Stage { name: WORKSPACE, base: images.builder.reference.whole(), native: self.native, instructions }
+    fn workspace(&self) -> String {
+        let Self { toolchain, setup, dependencies, native, .. } = self;
+        let platform = if *native { "--platform=$BUILDPLATFORM " } else { "" };
+        stage(WORKSPACE, &format!("{platform}{}", toolchain.images.builder.reference.whole()), toolchain.setup.iter().chain(setup).chain([&context(DEPENDENCIES)]).chain(&dependencies.instructions))
     }
 
-    fn program(&self) -> Stage {
+    fn program(&self, files: &[Instruction]) -> String {
         let base = self.files.as_ref().map_or_else(|| WORKSPACE.to_owned(), |_| self.toolchain.images.runtime.reference.whole());
-        let folder = self.folder.clone().map(Instruction::Folder);
-        Stage { name: "program", base, instructions: self.toolchain.runtime_packages.iter().chain(&self.environment).cloned().chain(folder).collect(), .. }
+        stage("program", &base, self.toolchain.runtime_packages.iter().chain(&self.environment).chain(files))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn file_server(folder: &str) -> String {
-    let served = Instruction::Copy(FileCopy { files: Selection::Whole(format!("/{folder}")), to: PUBLIC.to_owned(), .. });
-    dockerfile([Stage { name: "program", base: IMAGES.static_web_server.reference.whole(), instructions: vec![served], .. }])
-}
+pub(crate) fn file_server(folder: &str) -> String { stage("program", &IMAGES.static_web_server.reference.whole(), &[Instruction::copy(None, &format!("/{folder}"), PUBLIC)]) }
 
-pub(super) fn dependencies_at(paths: BTreeSet<String>) -> Instruction { Instruction::Copy(FileCopy { files: Selection::Parts { root: format!("/{DEPENDENCIES}"), paths }, to: in_repository(""), .. }) }
-pub(super) fn from_build(folder: &str, to: &str) -> FileCopy { FileCopy { from: Some(BUILD.to_owned()), files: Selection::Whole(folder.to_owned()), to: to.to_owned() } }
+pub(super) fn shell(line: &str) -> Vec<String> { ["sh", "-ec", line].map(str::to_owned).into() }
+pub(super) fn from_build(folder: &str, to: &str) -> Instruction { Instruction::copy(Some(BUILD), folder, to) }
 
-pub(super) fn folders_from_build(folders: &BTreeSet<String>) -> FileCopy {
+pub(super) fn folders_from_build(folders: &BTreeSet<String>) -> Instruction {
     let root = in_repository("");
-    let is_nested = |path: &&String| Path::new(path).ancestors().skip(1).filter_map(Path::to_str).any(|around| folders.contains(around));
-    let paths = folders.iter().filter(|path| !is_nested(path)).cloned().collect();
-    let files = if folders.contains("") { Selection::Whole(root.clone()) } else { Selection::Parts { root: root.clone(), paths } };
-    FileCopy { from: Some(BUILD.to_owned()), files, to: root }
+    let is_outermost = |path: &&String| !Path::new(path).ancestors().skip(1).filter_map(Path::to_str).any(|around| folders.contains(around));
+    if folders.contains("") { from_build(&root, &root) } else { Instruction::copy_parts(Some(BUILD), &root, folders.iter().filter(is_outermost), &root) }
 }
 
-fn dockerfile(stages: impl IntoIterator<Item = Stage>) -> String { stages.into_iter().format("\n").to_string() }
-fn context(folder: &str) -> Instruction { Instruction::Copy(FileCopy { files: Selection::Whole(format!("/{folder}")), to: in_repository(""), .. }) }
+fn context(folder: &str) -> Instruction { Instruction::copy(None, &format!("/{folder}"), &in_repository("")) }

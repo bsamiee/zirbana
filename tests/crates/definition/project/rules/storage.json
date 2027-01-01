@@ -24,6 +24,7 @@
                 "schedule": { "every": "1d", "keep": "7d", "within": { "refused": "25h" } },
                 "continuous": { "keep": "3d" },
                 "deletion": { "credential": "PRUNE", "on": { "refused": "machine:ghost" } },
+                "rehearsals": { "every": "1d", "freshFor": "72h", "on": { "refused": "machine:ghost" } },
                 "sanitized": { "refused": { "every": "1d", "keep": "7d", "within": { "refused": "25h" } } }
             },
             "disks": [

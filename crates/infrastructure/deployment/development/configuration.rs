@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::ExposeSecret;
+use serde::de::IgnoredAny;
 use sqlx::{ConnectOptions, postgres::PgConnectOptions};
 use tokio::sync::OnceCell;
 use validated::Validated;
@@ -16,21 +17,20 @@ use zirbana::app::{App, api::Api};
 use zirbana::declaration::Lookup;
 use zirbana::errors::Site;
 use zirbana::literal;
-use zirbana::names::{Key, Name, VariableName};
-use zirbana::project::Document;
+use zirbana::names::{Key, VariableName};
 use zirbana::reference::{ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
 use zirbana::resource::postgres::Postgres;
 use zirbana_configuration::queries::Query;
-use zirbana_configuration::{Inputs, Interface, Reader, Variables, Written};
+use zirbana_configuration::{Inputs, Interface, ProjectError, Reader, RenderError, RenderErrors, SourceTree, Variables, Written};
 use zirbana_filesystem::Cache;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::statements::{Description, Descriptions};
 use zirbana_state::records::Fingerprint;
 
-use super::fixtures::{Isolation, LocalServices, ResourceRequest};
-use super::sessions::{LeaseRequest, ResourceValues, SessionProcess};
+use super::fixtures::{Isolation, LeasedServers, LocalServices, ResourceRequest, random_name};
+use super::sessions::{SessionKey, SessionProcess};
 use super::settings::Settings;
 use crate::accounts::Secrets;
 use crate::application::sources::{discovery_secrets, place, source_tree};
@@ -50,17 +50,18 @@ impl Context<'_> {
     pub async fn generate<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Written, DeploymentError> {
         let apps = apps.into_iter().collect::<Vec<_>>();
         let generating = async || {
-            let secrets = Secrets::application_if(self, self.run, self.host, apps.iter().copied().any(discovery_secrets)).await?;
-            let context = self.clone().with_secrets(secrets);
+            let context = self.with_settings(apps.iter().copied().any(discovery_secrets)).await?;
             let refreshed = self.refresh(&apps).await;
-            let described = interfaces(self.document, self.host, self.run.parallel, |process| apps.iter().any(|app| app.id == process.app || app.calls(process))).await;
-            let called = described.iter().flatten().filter(|(process, _)| self.document.callers(process).next().is_some());
+            let is_read = |process: &ProcessReference| apps.iter().any(|app| app.id == process.app || app.calls(process));
+            let described = source_tree(self.host, self.document, self.run.parallel).interfaces(is_read).await;
+            let read = described.iter().filter_map(|(process, interface)| Some((process, interface.as_ref().ok()?)));
+            let called = read.filter(|(process, _)| self.document.callers(process).next().is_some());
             called.for_each(|(process, interface)| interface.omissions().iter().for_each(|omission| tracing::warn!(%process, "{omission}")));
             let advise = |app: &App, config: &Path| {
                 let config = config.display();
                 tracing::warn!(app = %app.id, "`{config}` checks JavaScript and refuses imports of the generated `.ts` files. Set `allowImportingTsExtensions` to true in its `compilerOptions`");
             };
-            let (written, refreshed) = both(context.write_readers(&apps, described, advise).await, refreshed)?;
+            let (written, refreshed) = both(context.write_readers(&apps, Some(&described), advise).await, refreshed)?;
             Ok::<_, DeploymentError>(Written { refreshed, ..written })
         };
         self.run.bounded(generating).await
@@ -72,22 +73,25 @@ impl Context<'_> {
         Ok(self.clone().with_secrets(secrets))
     }
 
-    pub(super) async fn write_readers(&self, apps: &[&App], described: Vec<Result<(ProcessReference, Interface), DeploymentError>>, advise: impl Fn(&App, &Path)) -> Result<Written, DeploymentError> {
+    pub(super) async fn write_readers(
+        &self,
+        apps: &[&App],
+        described: Option<&[(ProcessReference, Result<Interface, ProjectError>)]>,
+        advise: impl Fn(&App, &Path),
+    ) -> Result<Written, DeploymentError> {
         let values = self.values();
         let mounts = apps.iter().filter(|app| discovery_secrets(app)).map(|app| {
             let [_, mounts] = values.build(app);
             Ok::<_, DeploymentError>((app.id.name(), mounts.resolve(&Unstarted)?.variables))
         });
         let mounts = mounts.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let secret = |app: &App, id: &VariableName| mounts.get(app.id.name())?.get(id.as_ref()).map(ExposeSecret::expose_secret);
-        let located = source_tree(self.host, self.run.parallel).locate(apps.iter().copied(), secret).await?.into_iter();
-        let located = located.map(|(app, reader)| reader.map(|reader| (app, reader)).map_err(DeploymentError::from));
-        let (located, unlocated): (Vec<_>, Vec<_>) = located.partition_result();
-        let readers = located.iter().map(|(app, reader)| (*app, reader)).collect_vec();
-        readers.iter().for_each(|(app, reader)| reader.incomplete_config.iter().for_each(|config| advise(app, config)));
-        let rendered = render(self.document, self.host, self.run.parallel, &readers, described, secret).await;
-        let (files, ()) = both(rendered, DeploymentError::all(unlocated))?;
-        let written = place(self.host, &self.document.apps, files).await?;
+        let secret = |app: &App, id: &VariableName| Some(mounts.get(app.id.name())?.get(id.as_ref())?.expose_secret().to_owned());
+        let tree = SourceTree { secret: Some(&secret), ..source_tree(self.host, self.document, self.run.parallel) };
+        let readers = tree.locate(apps.iter().copied()).await?;
+        let incomplete = readers.iter().filter_map(|(app, reader)| Some((app, reader.as_ref().ok()?.incomplete_config.as_ref()?)));
+        incomplete.for_each(|(app, config)| advise(app, config));
+        let files = render(self.host, tree, readers, described).await?;
+        let written = place(self.host, self.document, files).await?;
         if !written.files.is_empty() {
             self.register().await?;
         }
@@ -103,72 +107,49 @@ impl Context<'_> {
             (process, Variables { supplied, missing })
         });
         let variables = variables.collect::<BTreeMap<_, _>>();
-        let printed = source_tree(self.host, self.run.parallel).refresh_interfaces(apps.iter().copied(), |process| variables.get(process).cloned().unwrap_or_default()).await;
+        let printed = source_tree(self.host, self.document, self.run.parallel).refresh_interfaces(|process| variables.get(process).cloned()).await;
         let refreshed = printed.into_iter().map(|(process, printed)| printed.map_err(|error| DeploymentError::from(error).at(&process)));
         DeploymentError::collected(refreshed.flatten_ok())
     }
 }
 
 fn printing<'held>(apps: &[&App], values: Values<'held>) -> impl Iterator<Item = (ProcessReference, Program<'held>)> {
-    let printed = apps.iter().flat_map(|&app| app.processes().map(move |process| (app, process))).filter(|(_, (_, process))| matches!(process.api, Some(Api::Openapi { print: Some(_), .. })));
-    printed.map(move |(app, (name, _))| (ProcessReference { app: app.id.clone(), process: name.clone() }, values.command(app, Some(name))))
+    let printed = apps.iter().flat_map(|app| app.processes()).filter(|process| matches!(process.api, Some(Api::Openapi { print: Some(_), .. })));
+    printed.map(move |process| (process.reference(), values.command(process.app, Some(process.name))))
 }
 
 // --- [READERS]
 
-pub(crate) async fn interfaces(document: &Document, host: &Host, bound: NonZero<usize>, is_read: impl Fn(&ProcessReference) -> bool) -> Vec<Result<(ProcessReference, Interface), DeploymentError>> {
-    let is_described = |app: &&App| app.processes().any(|(name, process)| process.api.is_some() && is_read(&ProcessReference { app: app.id.clone(), process: name.clone() }));
-    let described = source_tree(host, bound).interfaces(document.apps.iter().filter(is_described)).await.into_iter();
-    let described = described.filter(|(process, _)| is_read(process)).map(|(process, interface)| match interface {
-        Ok(interface) => Ok((process, interface)),
-        Err(error) => Err(DeploymentError::from(error).at(&process)),
-    });
-    described.collect()
-}
-
-pub(crate) async fn render<'app, 'secret>(
-    document: &Document,
+pub(crate) async fn render<'app>(
     host: &Host,
-    bound: NonZero<usize>,
-    readers: &[(&'app App, &Reader)],
-    described: Vec<Result<(ProcessReference, Interface), DeploymentError>>,
-    secret: impl Fn(&App, &VariableName) -> Option<&'secret str>,
-) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
-    let (interfaces, undescribed): (Vec<_>, Vec<_>) = described.into_iter().partition_result();
-    let tree = source_tree(host, bound);
-    let ((queries, unread), stubs) = tokio::join!(queries(host, readers, bound), tree.stubs(readers, &interfaces, secret));
-    let stubs = stubs.into_iter().map(|(app, process, files)| match files {
-        Ok(files) => Ok((app.id.name(), (process, files))),
-        Err(error) => Err(DeploymentError::from(error)),
-    });
-    let (stubs, ungenerated): (Vec<_>, Vec<_>) = stubs.partition_result();
-    let stubs = stubs.into_iter().into_group_map();
-    let rendered = readers.iter().map(|&(app, reader)| {
-        let name = app.id.name();
-        let inputs = Inputs { queries: queries.get(name).map_or(&[][..], Vec::as_slice), interfaces: &interfaces, stubs: stubs.get(name).map_or(&[][..], Vec::as_slice) };
-        let files = reader.render(document, app, inputs).map_err(|refusals| {
-            let failures = refusals.into_nonempty_iter().map(|refusal| DeploymentError::reported(FailureClass::Refused, refusal));
-            DeploymentError::from(failures.collect::<NEVec<_>>()).at(Segment::App(name.clone()))
+    tree: SourceTree<'_>,
+    readers: Vec<(&'app App, Result<Reader, ProjectError>)>,
+    interfaces: Option<&[(ProcessReference, Result<Interface, ProjectError>)]>,
+) -> Result<Vec<(&'app App, Vec<(PathBuf, String)>)>, DeploymentError> {
+    let (queries, unread) = queries(host, readers.iter().map(|(app, _)| *app), tree.bound.map_or(1, NonZero::get)).await;
+    let rendered = tree.render(readers, Inputs { queries: &queries, interfaces }).await.map_err(|RenderErrors(refusals)| {
+        let failures = refusals.into_nonempty_iter().map(|(subject, refusal)| match refusal {
+            RenderError::Project(error) => DeploymentError::from(error).at(subject),
+            refusal => DeploymentError::reported(FailureClass::Refused, refusal).at(subject),
         });
-        files.map(|files| files.into_iter().map(move |(path, text)| (app, path, text)))
+        DeploymentError::from(failures.collect::<NEVec<_>>())
     });
-    let (files, unrendered): (Vec<_>, Vec<_>) = rendered.partition_result();
-    DeploymentError::all(unrendered.into_iter().chain(undescribed).chain(unread).chain(ungenerated)).map(|()| files.into_iter().flatten().collect())
+    both(rendered, DeploymentError::all(unread)).map(|(files, ())| files)
 }
 
 // --- [QUERIES]
 
-async fn queries<'app>(host: &Host, readers: &[(&'app App, &Reader)], bound: NonZero<usize>) -> (HashMap<&'app Name, Vec<Query<'app>>>, Vec<DeploymentError>) {
+async fn queries<'app>(host: &Host, apps: impl Iterator<Item = &'app App>, bound: usize) -> (Vec<Query<'app>>, Vec<DeploymentError>) {
     let (home, opened) = (EngineHome::User(&host.home), OnceCell::new());
     let connect = async || {
         let connecting = async { Ok::<_, DeploymentError>(SessionProcess::connect(&host.home, &host.engine, &LocalEngine::find(home)?.connect().await?).await?) };
         connecting.await.map_err(during("open a session for describing the queries"))
     };
     let readings = Cache::new(home.path(Location::Descriptions), host.root.clone());
-    let databases = readers.iter().flat_map(|&(app, _)| {
-        app.resources.iter().filter_map(move |(key, request)| {
-            let directory = app.source.folder()?.join(request.try_as_postgres_ref()?.queries.as_ref()?);
-            Some((app, key, request.address(&app.id, key), app.fixture(request).try_as_postgres()?, directory.to_path_buf()))
+    let databases = apps.flat_map(|app| {
+        app.connections().filter_map(move |connection| {
+            let directory = app.source.folder()?.join(connection.request.try_as_postgres_ref()?.queries.as_ref()?);
+            Some((app, connection.key, connection.address(), connection.fixture().try_as_postgres()?, directory.to_path_buf()))
         })
     });
     let described = stream::iter(databases).map(async |(app, key, subject, database, directory)| {
@@ -183,10 +164,10 @@ async fn queries<'app>(host: &Host, readers: &[(&'app App, &Reader)], bound: Non
         };
         let descriptions = readings.get_or_insert(&stated.to_string(), &Fingerprint::of(&subject)?.to_string(), produce).await?;
         let descriptions = zirbana::decoding::read::<Vec<Description>>(&descriptions)?;
-        Ok::<_, DeploymentError>(descriptions.into_iter().map(|description| (app.id.name(), Query { resource: key.as_ref(), description })).collect::<Vec<_>>())
+        Ok::<_, DeploymentError>(descriptions.into_iter().map(|description| Query { app: app.id.name().as_ref(), resource: key.as_ref(), description }).collect::<Vec<_>>())
     });
-    let (queries, failures): (Vec<_>, Vec<_>) = described.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-    (queries.into_iter().flatten().into_group_map(), failures.into_iter().unique_by(ToString::to_string).collect())
+    let (queries, failures): (Vec<_>, Vec<_>) = described.buffered(bound).collect::<Vec<_>>().await.into_iter().partition_result();
+    (queries.into_iter().flatten().collect(), failures.into_iter().unique_by(ToString::to_string).collect())
 }
 
 fn statements(files: BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeMap<String, String>, String> {
@@ -203,8 +184,8 @@ async fn describe(process: &SessionProcess<'_>, host: &Host, database: Postgres,
     const LIMIT: &str = "15s";
     let (app, key) = (literal!(Name, "queries"), literal!(Key, "described"));
     let resources = BTreeMap::from([(app.clone(), BTreeMap::from([(key.clone(), Request::Postgres(database))]))]);
-    let request = LeaseRequest::Fixture(ResourceRequest::new(host.root.clone(), resources, Isolation::Shared, LocalServices::default())?);
-    let (lease, ResourceValues { servers, .. }) = process.lease(&request, "lease a database").await?;
+    let servers = ResourceRequest::new(random_name()?, host.root.clone(), &resources, Isolation::Shared, LocalServices::default())?;
+    let (mut lease, (_, servers)) = process.lease::<(IgnoredAny, LeasedServers)>(SessionKey::Fixtures, Some(servers), "lease a database").await?;
     let describing = async {
         let view = servers.view();
         let connection = servers.values(&view).connection(servers.document.apps.require(&app)?, &key)?;

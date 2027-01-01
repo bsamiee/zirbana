@@ -78,14 +78,13 @@ pub struct Release {
 impl Release {
     pub(crate) async fn install(&self, machine: &Machine, platform: &Platform, path: &Path, within: Duration) -> Result<(), MachineError> {
         const INSTALLED: &str = r#""$1" --version 2>/dev/null || :"#;
-        let installed = machine.text(shell(INSTALLED).args([path])).await?.split_ascii_whitespace().nth(2).and_then(|version| version.parse::<Version>().ok());
-        match installed {
-            Some(version) if version == self.version => Ok(()),
-            Some(_) | None => self.download(machine, platform, path, within).await,
+        let is_installed = async || {
+            let printed = machine.text(shell(INSTALLED).args([path])).await?;
+            Ok::<_, MachineError>(printed.split_ascii_whitespace().nth(2).is_some_and(|version| version.parse::<Version>() == Ok(self.version)))
+        };
+        if is_installed().await? {
+            return Ok(());
         }
-    }
-
-    async fn download(&self, machine: &Machine, platform: &Platform, path: &Path, within: Duration) -> Result<(), MachineError> {
         let folder = format!("{}/{}", self.downloads, self.version.to_string().replace('+', "%2B"));
         let list = format!("{folder}/sha256sum-{}.txt", platform.architecture);
         machine.ensure_program("curl", "curl", within).await?;
@@ -96,6 +95,7 @@ impl Release {
             hex::decode_to_slice(digest, &mut sha256).ok().map(|()| (format!("{folder}/{name}"), sha256))
         });
         let (url, sha256) = binary.ok_or_else(|| machine.malformed(format!("checksum of K3s in `{list}`"), None))?;
-        machine.install(&Download { url: &url, sha256 }, path).await
+        machine.install(&Download { url: &url, sha256 }, path).await?;
+        is_installed().await?.ok_or_else(|| machine.malformed(format!("K3s {} from `{url}`", self.version), None))
     }
 }

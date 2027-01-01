@@ -9,7 +9,6 @@ use serde_json::Deserializer;
 use tempfile::TempDir;
 use tokio::time::sleep;
 use zirbana_build::{ArchivedTree, BuildError, Capture, Content, Dockerfile, Ecosystem, Edit, Image, Refusal, SourceError, WorkingTree};
-use zirbana_filesystem::existing;
 
 use crate::{shell, unasked};
 
@@ -182,9 +181,8 @@ async fn a_checkout_holds_what_a_compiler_reads_and_its_tree_refuses_what_could_
     let api = captured_paths(&working, &["apps/api"]).await?;
     shell(&folder, LOSE_AN_OBJECT, &[]).await?;
     let (readable, view) = working.checkout(vec![Ecosystem::Node { folder: "apps/web".into(), .. }]).await?;
-    let is_written = |path: &str| Ok::<_, io::Error>(existing(fs_err::symlink_metadata(view.path().join(path)))?.is_some());
-    let written = [is_written("apps/web/package.json")?, is_written("apps/web/root")?, is_written("apps/web/index.js")?, is_written("apps/api/main.py")?];
-    assert_eq!(written, [true, true, false, false], "a manifest, a link, the file without content and one no Node compiler reads");
+    let written = ["apps/web/package.json", "apps/web/root", "root.txt", "apps/web/index.js", "apps/api/main.py"].into_iter().filter(|path| fs_err::exists(view.path().join(path)).unwrap_or_default());
+    assert_eq!(written.collect::<Vec<_>>(), ["apps/web/package.json", "apps/web/root", "root.txt"], "without the file that lost its content and the one no Node compiler reads");
     assert_matches!(captured_paths(&readable, &["apps/web"]).await, Err(SourceError::Refused { paths }) if paths == nev![("apps/web/index.js".into(), Refusal::Unreadable)]);
     assert_eq!(captured_paths(&readable, &["apps/api"]).await?, api);
     Ok(())
@@ -294,6 +292,19 @@ printf 'sub/**\n!sub/leaf\nsub/leaf/**\n!*.txt\n!api/main.py\n' > apps/Skip.dock
 }
 
 // --- [REFUSALS]
+
+#[rstest]
+#[case::recipe_nobody_wrote(Dockerfile { path: "apps/absent".into(), .. }, "apps/absent", Refusal::Absent)]
+#[case::recipe_that_is_a_folder(Dockerfile { path: "apps/web".into(), .. }, "apps/web", Refusal::NotFile)]
+#[case::context_nobody_has(Dockerfile { path: "root.txt".into(), context: Some("absent".into()), .. }, "absent", Refusal::Absent)]
+#[case::context_that_is_a_file(Dockerfile { path: "root.txt".into(), context: Some("root.txt".into()), .. }, "root.txt", Refusal::NotDirectory)]
+#[tokio::test]
+async fn a_dockerfile_without_its_recipe_or_its_context_is_refused_at_their_path(#[case] dockerfile: Dockerfile, #[case] path: &str, #[case] reason: Refusal) -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = checkout(&[]).await?;
+    let refused = captured_context(&WorkingTree::read(&folder, None).await?, dockerfile, BTreeMap::new()).await;
+    assert_matches!(refused, Err(BuildError::Source(SourceError::Refused { paths })) if paths == nev![(path.into(), reason)]);
+    Ok(())
+}
 
 #[rstest]
 #[case::large_file_by_a_rule_on_disk_alone(&[POINTER, "cp .gitattributes ..; : > .gitattributes; git add .gitattributes; mv ../.gitattributes ."], &[""], &[("web/model.bin", Refusal::LfsPointer)])]

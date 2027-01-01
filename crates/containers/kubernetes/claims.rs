@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use futures::future::OptionFuture;
 use k8s_openapi::api::core::v1::{
     Event, NFSVolumeSource, ObjectReference, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus, PersistentVolumeSpec, Pod, VolumeResourceRequirements,
 };
@@ -9,6 +10,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::ResourceExt;
 use kube::api::{ListParams, Patch, PatchParams};
 use nonempty_collections::NEVec;
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::time::Instant;
@@ -18,7 +20,7 @@ use crate::errors::{KubernetesError, ObjectName};
 use crate::objects::delete;
 use crate::pods::{Reading, observed};
 use crate::program::claims;
-use crate::quotas::Amount;
+use crate::quotas::quantity;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -79,29 +81,27 @@ pub enum Binding {
 
 impl Namespace {
     pub async fn provide(&self, claim: &Claim) -> Result<ClaimStatus, KubernetesError> {
-        if let Some(volume) = self.volume(claim) {
+        let (volume, request) = self.declared(claim);
+        if let Some(volume) = volume {
             let volume = self.apply(volume).await?;
             if volume.status.as_ref().and_then(|status| status.phase.as_deref()) == Some("Released") {
                 let unclaimed = Patch::Merge(json!({ "spec": { "claimRef": { "uid": null, "resourceVersion": null } } }));
                 self.objects::<PersistentVolume>().patch(&volume.name_any(), &PatchParams::default(), &unclaimed).await?;
             }
         }
-        self.status(self.apply(self.request(claim)).await?).await
+        self.status(self.apply(request).await?).await
     }
 
     pub async fn claim(&self, name: &str) -> Result<Option<ClaimStatus>, KubernetesError> {
-        match self.owned::<PersistentVolumeClaim>(name).await? {
-            Some(claim) => self.status(claim).await.map(Some),
-            None => Ok(None),
-        }
+        OptionFuture::from(self.owned::<PersistentVolumeClaim>(name).await?.map(|claim| self.status(claim))).await.transpose()
     }
 
-    pub async fn consumers(&self, claim: &str) -> Result<Vec<String>, KubernetesError> { Ok(names(&self.mounting(claim, |pod| !pod.is_ended).await?)) }
+    pub async fn consumers(&self, claim: &str) -> Result<Vec<String>, KubernetesError> { Ok(self.mounting(claim, |pod| !pod.is_ended).await?.iter().map(ResourceExt::name_any).collect()) }
 
     pub async fn delete_claim(&self, name: &str, uid: &str, deadline: Instant) -> Result<(), KubernetesError> {
         if self.identified(name, uid).await?.is_some() {
             self.release(name, deadline).await?;
-            self.require_unused(name, |pod| !pod.is_ended || pod.node.is_some()).await?;
+            vacant(name, &self.mounting(name, |pod| !pod.is_ended || pod.node.is_some()).await?)?;
             delete(&self.objects::<PersistentVolumeClaim>(), name, uid).await?;
             self.vacated(name, deadline, |_: &PersistentVolumeClaim| "the cluster has not let go of it yet".to_owned()).await?;
         }
@@ -113,45 +113,39 @@ impl Namespace {
         Ok(self.objects::<Pod>().list(&ListParams::default()).await?.into_iter().filter(|pod| mounts(pod) && counts(pod.into())).collect())
     }
 
-    pub(crate) async fn require_unused(&self, claim: &str, counts: impl Fn(Reading<'_>) -> bool) -> Result<(), KubernetesError> {
-        let pods = names(&self.mounting(claim, counts).await?);
-        NEVec::try_from_vec(pods).map_or(Ok(()), |pods| Err(KubernetesError::InUse { claim: claim.to_owned(), pods }))
-    }
-
     pub(crate) async fn identified(&self, name: &str, uid: &str) -> Result<Option<PersistentVolumeClaim>, KubernetesError> {
         let claim = self.owned::<PersistentVolumeClaim>(name).await?;
         let is_same = claim.as_ref().is_none_or(|claim| claim.metadata.uid.as_deref() == Some(uid));
         is_same.then_some(claim).ok_or_else(|| KubernetesError::Replaced { object: ObjectName::of::<PersistentVolumeClaim>(name) })
     }
 
-    pub(crate) fn volume(&self, Claim { name, access, storage }: &Claim) -> Option<PersistentVolume> {
-        let Storage::Nfs { server, path, options } = storage else { return None };
-        let spec = PersistentVolumeSpec {
-            access_modes: Some(vec![access.to_string()]),
-            capacity: Some(size(UNMEASURED)),
-            claim_ref: Some(ObjectReference { name: Some(name.clone()), namespace: Some(self.name.clone()), ..ObjectReference::default() }),
-            mount_options: Some(options.clone()),
-            nfs: Some(NFSVolumeSource { path: path.clone(), read_only: Some(*access == AccessMode::ReadOnlyMany), server: server.clone() }),
-            persistent_volume_reclaim_policy: Some("Retain".to_owned()),
-            storage_class_name: Some(String::new()),
-            ..PersistentVolumeSpec::default()
-        };
-        Some(PersistentVolume { metadata: ObjectMeta { name: Some(self.volume_name(name)), ..ObjectMeta::default() }, spec: Some(spec), status: None })
-    }
-
-    pub(crate) fn request(&self, Claim { name, access, storage }: &Claim) -> PersistentVolumeClaim {
-        let (class, bytes, volume_name) = match storage {
+    pub(crate) fn declared(&self, Claim { name, access, storage }: &Claim) -> (Option<PersistentVolume>, PersistentVolumeClaim) {
+        let access_modes = Some(vec![access.to_string()]);
+        let metadata = |name: String| ObjectMeta { name: Some(name), ..ObjectMeta::default() };
+        let (class, bytes, volume) = match storage {
             Storage::Provisioned { class, bytes } => (class.clone(), *bytes, None),
-            Storage::Nfs { .. } => (Some(String::new()), UNMEASURED, Some(self.volume_name(name))),
+            Storage::Nfs { server, path, options } => {
+                let spec = PersistentVolumeSpec {
+                    access_modes: access_modes.clone(),
+                    capacity: Some(size(UNMEASURED)),
+                    claim_ref: Some(ObjectReference { name: Some(name.clone()), namespace: Some(self.name.clone()), ..ObjectReference::default() }),
+                    mount_options: Some(options.clone()),
+                    nfs: Some(NFSVolumeSource { path: path.clone(), read_only: Some(*access == AccessMode::ReadOnlyMany), server: server.clone() }),
+                    persistent_volume_reclaim_policy: Some("Retain".to_owned()),
+                    storage_class_name: Some(String::new()),
+                    ..PersistentVolumeSpec::default()
+                };
+                (Some(String::new()), UNMEASURED, Some(PersistentVolume { metadata: metadata(self.volume_name(name)), spec: Some(spec), status: None }))
+            }
         };
         let spec = PersistentVolumeClaimSpec {
-            access_modes: Some(vec![access.to_string()]),
+            access_modes,
             resources: Some(VolumeResourceRequirements { limits: None, requests: Some(size(bytes)) }),
             storage_class_name: class,
-            volume_name,
+            volume_name: volume.as_ref().map(ResourceExt::name_any),
             ..PersistentVolumeClaimSpec::default()
         };
-        PersistentVolumeClaim { metadata: ObjectMeta { name: Some(name.clone()), ..ObjectMeta::default() }, spec: Some(spec), status: None }
+        (volume, PersistentVolumeClaim { metadata: metadata(name.clone()), spec: Some(spec), status: None })
     }
 
     fn volume_name(&self, claim: &str) -> String { format!("{}.{claim}", self.name) }
@@ -163,13 +157,9 @@ impl Namespace {
         let volume = volume_name.unwrap_or_default();
         let binding = match phase.as_deref() {
             Some("Bound") => {
-                let capacity = capacity.as_ref().and_then(|capacity| capacity.get(STORAGE)).map(Amount::try_from).transpose()?;
+                let capacity = capacity.as_ref().and_then(|capacity| capacity.get(STORAGE)).map(|Quantity(bytes)| quantity(bytes)).transpose()?;
                 let resize = conditions.into_iter().flatten().find(|condition| condition.status == "True");
-                Binding::Bound {
-                    volume,
-                    bytes: capacity.and_then(|capacity| u64::try_from(capacity.divided_by(Amount::ONE)).ok()),
-                    resize: resize.map(|condition| condition.message.unwrap_or(condition.type_)),
-                }
+                Binding::Bound { volume, bytes: capacity.as_ref().and_then(ToPrimitive::to_u64), resize: resize.map(|condition| condition.message.unwrap_or(condition.type_)) }
             }
             Some("Lost") => Binding::Lost { volume },
             Some(_) | None => {
@@ -184,6 +174,8 @@ impl Namespace {
     }
 }
 
-pub(crate) fn names(pods: &[Pod]) -> Vec<String> { pods.iter().map(ResourceExt::name_any).collect() }
+pub(crate) fn vacant(claim: &str, pods: &[Pod]) -> Result<(), KubernetesError> {
+    NEVec::try_from_vec(pods.iter().map(ResourceExt::name_any).collect()).map_or(Ok(()), |pods| Err(KubernetesError::InUse { claim: claim.to_owned(), pods }))
+}
 
 fn size(bytes: NonZero<u64>) -> BTreeMap<String, Quantity> { [(STORAGE.to_owned(), Quantity(bytes.to_string()))].into() }

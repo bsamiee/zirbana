@@ -1,8 +1,10 @@
 use core::future::pending;
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 
+use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -125,13 +127,24 @@ async fn connections_share_the_wait_for_an_upstream_that_refuses_them() -> io::R
 
 #[tokio::test]
 async fn a_program_that_starts_is_awaited_whatever_was_refused_before() -> io::Result<()> {
-    let [address, other] = [closed().await?, closed().await?];
+    let address = closed().await?;
     let forwarded = Forwarded::new(Upstream::At(address), SHORT).await?;
     forwarded.refusal().await?;
     sleep(SHORT).await;
     assert_eq!(forwarded.answer_of_late(address, 1).await?, 1, "nobody has tried this address for a while");
     forwarded.refusal().await?;
-    forwarded.upstream.send_replace(Upstream::At(other));
-    assert_eq!(forwarded.answer_of_late(other, 2).await?, 2, "another address starts with a wait of its own");
+    forwarded.upstream.send_replace(Upstream::At(address));
+    assert_eq!(forwarded.answer_of_late(address, 2).await?, 2, "an address that is announced again starts with a wait of its own");
+    Ok(())
+}
+
+#[rstest]
+#[case::ipv4(Ipv4Addr::LOCALHOST)]
+#[case::ipv6(Ipv6Addr::LOCALHOST)]
+#[tokio::test]
+async fn a_port_of_this_machine_leads_to_a_program_on_either_loopback_address(#[case] loopback: impl Into<IpAddr>) -> io::Result<()> {
+    let address = TcpListener::bind((loopback.into(), 0)).await?.local_addr()?;
+    let forwarded = Forwarded::new(NonZero::new(address.port()).map_or(Upstream::Gone, Upstream::Local), PATIENCE).await?;
+    assert_eq!(forwarded.answer_of_late(address, 1).await?, 1, "a program that listens at {address} alone");
     Ok(())
 }

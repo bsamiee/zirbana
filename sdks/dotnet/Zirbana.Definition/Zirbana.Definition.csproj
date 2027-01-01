@@ -1,7 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <RootNamespace>Zirbana.Definition</RootNamespace>
     <Description>Declare a backend for Zirbana in one C# file: its apps, the services they use and the environments that run them</Description>
     <PackageTags>infrastructure;deployment;postgresql;docker;configuration</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

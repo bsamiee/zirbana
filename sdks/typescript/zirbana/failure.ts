@@ -1,4 +1,38 @@
+import type { ChildProcess } from 'node:child_process';
 import { format } from 'node:util';
+import type { RunFollowInput } from '#operations';
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+interface Ending extends ErrorOptions {
+    readonly timedOut?: boolean | undefined;
+    readonly diagnostics?: string | undefined;
+    readonly follow?: RunFollowInput | undefined;
+}
+
+/** The engine ended before it had done what it was started for: an operation, the work of a queue or the lease of a fixture. */
+class EngineError extends Error {
+    /** Exit status, or `null` when a signal ended the engine. Status 75 says that trying again can help. */
+    readonly status: number | null;
+    readonly signal: NodeJS.Signals | null;
+    /** Whether the `timeout` of an operation passed before. */
+    readonly timedOut: boolean;
+    /** What an operation wrote beside its result. Workers and fixtures write to the standard error of this program. */
+    readonly diagnostics: string;
+    /** Position from which to follow the run that an operation began or named. */
+    readonly follow: RunFollowInput | undefined;
+
+    constructor(subject: string, { exitCode, signalCode }: Pick<ChildProcess, 'exitCode' | 'signalCode'>, { timedOut = false, diagnostics = '', follow, ...options }: Ending = {}) {
+        const unstated = 'cause' in options ? explain(options.cause) : 'It wrote the cause to standard error';
+        super(`${subject} ended with ${signalCode ?? `status ${exitCode}`}. ${diagnostics === '' ? unstated : diagnostics}`, options);
+        this.name = 'EngineError';
+        this.status = exitCode;
+        this.signal = signalCode;
+        this.timedOut = timedOut;
+        this.diagnostics = diagnostics;
+        this.follow = follow;
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -20,12 +54,6 @@ const describeFailure = (error: unknown): { readonly reason: string; readonly co
     return { reason: explain(error), code: codes.find((code) => /^[\dF-X][\dA-Z]{4}$/u.test(code)) };
 };
 
-/** Whether PostgreSQL refused a commit, so that nothing was written. A lost connection, a shutdown or a crash leaves the outcome open. */
-const isRefused = (error: unknown): boolean => {
-    const { code } = describeFailure(error);
-    return code !== undefined && !['08', '57', '58', 'XX'].includes(code.slice(0, 2));
-};
-
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { describeFailure, explain, isRefused };
+export { describeFailure, EngineError, explain };

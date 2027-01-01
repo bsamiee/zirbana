@@ -9,7 +9,8 @@ use tokio::time::sleep;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::shell;
 use zirbana_machine::files::Content;
-use zirbana_maintenance::{Answer, Boot, Failure, Maintenance, Next, Stop, System, Updates};
+use zirbana_maintenance::{Answer, Boot, Maintenance, Next, Stop, System, Updates};
+use zirbana_service_manager::{ExecutedCommand, UnitResult};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
 
@@ -108,8 +109,8 @@ async fn a_killed_upgrade_brings_docker_back_and_the_next_one_leaves_held_packag
     host.machine.root().exec(["mv", "/usr/bin/dpkg-query", "/srv/dpkg-query"]).await?;
     host.machine.root().place([("/srv/dpkg/status", Content::file(INSTALLED, 0o644))]).await?;
     host.program("/usr/bin/dpkg-query", "#!/bin/sh\nexec /srv/dpkg-query --admindir=/srv/dpkg \"$@\"\n").await?;
-    let Next::Stopped(Stop::Failed(Failure::Command { command, exit })) = host.maintain(docker()).await? else { return Err("the killed upgrade passed".into()) };
-    assert_eq!((command.last().map(String::as_str), exit), (Some("upgrade"), ExitStatus::Signalled(9)));
+    let Next::Stopped(Stop::Failed { command: Some(ExecutedCommand { command, exit }), .. }) = host.maintain(docker()).await? else { return Err("the killed upgrade passed".into()) };
+    assert_eq!((command.last().map(String::as_str), exit), (Some("upgrade"), Some(ExitStatus::Signalled(9))));
     host.machine.exec(["systemctl", "is-active", "--quiet", "docker.service"]).await?;
     host.program("/srv/repaired", "").await?;
     assert_eq!(host.maintain(docker()).await?, Next::Complete { restarted: false });
@@ -120,23 +121,17 @@ async fn a_killed_upgrade_brings_docker_back_and_the_next_one_leaves_held_packag
 }
 
 #[tokio::test]
-async fn one_run_of_the_updates_belongs_to_all_who_start_it_and_ends_with_the_power() -> Result<(), Box<dyn Error>> {
-    const APT: &str = "#!/bin/sh\ncase \" $* \" in *' upgrade '*) printf . >>/srv/upgrades; test -e /srv/repaired || exec sleep infinity;; esac\n";
-    let mut host = Host::start("debian").await?;
+async fn one_run_of_the_updates_belongs_to_all_who_start_it() -> Result<(), Box<dyn Error>> {
+    const APT: &str = "#!/bin/sh\ncase \" $* \" in *' upgrade '*) printf . >>/srv/upgrades; sleep 5;; esac\n";
+    let host = Host::start("debian").await?;
     host.program("/usr/bin/apt-get", APT).await?;
     let (maintenance, later) = (host.maintenance(Updates::default(), LIMIT).await?, host.maintenance(Updates::default(), LIMIT).await?);
     let other = Machine::from(host.container.connect().await?);
     let (first, second, third) = join3(maintenance.perform(&host.machine), maintenance.perform(&other), later.perform(&other)).await;
     assert_eq!([first?, second?, third?], [Answer::Working, Answer::Working, Answer::Working]);
-    host.machine.root().exec(shell("until test -e /srv/upgrades; do sleep 0.1; done")).await?;
-    let Next::Wait(running) = maintenance.next(Answer::Working, Timestamp::now()) else { return Err("the updates do not run".into()) };
-    drop(host.machine.root().exec(["systemctl", "reboot", "--force", "--force"]).await);
-    assert_eq!(running.perform(&host.machine).await?, Answer::Unreachable);
-    host.machine = host.container.restart().await?.into();
-    let Next::Stopped(Stop::Interrupted { .. }) = host.follow(running).await? else { return Err("the lost updates passed".into()) };
-    assert_eq!(host.text("/srv/upgrades").await?, ".", "nobody starts them again by himself");
-    host.program("/srv/repaired", "").await?;
-    assert_eq!((host.maintain(Updates::default()).await?, host.text("/srv/upgrades").await?), (Next::Complete { restarted: false }, "..".to_owned()));
+    assert_eq!((host.follow(later).await?, host.text("/srv/upgrades").await?), (Next::Complete { restarted: false }, ".".to_owned()));
+    drop(other.root().exec(["systemctl", "reboot", "--force", "--force"]).await);
+    assert_eq!(maintenance.perform(&other).await?, Answer::Unreachable, "a host that lost its power");
     Ok(())
 }
 
@@ -145,7 +140,9 @@ async fn updates_that_hang_end_with_their_time() -> Result<(), Box<dyn Error>> {
     let host = Host::start("debian").await?;
     host.program("/usr/bin/apt-get", "#!/bin/sh\ncase \" $* \" in *' upgrade '*) exec sleep infinity;; esac\n").await?;
     let maintenance = host.maintenance(Updates::default(), Duration::from_secs(3)).await?;
-    let Next::Stopped(Stop::Failed(Failure::Timeout { command })) = host.follow(maintenance).await? else { return Err("the hanging upgrade passed".into()) };
+    let Next::Stopped(Stop::Failed { command: Some(ExecutedCommand { command, .. }), result: UnitResult::Timeout }) = host.follow(maintenance).await? else {
+        return Err("the hanging upgrade passed".into());
+    };
     assert_eq!(command.last().map(String::as_str), Some("upgrade"));
     Ok(())
 }

@@ -1,5 +1,5 @@
-SELECT iif(?1 ->> 'deployment' IS NULL, NULL, deployment) AS compared, max(batch), max(last), sum(NOT failed), sum(failed), json_group_array(last - first) FILTER (WHERE NOT failed)
-FROM telemetry_latest
-WHERE kind IS NOT NULL AND last BETWEEN ?1 ->> 'since' AND ?1 ->> 'until' AND resource IN (SELECT value FROM json_each(?1, '$.resources'))
-    AND (?1 ->> 'route' IS NULL OR ?1 ->> 'route' IN (path, address))
-GROUP BY compared, (last - ?1 ->> 'since') / ?2
+select iif(?1 ->> 'deployment' is not null, attributes ->> 'deployment.id') as deployment, max(batch), max(last), sum(not failed), sum(failed), json_group_array(last - first) filter (where not failed)
+from telemetry_latest
+where kind is not null and last between ?1 ->> 'since' and ?1 ->> 'until' and resource in (select value from json_each(?1, '$.resources'))
+    and (?1 ->> 'route' is null or ?1 ->> 'route' in (route, address))
+group by deployment, (last - ?1 ->> 'since') / ?2

@@ -1,4 +1,3 @@
-use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -8,11 +7,11 @@ use hickory_resolver::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Qu
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::{TokioResolver, config::ResolveHosts, net::NetError, net::runtime::TokioRuntimeProvider, net::tcp::TcpClientStream, net::udp::UdpClientStream};
-use itertools::{AllEqualValueError, Itertools};
+use itertools::{Either, Itertools};
 use serde::Serialize;
 
 use crate::errors::DnsError;
-use crate::records::{RecordSet, canonical, presentation::PresentationFormat};
+use crate::records::{canonical, presentation::PresentationFormat};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,12 +52,20 @@ impl NameServers {
         stream::iter(ips).map(|ip| question(ip).map(move |answer| (ip, answer))).buffer_unordered(resolver.options().max_active_requests).collect().await
     }
 
-    pub(crate) fn answers(&self, answer: impl Fn(&IpAddr) -> Option<Answer>) -> Answers {
-        let by_server = self.0.iter().map(|(server, addresses)| {
-            let answers = addresses.as_ref().map(|ips| ips.iter().filter_map(|ip| Some((*ip, answer(ip)?))).collect());
-            (server.clone(), answers.map_err(Clone::clone))
-        });
-        Answers(by_server.collect())
+    pub(crate) async fn hear<T: Clone, Asking: Future<Output = Result<T, String>>>(&self, resolver: &TokioResolver, question: impl Fn(IpAddr) -> Asking) -> BTreeMap<Name, Result<T, String>> {
+        let replies = self.ask(resolver, question).await;
+        let answers = self.answers(|ip| replies.get(ip).cloned()).into_iter();
+        answers.filter_map(|(server, answers)| Some((server, answers.map(|answers| answers.into_values().next()).transpose()?))).collect()
+    }
+
+    pub(crate) fn answers<T>(&self, reply: impl Fn(&IpAddr) -> Option<Result<T, String>>) -> BTreeMap<Name, Result<BTreeMap<IpAddr, T>, String>> {
+        let heard = |server: &Name, addresses: &BTreeSet<IpAddr>| {
+            let replies = addresses.iter().filter_map(|ip| Some((*ip, reply(ip)?)));
+            let (answers, failures): (BTreeMap<_, _>, BTreeSet<_>) = replies.partition_map(|(ip, reply)| reply.map_or_else(Either::Right, |answer| Either::Left((ip, answer))));
+            let reason = || if failures.is_empty() { "it has no address".to_owned() } else { failures.iter().join(", ") };
+            if answers.is_empty() { Err(format!("{server} gives no answer ({})", reason())) } else { Ok(answers) }
+        };
+        self.0.iter().map(|(server, addresses)| (server.clone(), addresses.as_ref().map_err(Clone::clone).and_then(|addresses| heard(server, addresses)))).collect()
     }
 }
 
@@ -69,48 +76,36 @@ pub struct Answers(pub BTreeMap<Name, Result<BTreeMap<IpAddr, Answer>, String>>)
 
 impl Answers {
     pub(crate) fn agreed(&self) -> Result<&Answer, String> {
-        let by_server = self.0.iter().map(|(server, answers)| {
-            let answers = answers.as_ref().map_err(Clone::clone)?;
-            let first = answers.values().filter(|answer| !matches!(answer, Answer::Silent(_))).chain(answers.values()).next();
-            let first = first.ok_or_else(|| format!("{server} has no address"))?;
-            let is_agreed = answers.values().all(|answer| answer == first || matches!(answer, Answer::Silent(_)));
-            is_agreed.then_some((server, first)).ok_or_else(|| format!("the addresses of {server} answer differently"))
-        });
-        let answers = by_server.collect::<Result<Vec<_>, _>>()?;
-        match answers.iter().map(|(_, answer)| *answer).all_equal_value() {
-            Ok(answer) => Ok(answer),
-            Err(AllEqualValueError(None)) => Err("no name server is known".to_owned()),
-            Err(AllEqualValueError(Some(_))) => Err(format!("its name servers answer differently: {}", answers.iter().map(|(server, answer)| format!("{server} answers {answer}")).format("; "))),
-        }
+        let heard = self.0.iter().map(|(server, answers)| Ok((server, answers.as_ref()?))).collect::<Result<Vec<_>, &String>>().map_err(Clone::clone)?;
+        heard.iter().flat_map(|(_, answers)| answers.values()).all_equal_value().map_err(|unequal| {
+            let answers = heard.iter().map(|(server, answers)| format!("{server} answers {}", answers.values().format(" and ")));
+            unequal.0.map_or_else(|| "no name server is known".to_owned(), |_| format!("its name servers do not answer alike: {}", answers.format("; ")))
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 pub enum Answer {
-    #[display("{}", format_values(values, Some(*ttl)))]
+    #[display("{} (TTL {ttl})", values.iter().map(|value| PresentationFormat::ZONE.write(value)).format(", "))]
     Served {
         ttl: u32,
         values: BTreeSet<RData>,
     },
-    #[display("{}, and its target has {}", format_values(values, None), if target.is_empty() { "no address".to_owned() } else { target.iter().join(", ") })]
-    Flattened {
-        values: BTreeSet<RData>,
-        target: BTreeSet<IpAddr>,
-    },
-    Absent(Absence),
+    #[display("that no such record exists")]
+    Absent,
+    #[display("that {_0} is delegated to other servers")]
+    Delegated(Name),
     Unusable(String),
-    #[display("nothing ({_0})")]
-    Silent(String),
 }
 
 impl Answer {
-    pub(crate) async fn ask(resolver: &TokioResolver, ip: IpAddr, apex: &Name, name: &Name, kind: RecordType) -> Self {
+    pub(crate) async fn ask(resolver: &TokioResolver, ip: IpAddr, apex: &Name, name: &Name, kind: RecordType) -> Result<Self, String> {
         let query = Query::query(name.clone(), kind);
-        let reply = exchange(resolver, SocketAddr::new(ip, 53), query.clone(), false).await;
-        reply.map_or_else(|error| Self::Silent(error.to_string()), |reply| Self::from_zone(apex, &query, &reply))
+        let reply = exchange(resolver, ip, query.clone()).await;
+        reply.map(|reply| Self::from_zone(apex, &query, &reply)).map_err(|error| error.to_string())
     }
 
-    pub(crate) fn of(query: &Query, reply: &DnsResponse) -> Self {
+    fn of(query: &Query, reply: &DnsResponse) -> Self {
         let is_answer = |record: &&Record| record.name == query.name && [query.query_type, RecordType::CNAME].contains(&record.record_type());
         let records = reply.answers.iter().chain(&reply.authorities).filter(is_answer);
         match (reply.metadata.response_code, records.clone().map(|record| record.ttl).min()) {
@@ -119,8 +114,7 @@ impl Answer {
                 let values = records.map(|record| canonical(&record.name, record.data.clone())).collect::<Result<_, _>>();
                 values.map_or_else(|error| Self::Unusable(format!("what cannot be read ({error})")), |values| Self::Served { ttl, values })
             }
-            (ResponseCode::NoError, None) => Self::Absent(Absence::Record),
-            (ResponseCode::NXDomain, None) => Self::Absent(Absence::Name),
+            (ResponseCode::NoError | ResponseCode::NXDomain, None) => Self::Absent,
             (code, _) => Self::Unusable(code.to_string()),
         }
     }
@@ -131,32 +125,11 @@ impl Answer {
         let child = owners(RecordType::NS).find(|owner| *owner != apex && apex.zone_of(owner) && owner.zone_of(&query.name)).filter(|_| !is_authoritative);
         match (Self::of(query, reply), child) {
             (answer, Some(child)) if query.query_type == RecordType::NS && *child == query.name => answer,
-            (_, Some(child)) => Self::Absent(Absence::Delegated(child.to_lowercase())),
-            (answer, None) if is_authoritative && (!matches!(answer, Self::Absent(_)) || owners(RecordType::SOA).next().is_some()) => answer,
+            (_, Some(child)) => Self::Delegated(child.to_lowercase()),
+            (answer, None) if is_authoritative && (answer != Self::Absent || owners(RecordType::SOA).next().is_some()) => answer,
             (_, None) => Self::Unusable(format!("without authority for the zone ({})", reply.metadata.response_code)),
         }
     }
-
-    pub(crate) fn serves(&self, records: &RecordSet) -> bool {
-        match self {
-            Self::Served { values, .. } if records.is_proxied() => values.iter().all(|value| value.ip_addr().is_some()) && values.is_disjoint(records.values()),
-            Self::Served { values, .. } => values == records.values(),
-            Self::Flattened { values, target } => values.iter().all(|value| value.ip_addr().is_some_and(|ip| target.contains(&ip))),
-            Self::Absent(_) | Self::Unusable(_) | Self::Silent(_) => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
-pub enum Absence {
-    #[display("that no such record exists")]
-    Record,
-    #[display("that no such name exists")]
-    Name,
-    #[display("as a wildcard does for any name")]
-    Wildcard,
-    #[display("that {_0} is delegated to other servers")]
-    Delegated(Name),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -168,11 +141,6 @@ pub fn resolver() -> Result<TokioResolver, DnsError> {
             builder.build()
         })
         .map_err(DnsError::protocol("open the system resolver"))
-}
-
-pub(crate) async fn lookup(resolver: &TokioResolver, apex: &Name) -> Result<Vec<String>, DnsError> {
-    let response = resolver.ns_lookup(apex.clone()).await.map_err(DnsError::protocol(format_args!("resolve the name servers of {apex}")))?;
-    Ok(name_servers(response.answers(), apex).iter().map(Name::to_ascii).collect())
 }
 
 pub(crate) async fn addresses(resolver: &TokioResolver, name: &Name) -> Result<BTreeSet<IpAddr>, String> {
@@ -191,10 +159,10 @@ pub(crate) fn name_servers<'record>(records: impl IntoIterator<Item = &'record R
     records.into_iter().filter_map(server).collect()
 }
 
-pub(crate) async fn exchange(resolver: &TokioResolver, address: SocketAddr, query: Query, is_recursive: bool) -> Result<DnsResponse, NetError> {
-    let (limit, runtime) = (resolver.options().timeout, TokioRuntimeProvider::default());
+pub(crate) async fn exchange(resolver: &TokioResolver, ip: IpAddr, query: Query) -> Result<DnsResponse, NetError> {
+    let (address, limit, runtime) = (SocketAddr::new(ip, 53), resolver.options().timeout, TokioRuntimeProvider::default());
     let mut options = DnsRequestOptions::default();
-    options.recursion_desired = is_recursive;
+    options.recursion_desired = false;
     let request = DnsRequest::from_query(query, options);
     let reply = UdpClientStream::builder(address, runtime.clone()).with_timeout(Some(limit)).build().send_message(request.clone()).first_answer().await?;
     if !reply.metadata.truncation {
@@ -202,11 +170,4 @@ pub(crate) async fn exchange(resolver: &TokioResolver, address: SocketAddr, quer
     }
     let whole = async { TcpClientStream::exchange(address, None, limit, None, runtime.clone()).await?.send(request).first_answer().await };
     whole.await.or(Ok(reply))
-}
-
-fn format_values(values: &BTreeSet<RData>, ttl: Option<u32>) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        write!(out, "{}", values.iter().map(|value| PresentationFormat::ZONE.write(value)).format(", "))?;
-        ttl.map_or(Ok(()), |ttl| write!(out, " (TTL {ttl})"))
-    })
 }

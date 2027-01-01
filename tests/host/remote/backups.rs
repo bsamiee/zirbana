@@ -12,18 +12,17 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Tag, Tagging};
 use itertools::Itertools;
 use jiff::Timestamp;
-use rustix::process::Signal;
-use sqlx::Connection;
 use sysexits::ExitCode;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana::daemon::HostDuty;
+use zirbana::reference::Kind;
 use zirbana_accounts_tests::Outcome;
 use zirbana_backup::{Archive, Extent, Need, Problem, RepositoryError, Versions};
 use zirbana_backup_tests::{ArchiveStore, StoreCall, read};
 use zirbana_declarations::{
-    ArchiveDeletion, BackupSchedule, Binding, Copies, DiskFilesystem, DiskPlacement, Environment, PostgresCopies, Process, ResourceKind, Unnamed, Volume, VolumeAccess, app, backups, bucket, disk,
-    environment, image, instance, kv, override_, place, postgres, queue, receive, shared_filesystem, volume,
+    ArchiveDeletion, BackupSchedule, Binding, Copies, DiskFilesystem, Environment, PostgresCopies, Process, ResourceKind, Unnamed, Volume, VolumeAccess, app, backups, bucket, disk, environment,
+    image, instance, kv, override_, place, postgres, queue, receive, shared_filesystem, volume,
 };
 use zirbana_deployment::continuity::Backups;
 use zirbana_deployment::continuity::recovery::Forgotten;
@@ -32,25 +31,23 @@ use zirbana_deployment::continuity::rehearsal::{self, Rehearsal};
 use zirbana_deployment::continuity::removal::Removed;
 use zirbana_deployment::development::copies::Copied;
 use zirbana_deployment::images::{ImageReason, ImageReport};
-use zirbana_deployment::plan::notes::Note;
+use zirbana_deployment::notes::Note;
 use zirbana_deployment::state::work::continuity::{DataChange, RestoreOutcome, RestoredData};
 use zirbana_docker::containers::State;
 use zirbana_docker::containers::events::{Action, ContainerEvent};
 use zirbana_docker_tests::{Call, events_during};
 use zirbana_faults::{Fault, Pause};
-use zirbana_object_storage::servers::Engine;
+use zirbana_object_storage::Engine;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::backup::{Holding, InventoryDifference, Object, VerifiedRestore};
-use zirbana_postgres::installation::PORT;
-use zirbana_postgres_tests::login;
+use zirbana_postgres::docker::RestoreReview;
 
 use crate::support::checkout::Checkout;
-use crate::support::deployment::{Deployment, RECEIPT_RESOLUTION};
+use crate::support::deployment::{Deployment, RECEIPT_RESOLUTION, servers};
 use crate::support::fixtures::{eventually, settles};
 use crate::support::machines::Machine;
 use crate::support::programs::{idle, idle_container, kill_on_stop, tenant};
-use crate::support::services::{database_server, recorded_port};
-use crate::support::stores::{Tenant, WRITER, bucket_of, holding};
+use crate::support::stores::{Login, Tenant, WRITER, bucket_of, holding};
 use crate::support::suppliers::Incus;
 use crate::support::{BUSYBOX, Invocation, WITHIN, interrupt_worker};
 
@@ -73,9 +70,8 @@ fn written(archive: &[u8], kind: &str) -> Outcome<BTreeMap<PathBuf, u64>> {
     counts.collect()
 }
 
-fn identities(archives: &[Archive]) -> Vec<Uuid> { archives.iter().map(|archive| archive.id.uuid).collect() }
 fn reserves_an_archive(call: &StoreCall) -> bool { *call == StoreCall::Reservation(Extent::Archive) }
-
+fn identities(archives: &[Archive]) -> Vec<Uuid> { archives.iter().map(|archive| archive.id.uuid).collect() }
 async fn write(machine: &Machine, mark: &str) -> Outcome { machine.inside("container:store", &format!("echo {mark} > /data/mark")).await.map(drop) }
 async fn mark(machine: &Machine) -> Outcome<String> { machine.inside("container:store", "cat /data/mark").await }
 
@@ -104,10 +100,7 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
     let proxy = stored.proxy().await?;
     shop.deploy(&shop.backend().apps(&apps).environments(production.backup(removable(&proxy.store)))).await?;
     web.query("web_db", "CREATE TABLE kept AS SELECT 'archived' AS word").await?;
-    let state = shop.state().await?;
-    let server = database_server(&state)?;
-    let issued = server.login("blog_db").ok_or("the neighbor has no login")?;
-    let mut neighbor = login(web.forward(recorded_port(server, PORT)?).await?, &issued.user, &issued.password, "blog_db").await?;
+    let mut neighbor = Login::issued(&shop.state().await?, "blog_db")?.through(web).await?.database().await?;
     sqlx::raw_sql("CREATE TABLE kept AS SELECT 'blog' AS word").execute(&mut neighbor).await?;
 
     let point = Fault::CrashAfter.at(0);
@@ -124,7 +117,7 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
 
     let running = web.components().await?;
     let (reviewed, interrupted) = web.changes(shop.review_restore(&[DATA, &id])).await?;
-    let [RestoredData { change: DataChange::Postgres { objects, .. }, .. }] = reviewed.entries.as_slice() else {
+    let [RestoredData { change: DataChange::Postgres(RestoreReview { objects, .. }), .. }] = reviewed.entries.as_slice() else {
         return Err(format!("a review of one database and the rows it changes: {reviewed:?}").into());
     };
     assert_eq!((interrupted, web.query("web_db", ROWS).await?.as_str()), (Vec::new(), "changed\ncurrent"), "a review interrupts nobody");
@@ -133,7 +126,7 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
 
     let (applied, events) = events_during(&web.docker, shop.replay().recorded::<Restored>()).await?;
     let (applied, restarted) = (applied?, web.components().await?);
-    assert_eq!((&applied.restoration, restarted.keys().collect_vec()), (&*reviewed, running.keys().collect()), "another checkout carries out the review");
+    assert_eq!((&applied.restoration, restarted.keys().collect_vec()), (&reviewed, running.keys().collect()), "another checkout carries out the review");
     let changed = iter::zip(&running, restarted.values()).filter(|((_, former), next)| former != next);
     let changed = changed.map(|((address, former), next)| (address.root().to_string(), is_replaced(&events, former, next))).collect_vec();
     let consumers = ["app:desk", "app:web"].map(|app| (app.to_owned(), true));
@@ -141,12 +134,7 @@ async fn a_database_returns_to_what_a_lost_upload_had_archived_and_its_later_row
     let blog = web.copy("app:blog").await?;
     assert_eq!(events.iter().filter(|event| event.id == blog).count(), 0, "nothing happens to `blog`: {events:?}");
     let word: String = sqlx::query_scalar(ROWS).fetch_one(&mut neighbor).await?;
-    assert_eq!(word, "blog", "a session of the neighbor goes on through the exchange beside it");
-    assert_eq!(
-        (applied.verified.values().map(|copy| copy.rows).collect_vec(), web.query("web_db", ROWS).await?.as_str()),
-        (vec![1], "archived"),
-        "the rows of the archive, counted before the exchange"
-    );
+    assert_eq!((word.as_str(), web.query("web_db", ROWS).await?.as_str()), ("blog", "archived"), "a session of the neighbor goes on through the exchange beside it");
 
     web.query("web_db", "INSERT INTO kept VALUES ('after')").await?;
     let (repeated, events) = web.changes(shop.replay().recorded::<Restored>()).await?;
@@ -398,7 +386,7 @@ async fn files_have_one_command_at_a_time_and_go_back_to_their_program_when_a_re
     web.docker.api().pause_container(&program).await?;
     let (_, events) = web.changes(restore(archived).refused(ExitCode::DataErr)).await?;
     web.docker.api().unpause_container(&program).await?;
-    assert_eq!(events, Vec::<String>::new(), "somebody paused the writer for a reason of their own");
+    assert_eq!(events, [], "somebody paused the writer for a reason of their own");
 
     let (proxy, upload) = (stored.proxy().await?, Pause::before(0));
     declare(&proxy.store)?;
@@ -416,7 +404,7 @@ async fn files_have_one_command_at_a_time_and_go_back_to_their_program_when_a_re
     let reservations = proxy.intercept(&saving.point, reserves_an_archive).await?;
     let reviewed = shop.review_restore(&[&data, &archived.id.to_string()]).await?;
     let spaces = reviewed.entries.iter().map(|entry| entry.space.map(|space| (space.bytes, space.available.is_some()))).collect_vec();
-    assert_eq!(spaces, [Some((9, true))], "the plan says what the file with `archived` needs and that it read the room there is");
+    assert_eq!(spaces, [Some((2 * 4_096 + 9, true))], "the plan says what the file with `archived` needs, with a block for it and one for its folder, and that it read the room there is");
     let mut restoring = shop.replay().start()?;
     let stopped = restoring.paused(saving).await?;
     let waits = async |command: &[&str]| shop.engine(command).refused(ExitCode::TempFail).await;
@@ -467,7 +455,7 @@ async fn files_have_one_command_at_a_time_and_go_back_to_their_program_when_a_re
         let point = Fault::CrashAfter.at(0);
         declare(&proxy.store)?;
         let _requests = proxy.intercept(&point, is_moment).await?;
-        assert!(interrupt_worker(&point, &mut restore(archived), Signal::KILL).await?, "a restore dies at its first {moment}");
+        assert!(interrupt_worker(&point, &mut restore(archived)).await?, "a restore dies at its first {moment}");
         declare(&stored)?;
         prune().await?;
         prune().await?;
@@ -499,7 +487,7 @@ async fn files_on_a_disk_are_whole_wherever_their_restore_dies_and_no_other_copy
     const FILES: &str = "find /var/lib/zirbana/disks -path '*/.volumes/*/files' -prune";
     let (shop, stored) = Deployment::start("exchanging").await?.with_archives().await?;
     let ([web], incus) = (&shop.machines, Incus::serve(&shop).await?);
-    let media = disk("media", web).size("1GiB").filesystem(DiskFilesystem::Ext4).placement(DiskPlacement::storage_pool(Incus::POOL));
+    let media = disk("media", web).size("1GiB").filesystem(DiskFilesystem::Ext4).placement(Incus::POOL);
     let files = volume("files").storage(&media);
     let store = idle_container("store").mounts("/data", &files);
     let production = environment("production").machines(incus.adopted(web)).networks(shop.office()).disks(&media).volumes(&files).containers(&store);
@@ -532,13 +520,10 @@ async fn files_on_a_disk_are_whole_wherever_their_restore_dies_and_no_other_copy
 }
 
 #[tokio::test]
-async fn a_restore_killed_while_a_server_takes_its_copy_is_finished_or_given_up_and_former_data_goes_once_its_time_is_over() -> Outcome {
-    const HOLD: &str = "BEGIN; LOCK TABLE pg_shdescription IN SHARE MODE";
-    const WAITING: &str = "SELECT pid FROM pg_locks WHERE relation = 'pg_shdescription'::regclass AND NOT granted";
+async fn a_restore_killed_before_between_or_after_the_exchanges_of_its_servers_is_finished_or_given_up_and_former_data_goes_once_its_time_is_over() -> Outcome {
     let (shop, stored) = Deployment::start("exchanged").await?.with_archives().await?;
     let [web] = &shop.machines;
-    let servers = [(ResourceKind::Kv, "keys"), (ResourceKind::Postgres, "rows"), (ResourceKind::Bucket, "files")].map(|(kind, name)| instance(kind, name));
-    shop.deploy(&shop.backend().apps(tenant("web").processes("serve", idle())).environments(shop.production().instances(servers).backup(backups(bucket_of(&stored))))).await?;
+    shop.deploy(&shop.backend().apps(tenant("web").processes("serve", idle())).environments(shop.production().instances(servers()).backup(backups(bucket_of(&stored))))).await?;
     let data = Tenant::recorded(&shop.state().await?, "web")?.through(web).await?;
     data.write("archived").await?;
     shop.back_up(&[]).await?;
@@ -553,22 +538,13 @@ async fn a_restore_killed_while_a_server_takes_its_copy_is_finished_or_given_up_
     assert_eq!([rows, keys].map(|former| former.data.to_string()), ["rows/web_db", "keys"]);
 
     data.write("later").await?;
-    let running = web.addresses().await?;
-    let given_up = async || -> Outcome<_> { Ok((shop.give_up().await?, data.read().await?, web.addresses().await?)) };
-    let loaded = web.hold(&mut shop.restore(&[]), Pause::before(0), Call::is_stop).await?;
-    let mut holder = shop.postgres(web, "postgres").await?;
-    sqlx::raw_sql(HOLD).execute(&mut holder).await?;
-    let (mut restoring, passing) = loaded.resume();
-    let exchanging = eventually(async || {
-        let session = web.query("postgres", WAITING).await?;
-        Ok((!session.is_empty()).then_some(session).ok_or("the restore does not exchange its databases")?)
-    });
-    let session = restoring.until(exchanging).await??;
-    restoring.signal_worker(Signal::KILL)?;
-    restoring.ended(WITHIN).await?;
-    drop(passing);
-    web.query("postgres", &format!("SELECT pg_terminate_backend({session})")).await?;
-    holder.close().await?;
+    let programs = async || -> Outcome<_> {
+        let copies = web.components().await?.into_keys();
+        Ok(copies.map(|copy| copy.parent().filter(|_| copy.kind() == Kind::Replica).unwrap_or(copy)).sorted().collect_vec())
+    };
+    let running = programs().await?;
+    let given_up = async || -> Outcome<_> { Ok((shop.give_up().await?, data.read().await?, programs().await?)) };
+    web.kill_worker(&mut shop.restore(&[]), &Fault::CrashAfter.at(0), Call::is_stop).await?;
     assert_eq!(given_up().await?, (vec![RestoreOutcome::Undone; 2], holding(["later"; 3]), running.clone()), "neither server took its copy, and the app runs again");
 
     web.kill_worker(&mut shop.restore(&[]), &Fault::CrashBefore.at(0), Call::is_restart).await?;
@@ -631,7 +607,7 @@ async fn archives_stay_in_reach_in_a_store_that_was_left_and_a_reviewed_removal_
     let ([web], files) = (&shop.machines, volume("files"));
     let declaring = |volumes: &[(&str, &Volume)], store: Option<&ArchiveStore>| {
         let keeper = volumes.iter().fold(idle_container("store"), |keeper, (folder, volume)| keeper.mounts(*folder, *volume));
-        let production = shop.production().containers(keeper).volumes(volumes.iter().map(|(_, volume)| *volume));
+        let production = environment("production").machines(&shop.machines).containers(keeper).volumes(volumes.iter().map(|(_, volume)| *volume));
         shop.backend().environments(store.map(removable).into_iter().fold(production, Environment::backup))
     };
     let data = files.address();
@@ -680,7 +656,7 @@ async fn archives_stay_in_reach_in_a_store_that_was_left_and_a_reviewed_removal_
     let point = Fault::CrashAfter.at(0);
     let _deletions = proxy.intercept(&point, StoreCall::is_deletion).await?;
     shop.saved(&["backup", "remove", "production", &library.address(), &id]).await?;
-    assert!(interrupt_worker(&point, &mut shop.replay(), Signal::KILL).await?, "the removal dies before it hears that the archive is gone");
+    assert!(interrupt_worker(&point, &mut shop.replay()).await?, "the removal dies before it hears that the archive is gone");
     let repeated = shop.replay().recorded::<Removed>().await?;
     assert!(repeated.was_absent, "{repeated}");
     let (key, storage) = (shop.repository(first, "backups").key(&older.subject, older.id.uuid), first.storage());

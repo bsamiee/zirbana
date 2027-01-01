@@ -4,19 +4,19 @@ use std::collections::HashMap;
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
+use zirbana::View;
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::names::{Key, VariableName};
+use zirbana::names::VariableName;
 use zirbana::overrides::{self, ExternalEndpoint};
 use zirbana::reference::{Address, ProcessReference, RecordedAddress};
 use zirbana::resource::Request;
 use zirbana::resource::connection::{Connection, Property};
-use zirbana::values::View;
 
 use super::Servers;
 use crate::PlanError;
 use crate::errors::UnconnectedReason;
-use crate::services::{Instance, MessageBinding, ResourceRequest, ServicePlacement, Share};
+use crate::services::{Instance, MessageBinding, ServicePlacement, Share};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,31 +62,19 @@ impl<'definition, P> Bindings<'definition, P> {
         Self { logins: logins.map(|binding| ((binding.principal, binding.message.map(|message| &message.name)), binding)).collect() }
     }
 
-    pub fn home(&self, message: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> {
-        let is_stored = |held: &MessageBinding| held.name == *message && held.delivery.is_stored();
-        self.logins.values().find(|binding| binding.message.is_some_and(is_stored)).map(|binding| (binding.instance, binding.share))
+    pub fn resolve(&self, view: &View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
+        app.connections().map(move |connection| (connection, self.get(view, connection)))
     }
 
-    pub fn get(&self, view: &View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
-        app.resources.get_key_value(key).map(|(key, request)| self.bind(view, ResourceRequest { app, key, request })).transpose()
-    }
-
-    pub fn resolve(&self, view: &View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
-        app.connections().map(move |(key, connection)| {
-            let binding = self.bind(view, ResourceRequest { app, key, request: connection.request });
-            (key, connection, binding)
-        })
-    }
-
-    fn bind(&self, view: &View<'definition>, request: ResourceRequest<'definition>) -> Result<Binding<'definition, P>, PlanError> {
-        match (view.binding(request.app, request.key), request.request) {
+    pub fn get(&self, view: &View<'definition>, connection: Connection<'definition>) -> Result<Binding<'definition, P>, PlanError> {
+        match (view.binding(connection), connection.request) {
             (Some((_, overrides::Binding::Endpoint(endpoint))), _) => Ok(Binding::Endpoint(endpoint)),
             (Some((_, overrides::Binding::Granted(contract))), _) => Ok(Binding::Granted(contract)),
             (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, Request::Process(reference)) => Ok(Binding::Process(reference)),
             (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, _) => {
-                let (principal, message) = (request.principal(), request.message());
+                let (principal, message) = (connection.principal(), (!connection.request.capabilities().is_empty()).then(|| connection.address()));
                 let service = self.logins.get(&(&principal, message.as_ref())).copied();
-                service.map(Binding::Service).ok_or_else(|| PlanError::Unbound { owner: request.address() })
+                service.map(Binding::Service).ok_or_else(|| PlanError::Unbound { owner: connection.address() })
             }
         }
     }
@@ -94,9 +82,9 @@ impl<'definition, P> Bindings<'definition, P> {
 
 impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
     pub fn connect(&self, view: &View<'definition>, app: &'definition App, servers: &Servers<'_>) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
-        let connections = self.resolve(view, app).map(|(_, connection, binding)| -> Result<Vec<_>, PlanError> {
+        let connections = self.resolve(view, app).map(|(connection, binding)| -> Result<Vec<_>, PlanError> {
             let binding = binding?;
-            let values = connection.fields.into_iter().filter_map(|field| servers.value(app, &binding, field.property).transpose().map(|value| Ok((field.variable, value?))));
+            let values = connection.fields().filter_map(|field| servers.value(app, &binding, field.property).transpose().map(|value| Ok((field.variable, value?))));
             values.collect()
         });
         let (values, refused): (Vec<_>, Vec<_>) = connections.partition_result();
@@ -108,12 +96,9 @@ impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
         NEVec::try_from_vec(others.into_iter().chain(unissued).collect()).map_or_else(|| Ok(values.into_iter().flatten().collect()), Err)
     }
 
-    pub fn field(&self, view: &View<'definition>, app: &'definition App, (key, property): (&Key, Property), servers: &Servers<'_>) -> Result<Option<SecretString>, PlanError> {
-        let has_property = app.connection(key).is_some_and(|connection| connection.fields.iter().any(|field| field.property == property));
-        let binding = self.get(view, app, key)?.filter(|_| has_property).ok_or_else(|| {
-            let resource = app.address(key).unwrap_or_else(|| (&app.id).into());
-            PlanError::unconnected(resource.into(), UnconnectedReason::Property(property))
-        })?;
-        servers.value(app, &binding, property)
+    pub fn field(&self, view: &View<'definition>, connection: Connection<'definition>, property: Property, servers: &Servers<'_>) -> Result<Option<SecretString>, PlanError> {
+        let has_property = connection.fields().any(|field| field.property == property);
+        has_property.ok_or_else(|| PlanError::unconnected(connection.address(), UnconnectedReason::Property(property)))?;
+        servers.value(connection.app, &self.get(view, connection)?, property)
     }
 }

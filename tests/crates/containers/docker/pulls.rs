@@ -8,9 +8,10 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use itertools::Itertools;
+use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::progress::{Event, Observer, Progress};
+use zirbana_docker::progress::{Activity, Event, Observer, Progress, Step, Steps, Transfer};
 use zirbana_docker::{DockerError, Resource};
 use zirbana_registry::PinnedImage;
 use zirbana_terminal::console::OutputStream;
@@ -113,4 +114,43 @@ async fn a_pull_reports_each_layer_once_per_change_and_its_own_end(#[case] failu
     ];
     assert_eq!(heard, expected);
     Ok(())
+}
+
+#[test]
+fn a_build_shows_the_step_it_is_at_with_the_bytes_of_all_its_layers() {
+    let at = |second| Timestamp::constant(second, 0);
+    let activity = |step: &str, transfer: Option<(u64, u64)>, since| {
+        let transfer = transfer.map(|(done_bytes, total_bytes)| Transfer { done_bytes, total_bytes: NonZero::new(total_bytes) });
+        Some(Some(Activity { step: step.to_owned(), transfer, since: at(since) }))
+    };
+    let build = Step::new("api");
+    let (base, install) = (build.part("sha256:1", "[1/2] FROM node"), build.part("sha256:2", "[2/2] RUN npm ci"));
+    let [first, second] = ["sha256:3", "sha256:4"].map(|id| base.part(id, id));
+    let loading = |transfer| activity(&base.name, transfer, 1);
+    let reports = [
+        (&build, Event::Started, activity("api", None, 0)),
+        (&base, Event::Started, loading(None)),
+        (&first, Event::Started, None),
+        (&first, Event::advanced(40, 100), loading(Some((40, 100)))),
+        (&second, Event::advanced(10, 50), loading(Some((50, 150)))),
+        (&install, Event::Started, None),
+        (&first, Event::Completed { cached: false }, loading(Some((110, 150)))),
+        (&base, Event::Completed { cached: false }, activity(&install.name, None, 5)),
+        (&build, Event::Failed { reason: "cancelled".to_owned() }, Some(None)),
+    ];
+    let mut steps = Steps::default();
+    for ((step, event, want), second) in reports.into_iter().zip(0..) {
+        let shown = steps.advance(Progress { step: step.clone(), event }, at(second)).then(|| steps.activity().cloned());
+        assert_eq!(shown, want, "after {second} seconds");
+    }
+}
+
+#[rstest]
+#[case::sooner(99_999_999, false)]
+#[case::after_a_tenth_of_a_second(100_000_000, true)]
+fn transferred_bytes_are_shown_at_most_ten_times_a_second(#[case] nanoseconds: i32, #[case] is_shown: bool) {
+    let mut steps = Steps::default();
+    let reports = [(Event::Started, 0), (Event::advanced(40, 100), nanoseconds)];
+    let shown = reports.map(|(event, nanoseconds)| steps.advance(Progress { step: Step::new("api"), event }, Timestamp::constant(0, nanoseconds)));
+    assert_eq!(shown, [true, is_shown]);
 }

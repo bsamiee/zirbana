@@ -13,12 +13,13 @@ use itertools::Itertools;
 use rstest::rstest;
 use rustix::process::Signal;
 use serde::de::IgnoredAny;
+use serde_json::json;
 use sysexits::ExitCode;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Container, local};
-use zirbana_deployment::development::sessions::{SessionAction, SessionKey, SessionProcess};
+use zirbana_deployment::development::sessions::{SessionKey, SessionProcess};
 use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_docker::{Docker, Host};
@@ -70,7 +71,7 @@ async fn an_apply_killed_after_any_write_is_finished_by_the_next_one() -> Result
         declare(&trial, [revised("web", next), idle_container("neighbor"), idle_container(&sibling)])?;
         let proxy = trial.proxy()?;
         let interception = proxy.intercept(point, Call::is_write)?;
-        timeout(SOON, interrupt_worker(point, trial.engine(&["apply"]).through(&proxy.socket), Signal::KILL)).await??;
+        timeout(SOON, interrupt_worker(point, trial.engine(&["apply"]).through(&proxy.socket))).await??;
         drop(interception);
 
         trial.converge().await?;
@@ -124,9 +125,10 @@ async fn an_interrupted_session_keeps_its_checkout_until_the_previous_replacemen
     let _stopping = stops.intercept(&rollback.point, move |call| replaced.is_reached() && call.is_stop())?;
     let mut server = trial.session_through(&stops.socket).await?;
     let broker = SessionProcess::connect(trial.home.path(), &engine, &Docker::connect(Host::socket(&stops.socket))?).await?;
-    let (mut lease, _) = broker.session(SessionKey::Checkout(trial.project.name.clone())).await?;
-    let web = site("site", "first").select("web").address().parse()?;
-    _ = lease.perform::<IgnoredAny>(&SessionAction::Hold(BTreeSet::from([web]))).await?;
+    let sessions = broker.endpoint().connect().await?.ok_or("the session process has ended")?;
+    let request = json!({ "session": SessionKey::Checkout(trial.project.name.clone()), "servers": null });
+    let (mut lease, _) = sessions.lease::<IgnoredAny>(&request).await?;
+    _ = lease.perform::<IgnoredAny>(&json!({ "hold": [site("site", "first").select("web").address()] })).await?;
     let owned = trial.docker.project(&trial.project.clone().owned_by(broker.owner(&trial.project.name)), NonZero::<usize>::MIN);
     let declare = |word: &str| trial.declare(&trial.backend().apps(site("site", word)));
     declare("first")?;

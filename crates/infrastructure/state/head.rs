@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ pub(crate) struct Head {
     pub lineage: Vec<Uuid>,
     pub vault: Option<Sealed<DataKey>> = None,
     pub claims: Vec<ClaimRecord> = Vec::new(),
-    pub ended: BTreeMap<Uuid, usize> = BTreeMap::new(),
     pub contents: Option<Contents> = None,
     pub departures: Vec<Uuid> = Vec::new(),
     pub stage: Stage = Stage::Active,
@@ -28,25 +27,21 @@ pub(crate) struct Head {
 impl Head {
     pub(crate) fn new() -> Self { Self { lineage: vec![Uuid::new_v4()], .. } }
 
-    pub(crate) fn logs(&self) -> impl Iterator<Item = (Uuid, usize)> {
-        self.claims.iter().map(|record| (record.id, record.compacted)).chain(self.ended.iter().map(|(&claim, &compacted)| (claim, compacted)))
-    }
-
-    pub(crate) fn claim(&self, id: Uuid) -> Option<&ClaimRecord> { self.claims.iter().find(|record| record.id == id) }
+    pub(crate) fn live(&self) -> impl Iterator<Item = &ClaimRecord> { self.claims.iter().filter(|record| !record.has_ended) }
+    pub(crate) fn claim(&self, id: Uuid) -> Option<&ClaimRecord> { self.live().find(|record| record.id == id) }
 
     pub(crate) fn rivals<'head>(&'head self, scope: &'head Scope) -> impl Iterator<Item = (&'head ClaimRecord, &'head Subtree)> {
-        self.claims.iter().filter_map(|record| Some((record, scope.conflict(&record.scope)?)))
+        self.live().filter_map(|record| Some((record, scope.conflict(&record.scope)?)))
     }
 
-    pub(crate) fn is_blank(&self) -> bool { self.contents.is_none() && self.logs().next().is_none() }
+    pub(crate) const fn is_blank(&self) -> bool { self.contents.is_none() && self.claims.is_empty() }
     pub(crate) const fn is_moved(&self) -> bool { matches!(self.stage, Stage::Moved { .. }) }
     pub(crate) const fn is_removed(&self) -> bool { matches!(self.stage, Stage::Removed) }
 
     pub(crate) fn relocated(&self, attempt: Uuid) -> Vec<Uuid> { [self.lineage.as_slice(), &[attempt]].concat() }
 
     pub(crate) fn ending(self, claims: &BTreeSet<Uuid>) -> Self {
-        let (ended, claims) = self.claims.into_iter().partition::<Vec<_>, _>(|record| claims.contains(&record.id));
-        Self { claims, ended: self.ended.into_iter().chain(ended.into_iter().map(|record| (record.id, record.compacted))).collect(), ..self }
+        Self { claims: self.claims.into_iter().map(|record| ClaimRecord { has_ended: record.has_ended || claims.contains(&record.id), ..record }).collect(), ..self }
     }
 
     pub(crate) fn without(self, claim: Uuid) -> Self { Self { claims: self.claims.into_iter().filter(|record| record.id != claim).collect(), ..self } }
@@ -85,4 +80,5 @@ pub(crate) struct ClaimRecord {
     pub scope: Scope,
     pub covers_children: bool = false,
     pub compacted: usize = 0,
+    pub has_ended: bool = false,
 }

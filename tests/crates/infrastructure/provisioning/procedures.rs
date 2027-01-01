@@ -1,5 +1,4 @@
-use core::future::pending;
-use core::time::Duration;
+use core::{assert_matches, future::pending, time::Duration};
 
 use futures::future::OptionFuture;
 use rstest::rstest;
@@ -7,18 +6,18 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use zirbana_accounts::{Guarantees, Idempotency, ObjectReference, Observation, ProviderError, Refusal, Supplier};
 use zirbana_faults::{Failpoint, Fault, SweepError, sweep};
-use zirbana_provisioning::errors::{self, ChangeError, Failure, Pending};
+use zirbana_provisioning::errors::{self, ChangeError, Failure};
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::{Action, Change, Conflict};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::procedure::{Awaited, Cause, Next, Undo, Until};
+use zirbana_provisioning::procedure::{self, Awaited, Cause, Next, Undo, Until};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_provisioning::resources::Resources;
 use zirbana_state::{Scope, StateFailure};
 use zirbana_state_tests::holder;
 
 use crate::servers::{Answer, NO_CAPACITY, SIGNATURE, Server, Update, lost};
-use crate::site::{CREATE, HOUR, MINUTE, Machines, Outcome, Site, address};
+use crate::site::{CREATE, HOUR, MINUTE, Machines, Outcome, Site, address, awaiting};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -54,10 +53,13 @@ impl Stage {
             Self::Restoring { server, .. } => server.as_ref(),
         }
     }
+}
 
-    fn undo(self, cause: Cause<'_, Failure<String, ProviderError>>) -> Undo<Self> {
+impl procedure::Stage<Machines> for Stage {
+    fn undo(self, _: &Request<Machines>, cause: Cause<'_, Failure<String, ProviderError>>) -> Undo<Self> {
         let reason = cause.to_string();
         match self {
+            Self::Ordering { offer: 0 } => Undo::Nothing,
             Self::Ordering { .. } => Undo::Stage(Self::Restoring { server: None, reason }),
             Self::Reviewing { server, .. } | Self::Stopping { server } => Undo::Stage(Self::Restoring { server: Some(server), reason }),
             Self::Switching { .. } | Self::Removing { .. } => Undo::Irreversible,
@@ -69,60 +71,56 @@ impl Stage {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Site {
-    pub(super) async fn replace(&self, step: &mut Step<'_, Machines, Failure<String, ProviderError>>, work: Replacement) -> Result<Outputs<Machines>, Failure<String, ProviderError>> {
+    pub(super) async fn replace(&self, step: &mut Step<'_, Machines>, work: Replacement) -> Result<Outputs<Machines>, Failure<String, ProviderError>> {
         let servers: &dyn Supplier<Server> = &self.servers;
         let former = step.record.outputs().and_then(Machines::object).cloned().ok_or_else(|| step.refused(errors::Fault::Stale))?;
-        let replacing = step.proceed(
-            Stage::Ordering { offer: 1 },
-            async |step, stage| {
-                self.commands.lock().push(Command::from(&stage));
-                match stage {
-                    Stage::Ordering { offer } => match step.create(servers, 1).await {
-                        Err(Failure::Change(ChangeError { fault: errors::Fault::Rejected { .. }, .. })) if offer < work.offers => Ok(Next::Stage(Stage::Ordering { offer: offer + 1 })),
-                        created => {
-                            let (server, _) = created?;
-                            for update in [Update::Stop, Update::Resize(work.size), Update::Start] {
-                                step.change(servers, &server, update, None).await?;
-                            }
-                            let reviewing = Stage::Reviewing { server, approvals: 0 };
-                            Ok(self.once_healthy(reviewing.clone(), reviewing))
+        let replacing = step.proceed(Stage::Ordering { offer: 1 }, async |step, stage| {
+            self.commands.lock().push(Command::from(&stage));
+            match stage {
+                Stage::Ordering { offer } => match step.create(servers, 1).await {
+                    Err(Failure::Change(ChangeError { fault: errors::Fault::Rejected { .. }, .. })) if offer < work.offers => Ok(Next::Stage(Stage::Ordering { offer: offer + 1 })),
+                    created => {
+                        let (server, _) = created?;
+                        for update in [Update::Stop, Update::Resize(work.size), Update::Start] {
+                            step.change(servers, &server, update, None).await?;
                         }
-                    },
-                    Stage::Reviewing { approvals, .. } if approvals < work.approvals => Ok(Next::Wait { stage, until: Until::Action, reason: APPROVAL.to_owned() }),
-                    Stage::Reviewing { server, approvals } => {
-                        step.bounded(OptionFuture::from(work.check.map(sleep))).await?;
-                        let stopping = Stage::Stopping { server: server.clone() };
-                        Ok(self.once_healthy(Stage::Reviewing { server, approvals }, stopping))
+                        let reviewing = Stage::Reviewing { server, approvals: 0 };
+                        Ok(self.once_healthy(reviewing.clone(), reviewing))
                     }
-                    Stage::Stopping { server } => {
-                        step.change(servers, &former, Update::Stop, None).await?;
-                        Ok(Next::Stage(Stage::Switching { server }))
-                    }
-                    Stage::Switching { server } => {
-                        let switching = async {
-                            *self.route.lock() = Some(server.identity.id.clone());
-                            Ok(())
-                        };
-                        step.perform(self.point.call(switching, lost)).await??;
-                        Ok(Next::Stage(Stage::Removing { server }))
-                    }
-                    Stage::Removing { server } => {
-                        step.remove(servers, &former).await?;
-                        self.clear(step).await?;
-                        Ok(Next::Complete(server))
-                    }
-                    Stage::Restoring { server, reason } => {
-                        step.change(servers, &former, Update::Start, None).await?;
-                        if let Some(server) = &server {
-                            step.remove(servers, server).await?;
-                        }
-                        self.clear(step).await?;
-                        Ok(Next::Undone { reason })
-                    }
+                },
+                Stage::Reviewing { approvals, .. } if approvals < work.approvals => Ok(Next::Wait { stage, until: Until::Action, reason: APPROVAL.to_owned() }),
+                Stage::Reviewing { server, approvals } => {
+                    step.bounded(OptionFuture::from(work.check.map(sleep))).await?;
+                    let stopping = Stage::Stopping { server: server.clone() };
+                    Ok(self.once_healthy(Stage::Reviewing { server, approvals }, stopping))
                 }
-            },
-            Stage::undo,
-        );
+                Stage::Stopping { server } => {
+                    step.change(servers, &former, Update::Stop, None).await?;
+                    Ok(Next::Stage(Stage::Switching { server }))
+                }
+                Stage::Switching { server } => {
+                    let switching = async {
+                        *self.route.lock() = Some(server.identity.id.clone());
+                        Ok(())
+                    };
+                    step.perform(self.point.call(switching, lost)).await??;
+                    Ok(Next::Stage(Stage::Removing { server }))
+                }
+                Stage::Removing { server } => {
+                    step.remove(servers, &former).await?;
+                    self.clear(step).await?;
+                    Ok(Next::Complete(server))
+                }
+                Stage::Restoring { server, reason } => {
+                    step.change(servers, &former, Update::Start, None).await?;
+                    if let Some(server) = &server {
+                        step.remove(servers, server).await?;
+                    }
+                    self.clear(step).await?;
+                    Ok(Next::Undone { reason })
+                }
+            }
+        });
         replacing.await.map(Outputs::new)
     }
 
@@ -133,9 +131,9 @@ impl Site {
         }
     }
 
-    async fn decide(&self, decision: impl FnOnce(&mut Record<Machines>) -> Result<(), errors::Fault>) -> Result<Outcome, StateFailure> {
+    pub(super) async fn decide(&self, decision: impl FnOnce(&mut Record<Machines>) -> Result<(), errors::Fault>) -> Result<Outcome, StateFailure> {
         let (environment, eve) = (self.environment(), holder("eve"));
-        let deciding = environment.claim::<String, Record<Machines>>(Scope::everything(), &eve).until(pending::<()>()).during(async |claim| {
+        let deciding = environment.claim_until::<String, Record<Machines>>(Scope::everything(), &eve, pending::<()>()).await?.during(async |claim| {
             let mut record = claim.state().get(&address()).cloned().unwrap_or_default();
             let decided = decision(&mut record).map_err(|fault| Failure::Change(ChangeError { address: address(), request: None, fault }));
             claim.set(address(), Some(record)).await?;
@@ -147,7 +145,6 @@ impl Site {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }
 async fn serving() -> Result<Site, StateFailure> { Site::with(Guarantees { .. }, [[CREATE].into()]).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -173,7 +170,7 @@ async fn a_replacement_can_be_withdrawn_until_it_switches(
             Some(Stage::Switching { .. } | Stage::Removing { .. }) => Some((Outcome::Irreversible, Outcome::Completed, 2)),
             Some(Stage::Ordering { .. } | Stage::Reviewing { .. } | Stage::Stopping { .. } | Stage::Restoring { .. }) => Some((Outcome::Completed, Outcome::Rejected("too expensive".to_owned()), 1)),
         };
-        let withdrawn = site.decide(|record| record.withdraw("too expensive".to_owned(), Stage::undo)).await?;
+        let withdrawn = site.decide(|record| record.withdraw::<Stage>("too expensive".to_owned())).await?;
         let Some((decided, ended, size)) = expected else {
             assert_eq!(withdrawn, Outcome::Stale, "{point}: nothing is open");
             return Ok(());
@@ -220,8 +217,9 @@ async fn an_amended_request_keeps_its_open_order() -> Result<(), SweepError<Stat
         let change = site.change(Replacement { size: 2, .. }).await?;
         assert_eq!(site.perform(&change).await?, awaiting(SIGNATURE));
         let (record, sent) = (site.record().await?, site.servers.sent().len());
+        let revised = site.decide(|record| record.revise(|_: Stage| Ok(Stage::Ordering { offer: 2 }))).await?;
         let amended = Change { conflict: Conflict::Amend, ..site.change(Replacement { size: 3, .. }).await? };
-        assert_eq!(site.perform(&Change { conflict: Conflict::Refuse, ..amended.clone() }).await?, Outcome::Open);
+        assert_eq!((revised, site.perform(&Change { conflict: Conflict::Refuse, ..amended.clone() }).await?), (Outcome::Open, Outcome::Open));
         assert_eq!(site.record().await?, record, "a refused change leaves the open request as it was");
         sleep(HOUR).await;
         drop(point.run(site.behind(point).perform(&amended)).await);
@@ -269,7 +267,7 @@ async fn a_stage_ends_once_its_orders_have_their_answers() -> Result<(), StateFa
         });
         program.await
     };
-    let revised = async || site.decide(|record| record.revise(|_: Stage| Ok::<_, errors::Fault>(next.clone()))).await;
+    let revised = async || site.decide(|record| record.revise(|_: Stage| Ok(next.clone()))).await;
     assert_eq!((entering().await?, revised().await?), (Outcome::Open, Outcome::Open));
     let record = site.record().await?;
     assert_eq!((record.stage(), record.open().map(|open| open.orders.len())), (Some(former.clone()), Some(1)));
@@ -284,13 +282,13 @@ async fn a_withdrawal_without_another_stage_keeps_the_server() -> Result<(), Sta
     let change = site.change([CREATE]).await?;
     let buying = async |next: fn(Stage, ObjectReference) -> Next<Stage, ObjectReference>| {
         let program = site.run(&change, async |step| {
-            let ordering = async |step: &mut Step<'_, Machines, Failure<String, ProviderError>>, stage| Ok(next(stage, step.create(&site.servers, 1).await?.0));
-            step.proceed(Stage::Ordering { offer: 1 }, ordering, |stage, _| Undo::Stage(stage)).await.map(Outputs::new)
+            let ordering = async |step: &mut Step<'_, Machines>, stage| Ok(next(stage, step.create(&site.servers, 1).await?.0));
+            step.proceed(Stage::Restoring { server: None, reason: "its disk is lost".to_owned() }, ordering).await.map(Outputs::new)
         });
         program.await
     };
     assert_eq!(buying(|stage, _| Next::Wait { stage, until: Until::Action, reason: APPROVAL.to_owned() }).await?, awaiting(APPROVAL));
-    let withdrawn = site.decide(|record| record.withdraw("no longer needed".to_owned(), |stage: Stage, _: Cause<'_, Failure<String, ProviderError>>| Undo::Stage(stage)));
+    let withdrawn = site.decide(|record| record.withdraw::<Stage>("no longer needed".to_owned()));
     assert_eq!((withdrawn.await?, buying(|_, server| Next::Complete(server)).await?), (Outcome::Completed, Outcome::Completed));
     assert_eq!((site.servers.objects().len(), site.record().await?.abandoned.len()), (1, 0));
     Ok(())
@@ -311,9 +309,9 @@ async fn a_failed_undo_goes_on_in_the_next_run() -> Result<(), StateFailure> {
     let (site, change) = prepared().await?;
     let cut = Site { servers: site.servers.behind(&Fault::LostRequest.at(calls.calls() - 1)), ..site.clone() }.perform(&change).await?;
     let stage = site.record().await?.stage::<Stage>().as_ref().map(Command::from);
-    assert_eq!((cut, stage), (Outcome::Unrestored(Box::new(refused)), Some(Command::Restoring)));
+    assert_eq!((cut, stage), (Outcome::Unrestored(Box::new([refused, Outcome::Refused(lost().refusal())])), Some(Command::Restoring)));
     let ended = site.perform(&change).await?;
-    assert!(matches!(&ended, Outcome::Rejected(reason) if reason.contains(NO_CAPACITY)), "{ended:?}");
+    assert_matches!(&ended, Outcome::Rejected(reason) if reason.contains(NO_CAPACITY));
     assert_eq!(site.servers.observed(), [Server { size: 1, .. }]);
     Ok(())
 }
@@ -323,11 +321,11 @@ async fn a_procedure_with_nothing_to_undo_leaves_its_server_on_record() -> Resul
     let site = Site::new(Guarantees { .. });
     let change = site.change([CREATE]).await?;
     let ending = site.run(&change, async |step| {
-        let failing = async |step: &mut Step<'_, Machines, Failure<String, ProviderError>>, _| {
+        let failing = async |step: &mut Step<'_, Machines>, _| {
             step.create(&site.servers, 1).await?;
             Err::<Next<_, ObjectReference>, _>(Failure::Effect(lost()))
         };
-        step.proceed(Stage::Ordering { offer: 1 }, failing, |_, _| Undo::Nothing).await.map(Outputs::new)
+        step.proceed(Stage::Ordering { offer: 0 }, failing).await.map(Outputs::new)
     });
     let (ended, record) = (ending.await?, site.record().await?);
     assert_eq!((ended, record.open(), site.unrecorded(&record), record.abandoned.len()), (Outcome::Refused(lost().refusal()), None, Vec::new(), 1));
@@ -356,15 +354,15 @@ async fn a_wait_beyond_the_patience_of_a_run_leaves_its_request_for_the_next_one
 }
 
 #[rstest]
-#[case::each_command_within_it_and_a_long_wait(vec![Answer::After(Duration::from_secs(10)); 4], 30, Outcome::Completed, &[2])]
-#[case::a_check_beyond_it(vec![], 120, Outcome::Pending(Pending::Expired), &[1])]
-#[case::an_order_beyond_it(vec![Answer::After(Duration::from_secs(90))], 0, Outcome::Pending(Pending::Expired), &[1, 1])]
+#[case::each_command_within_it_and_a_long_wait(vec![Answer::After(MINUTE / 6); 4], MINUTE / 2, Outcome::Completed, &[2])]
+#[case::a_check_beyond_it(vec![], 2 * MINUTE, Outcome::Expired { waited: false }, &[1])]
+#[case::an_order_beyond_it(vec![Answer::After(2 * MINUTE)], Duration::ZERO, Outcome::Expired { waited: true }, &[1, 1])]
 #[tokio::test(start_paused = true)]
-async fn the_time_limit_of_a_change_counts_for_each_command(#[case] answers: Vec<Answer>, #[case] check: u64, #[case] expected: Outcome, #[case] sizes: &[u32]) -> Result<(), StateFailure> {
+async fn the_time_limit_of_a_change_counts_for_each_command(#[case] answers: Vec<Answer>, #[case] check: Duration, #[case] expected: Outcome, #[case] sizes: &[u32]) -> Result<(), StateFailure> {
     let site = serving().await?;
     let site = Site { healthy: site.healthy + 10 * MINUTE, ..site };
     site.servers.answer(answers);
-    let change = site.change(Replacement { size: 2, check: Some(Duration::from_secs(check)), .. }).await?;
+    let change = site.change(Replacement { size: 2, check: Some(check), .. }).await?;
     let limited = Change { within: Some(MINUTE), ..change.clone() };
     let servers = |site: &Site| site.servers.observed().into_iter().map(|server| server.size).collect::<Vec<_>>();
     assert_eq!((site.perform(&limited).await?, servers(&site)), (expected, sizes.to_vec()));

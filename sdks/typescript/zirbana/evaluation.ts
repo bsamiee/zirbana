@@ -14,7 +14,7 @@ type Site = readonly [file: string, line: number];
 
 type Path = ReadonlyArray<string | number>;
 
-type Resolution = { readonly value: unknown; readonly call?: Error | undefined } | { readonly refused: string };
+type Resolution = { readonly value: unknown } | { readonly refused: string };
 
 /** Part of the document: its value or its rows, the builder call that declared it, and what JSON cannot hold of it. */
 class Part {
@@ -78,13 +78,13 @@ const resolveAddress = (given: unknown, producer: unknown, ancestors: readonly u
 };
 
 const resolveReference = (given: unknown, ancestors: readonly unknown[]): Resolution | undefined => {
-    const { address, call, isRecorded, kind, output, outputs, reference } = declared(given) ?? {};
+    const { address, call, kind, output, outputs, record, reference } = declared(given) ?? {};
     const container = ancestors.at(-1);
     const rows = (holder: unknown): unknown => declared(holder)?.rows?.get(kind);
     const isTaken = address !== undefined && call !== undefined && !Array.isArray(container);
     if (kind === undefined || (!isTaken && ancestors.some((each) => rows(each) === container))) return undefined;
     if (output !== undefined) return resolveAddress(given, output.producer ?? given, ancestors, (from) => ({ output: { from, field: output.field } }));
-    if (reference !== undefined) return { value: reference, call: isRecorded ? call : undefined };
+    if (reference !== undefined) return record === address ? undefined : { value: reference };
     const holder = ancestors.findLast((each) => isRecord(rows(each)));
     if (holder === undefined) return outputs === undefined ? undefined : resolveAddress(given, given, ancestors, (only) => only);
     const keys = keysOf(holder, given);
@@ -125,7 +125,7 @@ const createPart = (given: unknown, path: Path = [], ancestors: readonly unknown
     const within = [...ancestors, value];
     const { call, data, record } = declared(value) ?? {};
     if (data !== undefined) return createData(data.content, path, within, above);
-    if (record === undefined) return new Part(path, JSON.isRawJSON(value) ? value : mapped(value, (row, key) => createPart(row, [...path, key], within, above)), resolution.call && callSite(resolution.call));
+    if (record === undefined) return new Part(path, JSON.isRawJSON(value) ? value : mapped(value, (row, key) => createPart(row, [...path, key], within, above)));
     const site = callSite(call);
     const inner = createPart(record, path, within, site ?? above);
     return new Part(path, inner.value, inner.site ?? site, inner.refusal);

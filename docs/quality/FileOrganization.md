@@ -167,7 +167,7 @@ Keep visibility on declarations. Use a closing section for a separate export lis
 
 Preserve evaluation order for imports, re-exports and default expressions. Keep textual includes in the global module fragment of a C++ module.
 
-Bash `export` sets the environment for child processes. Place it before the commands that need it. In jq, mq and Typst, put definitions before their callers, with the main filter or exported binding last. SQL defines objects in a schema. Order DuckDB macros, queries and writes by their dependencies.
+Bash `export` sets the environment for child processes. Place it before the commands that need it. In jq, mq and Typst, put definitions before their callers, with the main filter or exported binding last. [SQL](SQL.md) defines objects in a schema. Order DuckDB macros, queries and writes by their dependencies.
 
 ## [11]-[CONFIGURATION]
 

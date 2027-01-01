@@ -9,7 +9,7 @@ import json
 from string.templatelib import Template
 import threading
 from time import monotonic
-from typing import Any, cast, Final, Literal, Never, overload, override, Protocol
+from typing import Any, Final, Literal, Never, overload, override
 lazy from psycopg import AsyncConnection, Connection, Error
 from zirbana._psycopg import Database, execute, finished, iterated, scalar, settled
 from zirbana._termination import blocking_termination, termination
@@ -62,21 +62,6 @@ class Keepalive:
 # --- [SESSIONS]
 
 
-class _Session(Protocol):
-    @property
-    def is_stopping(self) -> bool:
-        """Whether the program stops."""
-        ...
-
-    async def ask(self, question: _Question, /) -> str | None:
-        """Return the answer of the database, or nothing once the program stops."""
-        ...
-
-    async def hear(self, seconds: float, /) -> None:
-        """Wait until the stream may have changed since the last question, or the program stops."""
-        ...
-
-
 @dataclass(frozen=True, slots=True)
 class _BlockingSession:
     """Connection of one reader in a thread, which looks once a second whether the program stops. Psycopg keeps what arrives during a question for the next wait."""
@@ -85,19 +70,14 @@ class _BlockingSession:
     stream: str
     requested: asyncio.Event | threading.Event
 
-    @property
-    def is_stopping(self) -> bool:
-        """Whether the program stops."""
-        return self.requested.is_set()
-
     async def ask(self, question: _Question, /) -> str | None:
-        """Ask the database."""
-        return None if self.is_stopping else str(await scalar(self.connection, _statement(self.stream, question)))
+        """Return the answer of the database, or nothing once the program stops."""
+        return None if self.requested.is_set() else str(await scalar(self.connection, _statement(self.stream, question)))
 
     async def hear(self, seconds: float, /) -> None:
-        """Wait for a notification of the stream."""
+        """Wait until the stream may have changed since the last question, or the program stops."""
         until = monotonic() + seconds
-        while not self.is_stopping and (left := until - monotonic()) > 0:
+        while not self.requested.is_set() and (left := until - monotonic()) > 0:
             if [*self.connection.notifies(timeout=min(left, 1), stop_after=1)]:
                 return
 
@@ -106,20 +86,21 @@ class _SharedSession:
     """Connection of all readers in an event loop. Readers who ask the same share the answer, also of a read under way, as a later record is heard after it."""
 
     def __init__(self, stream: Stream[Any], /) -> None:
-        self.readers = set[_Reader]()
-        self.failure: BaseException | None = None
+        self.readers = 0
+        self.news: asyncio.Future[None] = asyncio.Future()
+        self._failure: BaseException | None = None
         self._asked = dict[_Question, asyncio.Future[str | BaseException]]()
         self._listening: asyncio.Timeout | None = None
         self.serving = asyncio.create_task(self._serve(stream.url, stream.name))
         self.serving.add_done_callback(self._end)
 
     def ask(self, question: _Question, /) -> asyncio.Future[str | BaseException]:
-        """Interrupt the listening for a question. A refusal is of this question alone, and a lost connection of all."""
+        """Interrupt the listening for a question. A refusal answers this question alone, and a lost connection all of them."""
         if (known := self._asked.get(question)) is not None:
             return known
         answer: asyncio.Future[str | BaseException] = asyncio.Future()
-        if self.failure is not None:
-            answer.set_result(self.failure)
+        if self._failure is not None:
+            answer.set_result(self._failure)
             return answer
         self._asked[question] = answer
         if self._listening is not None:
@@ -147,13 +128,14 @@ class _SharedSession:
                 self._listening = None
 
     def _wake(self) -> None:
-        for reader in self.readers:
-            reader.wake()
+        """Tell every reader that the stream may have changed since it asked."""
+        self.news.set_result(None)
+        self.news = asyncio.Future()
 
     def _end(self, serving: asyncio.Task[Never], /) -> None:
         """Give a lost connection as the answer to every question, and have the readers ask."""
         if not serving.cancelled() and (failure := serving.exception()) is not None:
-            self.failure = failure
+            self._failure = failure
             for answer in self._asked.values():
                 answer.set_result(failure)
         self._wake()
@@ -165,49 +147,36 @@ class _Reader:
     def __init__(self, stream: Stream[Any], shutdown: asyncio.Event | None, /) -> None:
         """Join the session of the stream, which its first reader in an event loop opens and the last one closes."""
         self._scope = ExitStack[bool | None]()
-        self._requested = self._scope.enter_context(termination() if shutdown is None else nullcontext(shutdown))
-        self._stopping = asyncio.create_task(self._requested.wait())
+        self.requested = self._scope.enter_context(termination() if shutdown is None else nullcontext(shutdown))
+        self._stopping = asyncio.create_task(self.requested.wait())
         self._scope.callback(self._stopping.cancel)
-        self._news: asyncio.Future[None] = asyncio.Future()
         key = (asyncio.get_running_loop(), str(stream.url), stream.name)
-        session = _SESSIONS.get(key)
-        if session is None or session.serving.done():
+        if (session := _SESSIONS.get(key)) is None or session.serving.done():
             session = _SESSIONS[key] = _SharedSession(stream)
-        self._session = session
-        session.readers.add(self)
+        self._session, self._news = session, session.news
+        session.readers += 1
         self._scope.callback(self._leave, key)
 
-    @property
-    def is_stopping(self) -> bool:
-        """Whether the program stops."""
-        return self._requested.is_set()
-
     async def ask(self, question: _Question, /) -> str | None:
-        """Ask over the shared connection."""
-        self._news = asyncio.Future()
-        answer = self._session.ask(question)
+        """Return the answer of the database, or nothing once the program stops."""
+        answer, self._news = self._session.ask(question), self._session.news
         await asyncio.wait((answer, self._stopping), return_when=asyncio.FIRST_COMPLETED)
-        match None if self.is_stopping else answer.result():
+        match None if self.requested.is_set() else answer.result():
             case str() | None as text:
                 return text
             case failure:
                 raise failure
 
     async def hear(self, seconds: float, /) -> None:
-        """Wait for a notification of the stream."""
+        """Wait until the stream may have changed since the last question, or the program stops."""
         await asyncio.wait((self._news, self._stopping), timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
-
-    def wake(self) -> None:
-        """Tell the reader that the stream may have changed."""
-        if not self._news.done():
-            self._news.set_result(None)
 
     def close(self) -> None:
         """Leave the session."""
         self._scope.close()
 
     def _leave(self, key: _Key, /) -> None:
-        self._session.readers.remove(self)
+        self._session.readers -= 1
         if not self._session.readers:
             self._session.serving.cancel()
             if _SESSIONS.get(key) is self._session:
@@ -246,14 +215,14 @@ class Records[Message](Iterable[StreamItem[Message]], AsyncIterable[StreamItem[M
         finally:
             reader.close()
 
-    async def _read(self, session: _Session, /) -> AsyncGenerator[StreamItem[Message]]:
+    async def _read(self, session: _BlockingSession | _Reader, /) -> AsyncGenerator[StreamItem[Message]]:
         """Read until the stream has no more, then wait for news. A read that finds nothing once a keepalive is due, as the first one is, gives it. A stop ends with the item in hand."""
         cursor, due = self.after or await session.ask(("stream_cursor", str(self.from_))), monotonic()
         while cursor is not None and (answer := await session.ask(("records", cursor))) is not None:
             sent = _decode(self.stream, answer)
             for item in sent if sent or monotonic() < due else (Keepalive(cursor=cursor),):
                 yield item
-                if session.is_stopping:
+                if session.requested.is_set():
                     return
                 cursor, due = item.cursor, monotonic() + self.keepalive.total_seconds()
             if not sent:
@@ -277,18 +246,7 @@ def _decode[Message](_: Stream[Message], answer: str, /) -> Sequence[StreamRecor
     """Return the items of an answer, whose payloads have the type of the stream."""
     match json.loads(answer):
         case {"records": [*rows]}:
-            return [
-                StreamRecord(
-                    cursor=row["cursor"],
-                    position=row["position"],
-                    id=row["id"],
-                    key=row["key"],
-                    sent=datetime.fromisoformat(row["sent"]),
-                    headers=row["headers"],
-                    payload=cast("Message", row["payload"]),
-                )
-                for row in rows
-            ]
+            return [StreamRecord[Message](**row | {"sent": datetime.fromisoformat(row["sent"])}) for row in rows]
         case {"gap": {"resume": str(cursor), "lost": int() | None as lost}}:
             return [Gap(cursor=cursor, lost=lost)]
         case unknown:

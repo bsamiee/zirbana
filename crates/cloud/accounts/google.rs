@@ -1,4 +1,4 @@
-use core::error;
+use core::{error, time::Duration};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,6 +10,7 @@ use google_cloud_gax::error::{CredentialsError, Error};
 use google_cloud_gax::paginator::Paginator;
 use google_cloud_gax::{client_builder::ClientBuilder, client_builder::internal::ClientFactory};
 use google_cloud_gax::{paginator::ItemPaginator, paginator::internal::PageableResponse};
+use google_cloud_gax::{retry_policy::RetryPolicyExt, retry_throttler::AdaptiveThrottler};
 use reqwest::StatusCode;
 #[cfg(feature = "google-secrets")]
 use reqwest::Url;
@@ -56,15 +57,12 @@ impl Client {
     pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
 
     #[cfg(feature = "google-secrets")]
-    pub async fn secret(&self, name: &str, version: Option<&str>, endpoint: Option<&Url>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
+    pub async fn secret(&self, name: &str, version: Option<&str>, endpoint: Option<&Url>) -> Result<crate::SecretVersion<SecretSlice<u8>>, ProviderError> {
         let client = self.open_at(endpoint.map(Url::as_str), google_cloud_secretmanager_v1::client::SecretManagerService::builder()).await?;
         let name = format!("{name}/versions/{}", version.unwrap_or("latest"));
-        let request = client.access_secret_version().set_name(&name);
-        let found = optional(request.send().await, "read a Secret Manager version")?.map(|found| {
-            let value = found.payload.map(|payload| SecretSlice::from(Vec::from(payload.data)));
-            crate::SecretVersion::of(PROVIDER, &name, value, Some(found.name).filter(|resource| !resource.is_empty()))
-        });
-        found.transpose()
+        let found = client.access_secret_version().set_name(&name).send().await.map_err(ProviderError::sdk(PROVIDER, "read a Secret Manager version"))?;
+        let value = found.payload.map(|payload| SecretSlice::from(Vec::from(payload.data)));
+        crate::SecretVersion::of(PROVIDER, &name, value, Some(found.name).filter(|resource| !resource.is_empty()))
     }
 
     pub async fn account(&self) -> Result<Option<String>, ProviderError> {
@@ -74,25 +72,17 @@ impl Client {
         }
     }
 
-    pub async fn open<F, T>(&self, builder: ClientBuilder<F, Credentials>) -> Result<T, ProviderError>
-    where
-        F: ClientFactory<Client = T, Credentials = Credentials>,
-        T: Clone + Send + Sync + 'static,
-    {
+    pub async fn open<F: ClientFactory<Client: Clone + Send + Sync + 'static, Credentials = Credentials>>(&self, builder: ClientBuilder<F, Credentials>) -> Result<F::Client, ProviderError> {
         self.open_at(None, builder).await
     }
 
-    async fn open_at<F, T>(&self, endpoint: Option<&str>, builder: ClientBuilder<F, Credentials>) -> Result<T, ProviderError>
-    where
-        F: ClientFactory<Client = T, Credentials = Credentials>,
-        T: Clone + Send + Sync + 'static,
-    {
-        const HOST: &str = "googleapis.com";
-        let host = Arc::<str>::from(endpoint.unwrap_or(HOST));
+    async fn open_at<F>(&self, endpoint: Option<&str>, builder: ClientBuilder<F, Credentials>) -> Result<F::Client, ProviderError>
+    where F: ClientFactory<Client: Clone + Send + Sync + 'static, Credentials = Credentials> {
+        let host = Arc::<str>::from(endpoint.unwrap_or("googleapis.com"));
         [&host, &self.credential_key].into_iter().filter_map(|name| reachability(name)).collect::<Result<(), _>>()?;
         let builder = endpoint.into_iter().fold(builder.with_credentials(self.credentials()), ClientBuilder::with_endpoint);
-        let retries = ReachabilityRetry::new(Arc::clone(&host), Arc::clone(&self.credential_key));
-        let builder = builder.with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler::new(Arc::clone(&host)));
+        let retries = ReachabilityRetry { host: Arc::clone(&host), credential_key: Arc::clone(&self.credential_key) }.with_time_limit(Duration::from_mins(2));
+        let builder = builder.with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler { host: Arc::clone(&host), throttler: AdaptiveThrottler::default() });
         self.cache.get(&host, async || builder.build().await.map_err(ProviderError::sdk(PROVIDER, "open a Google Cloud client"))).await
     }
 }
@@ -132,8 +122,7 @@ pub fn located(location: Location) -> Location {
 
 pub fn optional<T>(answer: Result<T, Error>, operation: &'static str) -> Result<Option<T>, ProviderError> { present(answer.map_err(ProviderError::sdk(PROVIDER, operation))) }
 
-pub fn items<Page>(pages: impl ItemPaginator<Page, Error>) -> impl Stream<Item = Result<Page::PageItem, ProviderError>> + Send
-where Page: PageableResponse {
+pub fn items<Page: PageableResponse>(pages: impl ItemPaginator<Page, Error>) -> impl Stream<Item = Result<Page::PageItem, ProviderError>> + Send {
     stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
 }
 
@@ -145,8 +134,7 @@ pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError {
 }
 
 #[cfg(feature = "google-compute")]
-pub(crate) fn pages<Page>(pages: impl Paginator<Page, Error>) -> impl Stream<Item = Result<Page, ProviderError>> + Send
-where Page: PageableResponse + Send {
+pub(crate) fn pages<Page: PageableResponse + Send>(pages: impl Paginator<Page, Error>) -> impl Stream<Item = Result<Page, ProviderError>> + Send {
     stream::unfold(pages, async |mut held| held.next().await.map(|page| (page, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
 }
 

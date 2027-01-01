@@ -34,48 +34,6 @@ public sealed class GoogleLocation : Choice
     public static GoogleLocation Zone(string zone) => new(new Fields(("zone", zone)));
 }
 
-/// <summary>A Compute Engine instance in a Google Cloud project and zone. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
-public sealed partial class GoogleCompute : Declaration
-{
-    internal GoogleCompute(Call call) : base(call) { }
-}
-
-/// <summary>Filestore instance in a Google Cloud project.</summary>
-public sealed partial class GoogleFilestore : Declaration
-{
-    internal GoogleFilestore(Call call) : base(call) { }
-}
-
-/// <summary>Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.</summary>
-public sealed partial class GoogleCloudSql : Declaration
-{
-    internal GoogleCloudSql(Call call) : base(call) { }
-}
-
-/// <summary>Google Cloud VPC network of a project. Each of its subnets states a region.</summary>
-public sealed partial class GoogleVpc : Declaration
-{
-    internal GoogleVpc(Call call) : base(call) { }
-}
-
-/// <summary>A Google Secret Manager version holding a JSON object of string values.</summary>
-public sealed partial class GoogleSecretManager : Declaration
-{
-    internal GoogleSecretManager(Call call) : base(call) { }
-}
-
-/// <summary>Existing Google Cloud Storage bucket.</summary>
-public sealed partial class GoogleStorage : Declaration
-{
-    internal GoogleStorage(Call call) : base(call) { }
-}
-
-/// <summary>Cloud DNS public managed zone in its Google Cloud project. State its name or ID as <c>existing</c> or <c>adopt</c> when the project holds several zones of the domain.</summary>
-public sealed partial class GoogleDns : Declaration
-{
-    internal GoogleDns(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Google
 {
@@ -85,7 +43,7 @@ public static class Google
     /// <param name="machineType">The Compute Engine machine type name.</param>
     /// <param name="credential">Credential variable prefix for Google Cloud.</param>
     /// <param name="launch">Image and network of the instance to create.</param>
-    public static GoogleCompute Compute(string project, string zone, string machineType, string? credential = null, GoogleLaunch? launch = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Capacity Compute(string project, string zone, string machineType, string? credential = null, GoogleLaunch? launch = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.Compute", new(sourceFilePath, sourceLineNumber)) { Tag = "google.compute", Fields = [("project", project), ("zone", zone), ("machineType", machineType), ("credential", credential), ("launch", launch)] });
 
     /// <summary>Filestore instance in a Google Cloud project.</summary>
@@ -100,7 +58,7 @@ public static class Google
     /// <param name="reservedRange">Name of an allocated address range for private services access. Omit to peer the instance with the network directly.</param>
     /// <param name="size">Capacity. Required for a new instance. A larger size grows it.</param>
     /// <param name="tier">Service tier as Google names it, such as <c>ENTERPRISE</c>. Omit for the regional tier in a region and the zonal one in a zone.</param>
-    public static GoogleFilestore Filestore(string project, GoogleLocation location, string? adopt = null, string? credential = null, string? existing = null, long? iops = null, string? mark = null, string? network = null, string? reservedRange = null, string? size = null, string? tier = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static FilesystemSource Filestore(string project, GoogleLocation location, string? adopt = null, string? credential = null, string? existing = null, long? iops = null, string? mark = null, string? network = null, string? reservedRange = null, string? size = null, string? tier = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.Filestore", new(sourceFilePath, sourceLineNumber)) { Tag = "google.filestore", Fields = [("project", project), ("location", location), ("adopt", adopt), ("credential", credential), ("existing", existing), ("iops", iops), ("mark", mark), ("network", network), ("reservedRange", reservedRange), ("size", size), ("tier", tier)] });
 
     /// <summary>Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.</summary>
@@ -108,11 +66,11 @@ public static class Google
     /// <param name="region">The Google Cloud region.</param>
     /// <param name="tier">The Cloud SQL instance tier.</param>
     /// <param name="admits">Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and <c>runner</c> for the computer that applies. Omit to admit those machines alone.</param>
-    public static GoogleCloudSql CloudSql(string project, string region, string tier, IEnumerable<Admission>? admits = null, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static HostedService CloudSql(string project, string region, string tier, IEnumerable<Admission>? admits = null, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.CloudSql", new(sourceFilePath, sourceLineNumber)) { Tag = "google.cloudSql", Fields = [("project", project), ("region", region), ("tier", tier), ("admits", admits), ("credential", credential)] });
 
     /// <summary>Google Cloud VPC network of a project. Each of its subnets states a region.</summary>
-    public static GoogleVpc Vpc(string project, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static NetworkProvider Vpc(string project, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.Vpc", new(sourceFilePath, sourceLineNumber)) { Tag = "google.vpc", Fields = [("project", project), ("credential", credential)] });
 
     /// <summary>A Google Secret Manager version holding a JSON object of string values.</summary>
@@ -120,13 +78,13 @@ public static class Google
     /// <param name="credential">Credential variable prefix. Omit to allow Google Application Default Credentials.</param>
     /// <param name="endpoint">API endpoint for a regional secret. Omit to use the global endpoint.</param>
     /// <param name="version">Version number or alias. Omit to read latest.</param>
-    public static GoogleSecretManager SecretManager(string secret, string? credential = null, string? endpoint = null, string? version = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SecretSource SecretManager(string secret, string? credential = null, string? endpoint = null, string? version = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.SecretManager", new(sourceFilePath, sourceLineNumber)) { Tag = "google.secretManager", Fields = [("secret", secret), ("credential", credential), ("endpoint", endpoint), ("version", version)] });
 
     /// <summary>Existing Google Cloud Storage bucket.</summary>
     /// <param name="bucket">Provider-assigned bucket name.</param>
     /// <param name="credential">Credential variable prefix for the bucket's account.</param>
-    public static GoogleStorage Storage(string bucket, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Store Storage(string bucket, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.Storage", new(sourceFilePath, sourceLineNumber)) { Tag = "google.storage", Fields = [("bucket", bucket), ("credential", credential)] });
 
     /// <summary>Cloud DNS public managed zone in its Google Cloud project. State its name or ID as <c>existing</c> or <c>adopt</c> when the project holds several zones of the domain.</summary>
@@ -136,6 +94,6 @@ public static class Google
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
-    public static GoogleDns Dns(string domain, string project, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Zone Dns(string domain, string project, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Google.Dns", new(sourceFilePath, sourceLineNumber)) { Tag = "google.dns", Fields = [("id", $"zone:{domain}"), ("project", project), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
 }

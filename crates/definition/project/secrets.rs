@@ -32,18 +32,21 @@ pub struct Resolved<'source> {
     pub exchange: &'source Source,
 }
 
-#[record(PartialOrd, Ord)]
+#[record(PartialOrd, Ord, derive_more::Display)]
 #[schemars(rename = "SecretSource", description = "Existing source of named secret values. The definition holds locations and credential variable names.")]
 #[expect(clippy::empty_enum_variants_with_brackets, reason = "A unit variant serializes to a bare word, which no option can join")]
 pub enum Source {
     #[serde(rename = "environmentSecrets")]
     #[schemars(description = "Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity.", transform = builder(&[]))]
+    #[display("the environment of the engine")]
     Environment {},
     #[serde(rename = "sealedFile")]
     #[schemars(description = "An age file relative to the project folder, holding a JSON object of string values.", transform = builder(&["file", "identity"]))]
+    #[display("sealed file `{}`", file.display())]
     Sealed { file: Folder, identity: Identity },
     #[serde(rename = "doppler.project")]
     #[schemars(description = "Secret values of an existing Doppler project and config.", transform = builder(&["project", "config"]))]
+    #[display("Doppler config `{config}` of project `{project}`")]
     Doppler {
         project: ProviderName,
         config: ProviderName,
@@ -52,6 +55,7 @@ pub enum Source {
     },
     #[serde(rename = "aws.secretsManager")]
     #[schemars(description = "An AWS Secrets Manager secret holding a JSON object of string values.", transform = builder(&["secret"]))]
+    #[display("AWS Secrets Manager secret `{secret}`")]
     AwsSecretsManager {
         #[schemars(description = "Secret name or ARN.")]
         secret: ProviderName,
@@ -64,6 +68,7 @@ pub enum Source {
     },
     #[serde(rename = "google.secretManager")]
     #[schemars(description = "A Google Secret Manager version holding a JSON object of string values.", transform = builder(&["secret"]))]
+    #[display("Google Secret Manager secret `{secret}`")]
     GoogleSecretManager {
         #[schemars(description = "Full secret resource name, such as projects/my-project/secrets/application.")]
         secret: ProviderName,
@@ -76,6 +81,7 @@ pub enum Source {
     },
     #[serde(rename = "azure.keyVault")]
     #[schemars(description = "An Azure Key Vault secret holding a JSON object of string values.", transform = builder(&["vault", "secret"]))]
+    #[display("Azure Key Vault secret `{secret}` at {vault}")]
     AzureKeyVault {
         vault: HttpsEndpoint,
         secret: ProviderName,
@@ -86,6 +92,7 @@ pub enum Source {
     },
     #[serde(rename = "openBao")]
     #[schemars(description = "An OpenBao KV v2 entry holding string values.", transform = builder(&["endpoint", "mount", "path"]))]
+    #[display("OpenBao entry `{mount}/{path}` at {endpoint}")]
     OpenBao {
         endpoint: Endpoint,
         mount: ProviderName,

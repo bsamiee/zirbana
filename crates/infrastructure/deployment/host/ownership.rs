@@ -7,16 +7,20 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use itertools::Itertools;
+use serde::Deserialize;
+use serde::de::{self, value::StrDeserializer};
 use sha2::{Digest, Sha256};
 use strum::VariantArray;
 use url::Url;
 use uuid::Uuid;
+use zirbana::cluster::Cluster;
 use zirbana::environment::Environment;
 use zirbana::errors::InvalidValue;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL, ProcessReference, Segment, ZoneId};
 use zirbana_docker::{Label, Namespace, Project};
+use zirbana_kubernetes::versions::Version;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::POOLER;
 use zirbana_telemetry::TelemetryServer;
@@ -27,6 +31,9 @@ use crate::host::paths::{EngineHome, Location, path_digest};
 
 pub const NAMESPACE: Namespace = Namespace::new("zirbana");
 pub(crate) const TELEMETRY_ALIAS: &str = "telemetry.internal";
+
+const DIGITS: usize = 10;
+const LABEL: usize = 63;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -191,7 +198,7 @@ pub(crate) fn process_name(project: &Project, ProcessReference { app, process }:
 
 pub(crate) fn service_engine<S>(labels: Option<&HashMap<String, String, S>>) -> Option<ServiceEngine>
 where S: BuildHasher {
-    labelled(labels, WorkloadLabel::ServiceEngine)?.parse().ok()
+    ServiceEngine::deserialize(StrDeserializer::<de::value::Error>::new(labelled(labels, WorkloadLabel::ServiceEngine)?)).ok()
 }
 
 #[expect(clippy::expect_used, reason = "a host and a port form a URL")]
@@ -202,6 +209,27 @@ fn checkout_environment(root: &Path) -> Name {
     let (folder, digest) = (root.file_name().unwrap_or_default().display().to_string(), path_digest(root));
     let words = folder.split(|character: char| !character.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
     let spelled = iter::once(LOCAL).chain(words).join("-").to_ascii_lowercase();
-    let environment = (0..=spelled.len()).rev().find_map(|end| Name::try_new(format!("{}-{digest}", spelled.get(..end)?.trim_end_matches('-'))).ok());
+    let environment = (0..=spelled.len()).rev().find_map(|end| format!("{}-{digest}", spelled.get(..end)?.trim_end_matches('-')).parse::<Name>().ok());
     environment.expect("a checkout's name")
+}
+
+pub(crate) fn namespace_name(project: &Project, cluster: &Cluster) -> String { cluster.namespace.as_ref().map_or_else(|| label(project.name.replace('.', "--")), ToString::to_string) }
+pub(crate) fn service_name(ProcessReference { app, process }: &ProcessReference) -> String { numbered_label(format!("{}--{process}", app.name())) }
+pub(crate) fn version(namespace: &zirbana_kubernetes::Namespace, process: &ProcessReference, release: Uuid) -> Version { namespace.version(service_name(process), version_id(release)) }
+pub(crate) fn named_version(namespace: &zirbana_kubernetes::Namespace, name: &str) -> Option<Version> { name.rsplit_once('-').map(|(program, id)| namespace.version(program, id)) }
+
+pub(crate) fn version_id(release: Uuid) -> String {
+    let mut release = release.simple().to_string();
+    release.split_off(release.len() - DIGITS)
+}
+
+pub(crate) fn label(name: String) -> String { shortened(name, LABEL) }
+pub(crate) fn numbered_label(name: String) -> String { shortened(name, LABEL - DIGITS - 1) }
+
+fn shortened(name: String, longest: usize) -> String {
+    if name.len() <= longest {
+        return name;
+    }
+    let digest = hex::encode(Sha256::digest(name.as_bytes()));
+    format!("{name:.*}-{digest:.DIGITS$}", longest - DIGITS - 1)
 }

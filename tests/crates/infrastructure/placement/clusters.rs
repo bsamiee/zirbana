@@ -7,9 +7,9 @@ use zirbana::reference::Address;
 use zirbana_declarations::{Cluster, Place, PlaceOnItem, Process, ProcessRun, ResourceKind, Volume};
 use zirbana_declarations::{app, aws, cluster, instance, k3s, kubernetes, node, place, postgres, queue, receive, volume};
 use zirbana_placement::candidates::Assignment;
-use zirbana_placement::inventory::{Availability, Resource};
+use zirbana_placement::inventory::Availability;
 use zirbana_placement::scheduling::Unmet;
-use zirbana_placement::{Location, PlacementConflict, UnsuitableReason};
+use zirbana_placement::{Location, MachineConflict, PlacementConflict, UnsuitableReason};
 
 use crate::{Failure, Fleet, copies, in_cluster, office, on, production, program, range, refusals, server, studio, waking, web};
 
@@ -97,7 +97,7 @@ fn a_range_from_zero_that_reaches_nothing_gets_no_copy_and_says_why(#[case] plac
     let rules = [place(&mail).replicas(waking()).on(place_of), place(&main).on(server("box"))];
     let fleet = Fleet::new(&studio(production(["box", "web"]).clusters(installed(["web"])).instances(main).place(rules)).apps(mail))?;
     let placement = fleet.desiring(web("mail"), 3).placed()?;
-    let unreached = PlacementConflict::Unreachable { workload: web("mail"), machine: literal!(Name, "web"), destination: "instance:main".parse()?, is_running: true };
+    let unreached = MachineConflict::Unreachable { workload: web("mail"), destination: "instance:main".parse()?, is_running: true }.on(&literal!(Name, "web"));
     assert_eq!((placement.refused, placement.unmet), (BTreeMap::new(), BTreeMap::from([(web("mail"), Unmet { desired: 3, placed: 0, limits: vec![unreached] })])));
     Ok(())
 }
@@ -111,7 +111,7 @@ fn a_range_leaves_the_connections_of_its_database_to_the_copies(#[case] running:
     let mail = app("mail", node("mail")).resources("db", &db).processes("web", Process::new()).processes("work", Process::new().cpus(0.1));
     let (work, database) = (mail.select("work").address().parse::<Address>()?, mail.select(&db).address()?.parse::<Address>()?);
     let rules = [place(mail.select("web")).on(outside()).replicas(4), place(mail.select("work")).replicas(range())];
-    let fleet = Fleet::new(&studio(production(["web"]).clusters(outside()).place(rules)).apps(mail))?.connecting(database.clone(), 6).desiring(work.clone(), 5);
+    let fleet = Fleet::new(&studio(production(["web"]).clusters(outside()).place(rules)).apps(mail))?.desiring(work.clone(), 5).known(database.clone(), |known| known.connections = Some(6));
     let placement = match running {
         None => fleet.placed(),
         Some(running) => fleet.running(web("mail"), running).applied(work.clone()),
@@ -137,21 +137,18 @@ fn the_scheduler_of_a_cluster_holds_back_the_most_that_runs_beside_its_pods(#[ca
     let (api, mail) = (program("api", Process::new().cpus(0.5).memory("256MiB")), program("mail", Process::new().cpus(0.1).memory("64MiB")));
     let rules = [place(&api).on(server("web")), place(&mail).replicas(range())];
     let reserved = observed(Fleet::new(&studio(production(["box", "web"]).place(rules)).apps([api, mail]))?).placed()?.reserved;
-    let amounts = reserved.into_values().map(|held| Some((held.compute.cpus?.thousandths().get(), held.compute.memory?.0.get() >> 20)));
+    let amounts = reserved.into_values().map(|held| Some((held.cpus?.thousandths().get(), held.memory?.0.get() >> 20)));
     assert_eq!(amounts.collect_vec(), want.map(Some));
     Ok(())
 }
 
-#[rstest]
-#[case::nobody_knows(0, None, &[Resource::Cpu, Resource::Memory])]
-#[case::another_machine_shows(64, Some(640), &[Resource::Cpu])]
-fn a_range_without_stated_amounts_counts_as_on_another_machine_or_is_named(#[case] seen: u64, #[case] held: Option<u64>, #[case] unstated: &[Resource]) -> Result<(), Failure> {
+#[test]
+fn a_range_without_stated_amounts_counts_as_on_another_machine() -> Result<(), Failure> {
     let mail = app("mail", node("mail")).resources("mail", receive(queue("mail")));
     let rules = [place(&mail).replicas(waking()), place(ResourceKind::Postgres).on(server("web"))];
-    let fleet = Fleet::new(&studio(production(["box", "web"]).place(rules)).apps(mail))?.limited(web("mail"), "web", seen);
+    let fleet = Fleet::new(&studio(production(["box", "web"]).place(rules)).apps(mail))?.limited(web("mail"), "web", 64);
     let reserved = fleet.placed()?.reserved.remove(&literal!(Id<Machine>, "box")).ok_or(Failure::Missing("reservation"))?;
-    assert_eq!(reserved.compute.memory.map(|memory| memory.0.get() >> 20), held);
-    assert_eq!(reserved.unstated, unstated.iter().map(|&resource| (resource, BTreeSet::from([web("mail")]))).collect());
+    assert_eq!(reserved.memory.map(|memory| memory.0.get() >> 20), Some(640));
     Ok(())
 }
 
@@ -164,7 +161,7 @@ fn a_member_of_a_cluster_holds_what_its_scheduler_leaves_and_no_more() -> Result
     let fleet = Fleet::new(&studio(production).apps(mail))?.desiring(web("mail"), 20).with("web", |limits| limits.availability = Availability::Cordoned);
     let placement = fleet.placed()?;
     assert_eq!(copies(&placement, "mail"), on(&[("box", 10)]));
-    let is_shared = |limit: &PlacementConflict| matches!(limit, PlacementConflict::Unsuitable { machine, reason: UnsuitableReason::Shared { copies: 10 }, .. } if *machine == literal!(Name, "box"));
+    let is_shared = |limit: &PlacementConflict| *limit == MachineConflict::Unsuitable { workload: web("mail"), reason: UnsuitableReason::Shared { copies: 10 } }.on(&literal!(Name, "box"));
     assert!(placement.unmet.values().flat_map(|unmet| &unmet.limits).any(is_shared), "{:?}", placement.unmet);
     let main = "instance:main".parse::<Address>()?;
     let budgets = placement.memory.values().filter_map(|servers| servers.get(&main)).map(|budget| budget.0.get() >> 20);

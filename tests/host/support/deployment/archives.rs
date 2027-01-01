@@ -8,16 +8,16 @@ use zirbana::daemon::HostDuty;
 use zirbana_accounts_tests::Outcome;
 use zirbana_backup::Archive;
 use zirbana_backup_tests::ArchiveStore;
-use zirbana_deployment::continuity::recovery::Restore;
+use zirbana_declarations::backups;
 use zirbana_deployment::continuity::{Backups, CreatedArchives};
 use zirbana_deployment::state::work::continuity::Restoration;
-use zirbana_object_storage::servers::Engine;
+use zirbana_object_storage::Engine;
 
 use super::Deployment;
 use crate::support::Invocation;
 use crate::support::checkout::Workspace;
 use crate::support::machines::Machine;
-use crate::support::stores::{REMOVER, WRITER};
+use crate::support::stores::{REMOVER, WRITER, bucket_of};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,19 +31,17 @@ impl Workspace {
     pub(crate) async fn archives(&self) -> Outcome<Vec<Archive>> { Ok(self.backups().await?.archives().cloned().collect()) }
     pub(crate) fn restore(&self, data: &[&str]) -> Command { self.engine(&[&["backup", "restore", "production", "--apply", "--keep-until", &in_an_hour()][..], data].concat()) }
 
-    pub(crate) async fn review_restore(&self, data: &[&str]) -> Outcome<Box<Restoration>> {
+    pub(crate) async fn review_restore(&self, data: &[&str]) -> Outcome<Restoration> {
         let mut review = self.engine(&[&["backup", "restore", "production", "--keep-until", &in_an_hour()][..], data].concat());
-        match review.arg("--out").arg(self.path("plan.json")).recorded().await? {
-            Restore::Data(restoration) => Ok(restoration),
-            other @ Restore::Hosted(_) => Err(format!("a restore of data: {other}").into()),
-        }
+        review.arg("--out").arg(self.path("plan.json")).recorded().await
     }
 }
 
 impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) async fn with_archives(self) -> Outcome<(Self, ArchiveStore)> {
         let store = ArchiveStore::start(Engine::Seaweedfs).await?.on(&self.network)?;
-        Ok((self.with_credentials(iter::chain(WRITER, REMOVER)), store))
+        let production = self.production.clone().backup(backups(bucket_of(&store)));
+        Ok((Self { production, ..self.with_credentials(iter::chain(WRITER, REMOVER)) }, store))
     }
 
     pub(crate) fn perform(&self, on: &Machine, duty: HostDuty) -> io::Result<()> {

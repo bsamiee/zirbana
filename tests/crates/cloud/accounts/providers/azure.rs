@@ -70,8 +70,7 @@ fn respond(objects: &mut Objects, call: &Call) -> Answered {
             let is_static = *name == "shared_preload_libraries";
             let parameter =
                 json!({ "name": name, "properties": { "value": at(&call.body, "/properties/value"), "source": "user-override", "isDynamicConfig": !is_static, "isConfigPendingRestart": is_static } });
-            objects.insert(&place, parameter.clone());
-            Ok(found(&parameter))
+            Ok(found(objects.insert(&place, parameter)))
         }
         ("POST", [server @ .., "restart"]) => {
             let server = server.join("/");
@@ -106,8 +105,7 @@ fn respond(objects: &mut Objects, call: &Call) -> Answered {
             let etag = format!("W/\"{number}\"");
             if let Some(held) = objects.get(&place) {
                 let object = merged(call.body.clone(), &json!({ "id": held["id"], "name": held["name"], "type": held["type"], "etag": etag }));
-                objects.insert(&place, object.clone());
-                return Ok(found(&object));
+                return Ok(found(objects.insert(&place, object)));
             }
             let own = json!({ "type": format!("Microsoft.Network/{kind}"), "etag": etag, "properties": { "uniqueId": number, "resourceGuid": number, "vmId": number } });
             let object = objects.create(&address, &merged(call.body.clone(), &own));
@@ -120,8 +118,7 @@ fn respond(objects: &mut Objects, call: &Call) -> Answered {
                 }
                 _ => object,
             };
-            objects.insert(&place, object.clone());
-            let created = json_reply(StatusCode::CREATED, &object);
+            let created = json_reply(StatusCode::CREATED, objects.insert(&place, object));
             Ok(if is_in_dns { created } else { with_operation(objects, created) })
         }
         ("POST", [machine @ .., "attachDetachDataDisks"]) => {

@@ -10,7 +10,6 @@ use bollard::models::{CreateImageInfo, ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use futures::future::{self, OptionFuture};
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
@@ -20,7 +19,7 @@ use tokio_util::io::StreamReader;
 use zirbana_registry::{Credential, Layout, PinnedImage, platforms};
 use zirbana_terminal::console::OutputStream;
 
-use crate::client::Docker;
+use crate::client::{Docker, run_bounded};
 use crate::errors::{DockerError, allow_missing};
 use crate::ownership::Resource;
 use crate::progress::{Event, Reporter, Step};
@@ -212,18 +211,17 @@ impl Docker {
             importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))?;
         }
         if !layout.names().is_empty() {
-            let naming = self.clone().restore_tags(digest.to_owned(), layout.names().to_vec(), served);
+            let (docker, digest, names) = (self.clone(), digest.to_owned(), layout.names().to_vec());
+            let naming = async move {
+                let tagged = future::join_all(names.iter().map(|name| docker.tag_image(&digest, name))).await.into_iter().collect::<Result<(), DockerError>>();
+                match served {
+                    None => tagged,
+                    Some(served) => DockerError::cleaned(tagged, docker.remove_image(&served).await),
+                }
+            };
             self.finishing(Box::pin(naming)).await?;
         }
         self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::missing(format!("image {digest}")))
-    }
-
-    async fn restore_tags(self, digest: String, names: Vec<String>, served: Option<String>) -> Result<(), DockerError> {
-        let tagged = future::join_all(names.iter().map(|name| self.tag_image(&digest, name))).await.into_iter().collect();
-        match served {
-            None => tagged,
-            Some(served) => DockerError::cleaned(tagged, self.remove_image(&served).await),
-        }
     }
 
     async fn pull_layout(&self, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
@@ -257,15 +255,13 @@ impl Docker {
             let (removed, kept) = names.iter().cloned().partition::<Vec<_>, _>(|name| !keep(&image, name));
             if image.containers > 0 && kept.is_empty() && removed.len() > 1 { Vec::new() } else { removed }
         });
-        let unneeded = unneeded.collect::<Vec<_>>();
-        let removing = stream::iter(unneeded).map(async |names| {
+        let removing = unneeded.map(async |names| {
             let gone = stream::iter(names).map(Ok).try_filter_map(async |name| match allow_missing(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
                 Err(used) if used.status() == Some(409) => Ok(None),
                 removal => Ok::<_, DockerError>(removal?.map(|_| name)),
             });
             gone.try_collect::<Vec<_>>().await
         });
-        let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-        DockerError::all(failed).map(|()| removed.into_iter().flatten().collect())
+        Ok(run_bounded(removing.collect(), bound).await?.into_iter().flatten().collect())
     }
 }

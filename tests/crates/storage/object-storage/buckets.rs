@@ -2,6 +2,7 @@ use core::{assert_matches, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use http::StatusCode;
 use proptest::array::uniform2;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::{select, subsequence};
@@ -10,10 +11,9 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Lookup, Observation, ProviderError, Refusal, Resource, Scope, Supplier, SyncStatus, cloudflare::Account};
-use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf, Suppliers, online};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf, Suppliers, online, reply};
 use zirbana_faults::block_on;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec, PublicAccessBlock, Versions, backblaze, cloudflare};
-use zirbana_object_storage::{Endpoint, REGION};
 
 use crate::store::{Contents, Store};
 use crate::{B2, BUCKET, KEY, R2, STORE};
@@ -121,8 +121,15 @@ fn at_r2(setting: &'static str, contents: Value) -> Arc<Shelf> {
     Arc::new(shelf)
 }
 
-fn r2(shelf: &Arc<Shelf>) -> Suppliers<2> { Suppliers([("cloudflare.com", Box::new(Arc::clone(shelf))), ("r2.cloudflarestorage.com", Box::new(Store::default()))]) }
-async fn r2_buckets() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::at(Account::connect("token")?, R2, KEY).await }
+fn r2(shelf: &Arc<Shelf>) -> Suppliers<2> {
+    let european = Arc::clone(shelf).answering(usize::MAX, |request| {
+        let is_elsewhere = request.headers().get("cf-r2-jurisdiction").is_none_or(|stated| stated != "eu");
+        is_elsewhere.then(|| reply(StatusCode::NOT_FOUND, "{}"))
+    });
+    Suppliers([("cloudflare.com", Box::new(european)), ("r2.cloudflarestorage.com", Box::new(Store::default()))])
+}
+
+async fn r2_buckets() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::open(Account::connect("token")?, "https://0a1b.eu.r2.cloudflarestorage.com", KEY).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -170,6 +177,8 @@ fn a_bucket_ends_as_declared_beside_what_others_put_there(
         let is_released = spec.versions == Versions::Unchanged && had("tagging", "object-lock-default-days");
         let ends_uploads = spec.unfinished_upload_days.is_some() && !had("lifecycle", "<ID>in-time</ID>");
         assert_eq!(has("lifecycle", "<ID>expiration</ID>"), spec.expiration_days.is_some() || ends_uploads || is_released, "a rule of ours is there as long as something needs it");
+        let replaced = spec.expiration_days.filter(|_| settings.versioning != Some("Unversioned")).map(|days| if is_released { 1 } else { days.get() });
+        assert!(replaced.is_none_or(|days| has("lifecycle", &format!("<NoncurrentDays>{days}<"))), "what somebody replaced is kept and paid for without end");
         assert!(spec.unfinished_upload_days.is_none() || has("lifecycle", "<DaysAfterInitiation>7<"), "an upload nobody finishes is paid for without end");
 
         let lock = settings.object_lock.ok_or("the lock is readable")?;
@@ -248,21 +257,6 @@ async fn a_bucket_somebody_else_decides_about_or_nobody_could_read_is_left_as_it
     Ok(())
 }
 
-#[rstest]
-#[case::lock_rule_with_our_name(
-    "lock",
-    json!({ "rules": [{ "id": "retention", "enabled": true, "prefix": "tax/", "condition": { "type": "Age", "maxAgeSeconds": 86_400 } }] }),
-    BucketSpec { versions: Versions::Locked, ..BucketSpec::default() }
-)]
-#[case::custom_domain("domains/custom", json!({ "domains": [{ "domain": "media.example.com", "enabled": true }] }), BucketSpec::default())]
-fn an_r2_bucket_somebody_else_decides_about_is_left_as_it_is(#[case] setting: &'static str, #[case] contents: Value, #[case] spec: BucketSpec) -> Outcome {
-    online(r2(&at_r2(setting, contents)), async |internet| {
-        refused(&r2_buckets().await?, &spec).await?;
-        assert_eq!(internet.written(), 0, "requests that change something");
-        Ok(())
-    })
-}
-
 #[tokio::test]
 async fn a_store_that_does_not_show_its_rules_refuses_no_bucket_for_unfinished_uploads() -> Result<(), ProviderError> {
     let store = Store::from(Contents { unread: ["lifecycle"].into(), ..Contents::default() });
@@ -276,9 +270,23 @@ async fn a_store_that_does_not_show_its_rules_refuses_no_bucket_for_unfinished_u
 #[case::versions_at_r2(R2, Versions::Enabled)]
 #[case::one_version_at_b2(B2, Versions::Suspended)]
 #[case::a_lock_at_spaces("https://fra1.digitaloceanspaces.com", Versions::Locked)]
-fn a_bucket_its_store_cannot_provide_is_refused_before_it_is_ordered(#[case] url: &str, #[case] versions: Versions) -> Result<(), ProviderError> {
-    let buckets: &dyn Supplier<Bucket> = &Endpoint::new(url, REGION).open(KEY)?;
+fn a_bucket_its_store_cannot_provide_is_refused_before_it_is_ordered(#[case] url: &str, #[case] versions: Versions) {
+    let buckets: &dyn Supplier<Bucket> = &Store::default().open(url);
     let refused = buckets.review(&(BUCKET, &BucketSpec { versions, ..BucketSpec::default() }));
     assert_matches!(refused.err().and_then(|error| error.refusal()), Some(Refusal::Unsupported(_)));
-    Ok(())
+}
+
+#[rstest]
+#[case::lock_rule_with_our_name(
+    "lock",
+    json!({ "rules": [{ "id": "retention", "enabled": true, "prefix": "tax/", "condition": { "type": "Age", "maxAgeSeconds": 86_400 } }] }),
+    BucketSpec { versions: Versions::Locked, ..BucketSpec::default() }
+)]
+#[case::custom_domain("domains/custom", json!({ "domains": [{ "domain": "media.example.com", "enabled": true }] }), BucketSpec::default())]
+fn an_r2_bucket_somebody_else_decides_about_is_left_as_it_is(#[case] setting: &'static str, #[case] contents: Value, #[case] spec: BucketSpec) -> Outcome {
+    online(r2(&at_r2(setting, contents)), async |internet| {
+        refused(&r2_buckets().await?, &spec).await?;
+        assert_eq!(internet.written(), 0, "requests that change something");
+        Ok(())
+    })
 }

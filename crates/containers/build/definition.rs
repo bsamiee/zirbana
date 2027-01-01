@@ -37,17 +37,12 @@ impl<Files: Serialize> Capture<Files> {
 }
 
 impl Capture {
-    const KEY: &str = "x.image-definition.capture";
-
     pub(crate) fn generated(image: &Image, dockerfile: String, native: bool, variables: BTreeMap<VariableName, Variable>, context: Snapshot) -> Self {
         let definition = Definition { dockerfile, origin: Origin::Generated { native }, target: None, contexts: BTreeMap::new(), variables, labels: image.labels.clone() };
         Self { definition, context, contexts: BTreeMap::new() }
     }
 
     pub const fn context(&self) -> &Snapshot { &self.context }
-
-    pub(crate) fn recorded(annotations: &BTreeMap<String, String>) -> Option<Digest> { annotations.get(Self::KEY)?.parse().ok() }
-    pub(crate) fn record(&self) -> (String, String) { (Self::KEY.to_owned(), self.digest().to_string()) }
 
     pub(crate) fn folders(&self) -> Vec<(String, &Snapshot)> {
         iter::chain([(BUILD_CONTEXT.to_owned(), &self.context)], self.contexts.iter().map(|(name, files)| (nested(BUILD_CONTEXT, name), files))).collect()
@@ -69,10 +64,7 @@ impl Definition {
     pub(crate) const fn is_generated(&self) -> bool { matches!(self.origin, Origin::Generated { .. }) }
 
     pub(crate) fn apps(&self) -> Vec<&Self> {
-        let used = self.contexts.values().filter_map(|context| match context {
-            Context::App(app) => Some(app.apps()),
-            Context::Folder | Context::Image(_) => None,
-        });
+        let used = self.contexts.values().filter_map(|context| if let Context::App(app) = context { Some(app.apps()) } else { None });
         iter::chain([self], used.flatten()).collect()
     }
 }
@@ -108,20 +100,20 @@ impl WorkingTree {
     pub(crate) async fn define<E>(&self, image: &Image, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
         let generated = generated_files(&image.generated)?;
-        let (dockerfile, native, variables, context) = match &image.content {
+        match &image.content {
             Content::Application(application) => {
                 let recipe = self.recipe(application, Purpose::Release, run).await?;
                 let [dependencies, sources] = self.inputs(&recipe, generated).await?;
-                (recipe.release(), recipe.native, application.variables.clone(), self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, sources)]).await?)
+                let context = self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, sources)]).await?;
+                Ok(Capture::generated(image, recipe.release(), recipe.native, application.variables.clone(), context))
             }
             Content::Files(folder) => {
                 let folder = join_within("", folder)?;
                 let served = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(generated).await?;
-                (file_server(&folder), true, BTreeMap::new(), served)
+                Ok(Capture::generated(image, file_server(&folder), true, BTreeMap::new(), served))
             }
-            Content::Dockerfile(dockerfile) => return self.declared(image, dockerfile, generated, run).await,
-        };
-        Ok(Capture::generated(image, dockerfile, native, variables, context))
+            Content::Dockerfile(dockerfile) => self.declared(image, dockerfile, generated, run).await,
+        }
     }
 
     pub(crate) async fn recipe<E>(&self, application: &Application, purpose: Purpose, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Arc<Recipe>, E>
@@ -189,13 +181,7 @@ pub(crate) fn nested(parent: &str, name: &str) -> String { format!("{parent}#{na
 pub(crate) fn familiar_name(context: &str) -> Result<String, EcosystemError> {
     let reference = context.parse::<Reference>().map_err(EcosystemError::malformed(format!("the name of the build context `{context}`")))?;
     let (registry, repository) = (Host::from(&reference), reference.repository());
-    let name = match repository.strip_prefix("library/") {
-        Some(official) if registry == Host::DOCKER_HUB => official.to_owned(),
-        _ if registry == Host::DOCKER_HUB => repository.to_owned(),
-        _ => format!("{registry}/{repository}"),
-    };
-    Ok(match reference.tag() {
-        None | Some("latest") => name,
-        Some(tag) => format!("{name}:{tag}"),
-    })
+    let tag = reference.tag().filter(|tag| *tag != "latest").map_or_default(|tag| format!(":{tag}"));
+    let official = repository.strip_prefix("library/").unwrap_or(repository);
+    Ok(if registry == Host::DOCKER_HUB { format!("{official}{tag}") } else { format!("{registry}/{repository}{tag}") })
 }

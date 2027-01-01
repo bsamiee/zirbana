@@ -6,7 +6,7 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana::machine::{self, Retirement};
-use zirbana::network::{INTERNET, Mesh, Subnet, Vpc, Wireguard};
+use zirbana::network::{Mesh, Subnet, Vpc, Wireguard};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::{environment::Environment, names::Name};
 use zirbana_accounts::ObjectReference;
@@ -16,13 +16,14 @@ use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Record, Request};
+use zirbana_reachability::rules::INTERNET;
 use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::parts::Provenance;
 use zirbana_virtual_networks::resources::{IngressRule, Ipv6Access, Machine, Occupant, Protocol};
 use zirbana_virtual_networks::topology::{self, Goal, NatSpec, NetworkSpec, Part, ResourceKey, SubnetSpec};
 
 use crate::DeploymentError;
-use crate::accounts::compute::{SubnetAttachment, provider};
+use crate::accounts::compute::SubnetAttachment;
 use crate::accounts::providers::network_capabilities;
 use crate::changes::objects::native_origin;
 use crate::errors::refused;
@@ -37,7 +38,9 @@ use crate::state::{Identities, Snapshot};
 
 pub(crate) mod certificates;
 pub(crate) mod connectivity;
+pub(crate) mod firewalls;
 pub(crate) mod ingress;
+mod memberships;
 pub(crate) mod meshes;
 pub(crate) mod observation;
 
@@ -46,7 +49,7 @@ pub(crate) mod observation;
 pub(crate) struct Topology<'run> {
     operator: &'run Operator<'run>,
     state: &'run Snapshot,
-    outline: topology::Topology<()>,
+    outline: topology::Topology,
     pub parts: BTreeMap<Address, NetworkPart>,
 }
 
@@ -57,13 +60,6 @@ impl<'run> Topology<'run> {
 
     pub(crate) fn routes_through(&self, network: &Name, range: &IpNet, machine: &Name) -> bool {
         self.operator.subnets().any(|(of, subnet)| of.id.name() == network && subnet.cidr == *range && subnet.routes.iter().any(|route| route.via.name() == machine))
-    }
-
-    pub(crate) fn unattachable(&self) -> impl Iterator<Item = (Address, DeploymentError)> {
-        self.operator.environment.machines.iter().map(|machine| (&machine.id, self.joined(machine.id.name()).collect_vec())).filter(|(_, networks)| networks.len() > 1).map(|(member, networks)| {
-            let reason = format!("subnets of {} require multiple network interfaces", networks.iter().format(" and "));
-            (member.into(), DeploymentError::refused(member.name(), reason))
-        })
     }
 
     pub(crate) fn needed(&self, address: &Address) -> impl Iterator<Item = Address> {
@@ -77,7 +73,7 @@ impl<'run> Topology<'run> {
 
     pub(crate) async fn open(&self, identities: Identities<'_>) -> Result<topology::Topology, DeploymentError> {
         let opened = join_all(self.operator.provided_networks().map(async |network| Ok::<_, DeploymentError>((network, self.client(network).await?)))).await;
-        self.native(&opened.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?, |host| identities.object(&(&host.id).into()).cloned())
+        Ok(self.native(&opened.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?, |host| identities.object(&(&host.id).into()).cloned()))
     }
 
     pub(crate) fn components(&self, native: &topology::Topology, address: &Address) -> Result<Vec<ResourceKey>, DeploymentError> {
@@ -90,14 +86,14 @@ impl<'run> Topology<'run> {
 
     async fn client(&self, network: &Vpc) -> Result<Arc<dyn Networks>, DeploymentError> {
         let provider = network.provider.as_ref().ok_or_else(|| DeploymentError::refused(network.id.name(), "subnet-scoped routes need a provider"))?;
-        let networks = self.operator.accounts.networks(provider, network.id.name()).await?;
+        let networks = self.operator.accounts.networks(provider).await?;
         if let Some(Supplied { object, .. }) = self.state.outputs::<NetworkPart>(&(&network.id).into()) {
             networks.verify_scope(&object.identity.id, object.account.as_deref(), object.scope.as_ref()).await?;
         }
         Ok(networks)
     }
 
-    fn native(&self, opened: &[(&Vpc, Arc<dyn Networks>)], server: impl Fn(&machine::Machine) -> Option<ObjectReference>) -> Result<topology::Topology, DeploymentError> {
+    fn native(&self, opened: &[(&Vpc, Arc<dyn Networks>)], server: impl Fn(&machine::Machine) -> Option<ObjectReference>) -> topology::Topology {
         let networks = opened.iter().filter_map(|(network, client)| {
             let name = network.id.name();
             let spec = self.outline.spec(name.as_ref())?.clone();
@@ -117,7 +113,7 @@ impl<'run> Topology<'run> {
             let zone = host.capacity.provider_scope().and_then(|scope| scope.zone).map(str::to_owned);
             Some((host.id.name().to_string(), Machine { identity, owner, zone }))
         });
-        Ok(topology::Topology::new(networks, machines.collect())?)
+        topology::Topology::new(networks, machines.collect())
     }
 
     // --- [RECONCILIATION]
@@ -134,7 +130,7 @@ impl<'run> Topology<'run> {
         Ok(SubnetAttachment { network, subnet, ipv6, forwards: self.forwards(member.name()), .. })
     }
 
-    pub(crate) async fn converge(&self, login: Option<&zirbana_ssh::Client>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn converge(&self, login: Option<&zirbana_ssh::Client>, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (address, state) = (&step.change.address, self.state);
         let native = self.open(Identities::of(state, step)).await?;
         let keys = self.components(&native, address)?;
@@ -194,14 +190,14 @@ impl<'run> Topology<'run> {
         let peerings = self.open(state.into()).await?.observe(peerings).await?;
         let recorded = state.records.keys().filter_map(|part| state.outputs::<NetworkPart>(part)).map(|outputs| outputs.object.identity.id.as_str());
         let known = recorded.chain(peerings.values().map(|peering| peering.identity.id.as_str())).collect::<BTreeSet<_>>();
-        let retired = retiring.iter().filter(|request| provider(&request.capacity) == Some(client.provider())).filter_map(|request| {
+        let is_here = |object: &&ObjectReference| {
+            let accounts = part.account.as_ref().zip(object.account.as_ref());
+            object.owner.is_some() && object.scope.as_ref().is_none_or(|scope| scope.provider == client.provider().name()) && accounts.is_none_or(|(network, machine)| network == machine)
+        };
+        let retired = retiring.iter().filter_map(|request| {
             let machine = Address::from(&request.machine);
             let removed = || state.record(&machine)?.removed()?.outputs_of::<Retirement>()?.as_ref();
-            state.removable(&machine).or_else(removed).filter(|object| {
-                object.owner.is_some()
-                    && object.identity.id.eq_ignore_ascii_case(request.provider_id.as_ref())
-                    && part.account.as_ref().zip(object.account.as_ref()).is_none_or(|(network_account, machine_account)| network_account == machine_account)
-            })
+            state.removable(&machine).or_else(removed).filter(is_here)
         });
         let retired = retired.collect::<Vec<_>>();
         let leaves = |occupant: &Occupant| match occupant {
@@ -218,14 +214,14 @@ impl<'run> Topology<'run> {
         Ok(found.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().map(|found| found.identity.id).next())
     }
 
-    pub(crate) async fn withdraw(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, address: &Address, object: Option<&ObjectReference>, is_adopted: bool) -> Result<(), DeploymentError> {
+    pub(crate) async fn withdraw(&self, step: &mut Step<'_, Infrastructure>, address: &Address, object: Option<&ObjectReference>, is_adopted: bool) -> Result<(), DeploymentError> {
         let native = self.open(Identities::of(self.state, step)).await?;
         let keys = self.components(&native, address)?;
         let goal = if is_adopted && object.is_some() { Goal::Released } else { Goal::Absent };
         native.settle(step, goal, &keys, object).await.map(drop)
     }
 
-    pub(crate) async fn retire(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn retire(&self, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (state, address) = (self.state, &step.change.address);
         let gateway = if let Some(StepKind::Forwarding(host)) = StepKind::of(address) { self.operator.find::<machine::Machine>(host) } else { None };
         if let Some(machine) = gateway.filter(|machine| state.hosts.contains_key(&machine.id) && state.target(*machine).retains_work()) {

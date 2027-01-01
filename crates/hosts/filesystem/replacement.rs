@@ -9,8 +9,10 @@ use std::path::{self, Path, PathBuf};
 
 use fs_err::os::unix::fs::{chown, symlink};
 use rustix::fs::{Access, AtFlags, CWD, RenameFlags, accessat, renameat_with};
+use rustix::io::Errno;
 use secrecy::{ExposeSecret, SecretSlice};
 use tempfile::{Builder, NamedTempFile};
+use walkdir::WalkDir;
 
 use crate::{Owner, existing};
 
@@ -135,13 +137,6 @@ pub enum Occupied {
     Exchange,
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Exchange,
-    Remove,
-    Rename,
-}
-
 struct Staged<'batch> {
     path: &'batch Path,
     content: &'batch Content,
@@ -178,13 +173,14 @@ impl Staged<'_> {
         .map_err(replacement_error(self.path))
     }
 
-    fn action(&self) -> io::Result<Option<Action>> {
-        Ok(match (existing(fs_err::symlink_metadata(&self.temporary))?, existing(fs_err::symlink_metadata(self.path))?) {
+    fn renaming(&self) -> io::Result<Option<(&Path, &Path, RenameFlags)>> {
+        let (path, temporary): (&Path, &Path) = (self.path, &self.temporary);
+        Ok(match (existing(fs_err::symlink_metadata(temporary))?, existing(fs_err::symlink_metadata(path))?) {
             (None, None) => None,
-            (None, Some(_)) => Some(Action::Remove),
-            (Some(staged), Some(current)) if staged.is_dir() || current.is_dir() => Some(Action::Exchange),
+            (None, Some(_)) => Some((path, temporary, RenameFlags::empty())),
+            (Some(staged), Some(current)) if staged.is_dir() || current.is_dir() => Some((temporary, path, RenameFlags::EXCHANGE)),
             (Some(staged), Some(current)) if self.is_same(&staged, &current)? => None,
-            (Some(_), _) => Some(Action::Rename),
+            (Some(_), _) => Some((temporary, path, RenameFlags::empty())),
         })
     }
 
@@ -197,20 +193,16 @@ impl Staged<'_> {
         Ok(is_same_file || staged.is_symlink() && current.is_symlink() && fs_err::read_link(temporary)? == fs_err::read_link(path)?)
     }
 
-    fn commit(&self, action: Action, cleanup: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    fn commit(&self, (from, to, flags): (&Path, &Path, RenameFlags), cleanup: &mut BTreeSet<PathBuf>) -> io::Result<()> {
         let Self { path, temporary, .. } = self;
-        let moved = match action {
-            Action::Exchange => exchange(temporary, path),
-            Action::Remove => existing(fs_err::rename(path, temporary)).map(drop),
-            Action::Rename => return fs_err::rename(temporary, path),
-        };
-        match moved {
-            Err(refused) if matches!(refused.kind(), ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+        match renameat_with(CWD, from, CWD, to, flags) {
+            Err(refused) if (from == *path || !flags.is_empty()) && matches!(refused.kind(), ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
                 cleanup.remove(temporary);
                 sync(parent(path)).and_then(|()| clear(path))?;
                 existing(fs_err::rename(temporary, path)).map(drop)
             }
-            moved => moved.map(|()| _ = cleanup.remove(temporary)),
+            Err(Errno::NOENT) if from == *path => Ok(()),
+            moved => moved.map(|()| _ = cleanup.remove(temporary)).map_err(replacement_error(path)),
         }
     }
 }
@@ -227,8 +219,6 @@ fn replacement_error<E: Into<io::Error>>(path: &Path) -> impl FnOnce(E) -> io::E
 fn preserve_owner(destination: &Path, metadata: &Metadata) -> io::Result<()> {
     chown(destination, Some(metadata.uid()), Some(metadata.gid())).or_else(|error| (error.kind() == ErrorKind::PermissionDenied).ok_or(error))
 }
-
-fn exchange(staged: &Path, path: &Path) -> io::Result<()> { renameat_with(CWD, staged, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path)) }
 
 // --- [FILES]
 
@@ -259,9 +249,9 @@ pub fn place(files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> 
     let temporaries = staged.iter().map(|entry| entry.temporary.clone()).collect::<BTreeSet<_>>();
     let mut cleanup = DropGuard::new(temporaries, |paths| paths.iter().for_each(|path| drop(clear(path))));
     batch.steps.iter().try_for_each(|step| staged.iter().filter(|entry| entry.path == step.outermost()).try_for_each(|entry| entry.write(step, &name)))?;
-    let changes = staged.iter().filter_map(|entry| Some(entry.action().transpose()?.map(|action| (entry, action)))).collect::<io::Result<Vec<_>>>()?;
+    let changes = staged.iter().filter_map(|entry| Some(entry.renaming().transpose()?.map(|renaming| (entry, renaming)))).collect::<io::Result<Vec<_>>>()?;
     changes.chunk_by(|(left, _), (right, _)| parent(left.path) == parent(right.path)).try_for_each(|folder| {
-        folder.iter().try_for_each(|(entry, action)| entry.commit(*action, &mut cleanup))?;
+        folder.iter().try_for_each(|(entry, renaming)| entry.commit(*renaming, &mut cleanup))?;
         folder.first().map_or(Ok(()), |(entry, _)| existing(sync(parent(entry.path))).map(drop))
     })?;
     staged.iter().map(|entry| clear(&entry.temporary)).fold(Ok(()), Result::and)?;
@@ -317,13 +307,15 @@ pub fn create_folder(folder: &Path) -> io::Result<()> {
     folder.ancestors().skip(1).take(missing).try_for_each(sync)
 }
 
-pub fn rename(from: &Path, to: &Path, occupied: Occupied) -> io::Result<()> { sync_folder(from).and_then(|()| move_synced(from, to, occupied)) }
-
-pub(super) fn move_synced(from: &Path, to: &Path, occupied: Occupied) -> io::Result<()> {
+pub fn rename(from: &Path, to: &Path, occupied: Occupied) -> io::Result<()> {
+    WalkDir::new(from).contents_first(true).into_iter().try_for_each(|entry| {
+        let entry = entry?;
+        (entry.file_type().is_dir() || entry.file_type().is_file()).then(|| sync(entry.path())).transpose().map(drop)
+    })?;
     let (from, to) = (path::absolute(from)?, prepare_parent(to)?);
     match (occupied, existing(fs_err::symlink_metadata(&to))?) {
         (Occupied::Refuse, Some(_)) => Err(ErrorKind::AlreadyExists).map_err(replacement_error(&to)),
-        (Occupied::Exchange, Some(_)) => exchange(&from, &to),
+        (Occupied::Exchange, Some(_)) => renameat_with(CWD, &from, CWD, &to, RenameFlags::EXCHANGE).map_err(replacement_error(&to)),
         (Occupied::Refuse | Occupied::Exchange, None) => fs_err::rename(&from, &to).map_err(|refused| match refused.kind() {
             ErrorKind::DirectoryNotEmpty => io::Error::new(ErrorKind::AlreadyExists, refused),
             _ => refused,
@@ -332,23 +324,10 @@ pub(super) fn move_synced(from: &Path, to: &Path, occupied: Occupied) -> io::Res
     sync(parent(&to)).and_then(|()| sync(parent(&from)))
 }
 
-pub(super) fn sync_folder(folder: &Path) -> io::Result<()> {
-    let sync_entry = |entry: io::Result<fs_err::DirEntry>| {
-        let entry = entry?;
-        match entry.file_type()? {
-            kind if kind.is_dir() => sync_folder(&entry.path()),
-            kind if kind.is_file() => sync(&entry.path()),
-            _ => Ok(()),
-        }
-    };
-    fs_err::read_dir(folder)?.try_for_each(sync_entry)?;
-    sync(folder)
-}
-
 pub(super) fn prepare_parent(file: &Path) -> io::Result<PathBuf> {
     let file = path::absolute(file)?;
     create_folder(parent(&file)).map(|()| file)
 }
 
-pub(super) fn sync(path: &Path) -> io::Result<()> { fs_err::File::open(path)?.sync_all() }
+fn sync(path: &Path) -> io::Result<()> { fs_err::File::open(path)?.sync_all() }
 pub(super) fn parent(path: &Path) -> &Path { path.parent().unwrap_or(path) }

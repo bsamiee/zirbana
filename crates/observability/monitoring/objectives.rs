@@ -18,12 +18,11 @@ pub(crate) mod checks;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct ServiceLevelObjective {
     name: String,
     #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
+    #[schemars(with = "f64")]
     target: Decimal,
     pub(crate) window: Duration,
     interval: Interval,
@@ -111,12 +110,11 @@ impl ServiceLevelObjective {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{budget}:{}:{}", format_duration(*short), format_duration(*long))]
 pub struct BurnRate {
     #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
+    #[schemars(with = "f64")]
     pub budget: Decimal,
     pub short: Duration,
     pub long: Duration,
@@ -132,12 +130,11 @@ impl FromStr for BurnRate {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ObjectiveReport<'objective> {
     pub probe: ProbeIdentity<'objective>,
     pub objective: &'objective ServiceLevelObjective,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub through: Timestamp,
     pub measured: Availability,
     pub availability: Option<f64>,
@@ -148,13 +145,13 @@ pub struct ObjectiveReport<'objective> {
 }
 
 impl ObjectiveReport<'_> {
-    pub fn definition(&self) -> String { format!("{} · {}", self.probe, self.objective.name) }
-
     pub fn evaluation(&self) -> Evaluation<&Self> {
         let subject = BTreeMap::from(self.probe).into_iter().filter(|(label, _)| label != "location").collect::<BTreeMap<_, _>>();
         let alert =
             |BurnRateState { rule, state, .. }: &BurnRateState| Alert { rule: rule.name.clone(), subject: subject.clone(), state: *state, severity: rule.severity, since: None, evidence: self };
-        Evaluation { rules: self.alerts.iter().map(|state| state.rule.name.clone()).collect(), alerts: self.alerts.iter().map(alert).collect(), coverage: Coverage::default() }
+        let rules = self.alerts.iter().map(|state| state.rule.name.clone()).collect();
+        let definition = format!("{} · {}", self.probe, self.objective.name);
+        Evaluation { definition, through: self.through, rules, alerts: self.alerts.iter().map(alert).collect(), coverage: Coverage::default() }
     }
 }
 
@@ -181,8 +178,7 @@ impl fmt::Display for ObjectiveReport<'_> {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct BurnRateState {
     pub rule: Rule<BurnRate>,
     pub limit: f64,
@@ -192,8 +188,7 @@ pub struct BurnRateState {
     pub state: AlertState,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Availability {
     pub available: u64,
     pub failed: u64,
@@ -206,14 +201,13 @@ impl Availability {
     fn exceeds(self, allowed: Decimal) -> AlertState { AlertState::decided(Decimal::from(self.failed) > allowed, Decimal::from(self.failed + self.unobserved) > allowed) }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Outage {
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub began: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
     pub recovered: Option<Timestamp>,
     pub measured: Availability,
-    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
+    #[schemars(with = "BTreeSet<String>")]
     pub causes: BTreeSet<FailureKind>,
 }

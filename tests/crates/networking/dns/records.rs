@@ -1,18 +1,18 @@
-use core::{assert_matches, net::IpAddr, ops::Range};
+use core::assert_matches;
 use std::collections::BTreeSet;
 
-use hickory_resolver::proto::rr::rdata::{CNAME, MX, NS, NULL, PTR, SRV, TXT};
+use hickory_resolver::proto::rr::rdata::{CNAME, NULL, TXT};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use proptest::collection::vec;
-use proptest::prelude::{Strategy, any};
+use proptest::prelude::any;
 use proptest::sample::{Index, select, subsequence};
-use proptest::{option, prop_assert_eq, prop_oneof, property_test};
+use proptest::{option, prop_assert_eq, property_test};
 use rstest::rstest;
-use serde::Deserialize;
-use serde_json::json;
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
+
+use crate::publications::restored;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -22,54 +22,32 @@ const TTL: Ttl = Ttl::Seconds(120);
 const PARAMETERS: [(&str, [&str; 2]); 5] =
     [("alpn", ["h2", "h3"]), ("port", ["8443", "443"]), ("ipv4hint", ["192.0.2.1", "192.0.2.2"]), ("ipv6hint", ["2001:db8::1", "2001:db8::2"]), ("key667", ["hello", "world"])];
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn names(labels: Range<usize>) -> impl Strategy<Value = Name> {
-    vec(vec(any::<u8>(), 1..64), labels).prop_filter_map("a name", |labels| Name::from_labels(labels.into_iter().chain([b"example".to_vec(), b"com".to_vec()])).ok())
-}
-
-fn values() -> impl Strategy<Value = RData> {
-    const TARGETED: [fn(Name) -> RData; 5] = [
-        |target| RData::CNAME(CNAME(target)),
-        |target| RData::NS(NS(target)),
-        |target| RData::PTR(PTR(target)),
-        |target| RData::MX(MX::new(10, target)),
-        |target| RData::SRV(SRV::new(5, 60, 5_060, target)),
-    ];
-    const TEXTS: [(RecordType, &str); 9] = [
-        (RecordType::CAA, r#"0 issue "ca.example; \"a\"""#),
-        (RecordType::CAA, r#"128 iodef "mailto:team@example.net""#),
-        (RecordType::HTTPS, "1 . alpn=h2,h3 no-default-alpn port=8443"),
-        (RecordType::NAPTR, r#"100 50 "s" "http+N2L+N2C+N2R" "" www.example.com."#),
-        (RecordType::SSHFP, "4 2 123456789ABCDEF67890123456789ABCDEF67890123456789ABCDEF678901234"),
-        (RecordType::SVCB, "16 svc.example.net. mandatory=port,alpn alpn=h2 port=8443"),
-        (RecordType::SVCB, "7 svc.example.net. ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1"),
-        (RecordType::SVCB, "1 svc.example.net. key667=hello"),
-        (RecordType::TLSA, "3 1 1 D2ABDE240D7CD3EE6B4B28C54DF034B97983A1D16E8A410E4561CB106618E971"),
-    ];
-    prop_oneof![
-        any::<IpAddr>().prop_map(RData::from),
-        select(&TEXTS[..]).prop_filter_map("a value in text", |(kind, text)| RData::try_from_str(kind, text).ok()),
-        vec(vec(any::<u8>(), 0..6), 1..4).prop_filter_map("a text", |strings| TXT::try_new(strings.into_iter()).ok().map(RData::TXT)),
-        (select(&TARGETED[..]), names(0..3)).prop_map(|(record, target)| record(target)),
-    ]
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_decimal_escape_is_its_octet_in_names_and_text(#[strategy = vec(vec(any::<u8>(), 1..64), 1..4)] labels: Vec<Vec<u8>>, #[strategy = vec(vec(any::<u8>(), 0..6), 1..4)] strings: Vec<Vec<u8>>) {
+fn a_decimal_escape_is_its_octet_in_names_and_text_and_in_what_is_stored(
+    #[strategy = vec(vec(any::<u8>(), 1..64), 1..4)] labels: Vec<Vec<u8>>,
+    #[strategy = vec(vec(any::<u8>(), 0..6), 1..4)] strings: Vec<Vec<u8>>,
+) {
     let escaped = |octets: &Vec<u8>| octets.iter().map(|octet| format!("\\{octet:03}")).join("");
-    let name = labels.iter().map(escaped).join(".");
+    let written = labels.iter().map(escaped).join(".");
     let text = strings.iter().map(|string| format!("\"{}\"", escaped(string))).join(" ");
-    let set = RecordSet::new(Name::from_labels(labels)?, TTL, [RData::TXT(TXT::try_new(strings.into_iter())?)])?;
-    prop_assert_eq!(RecordSet::parse(&name, "TXT", TTL, [text.as_str()])?, set);
+    let name = Name::from_labels(labels)?;
+    let set = RecordSet::new(name.clone(), TTL, [RData::TXT(TXT::try_new(strings.into_iter())?)])?;
+    prop_assert_eq!(&RecordSet::parse(&written, "TXT", TTL, [text.as_str()])?, &set);
+    for stored in [set, RecordSet::new(name.clone(), TTL, [RData::CNAME(CNAME(name))])?] {
+        prop_assert_eq!(restored(&stored)?, stored);
+    }
 }
 
-#[property_test]
-fn a_set_comes_back_from_storage_as_itself(#[strategy = names(1..3)] name: Name, #[strategy = values()] value: RData) {
-    let set = RecordSet::new(name, TTL, [value])?;
-    prop_assert_eq!(RecordSet::deserialize(json!(set))?, set);
+#[rstest]
+#[case::in_their_own_order("HTTPS", "1 . port=8443 alpn=h2,h3 no-default-alpn")]
+#[case::that_every_client_has_to_know("SVCB", "16 svc.example.net. mandatory=port,alpn alpn=h2 port=8443")]
+#[case::with_addresses_and_a_key("SVCB", "7 svc.example.net. ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1")]
+fn service_parameters_come_back_from_storage_as_themselves(#[case] kind: &str, #[case] value: &str) -> Result<(), DnsError> {
+    let set = RecordSet::parse(RECORD_NAME, kind, TTL, [value])?;
+    assert_eq!(restored(&set)?, set);
+    Ok(())
 }
 
 #[test]

@@ -1,9 +1,9 @@
-use core::{error::Error, fmt, num::NonZero};
+use core::{fmt, num::NonZero};
 use std::io;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{Builder, Region, RequestChecksumCalculation, ResponseChecksumValidation};
-use aws_sdk_s3::error::{BoxError, ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::error::{BoxError, SdkError};
 use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::{TlsContext, TrustStore};
 use aws_smithy_runtime_api::client::http::SharedHttpClient;
@@ -12,7 +12,7 @@ use futures::{FutureExt, Stream};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use url::Url;
 use webpki::anchor_from_trusted_cert;
-use zirbana_accounts::aws_sdk::{self, AccessKey, read_error, write_error};
+use zirbana_accounts::aws_sdk::{self, AccessKey, OperationError, read_error, write_error};
 use zirbana_accounts::{Limits, Location, Provider, ProviderError, Refusal, http::pages, present};
 
 use crate::buckets::cloudflare;
@@ -28,7 +28,6 @@ pub struct ObjectStorage {
     pub(crate) capabilities: Capabilities,
     pub(crate) limits: Limits,
     pub(crate) location: Location,
-    pub(crate) account: Option<String>,
     #[cfg(feature = "transfers")]
     pub(crate) transfers: crate::transfers::Transfers,
 }
@@ -40,7 +39,7 @@ impl ObjectStorage {
         let storage = Self::from(Client::from_conf(Builder::from(config).region(region).force_path_style(!is_virtual_hosted).build()));
         match provider {
             Provider::S3Compatible => storage,
-            provider => Self { provider, capabilities: Capabilities::of(provider), account: config.endpoint_url().and_then(cloudflare::account).map(|(account, _)| account), ..storage },
+            provider => Self { provider, capabilities: Capabilities::of(provider), ..storage },
         }
     }
 
@@ -78,20 +77,18 @@ impl ObjectStorage {
 
     pub(crate) fn require<T>(&self, subject: impl fmt::Display, requirement: Result<T, Refusal>) -> Result<T, ProviderError> { requirement.map_err(|refusal| self.provider.refuse(subject, refusal)) }
 
-    pub(crate) fn read<T, E>(&self, answer: impl Future<Output = Result<T, SdkError<E>>>) -> impl Future<Output = Result<Option<T>, ProviderError>>
-    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+    pub(crate) fn read<T, E: OperationError>(&self, answer: impl Future<Output = Result<T, SdkError<E>>>) -> impl Future<Output = Result<Option<T>, ProviderError>> {
         Box::pin(answer).map(|answered| present(answered.map_err(read_error(self.provider))))
     }
 
-    pub(crate) fn write<T, E>(&self, answer: impl Future<Output = Result<T, SdkError<E>>>) -> impl Future<Output = Result<(), ProviderError>>
-    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+    pub(crate) fn write<T, E: OperationError>(&self, answer: impl Future<Output = Result<T, SdkError<E>>>) -> impl Future<Output = Result<(), ProviderError>> {
         Box::pin(answer).map(|answered| answered.map(drop).map_err(write_error(self.provider)))
     }
 
     pub(crate) fn paginate<'storage, Item, E, Answer>(&'storage self, request: impl Fn([Option<String>; 2]) -> Answer + 'storage) -> impl Stream<Item = Result<Item, ProviderError>>
     where
         Item: 'storage,
-        E: ProvideErrorMetadata + Error + Send + Sync + 'static,
+        E: OperationError,
         Answer: Future<Output = Result<(Vec<Item>, Option<bool>, [Option<String>; 2]), SdkError<E>>> + 'storage,
     {
         pages(self.provider, [None, None], move |markers| {
@@ -119,7 +116,6 @@ impl From<Client> for ObjectStorage {
             capabilities: Capabilities { checksums, .. },
             limits: Limits { .. },
             location: Location { region, zone: None },
-            account: None,
             #[cfg(feature = "transfers")]
             transfers: crate::transfers::Transfers::default(),
         }

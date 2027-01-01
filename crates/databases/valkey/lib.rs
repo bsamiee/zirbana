@@ -21,15 +21,16 @@ cfg_select! {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use connection::{Endpoint, Engine, Login, PORT, TLS_PORT, Tls, key_prefix};
+pub use connection::{ADMINISTRATOR, Endpoint, Engine, PORT, TLS_PORT, key_prefix};
+pub use zirbana_reachability::paths::{Login, Transport, Trust};
 
 cfg_select! {
     feature = "client" => {
-        pub use acl::{ADMINISTRATOR, Access, Changes, Grant, LoginState, Scope};
+        pub use acl::{Access, Changes, Grant, LoginState, Scope};
         pub use errors::{Subject, ValkeyError};
         pub use server::Server;
         pub use snapshot::Snapshot;
-        pub use statistics::{Keyspace, Reading, ServerSample};
+        pub use statistics::{Reading, ServerSample};
     }
     _ => {}
 }

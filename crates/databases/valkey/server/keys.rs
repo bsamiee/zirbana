@@ -5,7 +5,7 @@ use futures::stream::{self, TryChunksError, TryStreamExt};
 use redis::{Cmd, IntegerReplyOrNoOp, RedisError, Value, from_redis_value, parse_redis_value_async, pipe};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use super::Server;
+use super::{Server, scan};
 use crate::acl::pattern;
 use crate::{ValkeyError, key_prefix};
 
@@ -15,8 +15,10 @@ impl Server {
     const TRANSFER_COUNT: usize = 100;
 
     pub async fn export_keys(&self, namespace: &str, omits: impl Fn(&[u8]) -> bool, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, ValkeyError> {
-        let (prefix, pattern) = (key_prefix(namespace), pattern(namespace));
-        let batches = self.scan(&pattern, Self::TRANSFER_COUNT).map_err(ValkeyError::command("SCAN"));
+        let mut connection = self.0.clone();
+        let prefix = key_prefix(namespace);
+        let keys = scan(&mut connection, &pattern(namespace), Self::TRANSFER_COUNT).map_err(ValkeyError::command("SCAN"));
+        let batches = keys.try_chunks(Self::TRANSFER_COUNT).map_err(|TryChunksError(_, source)| source);
         let exporting = batches.try_fold((output, 0), async |(output, exported), keys| {
             let names = keys.iter().filter_map(|key| key.strip_prefix(prefix.as_bytes())).filter(|name| !omits(name)).collect::<Vec<_>>();
             let entries = self.entries(&prefix, &names).await?;

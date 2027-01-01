@@ -1,11 +1,12 @@
 use jiff::civil::Date;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 use zirbana::reference::{Address, EnvironmentAddress};
 
 use super::{choice, describe, operations};
 use crate::DeploymentError;
+use crate::errors::failure::report;
 use crate::images::ImageReport;
 use crate::observation::cost;
 use crate::plan::drift;
@@ -25,8 +26,8 @@ pub struct BillingPeriod {
     pub until: Date,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+#[report(derive_more::Display, derive_more::From)]
+#[serde(tag = "kind", content = "value")]
 pub enum RotateReport {
     Plan(Plan),
     Rotated(Rotated),
@@ -55,26 +56,21 @@ operations! {
         undeclared: bool,
     } = |operator| operator.account_objects(undeclared) => drift::Inventory, "List objects visible in the environment's configured accounts";
 
-    cost: Read Cost(environment) {
-        #[command(flatten)]
-        billed: Option<BillingPeriod>,
-    } = |operator| operator.costs(billed.map(|BillingPeriod { from, until }| from..until)) => cost::Report, "Report provider catalog tariffs and optional account billing evidence";
+    cost: Read Cost(environment)[billed = Option<BillingPeriod>] = |operator| operator.costs(billed.map(|BillingPeriod { from, until }| from..until)) => cost::Report,
+        "Report provider catalog tariffs and optional account billing evidence";
 
     images: Replace Images(Target::Local) {
         #[arg(long, help = "Remove the images nothing needs. Without it, they are listed")]
         apply: bool,
     } = |context| context.images(apply) => ImageReport, "Show why each image of the backend stays in its registry, and remove those nothing needs";
 
-    rotate: Change Rotate(environment) {
+    rotate: Change Rotate(environment)[course = Course] {
         #[arg(long, help = "Resume or retrieve the recorded rotation by ID")]
         id: Option<Uuid>,
         #[arg(long, help = "Carry the plan out")]
         apply: bool,
         #[arg(long, help = "Let the programs that the plan names stop while they get their new login")]
         interrupt: bool,
-        #[command(flatten)]
-        #[serde(default)]
-        course: Course,
     } = |operator| async {
         let requested = Requested { course, id, interrupt };
         Ok::<(RotateReport, Vec<_>), DeploymentError>(if apply {

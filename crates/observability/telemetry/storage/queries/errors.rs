@@ -11,28 +11,27 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use super::{Line, Page, Query, severity_name};
+use super::{Page, Query, field, line, phrase, severity_name};
 use crate::ServiceIdentity;
 use crate::signals::attributes::{attribute, text};
 use crate::signals::{Severity, timestamp};
 use crate::storage::database::UnixNanos;
-use crate::storage::stack_traces::StackTrace;
 use crate::storage::{StoreError, TelemetryStore};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ErrorFilter {
-    pub trace: Option<Uuid>,
-    pub severity: Option<Severity>,
-    pub contains: Option<String>,
-    pub baseline: Option<String>,
+    pub trace: Option<Uuid> = None,
+    pub severity: Option<Severity> = None,
+    pub contains: Option<String> = None,
+    pub baseline: Option<String> = None,
 }
 
 impl ErrorFilter {
     pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<ErrorGroup>, StoreError> {
         let (mut snapshot, selection) = store.select(query, now, query.after).await?;
-        let groups = sqlx::query(include_str!("errors.sql")).bind(Json(&selection)).bind(query.filter.severity.map(|least| least as i32));
+        let groups = sqlx::query(include_str!("errors.sql")).bind(Json(&selection)).bind(query.filter.severity.map(|least| least as i32)).bind(query.filter.contains.as_deref().map(phrase));
         selection.page_of_rows(&groups.fetch_all(&mut *snapshot).await?)
     }
 }
@@ -44,7 +43,7 @@ pub struct ErrorGroup {
     #[sqlx(flatten)]
     pub service: ServiceIdentity,
     #[serde(flatten)]
-    #[sqlx(flatten)]
+    #[sqlx(json)]
     pub exception: Exception,
     pub name: Option<String>,
     pub severity: Option<i32>,
@@ -69,24 +68,24 @@ impl fmt::Display for ErrorGroup {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = self.exception.kind.as_deref().or_else(|| severity_name(self.severity?)).unwrap_or("failed");
         let first = Some(self.first).filter(|first| *first < self.last);
-        Line::new(out)
-            .with([self.last])
-            .with([kind])
-            .with(&self.name)
-            .with(self.exception.message.as_deref().map(serde_json::Value::from))
-            .with([self.exception.place()])
-            .with(self.exception.kind.as_ref().map(|_| format!("{} span events and {} log records", self.span_events, self.log_records)))
-            .with(self.baseline.map(|earlier| if earlier == 0 { "new".to_owned() } else { format!("{earlier} in the baseline") }))
-            .with([&self.service])
-            .field("first", first)
-            .field("deployment", self.first_deployment.as_ref().filter(|_| first.is_some()))
-            .field("trace", self.latest_trace.as_ref())
-            .end()
+        out.write_str(&line([
+            Some(self.last.to_string()),
+            Some(kind.to_owned()),
+            self.name.clone(),
+            self.exception.message.as_deref().map(|message| serde_json::Value::from(message).to_string()),
+            Some(self.exception.place()),
+            self.exception.kind.as_ref().map(|_| format!("{} span events and {} log records", self.span_events, self.log_records)),
+            self.baseline.map(|earlier| if earlier == 0 { "new".to_owned() } else { format!("{earlier} in the baseline") }),
+            Some(self.service.to_string()),
+            field("first", first),
+            field("deployment", self.first_deployment.as_ref().filter(|_| first.is_some())),
+            field("trace", self.latest_trace.as_ref()),
+        ]))
     }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "TelemetryException"))]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exception {
     pub kind: Option<String>,
     pub function: Option<String>,
@@ -100,10 +99,10 @@ impl Exception {
         let read = |key| text(attributes, key).map(str::to_owned);
         let code = |key| read(key).or_else(|| text(context, key).map(str::to_owned));
         let stacktrace = text(attributes, EXCEPTION_STACKTRACE);
-        let printed = stacktrace.or(body).and_then(StackTrace::read).unwrap_or_default();
-        let (kind, message) = (read(EXCEPTION_TYPE).or_else(|| printed.kind.map(str::to_owned)), read(EXCEPTION_MESSAGE).or(printed.message));
+        let printed = stacktrace.or(body).and_then(Self::printed).unwrap_or_default();
+        let (kind, message) = (read(EXCEPTION_TYPE).or(printed.kind), read(EXCEPTION_MESSAGE).or(printed.message));
         let is_thrown = kind.is_some() || message.is_some() || stacktrace.is_some();
-        is_thrown.then(|| Self { kind, function: code(CODE_FUNCTION_NAME), file: code(CODE_FILE_PATH), frame: printed.frame.map(str::to_owned), message })
+        is_thrown.then(|| Self { kind, function: code(CODE_FUNCTION_NAME), file: code(CODE_FILE_PATH), frame: printed.frame, message })
     }
 
     pub fn place(&self) -> String { [&self.function, &self.file, &self.frame].into_iter().flatten().join(" ") }
@@ -113,9 +112,8 @@ impl Exception {
 pub(in crate::storage) struct ErrorRow {
     at: UnixNanos,
     name: Option<String>,
-    message: Option<String>,
-    identity: Option<String>,
-    deployment: Option<String>,
+    exception: Exception,
+    identity: Option<Uuid>,
 }
 
 impl ErrorRow {
@@ -128,23 +126,17 @@ impl ErrorRow {
     }
 
     pub(in crate::storage) fn from_span(resource: &[KeyValue], span: &Span, ended: Timestamp) -> Vec<Self> {
-        let failure = |at, exception| Self::new(resource, at, nonempty(&span.name), exception);
         let exceptions = span.events.iter().filter(|event| event.name == "exception");
-        let mut failures =
-            exceptions.filter_map(|event| Some(failure(timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes, None)?))).collect::<Vec<_>>();
-        if failures.is_empty() && is_failed(span) {
-            let message = span.status.as_ref().and_then(|status| nonempty(&status.message));
-            failures.push(failure(ended, Exception { message, ..Exception::default() }));
-        }
-        failures
+        let thrown = exceptions.filter_map(|event| Some((timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes, None)?))).collect_vec();
+        let message = || span.status.as_ref().and_then(|status| nonempty(&status.message));
+        let unexplained = (thrown.is_empty() && is_failed(span)).then(|| (ended, Exception { message: message(), ..Exception::default() }));
+        thrown.into_iter().chain(unexplained).sorted_by_key(|(at, _)| *at).map(|(at, exception)| Self::new(resource, at, nonempty(&span.name), exception)).collect()
     }
 
     fn new(resource: &[KeyValue], at: Timestamp, name: Option<String>, exception: Exception) -> Self {
-        let program = ServiceIdentity::read(resource).program();
-        let (deployment, message) = (program.deployment.clone(), exception.message.clone());
-        let place = (ServiceIdentity { deployment: None, ..program }, Exception { message: None, ..exception });
-        let identity = place.1.kind.is_some().then(|| serde_json::to_string(&place).ok()).flatten();
-        Self { at: at.into(), name, message, identity, deployment }
+        let program = ServiceIdentity { deployment: None, ..ServiceIdentity::read(resource).program() };
+        let place = exception.kind.as_ref().and_then(|kind| serde_json::to_vec(&(program, kind, exception.place())).ok());
+        Self { at: at.into(), name, exception, identity: place.map(|place| Uuid::new_v5(&Uuid::nil(), &place)) }
     }
 }
 

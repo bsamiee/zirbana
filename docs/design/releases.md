@@ -52,7 +52,7 @@ import { app, environment, machine, node, override, ssh } from 'zirbana';
 
 const api = app('api', node('./api'), { processes: { web: { port: 8080 } } });
 
-environment('production', machine('web', ssh({ host: '203.0.113.7' })), override(api, {
+environment('production', machine('web', ssh('203.0.113.7')), override(api, {
     rollout: { steps: [0.1, 0.5], bake: { time: '10m', within: '2h', limits: { errors: 0.01, latency: 0.2, restarts: 1 } } },
 }));
 ```
@@ -202,7 +202,7 @@ Controllers that take over a run without a worker go on with the release that ru
 
 SDK operations and MCP tools return `OperationResult` with status `completed` and a result or `failed` and a failure. Failures include a class, message, cancellation flag, diagnostics and any suggested call or partial result. Each entry in `failure.diagnostics` gives one message, its `position` when known and its `related` positions. A related file and line can appear even when the primary position is unknown. CLI `apply --json` writes the report's value directly to standard output.
 
-`ApplyReport` has `kind` and `value`. A detached or handed-off request returns `receipt` with `id` and `environment`. A deployment returns `applied` or can fail with a `partialPlan`. Saved removals and restores return `removed`, `archiveRemoved`, `restored` or `formerDataRemoved` according to the operation. Within `restored`, a `kind` of `data`, `server` or `hosted` says what came back, and `withdrawn` that a server stays as it was. `rollback`, `repeat`, `destroy`, `promote` and `backup remove` return the plan itself. With `--apply --json`, the CLI prints the `ApplyReport` of what it applied. `delivery` reports it as the `value` of a report whose `kind` is `applied`. Every error inside a report, such as those in `failures` and `unfinished` of a deployment, has the form of a failure too. Every plan says under `origin` where its versions come from. Those of `rollback` and `promote`, and of a delivery from another environment, list under `apps` which release each app goes `from` and `to`.
+`ApplyReport` has `kind` and `value`. A detached or handed-off request returns `receipt` with `id` and `environment`. A deployment returns `applied` or can fail with a `partialPlan`. Saved removals return `removed`, `archiveRemoved` or `formerDataRemoved`. A restore of data returns `restored`, also when somebody gave it up. One at a supplier returns `hostedRestored`, and `hostedWithdrawn` when its server stays as it was. `rollback`, `repeat`, `destroy`, `promote` and `backup remove` return the plan itself. With `--apply --json`, the CLI prints the `ApplyReport` of what it applied. `delivery` reports it as the `value` of a report whose `kind` is `applied`. Every error inside a report, such as those in `failures` and `unfinished` of a deployment, has the form of a failure too. Every plan says under `origin` where its versions come from. Those of `rollback` and `promote`, and of a delivery from another environment, list under `apps` which release each app goes `from` and `to`.
 
 Read `failure.run` for the `id` and `environment` when `apply` fails after retaining the inputs. A failed submission can leave recording of the run unconfirmed. Look up that ID before submitting again. Read `failure.partial` for a partial report or receipt. Use `run follow` for a running worker and `run resume` if the worker failed to start. If it ended, `failure.next` has the call that goes on. If the client loses the reply before decoding the result, use the identity from the first `run` progress event when available.
 
@@ -212,7 +212,7 @@ Live `runEvent` notifications and stored events share `attempt`, `sequence`, `at
 
 For [MCP](../../crates/infrastructure/mcp/README.md), pass a progress token to receive `_meta["zirbana/progress"]`. The `run` notification gives the run ID and environment. Use `runEvent.sequence` for replay. The MCP progress counter starts over on each call. In run reports, events and notifications, [suggested calls](../../crates/infrastructure/mcp/README.md#03-failures) use the tool name and the directory of the current call.
 
-MCP queues up to 1,024 progress updates per call. If the queue fills or notification delivery fails, the server sets `_meta["zirbana/progressIncomplete"]` to `true` on the tool result. Give `run-follow` the same `id` and `environment`. Set `after` to the last sequence before the gap, or zero if you received none. Its report has every stored event, also if notifications fall behind again.
+MCP sends every progress update of a call before its result. After a lost connection, give `run-follow` the same `id` and `environment`. Set `after` to the last sequence you received, or zero if you received none. Its report has every stored event.
 
 `phase.status` distinguishes `waiting`, `started`, `submitted`, `completed`, `failed` and `withheld`. A start identifies the request and whether it resumed. Processes that a release changes start with it, once the data and servers they need are there. Waiting and withheld changes map each producer they still need to the reason in `needs`. A waiting change can also give a delay in `retryIn`.
 
@@ -320,7 +320,7 @@ For a whole-environment release, a named run or GitHub production promotion reco
 
 Controller leaders need the last whole release's inputs for periodic duties. If they are missing or unreadable, the leader reports the problem and can still dispatch new deployments. For missing inputs, run `zirbana apply production` from the checkout you intend to deploy.
 
-`controller status` names the leader and gives each machine a `state`. A `reported` machine has its running `engine`, with the `trial` of another one that it tries or refused, what was `requested` of it, its last contact by the clock of the store and whether that is recent enough to be `active`. An `enrolled` one has yet to report, and a `moved` one needs reinstallation at the new store. An `unread` one reports in the format of another engine version. Reinstall after moving state. A controller stays enrolled when its machine gets another [name](definition.md#021-aliases). `controller remove` withdraws enrollment and removes the installation when reachable. An unreachable machine can retain the service.
+`controller status` names the leader and gives each machine a `state`. A `reported` machine has its running `engine`, with the `trial` of another one that it tries or refused, what was `requested` of it, its last contact by the clock of the store and its `role`: `leader`, `standby`, or `offline` when that contact is more than a lease ago. An `enrolled` one has yet to report, and a `moved` one needs reinstallation at the new store. An `unread` one reports in the format of another engine version. Reinstall after moving state. A controller stays enrolled when its machine gets another [name](definition.md#021-aliases). `controller remove` withdraws enrollment and removes the installation when reachable. An unreachable machine can retain the service.
 
 Enrolled controllers follow their machines. When a machine has a new server, by a [replacement](machines.md#07-loss) or an `apply`, the leader installs its controller there again. It waits for the end of that `apply`, as the definition in force leads to the former server until then. It takes its own engines and definition, copies of its own credential file and workspace to the paths of the former installation, and the limits stated there
 
@@ -375,8 +375,8 @@ To generate a workflow without evaluating the definition, pass `--no-definition`
 import { app, backend, environment, files, machine, postgresStore, ssh } from 'zirbana';
 import { github } from 'zirbana/github';
 
-const production = environment('production', machine('web', ssh({ host: '203.0.113.7', user: 'deploy' })));
-const staging = environment('staging', machine('preview', ssh({ host: '203.0.113.8', user: 'deploy' })));
+const production = environment('production', machine('web', ssh('203.0.113.7', { user: 'deploy' })));
+const staging = environment('staging', machine('preview', ssh('203.0.113.8', { user: 'deploy' })));
 
 export default backend('shop', app('site', files('./public')), production, staging, {
     state: postgresStore('postgresql://deploy@db.example.com/state'),
@@ -421,7 +421,7 @@ If production has another branch than the default one, commit the workflow file 
 
 Plan, deployment and maintenance jobs need access to the same [state](definition.md#05-stores) and to systems they read or change. For the PostgreSQL example, supply `PGPASSWORD` and `ZIRBANA_ROOT_KEY` on each runner or as GitHub Actions secrets available to each job. Only the `delivery` step imports these secrets. An unset or empty secret leaves the runner's value in place. A separate S3 bucket can hold [backups](backup-and-movement.md).
 
-With shared state, jobs can run on different machines. The plan job keeps its plan in production state, sealed to the state readers. It ends with the release of that plan, or with the delivery record when the workflow run ends without a release. Maintenance removes a plan without a record after 30 days, as GitHub waits no longer for an approval. Without `state`, every job and reporting retry needs the same persistent `~/.zirbana/store`. The workflow output alone cannot carry a local deployment to a fresh runner.
+With shared state, jobs can run on different machines. The plan job keeps its plan in production state, sealed to the state readers. It ends with the delivery record. Maintenance removes a plan without a record after 30 days, as GitHub waits no longer for an approval. Without `state`, every job and reporting retry needs the same persistent `~/.zirbana/store`. The workflow output alone cannot carry a local deployment to a fresh runner.
 
 Each job requests `id-token: write` for GitHub OIDC. Configure the supplier to trust the GitHub environments that need access, by the subject `repo:<owner>/<repo>:environment:<name>`. Repositories created, renamed or transferred after 15 July 2026 have their IDs in it: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<name>`. Set Actions variables for AWS (`AWS_ROLE_ARN`, `AWS_REGION`), Google Cloud (`GOOGLE_WORKLOAD_IDENTITY_PROVIDER`), Azure (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`), Doppler (`DOPPLER_SERVICE_IDENTITY_ID`) or OpenBao (`BAO_ADDR`, `BAO_JWT_ROLE`). Supply other [credentials](security.md) separately.
 
@@ -433,7 +433,7 @@ Options of the command, of MCP or of an SDK choose the environment, branch and p
 
 Production delivery reads the branch head again after planning and just before applying. A stale plan or a moved head detected there stops promotion with status 75. A later push can arrive while the reviewed commit is still deploying. That deployment can finish before the newer one starts. A [rollback hold](#05-rollback) blocks new production plans and promotions until `zirbana release resume production`.
 
-Generated workflows queue the jobs of each environment, maintenance and individual pull requests separately. Of the jobs that wait for an environment, GitHub keeps the newest and cancels the others. When a newer commit arrives, reject an older run that waits for approval, as its promotion would stop with status 75. Outside Actions, `delivery` and `delivery promote` use the production branch head. Running either command again can deploy a newer commit. Direct promotions and previews create no Actions delivery record or GitHub deployment. Retiring a preview still updates its recorded deployments.
+Generated workflows queue the jobs of each environment, maintenance and individual pull requests separately. Of the jobs that wait for an environment, GitHub keeps the newest and cancels the others. When a newer commit arrives, reject an older run that waits for approval, as its promotion would stop with status 75. Outside Actions, `delivery` and `delivery promote` use the production branch head. Running either command again can deploy a newer commit. Direct promotions and previews create no Actions delivery record or GitHub deployment. When their release waits, as for a person, they end with status 0 and say what it waits for. Retiring a preview still updates its recorded deployments.
 
 ### [06.1]-[PREVIEWS]
 
@@ -471,7 +471,7 @@ Run `zirbana delivery report` to retry outstanding plan comments and statuses wi
 
 After a lost reply, delivery [searches GitHub](../../crates/infrastructure/code-hosts/README.md#02-delivery) for the comment, deployment or status without posting again. Each search looks up to four times over seven seconds. A later attempt repeats the search and posts only after four complete misses. A duplicate can appear if GitHub takes longer to show the original.
 
-Rerunning the plan job with the same Actions run ID, commit and pull request retries any pending comment. The job replaces a partial plan with a fresh one. It reuses a complete plan and shows the saved comment or a link to the original plan in the summary.
+Rerunning the plan job with the same Actions run ID, commit and pull request retries any pending comment. The job replaces a partial plan with a fresh one. It reuses a complete plan, and its summary links to the attempt that made it.
 
 While a complete plan awaits deployment, a rerun can continue it. Maintenance follows the newer recorded attempt. Once a deployment has begun, it belongs to its attempt:
 - "Re-run all jobs" plans again and deploys under a new GitHub deployment

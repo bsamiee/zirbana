@@ -3,8 +3,7 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build } from "#values";
-import type * as values from "#values";
+import * as values from "#values";
 
 /** Image and network of a Compute Engine instance to create. */
 export type Launch = {
@@ -35,12 +34,9 @@ export type ComputeOptions = {
 };
 
 /** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
-export interface Compute extends values.Declared<"google.compute"> {}
-
-/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
-function compute(options: ComputeOptions): Compute;
+function compute(options: ComputeOptions): definition.Capacity;
 function compute(...stated: unknown[]): unknown {
-    return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
+    return values.build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
 }
 
 export type FilestoreOptions = {
@@ -69,12 +65,9 @@ export type FilestoreOptions = {
 };
 
 /** Filestore instance in a Google Cloud project. */
-export interface Filestore extends values.Declared<"google.filestore"> {}
-
-/** Filestore instance in a Google Cloud project. */
-function filestore(options: FilestoreOptions): Filestore;
+function filestore(options: FilestoreOptions): definition.FilesystemSource;
 function filestore(...stated: unknown[]): unknown {
-    return build({"builder":"google.filestore","kind":"FilesystemSource","tag":"google.filestore"}, stated);
+    return values.build({"builder":"google.filestore","kind":"FilesystemSource","tag":"google.filestore"}, stated);
 }
 
 export type CloudSqlOptions = {
@@ -90,23 +83,17 @@ export type CloudSqlOptions = {
 };
 
 /** Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-export interface CloudSql extends values.Declared<"google.cloudSql"> {}
-
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files. */
-function cloudSql(options: CloudSqlOptions): CloudSql;
+function cloudSql(options: CloudSqlOptions): definition.HostedService;
 function cloudSql(...stated: unknown[]): unknown {
-    return build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
+    return values.build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
 }
 
 export type VpcOptions = { readonly credential?: string };
 
 /** Google Cloud VPC network of a project. Each of its subnets states a region. */
-export interface Vpc extends values.Declared<"google.vpc"> {}
-
-/** Google Cloud VPC network of a project. Each of its subnets states a region. */
-function vpc(project: string, options?: VpcOptions): Vpc;
+function vpc(project: string, options?: VpcOptions): definition.NetworkProvider;
 function vpc(...stated: unknown[]): unknown {
-    return build({"arguments":["project"],"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc"}, stated);
+    return values.build({"arguments":["project"],"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc"}, stated);
 }
 
 export type SecretManagerOptions = {
@@ -118,17 +105,14 @@ export type SecretManagerOptions = {
     readonly version?: string;
 };
 
-/** A Google Secret Manager version holding a JSON object of string values. */
-export interface SecretManager extends values.Declared<"google.secretManager"> {}
-
 /**
  * A Google Secret Manager version holding a JSON object of string values.
  *
  * @param secret Full secret resource name, such as projects/my-project/secrets/application.
  */
-function secretManager(secret: string, options?: SecretManagerOptions): SecretManager;
+function secretManager(secret: string, options?: SecretManagerOptions): definition.SecretSource;
 function secretManager(...stated: unknown[]): unknown {
-    return build({"arguments":["secret"],"builder":"google.secretManager","kind":"SecretSource","tag":"google.secretManager"}, stated);
+    return values.build({"arguments":["secret"],"builder":"google.secretManager","kind":"SecretSource","tag":"google.secretManager"}, stated);
 }
 
 export type StorageOptions = {
@@ -136,17 +120,14 @@ export type StorageOptions = {
     readonly credential?: string;
 };
 
-/** Existing Google Cloud Storage bucket. */
-export interface Storage extends values.Declared<"google.storage"> {}
-
 /**
  * Existing Google Cloud Storage bucket.
  *
  * @param bucket Provider-assigned bucket name.
  */
-function storage(bucket: string, options?: StorageOptions): Storage;
+function storage(bucket: string, options?: StorageOptions): definition.Store;
 function storage(...stated: unknown[]): unknown {
-    return build({"arguments":["bucket"],"builder":"google.storage","kind":"Store","tag":"google.storage"}, stated);
+    return values.build({"arguments":["bucket"],"builder":"google.storage","kind":"Store","tag":"google.storage"}, stated);
 }
 
 export type DnsOptions = {
@@ -164,17 +145,14 @@ export type DnsOptions = {
     readonly protect?: boolean;
 };
 
-/** Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain. */
-export interface Dns extends values.Declared<"google.dns"> {}
-
 /**
  * Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function dns(domain: string, options: DnsOptions): Dns;
+function dns(domain: string, options: DnsOptions): definition.Zone;
 function dns(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"google.dns","identity":["id","zone"],"kind":"Zone","tag":"google.dns"}, stated);
+    return values.build({"arguments":["id"],"builder":"google.dns","converted":{"id":{"address":"zone"}},"kind":"Zone","tag":"google.dns"}, stated);
 }
 
 export const google = { compute, filestore, cloudSql, vpc, secretManager, storage, dns };

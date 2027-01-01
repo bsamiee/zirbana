@@ -1,7 +1,8 @@
 #![feature(default_field_values)]
 #![cfg_attr(any(feature = "receive", all(feature = "export", feature = "storage")), feature(error_reporter))]
-#![cfg_attr(feature = "prometheus", feature(once_cell_try))]
-#![cfg_attr(feature = "storage", feature(impl_restriction, type_changing_struct_update))]
+#![cfg_attr(any(feature = "export", feature = "prometheus"), feature(once_cell_try))]
+#![cfg_attr(feature = "signals", feature(impl_restriction))]
+#![cfg_attr(feature = "storage", feature(type_changing_struct_update))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -9,7 +10,6 @@
 pub mod export;
 #[expect(clippy::same_name_method, reason = "serde gives the functions of a `remote` type the names of its traits' methods")]
 mod histogram;
-#[cfg(feature = "signals")]
 pub mod metrics;
 #[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
 mod payload;

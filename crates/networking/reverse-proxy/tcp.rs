@@ -1,4 +1,5 @@
-use core::{net::SocketAddr, time::Duration};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::{num::NonZero, time::Duration};
 use std::io;
 use std::sync::nonpoison::Mutex;
 
@@ -11,11 +12,13 @@ use tokio::time::{Instant, sleep, timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Upstream {
     Awaited,
     At(SocketAddr),
+    Local(NonZero<u16>),
+    #[default]
     Gone,
 }
 
@@ -58,21 +61,26 @@ impl Dialer {
         let mut upstream = self.upstream.clone();
         loop {
             let current = *upstream.borrow_and_update();
-            match current {
-                Upstream::Awaited => upstream.changed().await.ok()?,
-                Upstream::At(address) => tokio::select! {
-                    connection = self.dial(address) => break connection,
-                    Ok(()) = upstream.changed() => (),
-                },
+            let addresses = match current {
+                Upstream::Awaited => {
+                    upstream.changed().await.ok()?;
+                    continue;
+                }
+                Upstream::At(address) => vec![address],
+                Upstream::Local(port) => [IpAddr::from(Ipv4Addr::LOCALHOST), Ipv6Addr::LOCALHOST.into()].map(|address| SocketAddr::new(address, port.get())).to_vec(),
                 Upstream::Gone => break None,
+            };
+            tokio::select! {
+                connection = self.dial(&addresses) => break connection,
+                Ok(()) = upstream.changed() => (),
             }
         }
     }
 
-    async fn dial(&self, address: SocketAddr) -> Option<TcpStream> {
+    async fn dial(&self, addresses: &[SocketAddr]) -> Option<TcpStream> {
         const RETRY_INTERVAL: Duration = Duration::from_millis(50);
         loop {
-            match TcpStream::connect(address).await {
+            match TcpStream::connect(addresses).await {
                 Ok(server) => {
                     self.refusals.lock().outage = None;
                     break Some(server);

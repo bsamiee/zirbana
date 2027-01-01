@@ -1,16 +1,16 @@
-use core::{iter, mem};
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use futures::stream::{self, StreamExt, TryStreamExt};
-use itertools::{Either, Itertools};
+use futures::stream::{self, StreamExt};
+use itertools::Itertools;
 use serde::Deserialize;
-use sqlx::{AssertSqlSafe, FromRow, PgConnection, types::Json};
+use sqlx::{AssertSqlSafe, PgConnection, types::Json};
 
-use super::{Acquisition, Contents, Refusal, ServerSpec, Tenancy, Tenants};
+use super::{Acquisition, DatabaseSpec, Refusal, ServerSpec, Tenancy, Tenants};
 use crate::extensions::{self, ExtensionChange};
-use crate::ownership::{Claim, unowned};
-use crate::roles::{Client, Role, RoleEntry, RoleRequest, connection_limits::Capacity, privileges::Grantees};
+use crate::ownership::Claim;
+use crate::roles::{Role, RoleEntry, RoleRequest, connection_limits::Capacity, privileges::Grantees};
 use crate::schema::{self, versions::Records};
 use crate::server::Server;
 use crate::{errors::PostgresError, installation::OLDEST_MAJOR, installation::RoleNames, replication};
@@ -19,7 +19,7 @@ use crate::{errors::PostgresError, installation::OLDEST_MAJOR, installation::Rol
 
 #[derive(Debug, Default)]
 pub struct LiveState {
-    pub administrator: Option<String>,
+    pub administrator: String,
     pub capacity: Capacity,
     pub library_paths: BTreeMap<String, String>,
     pub roles: BTreeMap<String, Result<Role, Refusal>>,
@@ -28,25 +28,29 @@ pub struct LiveState {
     pub unread: BTreeMap<Subject, PostgresError>,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct ClusterCatalog {
-    pub(crate) major: i32,
-    pub(crate) max_connections: i32,
-    pub(crate) reserved_connections: i32,
-    #[sqlx(json)]
+    pub(crate) major: u16,
+    pub(crate) max_connections: u32,
+    pub(crate) reserved_connections: u32,
+    #[serde(default)]
     pub(crate) library_paths: BTreeMap<String, String>,
-    #[sqlx(json)]
+    #[serde(default)]
     pub(crate) databases: BTreeMap<String, Database>,
-    #[sqlx(json)]
+    #[serde(default)]
     pub(crate) roles: BTreeMap<String, RoleEntry>,
 }
 
 impl ClusterCatalog {
+    const QUERY: &str = include_str!("catalog.sql");
+
+    pub(crate) fn with_passwords() -> String { Self::QUERY.replace("pg_roles", "pg_authid") }
+
     pub(crate) fn owns_role(&self, role: &str) -> bool { self.roles.get(role).is_some_and(|entry| entry.claim == Claim::Own) }
 
     pub(crate) fn own_role(&mut self, role: &str) -> Result<Option<RoleEntry>, PostgresError> {
         let entry = self.roles.remove(role);
-        entry.as_ref().is_none_or(|entry| entry.claim == Claim::Own).then_some(entry).ok_or_else(|| unowned("role", role))
+        entry.as_ref().is_none_or(|entry| entry.claim == Claim::Own).then_some(entry).ok_or_else(|| Refusal::Unowned.of(Subject::Role(role.to_owned())))
     }
 
     pub(super) fn claim(&self, database: &str, roles: &RoleNames) -> Option<Claim> {
@@ -93,13 +97,7 @@ pub enum TempFileLimit {
 }
 
 impl TempFileLimit {
-    pub(super) fn satisfies(self, desired: Option<i32>) -> bool {
-        match (self, desired) {
-            (Self::Unset, None) => true,
-            (Self::Kibibytes(current), Some(limit)) => [limit, limit / 2].contains(&current),
-            (Self::Unset | Self::Kibibytes(_) | Self::Other, _) => false,
-        }
-    }
+    pub(super) fn satisfies(self, desired: Option<i32>) -> bool { desired.map_or(self == Self::Unset, |limit| [limit, limit / 2].map(Self::Kibibytes).contains(&self)) }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -122,17 +120,12 @@ impl SchemaState {
 impl Server<'_> {
     pub async fn observe(&self, spec: &ServerSpec<'_>) -> Result<LiveState, PostgresError> {
         let tenancy = Tenancy::new(spec);
-        let issued = spec.issued_logins().map(|login| (login.user, login)).collect::<BTreeMap<_, _>>();
-        let groups = spec.clients.iter().flat_map(Client::logins).filter_map(|login| login.principal.group()).flat_map(RoleNames::groups);
-        let known_roles = tenancy.roles.keys().copied().chain(groups).chain(issued.keys().copied()).collect::<BTreeSet<_>>();
-        let compared_roles = known_roles.iter().copied().chain(issued.values().map(|login| login.principal.role())).unique().collect::<Vec<_>>();
-        let known_databases = tenancy.databases.keys().copied().collect::<Vec<_>>();
-        let requests = known_roles.iter().map(|&name| RoleRequest { name, databases: tenancy.users(name), ..issued.get(name).map_or_default(|login| login.request()) }).collect::<Vec<_>>();
-        let reading = self.with_cluster(self.administrator.database, async |connection| Ok(self.catalog(connection, &known_databases, &compared_roles, &requests).await?));
+        let (databases, roles) = (tenancy.databases.keys().copied().collect::<Vec<_>>(), tenancy.roles.iter().map(|(name, role)| role.request(name)).collect::<Vec<_>>());
+        let reading = self.with_cluster(self.administrator.database, async |connection| Ok(self.catalog(connection, &databases, &roles).await?));
         let (cluster, free_bytes) = tokio::join!(reading, self.free_bytes());
-        let (mut cluster, free_bytes) = (cluster?, free_bytes?);
+        let (cluster, free_bytes) = (cluster?, free_bytes?);
         let unsupported = || PostgresError::refused("server", format_args!("runs PostgreSQL {}, where {OLDEST_MAJOR} is the oldest version it can have", cluster.major));
-        (cluster.major >= i32::from(OLDEST_MAJOR.get())).ok_or_else(unsupported)?;
+        (cluster.major >= OLDEST_MAJOR.get()).ok_or_else(unsupported)?;
 
         let present = spec.databases.iter().filter_map(|database| Some((database, cluster.claim(database.name, database.roles)?)));
         let foreign = present.clone().filter(|(database, claim)| match database.acquisition {
@@ -143,49 +136,49 @@ impl Server<'_> {
         let foreign = foreign.map(|(database, _)| database.name).collect::<BTreeSet<_>>();
         let adopting = present.filter(|(database, _)| matches!(database.acquisition, Acquisition::Adopt(_)) && !foreign.contains(database.name));
         let adopted = adopting.flat_map(|(database, _)| database.roles.iter()).filter(|role| *role != self.administrator.user).collect::<BTreeSet<_>>();
-        let ours = known_roles.iter().copied().filter(|role| cluster.roles.get(*role).is_some_and(|entry| entry.is_ours(role, &adopted))).collect::<BTreeSet<_>>();
-        let inspecting = stream::iter(&cluster.databases).map(async |(name, entry)| {
-            let tenants = tenancy.databases.get(name.as_str()).filter(|tenants| tenants.is_used() && !foreign.contains(name.as_str()));
-            let inspected = OptionFuture::from(tenants.map(|tenants| self.observe_database(name, tenants, &cluster, entry, &ours))).await.transpose();
-            let (database, failure) = inspected.map_or_else(|failure| (None, Some((Subject::Database(name.clone()), failure))), |database| (database, None));
-            ((name.clone(), database.unwrap_or_else(|| entry.clone())), failure)
+        let ours = cluster.roles.iter().filter(|(role, entry)| entry.is_ours(role, &adopted)).map(|(role, _)| role.as_str()).collect::<BTreeSet<_>>();
+        let inspecting = stream::iter(&tenancy.databases).map(async |(&name, tenants)| {
+            let entry = cluster.databases.get(name);
+            let inspected = match entry {
+                Some(entry) if tenants.is_used() && !foreign.contains(name) => self.observe_database(name, tenants, &cluster, entry, &ours).await.map(|(database, changes)| (Some(database), changes)),
+                Some(entry) => Ok((Some(entry.clone()), None)),
+                None => self.initial_extensions(name, tenants, &cluster.library_paths).await.map(|changes| (None, changes)),
+            };
+            let ((database, changes), failure) = inspected.map_or_else(|failure| ((entry.cloned(), None), Some((Subject::Database(name.to_owned()), failure))), |inspected| (inspected, None));
+            (database.map(|database| (name.to_owned(), database)), changes.map(|changes| (name.to_owned(), changes)), failure)
         });
-        let (databases, uninspected): (BTreeMap<String, Database>, Vec<_>) = inspecting.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
+        let (databases, extension_changes, uninspected): (Vec<_>, Vec<_>, Vec<_>) = inspecting.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().multiunzip();
 
-        let declared = tenancy.databases.iter().filter_map(|(&name, tenants)| Some((name, tenants.manager?.contents()?)));
-        let extended = declared.filter(|(name, contents)| !contents.extensions.is_empty() && !foreign.contains(name)).collect::<Vec<_>>();
-        let (extension_changes, unresolved): (_, Vec<_>) = self.extension_changes(&extended, &databases).await?.into_iter().partition_map(|(database, changes)| match changes {
-            Ok(changes) => Either::Left((database, changes)),
-            Err(failure) => Either::Right((Subject::Database(database), failure)),
-        });
-
-        let identifying = stream::iter(mem::take(&mut cluster.roles).into_iter().filter(|(name, _)| known_roles.contains(name.as_str()))).map(async |(name, entry)| {
-            let (login, databases) = (issued.get(name.as_str()), tenancy.users(&name));
-            let password = login.map(|login| login.password).or_else(|| spec.credentials.get(name.as_str()).copied());
-            let own = login.filter(|login| login.principal.group().is_none()).map(|login| login.database);
+        let ClusterCatalog { max_connections, reserved_connections, library_paths, roles, .. } = cluster;
+        let identifying = stream::iter(roles).map(async |(name, entry)| {
+            let password = tenancy.roles.get(name.as_str()).and_then(|role| role.password);
             match self.observe_role(&name, entry, password, &adopted).await {
                 Ok(role) => Ok((name, role)),
-                Err(failure) => Err(attributed(&name, failure, &databases.into_iter().chain(own).collect())),
+                Err(failure) => Err(attributed(&name, failure, &tenancy.users(&name))),
             }
         });
         let (roles, unidentified): (BTreeMap<_, _>, Vec<_>) = identifying.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
 
-        let foreign = foreign.into_iter().map(|name| (Subject::Database(name.to_owned()), unowned("database", name)));
-        let unread = by_subject(foreign.chain(uninspected.into_iter().flatten()).chain(unresolved).chain(unidentified.into_iter().flatten()));
-        let capacity = Capacity { max_connections: cluster.max_connections.cast_unsigned(), reserved_connections: cluster.reserved_connections.cast_unsigned(), free_bytes };
-        Ok(LiveState { administrator: Some(self.administrator.user.to_owned()), capacity, library_paths: cluster.library_paths, roles, databases, extension_changes, unread })
+        let foreign = foreign.into_iter().map(|name| Subject::Database(name.to_owned())).map(|subject| (subject.clone(), Refusal::Unowned.of(subject)));
+        Ok(LiveState {
+            administrator: self.administrator.user.to_owned(),
+            capacity: Capacity { max_connections, reserved_connections, free_bytes },
+            library_paths,
+            roles,
+            databases: databases.into_iter().flatten().collect(),
+            extension_changes: extension_changes.into_iter().flatten().collect(),
+            unread: by_subject(foreign.chain(uninspected.into_iter().flatten()).chain(unidentified.into_iter().flatten())),
+        })
     }
 
     pub async fn other_databases(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, PostgresError> {
         const OTHERS: &str = "
-            SELECT datname::text FROM pg_catalog.pg_database JOIN pg_catalog.pg_roles owner ON owner.oid = datdba JOIN pg_catalog.pg_roles administrator ON administrator.rolname = current_user
-            WHERE datname NOT IN ('template0', 'template1', current_database()) AND datname::text <> ALL($1) AND (administrator.rolsuper OR NOT owner.rolsuper)
-            UNION ALL
-            SELECT current_database()::text WHERE EXISTS (
-                SELECT FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace space ON space.oid = relation.relnamespace
-                WHERE relation.relkind IN ('r', 'p', 'm', 'f') AND relation.relpersistence <> 't'
-                  AND NOT starts_with(space.nspname, 'pg_') AND space.nspname <> 'information_schema' AND space.nspname::text <> ALL($2)
-                  AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.pg_class'::regclass AND objid = relation.oid AND deptype = 'e'))";
+            SELECT datname::text FROM pg_catalog.pg_database JOIN pg_catalog.pg_roles owner ON owner.oid = datdba WHERE CASE datname
+                WHEN current_database() THEN EXISTS (
+                    SELECT FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace space ON space.oid = relnamespace
+                    WHERE relkind IN ('r', 'p', 'm', 'f') AND NOT starts_with(nspname, 'pg_') AND nspname <> 'information_schema' AND nspname::text <> ALL($2)
+                      AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.pg_class'::regclass AND objid = relation.oid AND deptype = 'e'))
+                ELSE datname NOT IN ('template0', 'template1') AND datname::text <> ALL($1) AND (current_setting('is_superuser')::bool OR NOT rolsuper) END";
         let listing = self.with_cluster(self.administrator.database, async |connection| {
             let others = sqlx::query_scalar(OTHERS).bind(known.iter().copied().collect::<Vec<_>>()).bind(self.reserved());
             Ok(others.fetch_all(connection).await?.into_iter().collect())
@@ -193,37 +186,35 @@ impl Server<'_> {
         listing.await
     }
 
-    pub(crate) async fn catalog(&self, connection: &mut PgConnection, databases: &[&str], roles: &[&str], requests: &[RoleRequest<'_>]) -> Result<ClusterCatalog, sqlx::Error> {
-        let accounts = if self.hosting.is_superuser() { "pg_authid" } else { "pg_roles" };
-        let query = format!("{}, ({}) AS roles", include_str!("catalog.sql"), RoleEntry::query(accounts, "$4::text", "$5::jsonb", "rolname = ANY($2)"));
-        sqlx::query_as(AssertSqlSafe(query)).bind(databases).bind(roles).bind(extensions::PATHS).bind(self.owner).bind(Json(requests)).fetch_one(connection).await
+    pub(crate) async fn catalog(&self, connection: &mut PgConnection, databases: &[&str], roles: &[RoleRequest<'_>]) -> Result<ClusterCatalog, sqlx::Error> {
+        let query = if self.hosting.is_superuser() { ClusterCatalog::with_passwords() } else { ClusterCatalog::QUERY.to_owned() };
+        let reading = sqlx::query_scalar::<_, Json<ClusterCatalog>>(AssertSqlSafe(query)).bind(self.owner).bind(databases).bind(Json(roles)).bind(false).bind(extensions::PATHS);
+        reading.fetch_one(connection).await.map(|Json(catalog)| catalog)
     }
 
-    pub(crate) async fn own_role(&self, connection: &mut PgConnection, role: &str) -> Result<Option<RoleEntry>, PostgresError> { self.catalog(connection, &[], &[role], &[]).await?.own_role(role) }
+    pub(crate) async fn own_role(&self, connection: &mut PgConnection, name: &str) -> Result<Option<RoleEntry>, PostgresError> {
+        self.catalog(connection, &[], &[RoleRequest { name, .. }]).await?.own_role(name)
+    }
 
     fn reserved(&self) -> Vec<&str> { [self.reserved_schemas, &schema::SCHEMAS].concat() }
 
-    async fn extension_changes(&self, extended: &[(&str, &Contents<'_>)], live: &BTreeMap<String, Database>) -> Result<BTreeMap<String, Result<Vec<ExtensionChange>, PostgresError>>, PostgresError> {
-        let initial = (!self.hosting.is_superuser()).then_some(const { &BTreeMap::new() });
-        let installed = |database: &str| live.get(database).map(|observed| &observed.extensions).or(initial);
-        let template = extended.iter().any(|(database, _)| installed(database).is_none()).then_some("template1");
-        let library_paths =
-            |(_, contents): &&(&str, &Contents<'_>)| extensions::PATHS.into_iter().filter_map(|path| Some((path.to_owned(), contents.setting(path)?.clone()))).collect::<BTreeMap<_, _>>();
-        let resolving = stream::iter(extended.iter().into_group_map_by(library_paths)).then(async |(library_paths, sharing)| {
-            let requested = sharing.iter().map(|(database, contents)| (*database, contents.extensions)).collect();
-            let installed = sharing.iter().filter_map(|(database, _)| Some((*database, installed(database)?))).collect();
-            let resolved = self.with_cluster(template.unwrap_or(self.administrator.database), async |connection| {
-                extensions::select_paths(connection, &library_paths).await?;
-                Ok(extensions::resolve(connection, &requested, &installed).await?)
-            });
-            resolved.await
-        });
-        resolving.try_concat().await
+    async fn initial_extensions(&self, name: &str, tenants: &Tenants<'_>, server_paths: &BTreeMap<String, String>) -> Result<Option<Vec<ExtensionChange>>, PostgresError> {
+        let Some(contents) = tenants.extended() else { return Ok(None) };
+        let (template, installed) = if self.hosting.is_superuser() { ("template1", None) } else { (self.administrator.database, Some(const { &BTreeMap::new() })) };
+        let resolving = self.with_cluster(template, async |connection| extensions::pending(connection, name, contents.extensions, &contents.library_paths(server_paths), installed).await);
+        resolving.await.map(Some)
     }
 
-    async fn observe_database(&self, name: &str, tenants: &Tenants<'_>, cluster: &ClusterCatalog, entry: &Database, ours: &BTreeSet<&str>) -> Result<Database, PostgresError> {
+    async fn observe_database(
+        &self,
+        name: &str,
+        tenants: &Tenants<'_>,
+        cluster: &ClusterCatalog,
+        entry: &Database,
+        ours: &BTreeSet<&str>,
+    ) -> Result<(Database, Option<Vec<ExtensionChange>>), PostgresError> {
         let manager = tenants.manager;
-        let owner = manager.filter(|database| database.owned().is_some());
+        let owner = manager.filter(DatabaseSpec::is_owned);
         let is_visited = manager.is_some() && owner.is_none();
         let inspecting = self.with_cluster(name, async |connection| {
             let runtime = owner.map_or_else(Vec::new, |database| database.roles.runtime().to_vec());
@@ -240,8 +231,8 @@ impl Server<'_> {
                 }
             }
 
-            let setting_changes = OptionFuture::from(manager.and_then(|database| Some(database.contents()?.configuration().changes(connection, name)))).await.transpose()?.flatten();
-            let Records { versions, .. } = Records::read(connection).await.or_else(|failure| is_visited.then(Records::default).ok_or(failure))?;
+            let setting_changes = OptionFuture::from(manager.and_then(|database| Some(database.contents()?.configuration().changes(&mut *connection, name)))).await.transpose()?.flatten();
+            let Records { versions, .. } = Records::read(&mut *connection).await.or_else(|failure| is_visited.then(Records::default).ok_or(failure))?;
             let is_owned = owner.is_some_and(|database| database.roles.owner == entry.owner) && cluster.owns_role(&entry.owner);
             let schema = match live.schema {
                 _ if !versions.is_empty() => SchemaState::Applied(versions.into_keys().collect()),
@@ -250,7 +241,11 @@ impl Server<'_> {
             };
             let Database { owner, claim, adopted_from, .. } = entry.clone();
             let settings_drifted = setting_changes.is_some() || !is_visited && entry.settings_drifted;
-            Ok(Database { owner, claim, adopted_from, settings_drifted, setting_changes, schema, granted_writers, lacks_wal_positions, ..live })
+            let extension_changes = match tenants.extended() {
+                Some(contents) => Some(extensions::pending(connection, name, contents.extensions, &contents.library_paths(&cluster.library_paths), None).await?),
+                None => None,
+            };
+            Ok((Database { owner, claim, adopted_from, settings_drifted, setting_changes, schema, granted_writers, lacks_wal_positions, ..live }, extension_changes))
         });
         inspecting.await
     }

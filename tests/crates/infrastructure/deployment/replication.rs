@@ -9,7 +9,6 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Failover, ResourceKind, Standbys};
 use zirbana_declarations::{app, backend, environment, image, instance, postgres, ssh, subnet, vpc};
 use zirbana_deployment::continuity::failover::{Due, Silence};
-use zirbana_deployment::definition::disclosure::Kept;
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::availability::Evidence;
 use zirbana_deployment::state::replication::Replication;
@@ -20,9 +19,8 @@ use zirbana_postgres::replication::{Loss, Promotion};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Request, State};
 
-use crate::environments::{declared, lost, request, served_image};
+use crate::environments::{certified, declared, lost, request, served_image};
 use crate::ownership::{SERVER, Stored};
-use crate::plan::certified;
 use crate::suppliers::{suppliers, vps};
 use crate::{closed, server, supplied};
 
@@ -35,14 +33,15 @@ const SINCE: Timestamp = Timestamp::UNIX_EPOCH;
 fn decided<'on>(standbys: Standbys, silent: Option<i64>, took_over: Option<i64>, operations: impl IntoIterator<Item = (&'on str, Request<Infrastructure>)>) -> Outcome<Vec<Option<Takeover>>> {
     let (mut state, server) = (Snapshot::default(), SERVER.parse::<Address>()?);
     Stored { machines: &["web", "db"], protected: Some(SERVER), .. }.record(&mut state)?;
-    let promotion = Promotion { member: "web".parse()?, end: "7-1-0/1000000".parse()?, position: "7-2-0/1000060".parse()?, loss: Loss::Nothing };
+    let (end, position) = ("7-1-0/1000000".parse()?, "7-2-0/1000060".parse()?);
+    let promotion = Promotion { member: "web".parse()?, end, position, loss: Loss { bytes: 0, until: end, observed: None } };
     let former = Replication::new(literal!(Id<Machine>, "db"), promotion.end);
     state.writers.extend(took_over.map(|minutes| (server, former.promoted(literal!(Id<Machine>, "web"), &promotion, Evidence::Halted, after(minutes)))));
     for (subject, request) in operations {
         state.place(&subject.parse::<Address>()?.operation(), request);
     }
     let production = environment("production").machines(["web", "db"].map(closed)).instances(instance(ResourceKind::Postgres, "store").standbys(standbys));
-    let due = Due::of(&state, &declared(production)?, &"store".parse()?, silent.map(|minutes| Silence { since: SINCE, at: after(minutes) }));
+    let due = Due::of(&state, &declared(&production)?, &"store".parse()?, silent.map(|minutes| Silence { since: SINCE, at: after(minutes) }));
     let taking_over = |due| match due {
         Due::Takeover(work) => Some(work),
         Due::Decision(_) | Due::Return(_) | Due::Proof => None,
@@ -117,7 +116,7 @@ fn a_deployment_keeps_the_member_of_a_lost_machine_in_its_server_and_changes_not
         recording.await?;
         checkout.place("operation/machine:web", lost(MachineStage::Fencing)).await?;
         let plan = checkout.inspect().await?;
-        let Kept(changes) = plan.graph.as_ref().ok_or_else(|| plan.to_string())?;
+        let changes = plan.changes.as_ref().ok_or_else(|| plan.to_string())?;
         let steps = [&server, &member, &certificate].map(|address| changes.find(address).map(|change| &change.work));
         let members = BTreeSet::from(["db", "web"].map(|machine| literal!(Id<Machine>, machine)));
         assert_matches!(steps, [Some(Work::Server(placed)), None, None] if placed.on.machines().cloned().collect::<BTreeSet<_>>() == members, "{plan}");

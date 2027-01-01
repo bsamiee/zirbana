@@ -1,5 +1,5 @@
 use core::{assert_matches, slice, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use proptest::collection::btree_map;
@@ -10,8 +10,8 @@ use zirbana_monitoring::InvalidSetting;
 use zirbana_monitoring::alerts::{AlertState, Coverage, Evaluation, Rule, Severity};
 use zirbana_monitoring::schedules::{Capture, CaptureSchedule};
 use zirbana_monitoring::thresholds::{Limit, MetricRule, Reading, Side, Threshold, ThresholdState};
-use zirbana_telemetry::metrics::{Instrument, Observation, metrics, number};
-use zirbana_telemetry::{ServiceIdentity, TelemetryStore, signals::resource_metrics};
+use zirbana_telemetry::metrics::{Instrument, metrics};
+use zirbana_telemetry::{Batch, ServiceIdentity, TelemetryStore};
 
 use crate::{Failure, Monitor, Site, Transport, WEB, at, decided};
 
@@ -22,8 +22,8 @@ const MINUTE: Duration = Duration::from_mins(1);
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn judged(monitor: &Monitor<'_>, metric: &MetricRule, second: i64) -> Result<Evaluation<ThresholdState>, Failure> {
-    let (evaluation, failures) = monitor.store.evaluate_metrics(WEB, slice::from_ref(metric), &monitor.site.telemetry, at(second)).await?;
-    monitor.store.observe(WEB, &evaluation, at(second), &[]).await?;
+    let (evaluation, failures) = monitor.store.evaluate_metrics(WEB, slice::from_ref(metric), &monitor.site.telemetry, BTreeSet::new(), at(second)).await?;
+    monitor.store.observe(&evaluation, &[]).await?;
     failures.into_iter().next().map_or(Ok(evaluation), |failure| Err(failure.into()))
 }
 
@@ -33,9 +33,9 @@ pub(crate) fn metric(rule: &str, metric: &str) -> Result<MetricRule, Failure> { 
 
 pub(crate) async fn gauge(telemetry: &TelemetryStore, deployment: u32, samples: &[(i64, u64)]) -> Result<(), Failure> {
     let origin = ServiceIdentity { name: Some("mail".to_owned()), deployment: Some(deployment.to_string()), ..ServiceIdentity::default() };
-    let points = samples.iter().flat_map(|&(second, count)| Observation { time: at(second), start: None }.points([], [("jobs", "{job}", Instrument::Gauge, Some(number(count)))]));
+    let jobs = samples.iter().flat_map(|&(second, count)| metrics(at(second), None, [Instrument::Gauge.integer("jobs", "{job}", count)]));
     let received = samples.iter().map(|(second, _)| at(*second)).max().ok_or("no sample")?;
-    telemetry.record(&resource_metrics(origin.attributes(), metrics(points)).into(), received, None, &[]).await?;
+    telemetry.record(&Batch::new(origin.attributes(), jobs), received, None).await?;
     Ok(())
 }
 
@@ -157,7 +157,9 @@ async fn a_series_that_left_the_window_is_absent_until_any_release_reports_it() 
     assert_eq!(states, [(2, clear), (6, clear), (7, firing), (56, firing), (57, clear), (63, firing)]);
 
     let mail = BTreeMap::from([("service.name".to_owned(), "mail".to_owned())]);
-    monitor.store.observe(WEB, &Evaluation::<()> { coverage: Coverage::Only(mail), ..Evaluation::default() }, at(hour(64)), &[]).await?;
+    let (unread, _) = monitor.store.evaluate_metrics(WEB, slice::from_ref(&silent), &site.telemetry, BTreeSet::from([mail.clone()]), at(hour(64))).await?;
+    assert_matches!(&*unread.alerts, [], "a source nobody read says nothing of an absence");
+    monitor.store.observe(&Evaluation::<()> { definition: WEB.to_owned(), through: at(hour(64)), coverage: Coverage::Only(mail), .. }, &[]).await?;
     assert_matches!(&*judged(&monitor, &silent, hour(65)).await?.alerts, [], "a subject that was ended is forgotten");
     assert_eq!(monitor.occurrences(false).await?.iter().map(|occurrence| occurrence.state).collect::<Vec<_>>(), [clear; 2]);
     Ok(())

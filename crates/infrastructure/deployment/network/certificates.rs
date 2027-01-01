@@ -4,19 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NonEmptyIterator};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Segment};
 use zirbana::route::Issuance;
 use zirbana_certificates::acme::Account;
 use zirbana_certificates::{Authority, AuthorityError, Certificate, Domain, Scope, SubjectName, Trust};
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::outputs::Outputs;
@@ -25,10 +21,11 @@ use zirbana_reachability::paths::{self, Transport};
 use crate::DeploymentError;
 use crate::errors::{class::FailureClass, refused};
 use crate::network::connectivity::Connectivity;
+use crate::notes::Alias;
 use crate::operator::{Claimed, Operator};
 use crate::state::work::Infrastructure;
 use crate::state::work::certificates::{AuthorityAccount, CertificateRequest, IssuedCertificate, Issuer, KeyMaterial};
-use crate::state::work::filesystems::{DiskExport, FilesystemMount};
+use crate::state::work::filesystems::{DiskExport, FilesystemMount, Security};
 use crate::state::{Claim, Snapshot, environment_address};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -49,28 +46,13 @@ pub(crate) struct EndEntity {
     pub names: Option<NEBTreeSet<SubjectName>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[display("`{name} CNAME {target}`")]
-pub struct Alias {
-    pub name: String,
-    pub target: String,
-}
-
-impl Alias {
-    fn proof(domain: &Domain, zone: &DnsZone) -> Self {
-        let name = domain.validation_name();
-        let target = format!("{name}.{}", zone.id().domain());
-        Self { name, target }
-    }
-}
-
 pub(crate) struct Enrollment<'run> {
     claimed: Claimed<'run>,
     account: OnceCell<Account>,
 }
 
 impl Enrollment<'_> {
-    pub(crate) async fn issue(&self, entity: Option<EndEntity>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(crate) async fn issue(&self, entity: Option<EndEntity>, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         const LIFETIME: SignedDuration = SignedDuration::from_hours(397 * 24);
         let (change, state, now) = (step.change, self.claimed.state(), Timestamp::now());
         let (address, is_open) = (&change.address, step.request.receipt.is_some());
@@ -85,7 +67,7 @@ impl Enrollment<'_> {
         let certificate = match (issuer, &names) {
             (Issuer::Environment, Some(names)) => {
                 step.admit().await?;
-                let trust = self.claimed.trust(&self.claimed.authority_scope()?, names, now).await?;
+                let trust = self.claimed.trust(names, now).await?;
                 trust.issue(names, &(now - CLOCK_SKEW..=now + LIFETIME)).map_err(|error| unissued(address, error))?
             }
             (Issuer::Public { .. }, names) if names.is_some() || is_open => self.order(names.as_ref(), step).await?,
@@ -102,19 +84,15 @@ impl Enrollment<'_> {
 // --- [DECLARATIONS]
 
 impl Connectivity<'_> {
-    pub(crate) fn takes_certificate(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>) -> bool {
-        let has_tls = self.tls_server(instance, on).hosting.engine().is_some_and(ServiceEngine::serves_tls);
-        has_tls && (self.is_exposed(instance) || self.certificate(instance, on).is_some() || self.state.services.has_certificate(instance.name()))
-    }
-
     pub(crate) fn end_entities(&self) -> BTreeMap<Address, EndEntity> {
         let served = self.placement.resources.instances.iter().flat_map(|instance| instance.hosting.machines().map(move |on| (instance, on)));
         let names = served.filter(|(instance, on)| self.takes_certificate(instance, on)).map(|(instance, on)| {
             let names = if instance.hosting.sole_machine().is_some() { self.unencrypted_addresses(on) } else { self.addresses(on) };
             (self.certified(instance, on).child(Segment::Certificate), names)
         });
-        let files = self.file_identities().into_iter().map(|on| (Address::from(&on).child(Segment::Certificate), self.addresses(&on)));
-        let names = names.chain(files).map(|(address, names)| (address, names.into_iter().map(SubjectName::from)));
+        let encrypted = self.served_disks().filter(|(_, disk)| self.security(&disk.on) == Security::Mutual);
+        let sharing = encrypted.flat_map(|(filesystem, disk)| self.mounting(&filesystem.id).into_iter().chain([disk.on.clone()]));
+        let names = names.chain(sharing.map(|on| (Address::from(&on).child(Segment::Certificate), self.addresses(&on)))).map(|(address, names)| (address, names.into_iter().map(SubjectName::from)));
         let servers = grouped::<_, _, BTreeSet<_>>(names).into_iter().map(|(address, names)| {
             let names = NEBTreeSet::try_from_set(names).or_else(|| Some(self.state.outputs::<CertificateRequest>(&address)?.names.clone()));
             (address, EndEntity { issuer: Issuer::Environment, names })
@@ -157,15 +135,6 @@ impl Operator<'_> {
 
     pub(super) fn issuances(&self) -> impl Iterator<Item = (&Hostname, Issuance<'_>)> {
         self.view.routes().map(|routed| &routed.hostname).unique().filter_map(move |hostname| Some((hostname, self.issuance(hostname)?)))
-    }
-
-    fn authority_scope(&self) -> Result<NEBTreeSet<Scope>, DeploymentError> {
-        let private = self.view.routes().filter(|routed| self.issuance(&routed.hostname) == Some(Issuance::Private));
-        let zones = private.map(|routed| {
-            let zone = routed.zone.id();
-            zone.domain().to_string().parse::<Domain>().map(Scope::from).map_err(|error| refused(&zone.into(), error.to_string()))
-        });
-        Ok(Scope::private().into_nonempty_iter().chain(zones.collect::<Result<Vec<_>, _>>()?).collect())
     }
 }
 
@@ -251,7 +220,7 @@ impl Snapshot {
         match &self.trust {
             None | Some(Trust { former: None, next: None, .. }) => false,
             Some(Trust { current, next: Some(next), .. }) => {
-                let is_adopted = self.leases().all(|(.., lease)| !lease.holds_former());
+                let is_adopted = self.grants.leases().all(|(.., lease)| !lease.holds_former());
                 is_adopted && bundles.chain(shared).filter(|bundle| bundle.contains(current.certificate())).all(|bundle| bundle.contains(next.certificate()))
             }
             Some(trust @ Trust { former: Some(_), next: None, .. }) => issued.all(|(request, issued, certificate)| request.issuer.is_public() || trust.is_current(certificate, &issued.names, now)),
@@ -261,14 +230,28 @@ impl Snapshot {
 
 // --- [ISSUANCE]
 
+impl Alias {
+    fn proof(domain: &Domain, zone: &DnsZone) -> Self {
+        let name = domain.validation_name();
+        let target = format!("{name}.{}", zone.id().domain());
+        Self { name, target }
+    }
+}
+
 impl<'run> Claimed<'run> {
     pub(crate) const fn enrollment(self) -> Enrollment<'run> { Enrollment { claimed: self, account: OnceCell::const_new() } }
 
-    async fn trust(&self, scope: &NEBTreeSet<Scope>, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> Result<Trust, DeploymentError> {
+    async fn trust(&self, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> Result<Trust, DeploymentError> {
         const AUTHORITY_LIFETIME: SignedDuration = SignedDuration::from_hours(10 * 365 * 24);
+        let zones = self.view.routes().filter(|routed| self.issuance(&routed.hostname) == Some(Issuance::Private)).map(|routed| {
+            let zone = routed.zone.id();
+            zone.domain().to_string().parse::<Domain>().map(Scope::from).map_err(|error| refused(&zone.into(), error.to_string()))
+        });
+        let scope = Scope::private().into_nonempty_iter().chain(zones.collect::<Result<Vec<_>, _>>()?).collect::<NEBTreeSet<_>>();
+
         let record = environment_address();
         let is_whole = self.claim.writes(&record);
-        let stands = |trust: &Trust| trust.permits(names, now) && !(is_whole && trust.needs_next(scope, now));
+        let stands = |trust: &Trust| trust.permits(names, now) && !(is_whole && trust.needs_next(&scope, now));
         match self.state().trust.clone().filter(stands) {
             Some(trust) => Ok(trust),
             None => {

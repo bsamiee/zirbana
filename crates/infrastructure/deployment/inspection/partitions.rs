@@ -5,6 +5,7 @@ use futures::future::{FutureExt, OptionFuture};
 use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use zirbana::View;
 use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
@@ -12,23 +13,23 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::secrets::Source;
-use zirbana::values::View;
 use zirbana_state::{Claim, Holder, Readers, Scope, StateFailure};
 
 use super::recipients;
 use crate::accounts::Secrets;
 use crate::definition::disclosure::Withheld;
+use crate::errors::failure::report;
 use crate::observation::monitoring;
 use crate::operator::Context;
 use crate::releases::delivery::preview::{self, Active};
 use crate::state::ClaimStore;
 use crate::state::controllers::leadership;
-use crate::{DeploymentError, during};
+use crate::{DeploymentError, Ended, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", content = "name", rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[serde(tag = "kind", content = "name")]
 pub enum Partition {
     #[display("{_0}")]
     Environment(Name),
@@ -65,7 +66,7 @@ pub enum Rewrite {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Rewritten {
     pub backend: Name,
     #[serde(flatten)]
@@ -104,64 +105,59 @@ struct Rewriting<'run> {
 
 impl Rewriting<'_> {
     async fn finish(self) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
-        let run = self.context.run;
-        let document = self.context.document;
+        let (run, document) = (self.context.run, self.context.document);
         let source = |environment| View::new(document, environment).secret_sources().state;
-        let (stores, mut names, claim) = run
-            .bounded(async || {
-                let stores = self.open(source(preview::index_environment(document))).await?;
-                let [origin, _] = &stores;
-                let names = origin.environments().await?;
-                let claim = unless_moved(origin.preview_index().claim::<Name, Active>(Scope::everything(), &self.holder).await)?;
-                Ok::<_, DeploymentError>((stores, names, claim))
-            })
-            .await?;
-        let previews = claim.as_ref().map_or_default(|claim| preview::environments(claim.found()));
+        let entering = async || {
+            let stores = self.open(source(preview::index_environment(document))).await?;
+            let [origin, _] = &stores;
+            let names = origin.environments().await?;
+            let claim = match origin.preview_index().claim::<Name, Active>(Scope::everything(), &self.holder).await {
+                Err(StateFailure::Moved { .. }) => None,
+                claimed => Some(claimed?),
+            };
+            Ok::<_, DeploymentError>((stores, names, claim))
+        };
+        let (index, mut names, claim) = run.bounded(entering).await?;
         names.extend(document.environments.iter().map(|environment| environment.id.name().clone()));
-        let environments = names.into_iter().map(|name| (source(document.environments.find(&name).unwrap_or(&document.local.environment)), Partition::Environment(name)));
-        let partitions = environments.chain(previews.iter().map(|(name, environment)| (source(environment), Partition::Preview(name.clone())))).collect::<Vec<_>>();
-        let known = partitions.iter().map(|(_, partition)| partition.clone()).chain([Partition::PreviewIndex]).collect::<BTreeSet<_>>();
-        let (mut completed, mut failures) = self.apply_each(partitions).await;
+        let environments = names.into_iter().map(|name| (source(document.environments.find(&name).unwrap_or(&document.local.environment)), [Partition::Environment(name)]));
+        let previews = claim.as_ref().map_or_default(|claim| preview::environments(claim.found()));
+        let sources = grouped::<_, _, BTreeSet<_>>(environments.chain(previews.iter().map(|(name, environment)| (source(environment), [Partition::Preview(name.clone())]))));
+        let known = sources.values().flatten().cloned().chain([Partition::PreviewIndex]).collect::<BTreeSet<_>>();
+        let partitions = sources.into_iter().flat_map(|(source, partitions)| {
+            let opening = self.open(source).shared();
+            partitions.into_iter().map(move |partition| (opening.clone(), partition))
+        });
+        let applying = stream::iter(partitions).take_until(run.interrupted()).map(async |(opening, partition)| {
+            let stores = opening.await.map_err(during(format_args!("open state of {partition}")))?;
+            self.apply(&stores, &partition).await.map(|()| partition)
+        });
+        let applied = applying.buffer_unordered(run.parallel.get()).collect::<Vec<_>>().await;
+        let (mut completed, failed): (BTreeSet<_>, Vec<_>) = applied.into_iter().partition_result();
         let ended = run.interrupted().now_or_never().map(|cancel| run.ended(cancel));
         let has_open_previews = known.difference(&completed).any(|partition| matches!(partition, Partition::Preview(_)));
-        let finishing = (ended.is_none() && !has_open_previews).then(|| self.apply(&stores, &Partition::PreviewIndex));
-        match OptionFuture::from(finishing).await {
-            Some(Ok(())) => completed.extend([Partition::PreviewIndex]),
+        let finishing = (ended.is_none() && !has_open_previews).then(|| self.apply(&index, &Partition::PreviewIndex));
+        let (unfinished, unreleased) = match OptionFuture::from(finishing).await {
+            Some(Ok(())) => {
+                completed.insert(Partition::PreviewIndex);
+                (None, None)
+            }
             unfinished => {
                 let released = OptionFuture::from(claim.as_ref().map(Claim::release)).await.and_then(Result::err);
-                failures.extend(unfinished.and_then(Result::err));
-                failures.extend(released.filter(|failure| !matches!(failure, StateFailure::Ended { .. })).map(DeploymentError::from));
+                (unfinished.and_then(Result::err), released.filter(|failure| !matches!(failure, StateFailure::Ended { .. })).map(DeploymentError::from))
             }
-        }
+        };
         let remaining = &known - &completed;
-        Ok((Rewritten { backend: document.backend.clone(), rewrite: self.rewrite, completed, remaining }, DeploymentError::all(failures.into_iter().chain(ended)).err()))
+        let failures = failed.into_iter().filter(|failure| !failure.causes().all(|cause| cause.find::<Ended>().is_some())).chain(unfinished).chain(unreleased).chain(ended);
+        Ok((Rewritten { backend: document.backend.clone(), rewrite: self.rewrite, completed, remaining }, DeploymentError::all(failures).err()))
     }
 
     async fn open(&self, source: &Source) -> Result<[ClaimStore; 2], DeploymentError> {
-        let host = self.context.host;
-        let secrets = Secrets::read(source, &self.context.run.reads, host).await?;
-        let origin = ClaimStore::declared_with(self.context.document, host, &secrets).await?;
-        let destination = match &self.rewrite {
-            Rewrite::Moved { .. } => ClaimStore::declared_with(self.target, host, &secrets).await?,
-            Rewrite::Shared { .. } => origin.clone(),
+        let (run, host) = (self.context.run, self.context.host);
+        let opening = async || {
+            let secrets = Secrets::read(source, &run.reads, host).await?;
+            Ok::<_, DeploymentError>([ClaimStore::declared_with(self.context.document, host, &secrets).await?, ClaimStore::declared_with(self.target, host, &secrets).await?])
         };
-        Ok([origin, destination])
-    }
-
-    async fn apply_each<'source>(&self, partitions: impl IntoIterator<Item = (&'source Source, Partition)>) -> (BTreeSet<Partition>, Vec<DeploymentError>) {
-        let run = self.context.run;
-        let sources = grouped::<_, _, BTreeSet<_>>(partitions.into_iter().map(|(source, partition)| (source, [partition])));
-        let opening = stream::iter(sources).map(async |(source, partitions)| match self.open(source).await {
-            Ok(stores) => Ok((stores, partitions)),
-            Err(error) => Err(error.during(format!("open state of {}", partitions.iter().format(", ")))),
-        });
-        let opened = opening.buffer_unordered(run.parallel.get()).take_until(run.interrupted()).collect::<Vec<_>>().await;
-        let (groups, unread): (Vec<_>, Vec<_>) = opened.into_iter().partition_result();
-        let accessible = groups.iter().flat_map(|(stores, partitions)| partitions.iter().map(move |partition| (stores, partition)));
-        let applying = stream::iter(accessible).take_until(run.interrupted()).map(async |(stores, partition)| self.apply(stores, partition).await.map(|()| partition.clone()));
-        let applied = applying.buffer_unordered(run.parallel.get()).collect::<Vec<_>>().await;
-        let (completed, failed): (BTreeSet<_>, Vec<_>) = applied.into_iter().partition_result();
-        (completed, unread.into_iter().chain(failed).collect())
+        run.bounded(opening).await
     }
 
     async fn apply(&self, stores: &[ClaimStore; 2], partition: &Partition) -> Result<(), DeploymentError> {
@@ -172,13 +168,7 @@ impl Rewriting<'_> {
             match rewrite {
                 Rewrite::Moved { .. } => {
                     from.transfer(&to, holder, slice::from_ref(&displaced)).await?;
-                    match partition {
-                        Partition::PreviewIndex => Ok(()),
-                        Partition::Environment(_) | Partition::Preview(_) => {
-                            let is_preview = matches!(partition, Partition::Preview(_));
-                            monitoring::moved(&Context::new(context.run, context.host, target), &to, is_preview).await
-                        }
-                    }
+                    monitoring::moved(&Context::new(context.run, context.host, target), &to, matches!(partition, Partition::Preview(_))).await
                 }
                 Rewrite::Shared { readers } => {
                     from.share(readers, holder, slice::from_ref(&displaced)).await?;
@@ -200,23 +190,16 @@ impl Context<'_> {
             DeploymentError::refused(location(to.as_ref()), reason)
         };
         (self.document.state != to).ok_or_else(present)?;
-        let target = Document { state: to, ..self.document.clone() }.compile()?.into_document();
+        let target = Document { state: to, ..self.document.clone() }.compile()?;
         let rewrite = Rewrite::Moved { from: self.document.state.clone().map(Box::new).into(), to: target.state.clone().map(Box::new).into() };
-        Box::pin(Rewriting { context: self, holder: self.host.claimant("state move"), target: &target, rewrite }.finish()).await
+        Box::pin(Rewriting { context: self, holder: self.run.claimant("state move"), target: &target, rewrite }.finish()).await
     }
 
     pub async fn share_state(&self, readers: Readers) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
         let local = || DeploymentError::refused(location(None), "its files are open to this user alone. Move the state to a shared store first");
         self.document.state.as_ref().ok_or_else(local)?;
-        Box::pin(Rewriting { context: self, holder: self.host.claimant("state share"), target: self.document, rewrite: Rewrite::Shared { readers } }.finish()).await
+        Box::pin(Rewriting { context: self, holder: self.run.claimant("state share"), target: self.document, rewrite: Rewrite::Shared { readers } }.finish()).await
     }
 }
 
 fn location(store: Option<&Store>) -> String { store.map_or_else(|| "the files of this computer".to_owned(), ToString::to_string) }
-
-fn unless_moved<T>(answer: Result<T, StateFailure>) -> Result<Option<T>, StateFailure> {
-    match answer {
-        Err(StateFailure::Moved { .. }) => Ok(None),
-        answer => answer.map(Some),
-    }
-}

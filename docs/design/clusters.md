@@ -13,7 +13,7 @@ const shop = app('shop', node('./shop'), {
     },
 });
 
-const data = machine('data', ssh({ host: '10.20.0.7' }));
+const data = machine('data', ssh('10.20.0.7'));
 const main = cluster('main', kubernetes({ egress: ['10.20.8.0/24'] }));
 
 export default backend('studio', shop, environment('production', data, main, place(shop, { on: main })));
@@ -26,6 +26,7 @@ export default backend('studio', shop, environment('production', data, main, pla
 Supply the kubeconfig of `cluster:main` as `ZIRBANA_CLUSTER_MAIN_KUBECONFIG`, with its contents and not a path. `context` selects one of its contexts.
 
 - `apply` creates the namespace `studio--production`, named after the backend and the environment. Plans name every right the login lacks for it
+- Releases on machines wait for that namespace where programs of the cluster call them, as their names stand there
 - `namespace` names an existing one in its place. `apply` only reads it, and the plan refuses one that does not exist
 - Plans refuse a namespace with the name of this environment that belongs to somebody else, and name its owner
 - `egress` lists the ranges your cluster connects from. Machines and hosted databases admit them, and without them no server outside is reached

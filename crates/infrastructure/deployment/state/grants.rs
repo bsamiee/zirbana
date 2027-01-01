@@ -3,7 +3,6 @@ use core::mem;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -11,13 +10,13 @@ use zirbana::errors::grouped;
 use zirbana::grant::{Access, Terms};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Kind, RecordedName, Segment};
+use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Kind, RecordedName, Rewrite, Rewriter, Segment};
 use zirbana_accounts::Identity;
 use zirbana_placement::services::{Share, ShareKind};
 use zirbana_postgres::connection::NamedPool;
 use zirbana_reachability::networks;
-use zirbana_reachability::paths::{Listener, Port, Server, Transport, Trust};
-use zirbana_state::exchange::{self, Exchange, Grant, Lease, Ledger};
+use zirbana_reachability::paths::{Server, Transport, Trust};
+use zirbana_state::exchange::{self, Exchange, Lease, Ledger};
 use zirbana_state::records::Fingerprint;
 
 use super::Snapshot;
@@ -68,7 +67,7 @@ pub(crate) enum Supply {
 impl Supply {
     fn fingerprint(&self) -> Result<Fingerprint, serde_json::Error> {
         match self {
-            Self::Service(LentService { name, writer, .. }) => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>())),
+            Self::Service(LentService { name, writer, .. }) => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(|listener| &listener.endpoints).collect::<Vec<_>>())),
             Self::PublicUrl(_) | Self::Host(_) => Fingerprint::of(self),
         }
     }
@@ -91,14 +90,11 @@ impl LentService {
         Some(Self { writer, standbys, ..self })
     }
 
-    fn trusting(self, authority: &Trust) -> Self {
-        let trusted = |port: Port| match port.transport {
-            Transport::Tls(Trust::Authority(_)) => Port { transport: Transport::Tls(authority.clone()), ..port },
-            Transport::Plain | Transport::Tls(Trust::Public | Trust::Server(_) | Trust::Unverified) => port,
-        };
-        let listener = |listener: Listener<EnvironmentAddress>| Listener { ports: listener.ports.into_nonempty_iter().map(|(name, port)| (name, trusted(port))).collect(), ..listener };
-        let server = |Server { host, listeners }: Server<String, EnvironmentAddress>| Server { host, listeners: listeners.into_iter().map(listener).collect() };
-        Self { writer: server(self.writer), standbys: self.standbys.into_iter().map(server).collect(), ..self }
+    fn trusting(mut self, authority: &Trust) -> Self {
+        let listeners = iter::once(&mut self.writer).chain(&mut self.standbys).flat_map(|server| &mut server.listeners);
+        let transports = listeners.flat_map(|listener| listener.endpoints.values_mut()).map(|endpoint| &mut endpoint.transport);
+        transports.filter(|transport| matches!(transport, Transport::Tls(Trust::Authority(_)))).for_each(|transport| *transport = Transport::Tls(authority.clone()));
+        self
     }
 }
 
@@ -157,7 +153,7 @@ pub(crate) struct StayingPrograms {
     pub yielding: BTreeMap<Address, BTreeSet<Address>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Backends;
 
 impl Exchange for Backends {
@@ -184,27 +180,24 @@ impl Exchange for Backends {
     fn fingerprint(supply: &Supply) -> Result<Fingerprint, serde_json::Error> { supply.fingerprint() }
 }
 
-zirbana::Rewrite! { Infrastructure: Grant<Backends> }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [LEASES]
 
-pub(crate) fn leases(grants: &BTreeMap<Address, Grant<Backends>>) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> {
-    grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
+impl Rewrite<Infrastructure> for Ledger<Backends> {
+    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
+        Self { leases: self.leases.into_iter().map(|((object, revision, consumer), lease)| ((rewriter.address(object), revision, consumer), lease)).collect() }
+    }
 }
 
 impl Snapshot {
-    pub(crate) fn ledger(&self) -> Ledger<Backends> { Ledger { grants: self.grants.clone() } }
-    pub(crate) fn leases(&self) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> { leases(&self.grants) }
-
     pub(crate) fn leases_on(&self, instance: &Name) -> impl Iterator<Item = (&EnvironmentAddress, &Lease<Backends>)> {
         let is_here = |login: &exchange::Login<Backends>| login.server.as_ref().is_some_and(|served| *served.instance == *instance);
-        self.leases().filter(move |(.., lease)| lease.logins.iter().any(is_here)).map(|(_, consumer, lease)| (consumer, lease))
+        self.grants.leases().filter(move |(.., lease)| lease.logins.iter().any(is_here)).map(|(_, consumer, lease)| (consumer, lease))
     }
 
     pub(crate) fn lent_logins(&self, instance: &Name) -> impl Iterator<Item = (&ServedObject, &Lease<Backends>, &exchange::Login<Backends>)> {
-        let logins = self.leases().flat_map(|(.., lease)| lease.logins.iter().filter_map(move |login| Some((login.server.as_ref()?, lease, login))));
+        let logins = self.grants.leases().flat_map(|(.., lease)| lease.logins.iter().filter_map(move |login| Some((login.server.as_ref()?, lease, login))));
         logins.filter(move |(served, _, login)| *served.instance == *instance && login.stage != exchange::Stage::Ending)
     }
 
@@ -214,16 +207,16 @@ impl Snapshot {
     }
 
     pub(crate) fn lent_login(&self, object: &Address, generation: Uuid) -> Option<&exchange::Login<Backends>> {
-        self.grants.get(object)?.leases().flat_map(|(.., lease)| &lease.logins).find(|login| login.generation == generation)
+        self.grants.leases().filter(|(lent, ..)| *lent == object).flat_map(|(.., lease)| &lease.logins).find(|login| login.generation == generation)
     }
 
     pub(crate) fn borrowers<'held>(&'held self, objects: &'held BTreeSet<Address>) -> impl Iterator<Item = (&'held EnvironmentAddress, Access)> {
-        let borrowed = self.leases().filter(|(object, _, lease)| objects.contains(*object) && !lease.logins.is_empty());
+        let borrowed = self.grants.leases().filter(|(object, _, lease)| objects.contains(*object) && !lease.logins.is_empty());
         borrowed.map(|(_, consumer, lease)| (consumer, lease.terms.access))
     }
 
     pub(crate) fn lent_sources(&self) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &networks::Host<String>)> {
-        self.leases().flat_map(|(object, consumer, lease)| lease.sources().map(move |(_, host)| (object, consumer, host)))
+        self.grants.leases().flat_map(|(object, consumer, lease)| lease.sources().map(move |(_, host)| (object, consumer, host)))
     }
 
     pub(crate) fn sources(&self, instance: &Name) -> BTreeSet<IpNet> {
@@ -287,14 +280,13 @@ impl Snapshot {
     }
 
     pub(crate) fn reissue_leases(&mut self, rotation: Uuid) {
-        let is_served = |grant: &Grant<Backends>| grant.leases().flat_map(|(.., lease)| &lease.logins).any(|login| login.server.is_some());
-        let objects = self.grants.iter().filter(|(_, grant)| is_served(grant)).map(|(object, _)| object.clone()).collect::<Vec<_>>();
-        self.grants = objects.iter().fold(Ledger { grants: mem::take(&mut self.grants) }, |ledger, object| ledger.rotate(object, rotation)).grants;
+        let served = self.grants.leases().filter(|(.., lease)| lease.logins.iter().any(|login| login.server.is_some())).map(|(object, ..)| object.clone()).collect::<BTreeSet<_>>();
+        self.grants = served.iter().fold(mem::take(&mut self.grants), |ledger, object| ledger.rotate(object, rotation));
     }
 
     pub(crate) fn forget_grants(&mut self, is_removed: impl Fn(&Address) -> bool, is_gone: impl Fn(&Name) -> bool) {
-        let left = Ledger { grants: mem::take(&mut self.grants) }.vacate(|server| server.as_ref().is_some_and(|served| is_gone(&served.instance)));
-        let is_ending = |grant: &Grant<Backends>| grant.leases().any(|(.., lease)| !lease.logins.is_empty());
-        self.grants = left.grants.into_iter().filter(|(object, grant)| !is_removed(object) || is_ending(grant)).collect();
+        self.grants = mem::take(&mut self.grants).vacate(|server| server.as_ref().is_some_and(|served| is_gone(&served.instance)));
+        let ending = self.grants.leases().filter(|(.., lease)| !lease.logins.is_empty()).map(|(object, ..)| object.clone()).collect::<BTreeSet<_>>();
+        self.grants.leases.retain(|(object, ..), _| !is_removed(object) || ending.contains(object));
     }
 }

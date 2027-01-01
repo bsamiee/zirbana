@@ -5,14 +5,17 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
+use bollard_buildkit_proto::moby::buildkit::v1::frontend::llb_bridge_client::LlbBridgeClient;
 use bollard_buildkit_proto::moby::buildkit::v1::{SolveRequest, SolveResponse, StatusRequest, frontend};
 use futures::future::{Either, select};
 use futures::{StreamExt, TryFutureExt};
+use hyper::HeaderMap;
+use hyper::header::{HeaderName, HeaderValue};
 use oci_spec::distribution::Reference;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tonic::{Response, Status};
+use tonic::{Response, Status, metadata::MetadataMap};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -34,13 +37,16 @@ impl Builder {
         evaluation: impl AsyncFnOnce(Gateway) -> Result<(frontend::Result, T), Status>,
     ) -> Result<(SolveResponse, T), BuildError> {
         const INACTIVITY: Duration = Duration::from_secs(5);
+        const DEFINITION_LIMIT: usize = 16 * 1024 * 1024;
         let lost = |status: Status| BuildError::Connection { reason: reason(&status).into() };
         let slot = Arc::clone(&self.slots).acquire_owned().await.map_err(io::Error::other)?;
         let [build, session_id] = [(); 2].map(|()| Uuid::new_v4().simple().to_string());
-        let session = Session { credentials: registry.credentials(), folders: folders.clone(), secrets: secrets.clone(), shared_key: image.map_or_default(repository), archive: Mutex::new(archive) };
+        let session =
+            Session { credentials: registry.credentials(), folders: Arc::clone(folders), secrets: secrets.clone(), shared_key: image.map_or_default(repository), archive: Mutex::new(archive) };
         let serving = session.serve(&session_id, ControlClient::new(self.channel.clone())).await.map_err(lost)?;
-        let native = self.offers.first().map(|offer| offer.native.clone());
-        let gateway = Gateway::new(self.channel.clone(), &build, session_id.clone(), native).map_err(io::Error::other)?;
+        let client = LlbBridgeClient::new(self.channel.clone()).max_decoding_message_size(DEFINITION_LIMIT);
+        let metadata = MetadataMap::from_headers(HeaderMap::from_iter([(HeaderName::from_static("buildkit-controlapi-buildid"), build.parse::<HeaderValue>().map_err(io::Error::other)?)]));
+        let gateway = Gateway { client, metadata, session: session_id.clone(), native: self.offer.native.clone(), .. };
         let mut progress = Progress::new(&image.map_or_else(|| capture.digest().to_string(), Reference::whole), observer.clone(), secrets.mask());
 
         let cancellation = CancellationToken::new();
@@ -80,7 +86,7 @@ impl Builder {
             Either::Right((Ok(value), running)) => running.await.map(|answer| (answer, value)),
             Either::Right((Err(status), running)) => Err(timeout(INACTIVITY, running).await.ok().and_then(Result::err).unwrap_or_else(|| lost(status))),
         };
-        let unread = if let Err(BuildError::Dockerfile { image: Some(image), .. }) = &outcome { registry.resolve(image).await.err() } else { None };
+        let unread = if let Err(BuildError::Solve { image: Some(image), .. }) = &outcome { registry.resolve(image).await.err() } else { None };
         match unread.filter(|refused| matches!(refused.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ResourceBusy)) {
             Some(refused) => Err(refused.into()),
             None => outcome,

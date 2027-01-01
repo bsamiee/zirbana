@@ -49,7 +49,6 @@ fn digitalocean(objects: &mut Objects) {
     let limits = [("volume_count", "2", "count"), ("volume_global_capacity_bytes", "17592186044416", "bytes")];
     let limits = limits.map(|(resource, limit, unit)| json!({ "product": "volume", "resource": resource, "limit": limit, "unit": unit }));
     objects.publish("resource_limits", &json!({ "resource_limits": limits }));
-    objects.stock("volumes/logs", &json!({ "name": "logs", "region": { "slug": "nyc3" } }));
 }
 
 fn amazon(request: &Request<Bytes>) -> Option<Value> {

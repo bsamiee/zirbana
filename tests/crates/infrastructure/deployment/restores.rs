@@ -6,12 +6,11 @@ use uuid::Uuid;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{aws, backend, backups, environment};
-use zirbana_deployment::continuity::recovery::{Remains, Withdrawal};
+use zirbana_declarations::{aws, backups, environment};
+use zirbana_deployment::continuity::recovery::{RestorePlan, Withdrawal};
 use zirbana_deployment::state::record::{Instance, Location, Member};
 use zirbana_deployment::state::work::continuity::{CompletedRestore, Data, DataChange, Pause, Restoration, RestoreOutcome, RestoreScope, RestoreStage, RestoredData, Write};
 use zirbana_deployment::state::work::lifecycle::MachineStage;
-use zirbana_project_tests::document;
 use zirbana_provisioning::record::Request;
 use zirbana_valkey::Engine;
 use zirbana_valkey::container::{self, Capacity};
@@ -30,26 +29,24 @@ const MEDIA: &str = "media";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn three_machines() -> Outcome<Checkout> {
-    let production = environment("production").machines([CARTS, FILES, MEDIA].map(closed)).backup(backups(aws::s3("archives")));
-    Checkout::declaring(&backend("tools").environments(production))
-}
+fn three_machines() -> Outcome<Checkout> { Checkout::with(&environment("production").machines([CARTS, FILES, MEDIA].map(closed)).backup(backups(aws::s3("archives")))) }
+fn restore_address() -> String { Address::from(Segment::Backup).child(Segment::Order(RESTORE)).to_string() }
 
 fn carts_files_and_media(keep_until: Timestamp) -> Outcome<Restoration> {
     let entry = |data, owner: &str, on, change| {
         Ok::<_, zirbana::errors::InvalidValue>(RestoredData { data, on: literal!(Id<Machine>, on).into(), archive: Some(archive(owner, on)), owners: BTreeSet::from([owner.parse()?]), change, .. })
     };
     let restoration = container::Restoration { id: RESTORE, former: "appendonlydir".to_owned() };
-    let carts = DataChange::KeyValue { restoration, engine: Engine::Valkey, volume: "carts-data".to_owned(), created: None, current_keys: 2, archived_keys: 1, capacity: Capacity::Sufficient };
+    let rehearsal = container::Rehearsal { current_keys: 2, archived_keys: 1, used_memory: 1 << 20, capacity: Capacity::Sufficient };
+    let carts = DataChange::KeyValue { restoration, engine: Engine::Valkey, volume: "carts-data".to_owned(), created: None, rehearsal };
     let entries = vec![
         entry(Data::KeyValue(CARTS.parse()?), "app:shop/kv:cart", CARTS, carts)?,
         entry(Data::Volume("volume:files".parse()?), "volume:files", FILES, DataChange::Volume { volume: FILES.to_owned(), created: None })?,
         entry(Data::Volume("volume:media".parse()?), "volume:media", MEDIA, DataChange::Disk { volume: MEDIA.to_owned(), directory: RESTORE })?,
     ];
-    Ok(Restoration { id: RESTORE, backend: "tools".parse()?, environment: "production".parse()?, store: archives()?, scope: RestoreScope::Databases, keep_until, entries, .. })
+    Ok(Restoration { id: RESTORE, environment: "production".parse()?, store: archives()?, scope: RestoreScope::Databases, keep_until, entries, .. })
 }
 
-fn restore_address() -> String { Address::from(Segment::Backup).child(Segment::Order(RESTORE)).to_string() }
 fn exchanging<const WRITTEN: usize>(writes: [Write; WRITTEN]) -> RestoreStage { RestoreStage::Exchanging { pause: Pause::default(), writes: writes.into_iter().enumerate().collect() } }
 fn exchanged() -> CompletedRestore { CompletedRestore { writes: (0..3).map(|entry| (entry, Write::Completed(None))).collect(), .. } }
 
@@ -75,18 +72,18 @@ async fn a_restore_says_what_giving_it_up_leaves_and_holds_an_apply_up_while_it_
     #[values(None, Some(CARTS), Some(FILES), Some(MEDIA))] gone: Option<&str>,
 ) -> Outcome {
     let (checkout, is_exchanged) = (three_machines()?, matches!(stage, RestoreStage::Activating { .. } | RestoreStage::Ending(_)));
-    checkout.place(&restore_address(), Request::open(carts_files_and_media(checkout.host.started + SignedDuration::from_hours(24))?, stage)).await?;
+    checkout.place(&restore_address(), Request::open(carts_files_and_media(Timestamp::now() + SignedDuration::from_hours(24))?, stage)).await?;
     let losing = gone.map(|machine| Address::from(&literal!(Id<Machine>, machine)).operation());
     checkout.update(|state| losing.iter().for_each(|machine| state.place(machine, lost(MachineStage::Fencing)))).await?;
 
     let withdrawal = checkout.operate("backup restore", async |operator| operator.withdrawal(None).await).await?;
-    let Withdrawal { id, remains: Remains::Data { outcomes }, .. } = withdrawal else { return Err(format!("no restore of data in {withdrawal:?}").into()) };
+    let RestorePlan::Withdrawal(Withdrawal { id, outcomes, .. }) = withdrawal else { return Err(format!("no restore of data in {withdrawal:?}").into()) };
     let is_final = |on, outcome| is_exchanged || on == FILES && outcome != RestoreOutcome::Undone;
     let want = [CARTS, FILES, MEDIA].into_iter().zip(left).map(|(on, outcome)| if gone == Some(on) && !is_final(on, outcome) { RestoreOutcome::Unreached } else { outcome });
     let outcomes = outcomes.into_iter().map(|entry| entry.outcome).collect::<Vec<_>>();
     assert_eq!((id, outcomes), (RESTORE, want.collect()), "files are written in place, so they stay lost or restored whether their machine returns or not, as does what was exchanged");
 
-    let applied = checkout.beside(document(&backend("tools").environments(environment("production")))?)?.apply().await;
+    let applied = checkout.next(&environment("production"))?.apply().await;
     assert_eq!(is_refused(&applied, restore_address()), waits, "{:?}", applied.err());
     Ok(())
 }

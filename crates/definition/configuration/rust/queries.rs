@@ -1,5 +1,5 @@
 use core::iter;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -12,6 +12,7 @@ use super::file;
 use crate::access::Access;
 use crate::errors::RenderError;
 use crate::queries::{Database, Driver, Enumeration, Form, Function, Items, Place, Query, Scalar, Value, resolve};
+use crate::reader::Files;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -33,8 +34,6 @@ impl Sqlx<'_> {
 
 impl Driver for Sqlx<'_> {
     type Codec = Codec;
-
-    fn name(&self, file: &str) -> String { pascal(file) }
 
     fn reserved(&self, _: &str, functions: &[String]) -> Vec<String> {
         let words = ["Citext", "Option", "Result", "Self", "String", "Vec"].map(str::to_owned);
@@ -87,25 +86,26 @@ impl From<Native> for Codec {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(access: &Access<'_>, queries: &[Query<'_>]) -> Result<String, NEVec<RenderError>> {
-    let resolved = resolve(&Sqlx { features: access.features }, queries).ok();
-    if !access.features.contains(DRIVER) {
+pub(super) fn render(access: &Access<'_>, queries: &BTreeMap<&str, Vec<&Query<'_>>>) -> Files {
+    let resolved = resolve(&Sqlx { features: &access.reader.features }, queries);
+    if !access.reader.features.contains(DRIVER) {
         let repeated = resolved.err().into_iter().flatten().filter(|refusal| !matches!(refusal, RenderError::UnsupportedType { .. }));
         return Err(NEVec::from((RenderError::MissingDriver, repeated.collect())));
     }
     let databases = resolved?;
-    Ok(file(access, "Queries", &format!("{}\n{}", include_str!("queries/runtime.rs"), databases.iter().map(database).format("\n"))))
+    let body = format!("{}\n{}", include_str!("queries/runtime.rs"), databases.iter().map(database).format("\n"));
+    Ok(vec![access.beside("queries.rs", file(access, "Queries", &body))])
 }
 
 fn database(Database { resource, enumerations, functions }: &Database<'_, Sqlx<'_>>) -> String {
     let citext = functions.iter().flat_map(|function| function.query.scalars()).find_map(|scalar| if let Type::Other(name) = scalar { Some(name).filter(|name| name.name == "citext") } else { None });
     let citext = citext.map(|name| {
-        let name = quoted_name(name);
+        let name = name.sql();
         format!("    text!(Citext, with_name({name:?}), array_of({name:?}));\n")
     });
     let enumerations = enumerations.iter().map(|Enumeration { type_name, labels, name }| {
         let variants = iter::zip(unique_names(["Self"], labels.iter().map(|label| pascal(label))), *labels).map(|(variant, label)| format!("{variant} = {label:?}, "));
-        format!("    enumeration!({name} = {:?} {{ {}}});\n", quoted_name(type_name), variants.format(""))
+        format!("    enumeration!({name} = {:?} {{ {}}});\n", type_name.sql(), variants.format(""))
     });
     format!("/// Named SQL queries of `{resource}`.\npub mod {} {{\n{}}}\n", identifier(resource), citext.into_iter().chain(enumerations).chain(functions.iter().map(function)).format("\n"))
 }
@@ -227,5 +227,4 @@ fn extension(name: &str) -> Option<Native> {
     }
 }
 
-fn quoted_name(QualifiedName { schema, name }: &QualifiedName) -> String { [schema, name].map(|part| format!("\"{}\"", part.replace('"', "\"\""))).join(".") }
 fn annotation(form: Form, scalar: &str, list: impl Fn(String) -> String) -> String { form.annotation(scalar.to_owned(), |item| format!("Option<{item}>"), list) }

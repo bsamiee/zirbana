@@ -2,8 +2,8 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
-import type * as values from "#values";
+import type * as definition from "#definition";
+import * as values from "#values";
 
 export type NetworkOptions = {
     readonly credential?: string;
@@ -11,17 +11,14 @@ export type NetworkOptions = {
     readonly groups?: ReadonlyArray<string>;
 };
 
-/** NetBird network, hosted or on your own server. */
-export interface Network extends values.Declared<"netbird.network"> {}
-
 /**
  * NetBird network, hosted or on your own server.
  *
  * @param endpoint Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.
  */
-function network(endpoint: string, options?: NetworkOptions): Network;
+function network(endpoint: string, options?: NetworkOptions): definition.Mesh;
 function network(...stated: unknown[]): unknown {
-    return build({"arguments":["endpoint"],"builder":"netbird.network","kind":"Mesh","tag":"netbird.network"}, stated);
+    return values.build({"arguments":["endpoint"],"builder":"netbird.network","kind":"Mesh","tag":"netbird.network"}, stated);
 }
 
 export const netbird = { network };

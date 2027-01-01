@@ -8,17 +8,16 @@ use rand::distr::{Alphanumeric, SampleString};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, types::Json};
+use sqlx::{Connection, PgConnection};
 use tokio::task::spawn_blocking;
 
 use self::connection_limits::Demand;
 use crate::databases::{Refusal, Subject};
 use crate::errors::PostgresError;
 use crate::installation::{ADMINISTRATOR, MAX_IDENTIFIER_LENGTH, RoleNames};
-use crate::ownership::{Claim, OwnershipComment, StoredPassword, Verifier, database_owner, lock_names};
+use crate::ownership::{Claim, OwnershipComment, StoredPassword, Verifier, lock_names};
 use crate::pgbouncer::PooledLogin;
-use crate::server::{LOCAL_COMMIT, Server, execute, execute_formatted, identifier, literal, poll};
+use crate::server::{LOCAL_COMMIT, Server, execute, execute_formatted, identifier, poll};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,8 +32,8 @@ mod services;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginSpec<'spec> {
     pub role: &'spec str,
-    pub direct_connections: u64,
-    pub pooled_clients: BTreeMap<&'spec str, u64>,
+    pub direct_connections: u64 = 1,
+    pub databases: BTreeSet<&'spec str> = BTreeSet::new(),
     pub poolers: u32 = 1,
 }
 
@@ -91,44 +90,41 @@ impl<'spec> Client<'spec> {
     pub fn logins(&self) -> impl Iterator<Item = &IssuedLogin<'spec>> { iter::once(&self.login).chain(&self.reader) }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Login<'record> {
-    pub user: &'record str,
-    pub password: &'record SecretString,
+#[derive(Debug, Clone)]
+pub struct ValidLogin<'record> {
+    pub login: Login<'record>,
+    pub principal: Option<Cow<'record, str>> = None,
+    pub acts_as_principal: bool = true,
 }
 
-#[derive(Debug, Clone)]
-pub struct ClientLogin<'record> {
-    pub login: Login<'record>,
-    pub principal: Cow<'record, str>,
-    pub acts_as_principal: bool,
+impl ValidLogin<'_> {
+    pub fn role(&self) -> &str { self.principal.as_deref().unwrap_or(self.login.user) }
 }
 
 #[derive(Debug, Clone)]
 pub struct ValidLogins<'record> {
     pub administrator: Login<'record>,
     pub former_administrator: Option<Login<'record>> = None,
-    pub roles: Vec<Login<'record>> = Vec::new(),
-    pub clients: Vec<ClientLogin<'record>> = Vec::new(),
-    pub services: Vec<ServiceLogin<'record>> = Vec::new(),
+    pub logins: Vec<ValidLogin<'record>> = Vec::new(),
+    pub services: Vec<(Service, Login<'record>)> = Vec::new(),
 }
 
 impl ValidLogins<'_> {
     pub fn users(&self) -> impl Iterator<Item = &str> {
-        let (services, clients) = (self.services.iter().map(|service| &service.login), self.clients.iter().map(|client| &client.login));
-        chain!([&self.administrator], &self.former_administrator, &self.roles, services, clients).map(|login| login.user)
+        let (logins, services) = (self.logins.iter().map(|valid| &valid.login), self.services.iter().map(|(_, login)| login));
+        chain!([&self.administrator], &self.former_administrator, logins, services).map(|login| login.user)
     }
 
     #[cfg(feature = "docker")]
     pub(crate) fn requests(&self) -> Vec<RoleRequest<'_>> {
-        let clients = self.clients.iter();
-        clients.map(|ClientLogin { login, principal, acts_as_principal }| RoleRequest { name: login.user, principal: Some(principal), is_assumed: *acts_as_principal, .. }).collect()
+        let assigned = self.logins.iter().filter_map(|valid| Some((valid, valid.principal.as_deref()?)));
+        assigned.map(|(valid, principal)| RoleRequest { name: valid.login.user, principal: Some(principal), is_assumed: valid.acts_as_principal, .. }).collect()
     }
 }
 
 // --- [OBSERVATION]
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct RoleRequest<'role> {
     pub(crate) name: &'role str,
     pub(crate) principal: Option<&'role str> = None,
@@ -138,6 +134,7 @@ pub(crate) struct RoleRequest<'role> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RoleEntry {
+    #[serde(default)]
     pub(crate) claim: Claim,
     pub(crate) password: StoredPassword,
     pub(crate) uses: Vec<RoleUse>,
@@ -148,20 +145,7 @@ pub(crate) struct RoleEntry {
 impl RoleEntry {
     pub(crate) fn is_ours(&self, name: &str, adopted: &BTreeSet<&str>) -> bool { self.claim == Claim::Own || self.claim == Claim::Nobody && self.uses.is_empty() && adopted.contains(name) }
 
-    pub(crate) fn query(accounts: &str, owner: &str, requests: &str, condition: &str) -> String {
-        format!(
-            "WITH accounts AS (
-                SELECT account.*, principal, is_assumed, coalesce(databases, '{{}}') AS databases, to_regrole(quote_ident(principal))::oid AS principal_oid, {owner} AS marker
-                FROM pg_catalog.{accounts} account LEFT JOIN jsonb_to_recordset({requests}) requests(name text, principal text, is_assumed bool, databases text[]) ON name = rolname WHERE {condition}
-            ) {}",
-            include_str!("roles/entries.sql")
-        )
-    }
-
-    pub(crate) fn others(accounts: &str, owner: &str, requests: &[RoleRequest<'_>]) -> String {
-        Self::query(accounts, &literal(owner), &literal(&json!(requests).to_string()), "NOT starts_with(rolname, 'pg_') AND rolname <> current_user")
-    }
-
+    #[cfg(feature = "docker")]
     pub(crate) fn ending(roles: &BTreeMap<String, Self>, valid: &BTreeSet<&str>) -> BTreeSet<String> {
         let ending = roles.iter().filter(|(role, entry)| entry.claim == Claim::Own && entry.role.login != LoginState::Disabled && !valid.contains(role.as_str()));
         ending.map(|(role, _)| role.clone()).collect()
@@ -210,10 +194,8 @@ pub enum RoleChange<'spec> {
     Revoke(Excess),
     #[display("loses its rights in database {_0}")]
     LeaveDatabase(String),
-    #[display("becomes a member of its role")]
-    GrantPrincipal,
-    #[display("takes over the settings of its role")]
-    CopySettings,
+    #[display("takes over the rights and settings of its role")]
+    FollowPrincipal,
     #[display("is removed")]
     Remove,
 }
@@ -233,8 +215,6 @@ impl<'spec> RoleChange<'spec> {
         let revoked = current.excess.iter().filter(|excess| excess.is_revocable()).cloned().map(Self::Revoke);
         Ok(chain!(login, limit, revoked, current.undeclared_databases.iter().cloned().map(Self::LeaveDatabase)).collect())
     }
-
-    pub(crate) const fn ends_former_login(&self) -> bool { matches!(self, Self::ResetLogin(_) | Self::Disable) }
 }
 
 // --- [SESSIONS]
@@ -251,8 +231,8 @@ impl Server<'_> {
     pub async fn issue(&self, login: &IssuedLogin<'_>) -> Result<(), PostgresError> {
         let (user, principal) = (login.user, login.principal.role());
         let issuing = self.with_cluster(self.administrator.database, async |connection| {
-            let mut cluster = self.catalog(&mut *connection, &[], &[principal, user], &[login.request()]).await?;
-            let source = cluster.own_role(principal)?.ok_or_else(|| absent(principal))?;
+            let mut cluster = self.catalog(&mut *connection, &[], &[RoleRequest { name: principal, .. }, login.request()]).await?;
+            let source = cluster.own_role(principal)?.ok_or_else(|| Refusal::Absent.of(Subject::Role(principal.to_owned())))?;
             let current = cluster.roles.remove(user).map(|entry| self.observe_role(user, entry, Some(login.password), const { &BTreeSet::new() }));
             let current = OptionFuture::from(current).await.transpose()?;
             let changes = login.changes(current.as_ref(), source.role.connection_limit.unwrap_or(-1)).map_err(|refusal| refusal.of(Subject::Role(user.to_owned())))?;
@@ -263,10 +243,13 @@ impl Server<'_> {
         self.follow(&issued.map(|pooled| (user.to_owned(), pooled)).into_iter().collect(), &[], None).await
     }
 
-    pub async fn login_secrets(&self, logins: &[&str]) -> Result<BTreeMap<String, SecretString>, PostgresError> {
+    pub async fn login_secrets(&self, logins: impl IntoIterator<Item: AsRef<str>>) -> Result<BTreeMap<String, SecretString>, PostgresError> {
         self.hosting.is_superuser().ok_or_else(|| PostgresError::refused("server", "belongs to a supplier, which shows nobody the secrets of its logins"))?;
-        let reading = self.with_cluster(self.administrator.database, async |connection| Ok(self.catalog(connection, &[], logins, &[]).await?.roles));
-        Ok(reading.await?.into_iter().filter_map(|(login, entry)| Some((login, entry.password.secret()?))).collect())
+        let logins = logins.into_iter().collect::<Vec<_>>();
+        let logins = logins.iter().map(|login| RoleRequest { name: login.as_ref(), .. }).collect::<Vec<_>>();
+        let reading = self.with_cluster(self.administrator.database, async |connection| Ok(self.catalog(connection, &[], &logins).await?.roles));
+        let stored = reading.await?.into_iter().filter_map(|(login, entry)| if let StoredPassword::Scram(verifier) = entry.password { Some((login, verifier.secret())) } else { None });
+        Ok(stored.collect())
     }
 
     pub async fn change_password(&self, next: &SecretString) -> Result<(), PostgresError> {
@@ -293,7 +276,7 @@ impl Server<'_> {
         let retiring = self.with_cluster(self.administrator.database, async |connection| match self.own_role(&mut *connection, role).await? {
             Some(_) => self.retire(connection, role, standby.as_ref(), OpenTransactions::Await).await,
             None if standby.is_none() => Ok(()),
-            None => Err(absent(role)),
+            None => Err(Refusal::Absent.of(Subject::Role(role.to_owned()))),
         });
         retiring.await?;
         let retired = PooledLogin::Disconnected { replacement: standby.map(|verifier| verifier.secret()) };
@@ -302,9 +285,13 @@ impl Server<'_> {
     }
 
     pub async fn end_other_logins(&self, valid: &BTreeSet<&str>) -> Result<BTreeSet<String>, PostgresError> {
+        const OPEN: &str = "
+            SELECT rolname::text FROM pg_catalog.pg_roles CROSS JOIN LATERAL shobj_description(oid, 'pg_authid') comment
+            WHERE CASE WHEN comment IS JSON OBJECT THEN comment::jsonb ->> 'owner' END = $1 AND rolname <> current_user AND rolname::text <> ALL($2)
+              AND (rolcanlogin OR EXISTS (SELECT FROM pg_catalog.pg_stat_activity WHERE usesysid = oid))";
         self.with_cluster(self.administrator.database, async |connection| {
-            let Json(roles) = sqlx::query_scalar::<_, Json<BTreeMap<String, RoleEntry>>>(AssertSqlSafe(RoleEntry::others("pg_roles", self.owner, &[]))).fetch_one(&mut *connection).await?;
-            let ended = RoleEntry::ending(&roles, valid);
+            let open = sqlx::query_scalar::<_, String>(OPEN).bind(self.owner).bind(valid.iter().copied().collect::<Vec<_>>());
+            let ended = open.fetch_all(&mut *connection).await?.into_iter().collect::<BTreeSet<_>>();
             let mut failures = Vec::new();
             for role in &ended {
                 failures.extend(self.retire(&mut *connection, role, None, OpenTransactions::End).await.err());
@@ -345,8 +332,7 @@ impl Server<'_> {
             PostgresError::unless(format_args!("role `{user}`"), owned)?;
             for (database, _) in &holdings {
                 let releasing = self.with_cluster(database, async |session| {
-                    let owner = database_owner(&mut *session).await?;
-                    assume(&mut *session, &[&owner, user]).await?;
+                    let owner = assume_owner(&mut *session, &[user]).await?;
                     Ok(execute(session, format!("REASSIGN OWNED BY {0} TO {1}; DROP OWNED BY {0}", identifier(user), identifier(&owner))).await?)
                 });
                 releasing.await?;
@@ -377,10 +363,9 @@ impl Server<'_> {
 
     async fn accepts(&self, role: &str, password: &SecretString, stored: StoredPassword) -> Result<bool, PostgresError> {
         match stored {
-            StoredPassword::Missing => Ok(false),
-            StoredPassword::Scram(verifier) => {
+            StoredPassword::Missing | StoredPassword::Scram(_) => {
                 let (role, password) = (role.to_owned(), password.clone());
-                Ok(spawn_blocking(move || verifier == Verifier::new(&role, &password)).await.map_err(io::Error::from)?)
+                Ok(spawn_blocking(move || stored.is_of(&role, &password)).await.map_err(io::Error::from)?)
             }
             StoredPassword::Hidden => match self.verify_login(role, password, self.administrator.database).await {
                 Ok(()) => Ok(true),
@@ -400,8 +385,7 @@ impl Server<'_> {
         for change in changes {
             match change {
                 RoleChange::Create(password) | RoleChange::ResetLogin(password) => {
-                    let verb = if matches!(change, RoleChange::Create(_)) { "CREATE" } else { "ALTER" };
-                    statements.push(login_statement(verb, role, password, self.owner));
+                    statements.push(login_statement(Login { user: role, password }, matches!(change, RoleChange::ResetLogin(_)), self.owner));
                     login = Some(PooledLogin::Admitted { principal: role.to_owned(), secret: Verifier::new(role, password).secret() });
                 }
                 RoleChange::Disable => {
@@ -413,40 +397,29 @@ impl Server<'_> {
                 RoleChange::LeaveDatabase(database) => self.leave_database(database, role).await?,
                 RoleChange::GrantGroup { database, roles, group } => Box::pin(self.prepare_group(database, roles, group)).await?,
                 RoleChange::Remove => return Box::pin(self.remove(role, OpenTransactions::Await)).await.map(Some),
-                RoleChange::GrantPrincipal | RoleChange::CopySettings => (),
+                RoleChange::FollowPrincipal => (),
             }
         }
         let mut transaction = connection.begin().await?;
         execute(&mut transaction, statements.join("; ")).await?;
-        let Some(issued) = issued else {
-            transaction.commit().await?;
-            return Ok(login);
-        };
-        let following = sqlx::query_scalar::<_, String>(include_str!("roles/login.sql")).bind(issued.principal.role()).bind(role).bind(issued.principal.group().is_none());
-        let following = following.fetch_optional(&mut *transaction).await?;
-        let is_altered = following.is_some() || !changes.is_empty();
-        let pending = is_altered.then(|| OwnershipComment { settings_pending: true, ..OwnershipComment::new(self.owner) }.statement("ROLE", role));
-        execute(&mut transaction, following.into_iter().chain(pending).join("; ")).await?;
+        if let Some(issued) = issued {
+            let following = sqlx::query_scalar::<_, String>(include_str!("roles/login.sql")).bind(issued.principal.role()).bind(role).bind(issued.principal.group().is_none());
+            let following = following.fetch_optional(&mut *transaction).await?;
+            let is_altered = following.is_some() || !changes.is_empty();
+            let pending = is_altered.then(|| OwnershipComment { settings_pending: true, ..OwnershipComment::new(self.owner) }.statement("ROLE", role));
+            execute(&mut transaction, following.into_iter().chain(pending).join("; ")).await?;
+            login = Some(PooledLogin::Admitted { principal: issued.sharing().to_owned(), secret: Verifier::new(role, issued.password).secret() });
+        }
         transaction.commit().await?;
-        Ok(Some(PooledLogin::Admitted { principal: issued.sharing().to_owned(), secret: Verifier::new(role, issued.password).secret() }))
-    }
-
-    async fn leave_database(&self, database: &str, role: &str) -> Result<(), PostgresError> {
-        const REVOCATIONS: &str = concat!(
-            "WITH ",
-            include_str!("roles/granted_by.sql"),
-            ", ",
-            include_str!("roles/revocations.sql"),
-            "SELECT string_agg(statement, '; ') FROM revocations WHERE role = to_regrole(quote_ident($1)) HAVING count(*) > 0"
-        );
-        self.with_cluster(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOCATIONS).bind(role)).await?)).await
+        Ok(login)
     }
 }
 
 pub(crate) fn random_password() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32).into() }
 
-pub(crate) fn login_statement(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
-    let (name, password, comment) = (identifier(role), Verifier::new(role, password).literal(), OwnershipComment::new(owner).statement("ROLE", role));
+pub(crate) fn login_statement(Login { user, password }: Login<'_>, exists: bool, owner: &str) -> String {
+    let verb = if exists { "ALTER" } else { "CREATE" };
+    let (name, password, comment) = (identifier(user), Verifier::new(user, password).literal(), OwnershipComment::new(owner).statement("ROLE", user));
     format!("{verb} ROLE {name} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; {comment}")
 }
 
@@ -458,9 +431,15 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
     execute_formatted(connection, statement.bind(roles)).await
 }
 
-fn absent(role: &str) -> PostgresError { PostgresError::refused(format_args!("role `{role}`"), "does not exist") }
+pub(crate) async fn assume_owner(connection: &mut PgConnection, others: &[&str]) -> Result<String, sqlx::Error> {
+    let owner = sqlx::query_scalar::<_, String>("SELECT pg_get_userbyid(datdba)::text FROM pg_catalog.pg_database WHERE datname = current_database()").fetch_one(&mut *connection).await?;
+    assume(connection, &[others, &[owner.as_str()]].concat()).await?;
+    Ok(owner)
+}
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::services::{Service, ServiceLogin};
+pub use zirbana_reachability::paths::Login;
+
+pub use self::services::Service;
 pub use crate::ownership::{Attribute, Excess, RoleUse};

@@ -2,23 +2,16 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
-    "CloudSql",
-    "Compute",
-    "Dns",
-    "Filestore",
     "Launch",
     "Location",
     "LocationRegion",
     "LocationZone",
-    "SecretManager",
-    "Storage",
-    "Vpc",
     "cloud_sql",
     "compute",
     "dns",
@@ -27,7 +20,6 @@ __all__ = [
     "storage",
     "vpc",
 ]
-
 
 
 class Launch(TypedDict, closed=True):
@@ -47,24 +39,16 @@ type Location = LocationRegion | LocationZone
 """Region or zone that keeps the files of a Filestore instance."""
 
 
-
 class LocationRegion(TypedDict, closed=True):
     """Keep the files in several zones of a region, such as `europe-west3`."""
 
     region: str
 
 
-
 class LocationZone(TypedDict, closed=True):
     """Keep the files in one zone, such as `europe-west3-a`."""
 
     zone: str
-
-
-class Compute(_values.Declaration):
-    """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing."""
-
-    __slots__ = ()
 
 
 
@@ -75,7 +59,7 @@ def compute(
     machine_type: str,
     credential: str | None = None,
     launch: Launch | None = None,
-) -> Compute:
+) -> zirbana.Capacity:
     """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
@@ -86,16 +70,10 @@ def compute(
         launch: Image and network of the instance to create.
     """
     return _values.build(
-        Compute,
+        zirbana.Capacity,
         {"project": project, "zone": zone, "machineType": machine_type, "credential": credential, "launch": launch},
         tag="google.compute",
     )
-
-
-class Filestore(_values.Declaration):
-    """Filestore instance in a Google Cloud project."""
-
-    __slots__ = ()
 
 
 
@@ -112,7 +90,7 @@ def filestore(
     reserved_range: str | None = None,
     size: zirbana.Size | None = None,
     tier: str | None = None,
-) -> Filestore:
+) -> zirbana.FilesystemSource:
     """Filestore instance in a Google Cloud project.
 
     Args:
@@ -129,7 +107,7 @@ def filestore(
         tier: Service tier as Google names it, such as `ENTERPRISE`. Omit for the regional tier in a region and the zonal one in a zone.
     """
     return _values.build(
-        Filestore,
+        zirbana.FilesystemSource,
         {
             "project": project,
             "location": location,
@@ -147,12 +125,6 @@ def filestore(
     )
 
 
-class CloudSql(_values.Declaration):
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files."""
-
-    __slots__ = ()
-
-
 
 def cloud_sql(
     *,
@@ -161,7 +133,7 @@ def cloud_sql(
     tier: str,
     admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
-) -> CloudSql:
+) -> zirbana.HostedService:
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.
 
     Args:
@@ -171,28 +143,16 @@ def cloud_sql(
         admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return _values.build(
-        CloudSql,
+        zirbana.HostedService,
         {"project": project, "region": region, "tier": tier, "admits": admits, "credential": credential},
         tag="google.cloudSql",
     )
 
 
-class Vpc(_values.Declaration):
+
+def vpc(project: str, /, *, credential: str | None = None) -> zirbana.NetworkProvider:
     """Google Cloud VPC network of a project. Each of its subnets states a region."""
-
-    __slots__ = ()
-
-
-
-def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
-    """Google Cloud VPC network of a project. Each of its subnets states a region."""
-    return _values.build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
-
-
-class SecretManager(_values.Declaration):
-    """A Google Secret Manager version holding a JSON object of string values."""
-
-    __slots__ = ()
+    return _values.build(zirbana.NetworkProvider, {"project": project, "credential": credential}, tag="google.vpc")
 
 
 
@@ -203,7 +163,7 @@ def secret_manager(
     credential: str | None = None,
     endpoint: str | None = None,
     version: str | None = None,
-) -> SecretManager:
+) -> zirbana.SecretSource:
     """A Google Secret Manager version holding a JSON object of string values.
 
     Args:
@@ -213,33 +173,21 @@ def secret_manager(
         version: Version number or alias. Omit to read latest.
     """
     return _values.build(
-        SecretManager,
+        zirbana.SecretSource,
         {"secret": secret, "credential": credential, "endpoint": endpoint, "version": version},
         tag="google.secretManager",
     )
 
 
-class Storage(_values.Declaration):
-    """Existing Google Cloud Storage bucket."""
 
-    __slots__ = ()
-
-
-
-def storage(bucket: str, /, *, credential: str | None = None) -> Storage:
+def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.Store:
     """Existing Google Cloud Storage bucket.
 
     Args:
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return _values.build(Storage, {"bucket": bucket, "credential": credential}, tag="google.storage")
-
-
-class Dns(_values.Declaration):
-    """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain."""
-
-    __slots__ = ()
+    return _values.build(zirbana.Store, {"bucket": bucket, "credential": credential}, tag="google.storage")
 
 
 
@@ -254,7 +202,7 @@ def dns(
     existing: str | None = None,
     mark: str | None = None,
     protect: bool | None = None,
-) -> Dns:
+) -> zirbana.Zone:
     """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
 
     Args:
@@ -266,7 +214,7 @@ def dns(
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return _values.build(
-        Dns,
+        zirbana.Zone,
         {
             "id": f"zone:{domain}",
             "project": project,

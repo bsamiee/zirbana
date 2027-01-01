@@ -1,1 +1,1 @@
-DELETE FROM carried
+delete from carried

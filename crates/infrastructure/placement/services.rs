@@ -2,17 +2,17 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeMap, NEBTreeSet};
+use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use url::Host;
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::Site;
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::values::SettingValue;
 use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER, POOLER_PORT};
-use zirbana_reachability::paths::{Binding, Listener, Port, Transport};
+use zirbana_reachability::paths::{Binding, Endpoint, Listener, Transport, Trust};
 
 use self::names::server_name;
 use crate::candidates::{Assignment, Candidates, Located};
@@ -57,9 +57,9 @@ impl<H> Instance<H> {
     pub const fn name(&self) -> &Name { &self.name }
     pub fn address(&self) -> Address { self.declared.as_ref().map_or_else(|| Segment::Instance(self.name.clone()).into(), Address::from) }
 
-    pub(crate) fn site(&self, within: &Subject) -> Site {
+    pub(crate) fn site(&self, within: &Address) -> Site {
         let owner = self.declared.as_ref().map(Address::from).or_else(|| self.shares.first().map(|share| share.owner.clone()));
-        Site::from(owner.map_or_else(|| within.clone(), Subject::from))
+        Site::from(owner.unwrap_or_else(|| within.clone()))
     }
 }
 
@@ -73,20 +73,23 @@ impl<H: ServicePlacement> Instance<H> {
         binding: Binding<Project>,
         proxy: Option<&Name>,
         published: &BTreeMap<NonZero<u16>, NonZero<u16>>,
+        trust: Option<&Trust>,
         named: impl Fn(&str) -> String,
     ) -> Option<Listener<Project>> {
         let engine = self.hosting.engine()?;
-        let server = engine.ports().iter().map(|&inside| (inside, engine.to_string(), self.name.to_string()));
+        let tls_port = trust.and_then(|_| engine.tls_port());
+        let server = engine.port().into_iter().map(|inside| (inside, engine.to_string(), self.name.to_string()));
         let pooler = published.contains_key(&POOLER_PORT).then(|| (POOLER_PORT, POOLER.to_owned(), format!("{}-{POOLER}", self.name)));
         let ports = server.chain(pooler).map(|(inside, name, container)| {
-            let (hostname, number) = match &binding {
+            let (host, port) = match &binding {
                 Binding::Bridge { .. } if interface(self.category).is_proxied => (proxy.map(|proxy| named(proxy.as_ref())), published.get(&inside).copied()),
                 Binding::Bridge { .. } => (Some(named(&container)), Some(inside)),
-                Binding::Loopback | Binding::Address { .. } | Binding::Internet { .. } => (None, published.get(&inside).copied()),
+                Binding::Loopback | Binding::Address { .. } | Binding::Internet { .. } => (None, published.get(&tls_port.unwrap_or(inside)).copied()),
             };
-            (name, Port { transport: Transport::Plain, hostname: hostname.map(Host::Domain), number })
+            (name, Endpoint { transport: trust.cloned().map_or(Transport::Plain, Transport::Tls), host: host.map(Host::Domain), port, .. })
         });
-        Some(Listener { ports: NEBTreeMap::try_from_map(ports.collect())?, binding })
+        let ports = ports.collect();
+        Some(Listener::new(binding, ports))
     }
 }
 
@@ -204,5 +207,4 @@ impl ServicePlacement for ServiceEngine {
 pub(crate) use instances::instances;
 pub(crate) use names::collisions;
 pub use names::{NativeNames, resource_name};
-pub(crate) use requests::ResourceRequest;
 pub use shares::{BucketPolicy, DatabaseShare, Delivery, DirectSender, MessageBinding, Share, ShareKind};

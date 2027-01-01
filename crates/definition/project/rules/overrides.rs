@@ -3,13 +3,13 @@ use itertools::Itertools;
 use crate::app::App;
 use crate::errors::{Refusal, Site, divided, listed};
 use crate::hosting::ServiceKind;
-use crate::names::Key;
 use crate::overrides::{Binding, ExternalEndpoint, Override, SchemaAuthority, uncertified};
 use crate::program::{Destination, Input};
 use crate::reference::Kind;
-use crate::resource::connection::{Interface, Property};
+use crate::resource::connection::{Connection, Property};
 use crate::resource::{Request, postgres};
-use crate::values::{Form, SettingValue, Source, View};
+use crate::values::{Form, SettingValue, Source};
+use crate::view::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ fn check_settings<'document>(view: &View<'document>, at: &Site, row: &'document 
         let at = at.keys(&["settings", key.as_ref()]);
         let Some(declared) = app.settings.get(key) else { return vec![at.refuse(format!("`{}` has no setting `{key}`", app.id))] };
         let (declared, input) = (app.setting(key, declared), Input { at: at.clone(), ..app.setting(key, value) });
-        match (view.input(declared).ok(), view.input(input).ok()) {
+        match (view.input(declared), view.input(input)) {
             (Err(refusals), _) => refusals.into_iter().collect(),
             (Ok(_), Err(_)) => Vec::new(),
             (Ok(Input { content: declared, .. }), Ok(Input { content, .. })) => {
@@ -42,7 +42,7 @@ fn check_settings<'document>(view: &View<'document>, at: &Site, row: &'document 
 
 fn check_rollout(view: &View<'_>, at: &Site, row: &Override, app: &App) -> Option<Refusal> {
     let instant = view.environment.is_local().then(|| format!("changes to `{}` take effect at once on a development computer. State `rollout` in an environment", app.id));
-    let is_finite = app.processes().all(|(_, process)| process.run.is_task());
+    let is_finite = app.processes().all(|process| process.run.is_task());
     let reason = instant.or_else(|| is_finite.then(|| format!("every process of `{}` is a task, and a task has no copies that take over from each other", app.id)));
     row.rollout.as_ref().and(reason).map(|reason| at.key("rollout").refuse(reason))
 }
@@ -50,18 +50,19 @@ fn check_rollout(view: &View<'_>, at: &Site, row: &Override, app: &App) -> Optio
 fn check_resources<'document>(view: &View<'document>, at: &Site, row: &'document Override, app: &'document App) -> impl Iterator<Item = Refusal> {
     row.resources.iter().flat_map(move |(key, binding)| {
         let at = at.keys(&["resources", key.as_ref()]);
-        match app.resources.get(key) {
+        match app.connection(key) {
             None => vec![at.refuse(format!("`{}` requests no `{key}`", app.id))],
-            Some(request) if ServiceKind::from(request).server() != ServiceKind::from(request) =>
+            Some(Connection { request, .. }) if ServiceKind::from(request).server() != ServiceKind::from(request) =>
                 vec![at.refuse(format!("`{key}` keeps its messages in tables the engine manages. Bind the database that holds them"))],
-            Some(request) => check_binding(view, &at, app, (key, request), binding),
+            Some(connection) => check_binding(view, &at, connection, binding),
         }
     })
 }
 
-fn check_binding<'document>(view: &View<'document>, at: &Site, app: &'document App, (key, request): (&'document Key, &Request), binding: &'document Binding) -> Vec<Refusal> {
+fn check_binding<'document>(view: &View<'document>, at: &Site, connection: Connection<'document>, binding: &'document Binding) -> Vec<Refusal> {
+    let Connection { key, request, .. } = connection;
     let database = request.try_as_postgres_ref();
-    let messages = check_messages(at, app, key).into_iter();
+    let messages = check_messages(at, connection).into_iter();
     match binding {
         Binding::Existing(_) | Binding::Adopt(_) if database.is_none() && !matches!(request, Request::Bucket(_)) =>
             vec![at.clone().refuse(format!("`{key}` is neither a database nor a bucket, which a server holds by name. State `granted` or `endpoint`"))],
@@ -80,13 +81,13 @@ fn check_binding<'document>(view: &View<'document>, at: &Site, app: &'document A
         Binding::Endpoint(endpoint) => {
             let schema = (endpoint.schema == SchemaAuthority::Reconcile && database.is_none())
                 .then(|| at.keys(&["endpoint", "schema"]).refuse(format!("`{key}` is no database, so it has no schema to reconcile")));
-            schema.into_iter().chain(messages).chain(app.connection(key).map_or_default(|connection| check_endpoint(view, at, (app, key), endpoint, connection.interface))).collect()
+            schema.into_iter().chain(messages).chain(check_endpoint(view, at, connection, endpoint)).collect()
         }
     }
 }
 
-fn check_messages(at: &Site, app: &App, key: &Key) -> Option<Refusal> {
-    let sender = app.resources.keys().find(|&sender| app.publishing_database(sender) == Some(key))?;
+fn check_messages(at: &Site, Connection { app, key, .. }: Connection<'_>) -> Option<Refusal> {
+    let sender = app.connections().find(|sender| sender.database().is_some_and(|database| database.key == key))?.key;
     let reason = format!(
         "`{sender}` keeps its messages in tables of `{key}`, where each sender and receiver signs in as a login of its own. \
         The engine creates those only in a database it manages, such as one you `adopt`"
@@ -94,11 +95,11 @@ fn check_messages(at: &Site, app: &App, key: &Key) -> Option<Refusal> {
     Some(at.clone().refuse(reason))
 }
 
-fn check_endpoint<'document>(view: &View<'document>, at: &Site, (app, key): (&'document App, &'document Key), endpoint: &'document ExternalEndpoint, interface: Interface) -> Vec<Refusal> {
-    let root = at.keys(&["endpoint", "fields"]);
+fn check_endpoint<'document>(view: &View<'document>, at: &Site, connection: Connection<'document>, endpoint: &'document ExternalEndpoint) -> Vec<Refusal> {
+    let (Connection { app, key, .. }, interface, root) = (connection, connection.interface(), at.keys(&["endpoint", "fields"]));
     let unfit = endpoint.fields.iter().flat_map(|(property, value)| {
         let field = root.key(&property.member());
-        let content = view.content(Input { at: field.clone(), destination: Destination::Connection(app, key, *property), content: value }, &[(app.id.name(), key)]).ok();
+        let content = view.content(Input { at: field.clone(), destination: Destination::Connection(connection, *property), content: value }, &[(app.id.name(), key)]);
         match (interface.properties().contains(property), content) {
             (false, _) => vec![field.refuse(format!("`{key}` has no such field"))],
             (true, Err(refusals)) => refusals.into_iter().collect(),

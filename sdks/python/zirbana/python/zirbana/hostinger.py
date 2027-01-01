@@ -2,13 +2,12 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["Order", "Vps", "vps"]
-
+__all__ = ["Order", "vps"]
 
 
 class Order(TypedDict, closed=True):
@@ -21,12 +20,6 @@ class Order(TypedDict, closed=True):
     postInstallScript: NotRequired[int]
 
 
-class Vps(_values.Declaration):
-    """A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing."""
-
-    __slots__ = ()
-
-
 
 def vps(
     *,
@@ -34,7 +27,7 @@ def vps(
     credential: str | None = None,
     data_center: int | None = None,
     order: Order | None = None,
-) -> Vps:
+) -> zirbana.Capacity:
     """A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing.
 
     Args:
@@ -43,7 +36,7 @@ def vps(
         data_center: The VPS data center ID. Omit it to discover every VPS data center the account can see. Required with `order`.
     """
     return _values.build(
-        Vps,
+        zirbana.Capacity,
         {"plan": plan, "credential": credential, "dataCenter": data_center, "order": order},
         tag="hostinger.vps",
     )

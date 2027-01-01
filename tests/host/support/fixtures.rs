@@ -1,8 +1,7 @@
 use core::fmt::Debug;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use bollard::query_parameters::{ListImagesOptions, ListNetworksOptions};
@@ -16,13 +15,10 @@ use zirbana_deployment::host::ownership::{NAMESPACE, home_identity};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_docker::Label;
 use zirbana_docker::containers::names;
-use zirbana_docker_tests::run_id;
-use zirbana_fixtures::Engine;
 use zirbana_leases::{Client, Lease, LeaseError};
 
+use super::WITHIN;
 use super::checkout::Checkout;
-use super::endpoint::docker_host;
-use super::{ENGINE, WITHIN};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -127,16 +123,4 @@ pub(crate) async fn visited_every<T>(pause: Duration, visit: impl AsyncFn() -> O
 pub(crate) async fn tenants(observer: &mut PgConnection) -> Outcome<Vec<String>> {
     const HELD: &str = "SELECT 'database ' || datname FROM pg_database UNION ALL SELECT 'role ' || rolname FROM pg_roles ORDER BY 1";
     Ok(sqlx::query_scalar(HELD).fetch_all(observer).await?)
-}
-
-pub(crate) fn engine_at(home: &Path, directory: &Path) -> io::Result<Engine> {
-    let environment = BTreeMap::from([("HOME".into(), home.into()), ("DOCKER_HOST".into(), docker_host()?.into())]);
-    Ok(Engine { executable: ENGINE.into(), directory: directory.to_owned(), environment })
-}
-
-pub(crate) fn home_of_run() -> Outcome<PathBuf> {
-    let run = run_id()?;
-    let home = PathBuf::from(format!("/tmp/zirbana.{run:.8}"));
-    fs_err::create_dir_all(&home)?;
-    Ok(home)
 }

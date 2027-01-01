@@ -64,11 +64,6 @@ impl RestoreConditions {
     }
 
     const fn enforced(&self) -> [Option<Enforcement>; 3] { [self.add, self.replace, self.remove] }
-
-    fn covers(&self, remaining: &Self) -> bool {
-        iter::zip(self.enforced(), remaining.enforced()).all(|(reviewed, needed)| needed.is_none() || needed == reviewed)
-            && remaining.etag_omissions.iter().all(|property| self.etag_omissions.contains(property))
-    }
 }
 
 impl fmt::Display for RestoreConditions {
@@ -103,8 +98,7 @@ impl BucketRestore {
         let is_target = self.bucket == remaining.bucket && self.archive == remaining.archive && self.conditions.provider == remaining.conditions.provider;
         is_target.ok_or(BucketError::Plan)?;
         let changed = remaining.operations.iter().find(|(key, operation)| self.operations.get(*key) != Some(*operation));
-        changed.map_or(Ok(()), |(key, _)| Err(BucketError::Changed(key.clone())))?;
-        self.conditions.covers(&remaining.conditions).ok_or(BucketError::Plan)
+        changed.map_or(Ok(()), |(key, _)| Err(BucketError::Changed(key.clone())))
     }
 }
 
@@ -124,21 +118,14 @@ impl fmt::Display for BucketRestore {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Member {
-    fn has_properties(&self, observed: &Observed) -> bool {
-        let ArchivedObject { bytes, properties, .. } = &self.object;
-        let tags = match (&properties.tags, &observed.properties.tags) {
-            (None, _) => None,
-            (Some(tags), None) if tags.is_empty() => Some(tags.clone()),
-            (Some(_), current) => current.clone(),
-        };
-        *bytes == observed.bytes && *properties == Properties { tags, ..observed.properties.clone() }
-    }
-
-    async fn is_stored(&self, object: Object<'_>, current: &Observed) -> Result<bool, BucketError> {
-        match (self.has_properties(current), &current.checksum) {
-            (false, _) => Ok(false),
-            (true, Some(stored)) => Ok(*stored == self.object.checksum),
-            (true, None) => (Object { version: current.revision.version.as_deref(), ..object }).fetch(Some(&current.revision.etag)).await.map(|(_, _, checksum)| checksum == self.object.checksum),
+    async fn is_stored(&self, object: Object<'_>, Observed { revision, bytes, checksum, properties }: &Observed) -> Result<bool, BucketError> {
+        let archived = &self.object;
+        let tags = archived.properties.tags.as_ref().map(|_| properties.tags.clone().unwrap_or_default());
+        let is_alike = archived.bytes == *bytes && archived.properties == Properties { tags, ..properties.clone() };
+        match checksum {
+            _ if !is_alike => Ok(false),
+            Some(stored) => Ok(*stored == archived.checksum),
+            None => (Object { version: revision.version.as_deref(), ..object }).fetch(Some(&revision.etag)).await.map(|(_, _, contents)| contents == archived.checksum),
         }
     }
 }
@@ -178,7 +165,7 @@ impl ObjectStorage {
 
         let compared = stream::iter(&etags).map(async |(key, etag)| {
             let object = self.object(bucket, key);
-            let current = object.observe_listed(Some(etag)).await?;
+            let current = object.observe().await?.filter(|current| current.revision.etag == *etag).ok_or_else(|| object.changed())?;
             let has_tags = current.properties.tags.is_some() || !is_tagged;
             self.require(object, has_tags.ok_or(Refusal::Unsupported("it keeps no object tags, and the archive has some")))?;
             let operation = match index.members.get(key) {

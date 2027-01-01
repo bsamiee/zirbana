@@ -19,12 +19,15 @@ pub const PROVIDER: Provider = Provider::Hostinger;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deref)]
-pub struct Client(http::Client);
+pub struct Client(pub http::Client);
 
 impl Client {
     const SUBSCRIPTIONS: [&str; 3] = ["billing", "v1", "subscriptions"];
 
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://developers.hostinger.com/api/")?.authorized("Bearer", token).map(Self::from) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> {
+        let client = http::Client::hosted(PROVIDER, "https://developers.hostinger.com/api/")?.authorized("Bearer", token)?;
+        Ok(Self(client.with_protocol(Protocol { open, .. })))
+    }
 
     pub async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { self.get(Self::SUBSCRIPTIONS, &[]).await }
     pub async fn subscription(&self, id: &str) -> Result<Option<Subscription>, ProviderError> { Ok(self.subscriptions().await?.into_iter().find(|subscription| subscription.id == id)) }
@@ -37,10 +40,6 @@ impl Client {
             renewal => renewal,
         }
     }
-}
-
-impl From<http::Client> for Client {
-    fn from(api: http::Client) -> Self { Self(api.with_protocol(Protocol { open, .. })) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

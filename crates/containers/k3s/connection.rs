@@ -9,7 +9,7 @@ use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::sleep;
-use zirbana_kubernetes::{Access, Cluster};
+use zirbana_kubernetes::{Cluster, Config, kubeconfig};
 use zirbana_machine::Machine;
 
 use crate::errors::K3sError;
@@ -20,12 +20,12 @@ use crate::members::KUBECONFIG;
 
 pub async fn connect(servers: NEVec<Machine>) -> Result<Cluster, K3sError> {
     let servers = servers.into_iter().collect::<Arc<[_]>>();
-    let (access, address) = first(&servers, login).await?;
+    let (config, address) = first(&servers, login).await?;
     let open = move || {
         let servers = Arc::clone(&servers);
         async move { first(&servers, |server| tunnel(server, address)).await.map_err(io::Error::other) }
     };
-    Ok(Cluster::tunneled(access, open)?)
+    Ok(Cluster::tunneled(config, open)?)
 }
 
 pub(crate) fn address(server: &Uri) -> Option<SocketAddr> { server.authority()?.as_str().parse().ok() }
@@ -46,14 +46,14 @@ where
     select_ok(attempts).await.map(|(answer, _)| answer)
 }
 
-async fn login(server: Machine) -> Result<(Access, SocketAddr), K3sError> {
+async fn login(server: Machine) -> Result<(Config, SocketAddr), K3sError> {
     let malformed = |source| server.malformed("login to its cluster", source);
-    let kubeconfig = server.root().read(KUBECONFIG).await?.ok_or_else(|| K3sError::Unstarted { host: server.host().into_owned() })?;
-    let kubeconfig = String::from_utf8(kubeconfig).map_err(|source| malformed(Some(source.utf8_error().into())))?;
-    let access = Access::kubeconfig(&SecretString::from(kubeconfig), None).await?;
-    let address = address(access.server()).ok_or_else(|| malformed(None))?;
+    let login = server.root().read(KUBECONFIG).await?.ok_or_else(|| K3sError::Unstarted { host: server.host().into_owned() })?;
+    let login = String::from_utf8(login).map_err(|source| malformed(Some(source.utf8_error().into())))?;
+    let config = kubeconfig(&SecretString::from(login), None).await?;
+    let address = address(&config.cluster_url).ok_or_else(|| malformed(None))?;
     give_way(&server, address).await;
-    Ok((access, address))
+    Ok((config, address))
 }
 
 async fn tunnel(server: Machine, address: SocketAddr) -> Result<impl AsyncRead + AsyncWrite + Send + Unpin, K3sError> {

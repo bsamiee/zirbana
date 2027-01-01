@@ -184,6 +184,9 @@ const joinFeed = (client: SessionClient, stream: string): Disposable & { readonl
 
 // --- [READING]
 
+/** A place in a stream as text. Throws a `RangeError` for a number that is no exact position. */
+const encodePosition = (from: 'start' | 'end' | number | bigint): string => (typeof from === 'string' ? from : encode(from));
+
 /**
  * Cursor at a place of a stream, the `end` unless stated. A page that shows a state takes it before it reads that state, and hands both to the browser.
  *
@@ -191,7 +194,7 @@ const joinFeed = (client: SessionClient, stream: string): Disposable & { readonl
  */
 const streamCursor = async (client: IdleClient, { name }: Pick<Stream, 'name'>, from: 'start' | 'end' | number | bigint = 'end'): Promise<string> => {
     assertIdle(client, 'Take the cursor of a stream before the transaction, as its readers wait for the end of one that took it');
-    return String(await ask(client, 'SELECT jobs.stream_cursor($1, $2)', [name, typeof from === 'string' ? from : encode(from)]));
+    return String(await ask(client, 'SELECT jobs.stream_cursor($1, $2)', [name, encodePosition(from)]));
 };
 
 /** Whether this time passes before the signal aborts. */
@@ -245,4 +248,4 @@ const records = <Message = Payload>(client: SessionClient, stream: Stream<Messag
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { type Gap, type Keepalive, type RecordOptions, records, type SessionClient, streamCursor, type StreamItem, type StreamRecord };
+export { encodePosition, type Gap, type Keepalive, type RecordOptions, records, type SessionClient, streamCursor, type StreamItem, type StreamRecord };

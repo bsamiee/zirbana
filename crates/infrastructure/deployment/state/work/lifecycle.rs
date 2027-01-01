@@ -1,16 +1,16 @@
-use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use zirbana::reference::Address;
 use zirbana_accounts::ObjectReference;
 use zirbana_maintenance::Maintenance;
-use zirbana_provisioning::procedure::{Cause, Undo, Withdrawal};
+use zirbana_provisioning::procedure::{Cause, Stage, Undo, Withdrawal};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_service_manager::ServiceId;
 
 use super::machines::MachineOrder;
 use super::{Infrastructure, stored};
+use crate::DeploymentError;
 use crate::state::availability::Confirmation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,7 +64,8 @@ pub struct MachineLoss {
     pub resumes: Option<MachineChange> = None,
 }
 
-#[stored(Copy)]
+#[stored(Copy, strum::EnumDiscriminants)]
+#[strum_discriminants(name(ChangeKind), derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema, strum::Display), serde(rename_all = "camelCase"), strum(serialize_all = "lowercase"))]
 pub enum MachineChange {
     Drain { off: bool },
     Replacement { drained: bool },
@@ -128,18 +129,21 @@ impl MachineStage {
     }
 
     pub(crate) const fn is_reversible(&self) -> bool { matches!(self, Self::Ordering | Self::Connecting(_) | Self::Moving(_) | Self::Draining | Self::Stopping { .. } | Self::Drained) }
+}
 
-    pub(crate) fn undo<E: Error>(self, operation: &MachineOperation, cause: Cause<'_, E>) -> Undo<Self> {
+impl Stage<Infrastructure> for MachineStage {
+    fn undo(self, request: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+        let operation = request.work_of::<MachineOperation>();
         let onward = match cause {
             Cause::Failed(_) => Some(Self::Drained),
             Cause::Withdrawn(Withdrawal::Requested(_)) => Some(Self::returning(BTreeSet::new())),
             Cause::Withdrawn(Withdrawal::Superseded) => None,
         };
-        let drained = matches!(operation, MachineOperation::Change(MachineChange::Replacement { drained: true }));
+        let drained = matches!(operation, Some(MachineOperation::Change(MachineChange::Replacement { drained: true })));
         let dismissing = |successor, drained| Undo::Stage(Self::Dismissing { successor, reason: cause.to_string(), next: onward.clone().filter(|_| drained).map(Box::new) });
         match (self, cause) {
             (Self::Serving { .. }, Cause::Withdrawn(Withdrawal::Superseded)) => Undo::Nothing,
-            _ if matches!(operation, MachineOperation::Loss(_)) => Undo::Irreversible,
+            _ if matches!(operation, Some(MachineOperation::Loss(_))) => Undo::Irreversible,
             (Self::Ordering, _) => dismissing(None, drained),
             (Self::Connecting(successor), _) => dismissing(Some(successor), drained),
             (Self::Moving(successor), Cause::Withdrawn(_)) => dismissing(Some(successor), true),
@@ -179,7 +183,7 @@ impl<'state> OpenOperation<'state> {
     pub(crate) const fn is_given_back(&self) -> bool { matches!(self.stage, MachineStage::Removing { .. }) || matches!(self.stage, MachineStage::Installing) && self.request.withdrawal().is_some() }
 
     pub(crate) fn gives_way(&self) -> bool {
-        let undone = self.stage.clone().undo(self.operation, Cause::<'_, !>::Withdrawn(&Withdrawal::Superseded));
+        let undone = self.stage.clone().undo(self.request, Cause::Withdrawn(&Withdrawal::Superseded));
         !self.request.is_sent() || undone == Undo::Nothing && !self.request.has_open_order()
     }
 

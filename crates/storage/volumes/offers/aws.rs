@@ -1,10 +1,9 @@
-use core::{future::ready, iter};
+use core::{future::ready, iter, num::NonZero};
 
 use async_trait::async_trait;
 use aws_sdk_efs::Client;
 use futures::future::{join, join3};
 use futures::{TryFutureExt, TryStreamExt};
-use itertools::Itertools;
 use jiff::Timestamp;
 use zirbana_accounts::aws::{Account, PROVIDER, read_error};
 use zirbana_accounts::quotas::Quota;
@@ -12,9 +11,9 @@ use zirbana_accounts::{Observation, ProviderError, Scope};
 use zirbana_costs::prices::{Price, PriceList, Quantity, Query};
 use zirbana_costs::{Gap, Partial, quotes::Quote};
 
-use super::{Offers, Order, holder};
+use super::{Offers, Order, filesystem_limits, holder};
 use crate::filesystems::aws::{every_mount_target, filesystems, without_snapshots};
-use crate::filesystems::{Redundancy, Request, SharedFilesystem};
+use crate::filesystems::{Redundancy, SharedFilesystem};
 use crate::throughput::Throughput;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -29,7 +28,12 @@ impl Offers for Account {
         match order {
             Order::Filesystem { request, current } => {
                 let ordered = request.filesystem(current.map(|filesystem| &filesystem.observed));
-                Ok(Quote::new(filesystem(self, ordered, at), filesystem_limits(self, request, current, at)))
+                let usage = async move {
+                    let filesystems = filesystems(Client::new(self.config()).describe_file_systems());
+                    filesystems.try_fold(0_u64, |count, _| ready(Ok(count + 1))).await
+                };
+                let own = [("Provisioned throughput", request.throughput.and_then(Throughput::provisioned).map(NonZero::get))];
+                Ok(Quote::new(filesystem(self, ordered, at), filesystem_limits(current, self.service_limits(SERVICE, at), ("File systems per account", usage), own)))
             }
             Order::MountTarget { subnet, filesystem } => Ok(Quote::new(traffic(self, at), mount_target_limits(self, subnet, filesystem, at))),
             Order::Snapshot(filesystem) => Err(without_snapshots(filesystem)),
@@ -66,28 +70,18 @@ async fn backups(account: &Account, redundancy: Option<Redundancy>, automatic_ba
         (None, Some(Redundancy::Zonal)) => "automatic backups, which AWS makes of a filesystem in one zone unless `automaticBackups` is false",
     };
     let terms = [("backup_service", "EFS"), ("operation", "Storage"), ("storagetype", "Warm"), ("vaulttype", "BackupVault")];
-    let products = account.products(Query { service: "AWSBackup", region: Some(account.region()?), terms: &terms }, at).await?;
-    let estimate = Partial::of(subject, products.iter(), Quantity::Metered);
+    let estimate = account.price(Query { service: "AWSBackup", region: Some(account.region()?), terms: &terms }, Quantity::Metered, at).await?;
     Ok(Some(Partial { items: estimate.items.into_iter().map(|price| Price { product: format!("{subject}: {}", price.product), ..price }).collect(), ..estimate }))
 }
 
 async fn traffic(account: &Account, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
     let region = account.region()?;
     let terms = [("transferType", "IntraRegion"), ("fromRegionCode", region), ("toRegionCode", region)];
-    let products = account.products(Query { service: "AWSDataTransfer", terms: &terms, .. }, at).await?;
-    Ok([Price::free("a mount target").into(), Partial::of("traffic with machines of another zone", products.iter(), Quantity::Metered)].into_iter().collect())
+    let traffic = account.price(Query { service: "AWSDataTransfer", terms: &terms, .. }, Quantity::Metered, at).await?;
+    Ok([Price::free("a mount target").into(), traffic].into_iter().collect())
 }
 
 // --- [LIMITS]
-
-async fn filesystem_limits(account: &Account, request: Request<'_>, current: Option<&Observation<SharedFilesystem>>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
-    let filesystems = filesystems(Client::new(account.config()).describe_file_systems());
-    let count = async { Ok::<_, ProviderError>(if current.is_none() { Some(filesystems.try_fold(0_u64, |count, _| ready(Ok(count + 1))).await?) } else { None }) };
-    let (limits, count) = join(account.service_limits(SERVICE, at), count).await;
-    let (limits, count) = (limits?, count?);
-    let provisioned = request.throughput.and_then(Throughput::provisioned).map(|rate| limits.count("Provisioned throughput", current.map(holder).as_deref(), Some(0), Some(rate.get().into())));
-    Ok(count.map(|count| limits.count("File systems per account", None, Some(count), Some(1))).into_iter().chain(provisioned.into_iter().filter_ok(Quota::is_exceeded)).collect())
-}
 
 async fn mount_target_limits(account: &Account, subnet: Option<&str>, filesystem: Option<&Observation<SharedFilesystem>>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let Some(subnet) = subnet else { return Ok(Partial::default()) };

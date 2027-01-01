@@ -111,7 +111,7 @@ impl Split {
         fleet.into_iter().filter_map(|workload| workload.outlook(self).weights.candidate).min()
     }
 
-    fn weights(self, desired: usize, serving: Versions<usize>) -> Versions<Option<Weight>> {
+    pub fn weights(self, desired: usize, serving: Versions<usize>) -> Versions<Option<Weight>> {
         let carried = desired.min(serving.total());
         let declared = match self {
             Self::Stable => 0,
@@ -330,29 +330,25 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
         entering.into_iter().chain(others.into_iter().chain(visited.into_iter().take(replaceable)).map(|copy| Action::Drain(copy.id))).collect()
     }
 
+    pub(crate) fn has_former(&self) -> bool { self.only != Some(Version::Candidate) }
     pub(crate) fn is_short(&self) -> bool { self.only != Some(Version::Stable) && !self.has_room() }
 
     fn has_room(&self) -> bool { self.capacity().is_none_or(|capacity| capacity >= self.desired) }
     fn count(&self, last: State) -> Versions<usize> { Versions::from_fn(|version| self.places.values().flat_map(|place| &place.members[version]).filter(|member| member.state <= last).count()) }
 
-    fn goal(&self, split: Split) -> Goal {
+    fn plan(&self, split: Split) -> Plan<'_, Key, Id> {
         let most = self.desired.saturating_add(self.surge);
-        let room = self.capacity().map_or(most, |capacity| capacity.min(most));
-        let alone = |lead: Version, wanted: usize| Goal { lead, wanted, count: wanted, beside: 0, is_shared: false };
-        match (split, self.only) {
-            (Split::Stable, Some(Version::Candidate)) => alone(Version::Stable, 0),
-            (Split::Stable, None | Some(Version::Stable)) => alone(Version::Stable, self.desired),
-            (Split::Both(_), Some(only)) => alone(only, self.desired),
+        let capacity = self.capacity().map_or(most, |capacity| capacity.min(most));
+        let wanted = if (split, self.only) == (Split::Stable, Some(Version::Candidate)) { 0 } else { self.desired };
+        let (lead, is_shared, count, beside) = match (split, self.only) {
+            (Split::Stable, _) => (Version::Stable, false, wanted, 0),
+            (Split::Both(_), Some(only)) => (only, false, wanted, 0),
             (Split::Both(weight), None) => {
                 let is_shared = weight < Weight::WHOLE;
-                let count = if is_shared { weight.of(self.desired).min(room.saturating_sub(1)) } else { self.desired };
-                Goal { lead: Version::Candidate, wanted: self.desired, count, beside: self.desired.min(room.saturating_sub(count)), is_shared }
+                let count = if is_shared { weight.of(wanted).min(capacity.saturating_sub(1)) } else { wanted };
+                (Version::Candidate, is_shared, count, wanted.min(capacity.saturating_sub(count)))
             }
-        }
-    }
-
-    fn plan(&self, split: Split) -> Plan<'_, Key, Id> {
-        let Goal { lead, wanted, count, beside, is_shared } = self.goal(split);
+        };
         let is_closed = split != Split::Stable && !self.has_room();
         let is_renewing = self.surge > 0 && self.places.values().any(|place| place.room != Some(0));
         let sites = self.places.iter().map(|place| Site::new(place, is_renewing)).collect_vec();
@@ -392,14 +388,6 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
         let leaving = others.len().saturating_sub(unfilled);
         Plan { wanted, arrivals, departures: evicted.into_iter().chain(others.into_iter().take(leaving)).collect() }
     }
-}
-
-struct Goal {
-    lead: Version,
-    wanted: usize,
-    count: usize,
-    beside: usize,
-    is_shared: bool,
 }
 
 struct Plan<'workload, Key, Id> {

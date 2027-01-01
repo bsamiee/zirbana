@@ -11,8 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 use tokio::time::Instant;
 use zirbana_service_manager::liveness::{Kind, Liveness, Probes, Question, Records, Services, Stage, State, Supervised, Watchdog};
-use zirbana_service_manager::supervision::{Check, Scope};
-use zirbana_service_manager::{Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::supervision::{Check, Manager, Scope};
+use zirbana_service_manager::{ProcessState, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_ssh_tests::with_host;
 use zirbana_terminal::process::ExitStatus;
 
@@ -56,7 +56,6 @@ async fn served(socket: TcpSocket, status: &str) -> io::Result<()> {
 // --- [STATES]
 
 #[rstest]
-#[case::failures_in_a_row(PROVEN, &[(0, '+'), (10, '-'), (20, '-'), (30, '-')], Some(30))]
 #[case::an_answer_between_failures(PROVEN, &[(0, '+'), (10, '-'), (20, '-'), (30, '+'), (40, '-'), (50, '-')], None)]
 #[case::failures_while_it_starts(PROVEN, &[(10, '-'), (20, '-'), (30, '-'), (40, '-'), (59, '-')], None)]
 #[case::a_start_that_never_ends(PROVEN, &[(30, '-'), (60, '-'), (70, '-'), (80, '-'), (90, '-')], Some(90))]

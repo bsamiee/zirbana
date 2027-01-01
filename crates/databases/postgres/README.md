@@ -13,14 +13,15 @@ zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 
 Feature `docker` adds servers and PgBouncer in containers with their routes, archives, declared schemas and test databases. Without it, a plan refuses a declared schema and names the feature. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `connection` still writes the URL of a [connection](#05-connections), and `installation` and `hazards` state names, ports, libraries and the kinds of loss a schema change can bring. `partitions` states how a partitioned table grows. Feature `schema` adds the JSON Schema of both declarations. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 18 or later.
 
-Call `statistics::DatabaseSample::observe` through the `Sample` trait with a connection to a hosted or self-hosted database. It reads that database's connections, size and activity counters since their last reset. `ServerSample` reads those of the whole server from PostgreSQL 19:
+Call `statistics::DatabaseSample::observe` through the `Sample` trait with a connection to a hosted or self-hosted database. It reads that database's connections, size, age and activity counters since their last reset. `ServerSample` reads those of the whole server from PostgreSQL 19:
 - `readings` of both hold each number under its OpenTelemetry name, with its unit, instrument, attributes and the time its count began
-- `ServerSample::problems` lists what needs attention, such as refused connections, failed archiving or a standby that replays nothing
-- `ServerSample::backends` counts sessions by database and role. Without the rights of `pg_read_all_stats`, a login sees the state of its own alone
+- `ServerSample::problems` has what needs attention, such as refused connections, failed archiving or a standby that replays nothing
+- Roles at their connection limit are among the problems. Without the rights of `pg_read_all_stats`, that can only be the role of the login itself
+- `ServerSample::backends` counts sessions by database and role. Without those rights, a login sees the state of its own alone
 - Counts of sessions with a hidden state include parallel workers, which no connection limit counts
-- `ServerSample::exhausted_roles` names the roles at their connection limit. Without those rights, that can only be the role of the login itself
 - `ServerSample::oldest` has the longest open transaction and statement, and is `None` without those rights
 - `ServerSample::standby` tells how far a standby is behind and whether its replay is paused. It is `None` on a primary
+- `ServerSample::maintenance` counts what runs now by command, such as `ANALYZE`
 - `DatabaseSizes` reads the size of every database the login may see. PostgreSQL adds up files for it, so give that a time limit of its own
 - With the feature `opentelemetry`, `metrics` turns a sample into metrics
 
@@ -31,7 +32,6 @@ This example starts a server, applies a schema, archives the database, rehearses
 ```rust
 #![feature(default_field_values)]
 
-use std::collections::BTreeSet;
 use std::num::NonZero;
 use std::path::Path;
 
@@ -53,17 +53,16 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
     let server = Container { docker: &shop, name: "main", .. }.server(server);
     server.run(&Configuration { image: image.clone(), memory: NonZero::new(8 << 30), .. }).await?;
 
-    let (roles, files, allowed_hazards) = (RoleNames::derived("orders"), read(folder).await?, BTreeSet::new());
+    let (roles, files) = (RoleNames::derived("orders"), read(folder).await?);
     let credentials = [&roles.writer, &roles.reader, &roles.owner].into_iter().map(String::as_str).zip(logins).collect();
-    let declaration = Declaration { files: &files, allowed_hazards: &allowed_hazards, .. };
     let evaluation = Evaluation { docker: &shop, image: &image };
-    let schema = Some(Desired::Declared { declaration, evaluation });
+    let schema = Some(Desired::Declared(Declaration { files: &files, evaluation, .. }));
     let acquisition = Acquisition::Create(Contents { schema, .. });
     let orders = DatabaseSpec { name: "orders", roles: &roles, acquisition, demand: Demand { replicas: 2, .. }, .. };
     server.reconcile(&ServerSpec { databases: vec![orders], credentials, .. }).await?;
 
-    let snapshot = server.dump("orders", &mut tokio::fs::File::create(archive).await?).await?;
-    rehearse(&shop, &snapshot.image, tokio::fs::File::open(archive).await?).await?;
+    server.dump("orders", &mut tokio::fs::File::create(archive).await?, drop).await?;
+    rehearse(&shop, None, tokio::fs::File::open(archive).await?).await?;
     let restoration = Restoration::of(&server, "orders").await?;
     restoration.run(&server, tokio::fs::File::open(archive).await?, None).await?;
     Ok(())
@@ -89,7 +88,7 @@ Open sessions take most new settings with the reload that `run` does. A setting 
 
 `DatabaseSpec::acquisition` says what of a database is yours. Its `Contents` are what you declare inside: extensions, settings and the schema. Settings you leave out are reset, unless `undeclared_settings` is `UndeclaredSettings::Keep`.
 
-To see what `reconcile` would do, call `Server::plan`. The plan keeps the `ServerSpec` it was made from, so `Server::apply` takes the plan alone, and has what it saw in `ServerPlan::observed`. When your specification depends on what the server holds, call `Server::observe` first and pass both to `Server::propose`.
+To see what `reconcile` would do, call `Server::plan`. The plan has copies of what it needs from your `ServerSpec`, so `Server::apply` takes the plan alone. `ServerPlan::observed` has what it saw. When your specification depends on what the server holds, call `Server::observe` first and pass both to `Server::propose`.
 
 - `ServerPlan::refused` names each database the plan leaves out, with its reasons, such as the role of another owner or a missing password
 - Nothing of these databases changes, and `apply` goes on with the others. A role that no database uses stands there itself
@@ -105,8 +104,9 @@ To see what `reconcile` would do, call `Server::plan`. The plan keeps the `Serve
 - `ServerPlan::limits` divides the connections of the server among its logins
 - `ServerPlan::without` takes out databases you leave for later
 - `apply` returns each database, role or login that failed with its error, and the [poolers](#051-poolers) under `Subject::Pooler`
-- `apply_with` hands each database to your closure once it and its logins are ready, and the closure says how the database ended
-- `Prepared::change_schema` goes on with the schema of that database and reports each step
+- `apply_with` hands each database to your closure as `Prepared`, once it and its logins are ready, and the closure says how the database ended
+- `Prepared::database` is its name, and `Prepared::change_schema` goes on with its schema and reports each step
+- Databases and logins that could not be prepared never reach the closure. They stand in what `apply_with` returns
 
 ### [01.1]-[ISSUED_LOGINS]
 
@@ -149,7 +149,7 @@ async fn after_a_restore(restored: &Server<'_>, former: &Server<'_>, valid: &Val
 
 Logins whose name belongs to somebody else are refused before anything changes. One in `issued` leaves its database out of the plan, and one of a client only itself.
 
-`Server::poolers` names the [poolers](#051-poolers) that lead to a server. `issue`, `retire_login`, `remove_login`, `apply` and `reconcile` bring all of them along:
+With the feature `docker`, `Server::poolers` names the [poolers](#051-poolers) that lead to a server. `issue`, `retire_login`, `remove_login`, `apply` and `reconcile` bring all of them along:
 - Poolers take the next logins and limits first, so that no client they close comes back with a former login
 - Then they close every client that connected before that under a login that ended, also one that was still signing in
 - Clients that never complete their login hold this up until `Server::drain`, and the call fails
@@ -208,7 +208,7 @@ async fn encrypt(server: &Instance<'_>, configuration: Configuration, chain: Str
 - Programs on the Docker host and in the Docker networks of the server can go on without TLS
 - `PoolerConfiguration::client_tls` does the same for a [pooler](#051-poolers) that has clients on other machines
 - Networks in `plaintext` can do without TLS too. Name those that encrypt by themselves, such as a mesh
-- Clients connect with `Tls::Authority`, which checks the name or address they dial
+- Clients connect with `Trust::Authority`, which checks the name or address they dial
 - Members that [replicate](#07-replication) the server state the authority of the others in `Membership::tls`
 - In rootless mode, and for IPv6 clients of a network without IPv6, Docker replaces the address of a client by its own
 - Clients with the address of Docker all look like programs on the Docker host
@@ -217,7 +217,7 @@ async fn encrypt(server: &Instance<'_>, configuration: Configuration, chain: Str
 
 ## [02]-[RECOVERY]
 
-`dump` writes one database into a tar archive while clients go on writing. `rehearse` restores the archive in a server without network, compares it and checks every table and index, so call it for each archive you count on. The image it takes is that of the source, or a later one.
+`dump` writes one database into a tar archive while clients go on writing. `rehearse` restores the archive in a server without network, compares it and checks every table and index, so call it for each archive you count on. It pulls the image of the source, unless you name a later one by its digest or the ID of an image on the host.
 
 Archives begin with a manifest, so `ArchivedDatabase::read` needs no more than their first kilobytes:
 
@@ -228,7 +228,7 @@ Archives begin with a manifest, so `ArchivedDatabase::read` needs no more than t
 |  [03]   | `bytes`, `compressed_bytes` | Size of the database at its source, and of the archive                                                   |
 |  [04]   | `inventory`                 | Rows and contents of tables, large objects, sequence positions, locale, extensions, views, subscriptions |
 
-Restores judge an archive by its manifest before anything else reaches the server. They refuse one that needs a later PostgreSQL, that gives data to a role of another owner, or that leaves less than `max_wal_size` free. `ArchivedDatabase::admission` answers in advance, with the space the restore takes and the [extensions](#026-missing_extensions) the copy comes without. `dump` first writes to the disk of the Docker host, and gives up before that has less than `max_wal_size` left. Archives do not hold a checksum of themselves, so keep one with your store.
+Restores judge an archive by its manifest before anything else reaches the server. They refuse one that needs a later PostgreSQL, that gives data to a role of another owner, or that leaves less than `max_wal_size` free. `Restoration::review` answers in advance, with the space the restore takes, the [extensions](#026-missing_extensions) the copy comes without and every object whose content would change. `dump` first writes to the disk of the Docker host, and gives up before that has less than `max_wal_size` left. Archives do not hold a checksum of themselves, so keep one with your store.
 
 Set `Server::system` to the destination cluster's identifier to bind observation, reconciliation, capture, recovery, database removal and login rotation to that cluster. A `Restoration` stays with the cluster it was made on. The archive can come from a different cluster.
 
@@ -244,7 +244,7 @@ Both name the copy only once it has what the source had, and so does `rehearse`:
 - Locale and positions of sequences are the same. Sequences of extensions are left out
 - Noncycling sequences can be ahead of the archive in their direction of travel
 
-`VerifiedRestore::changed` lists what the server decides: versions of extensions and the rows they supply, materialized views and subscriptions. To review a restore, compare the inventory of `Admission::archive` with `Instance::inventory` of the live database.
+`VerifiedRestore::changed` lists what the server decides: versions of extensions and the rows they supply, materialized views and subscriptions. To see before a restore what it would change, call [`Restoration::review`](#021-restorations).
 
 Each inventory reads all rows once, so a capture reads them twice, and a restore reads the copy once after it is loaded. For 500 GB of tables, scaled up from tables of up to 1 GB that one server read from memory:
 
@@ -284,25 +284,27 @@ async fn restore(server: &Instance<'_>, archive: &Path, saved: &Path) -> Result<
 }
 ```
 
+`Restoration::review` is the same with the archive beside the name: it makes the value and compares the archive with the database that serves, without changing either. `RestoreReview::restoration` is the value to save.
+
 `run` is all of it for one database. Its steps are calls of their own on the same value:
 
-| [INDEX] | [CALL]    | [EFFECT]                                                                      | [ANSWER]       |
-| :-----: | :-------- | :---------------------------------------------------------------------------- | :------------- |
-|  [01]   | `admit`   | Refuses what would stop `install`, such as a replication slot of the database |                |
-|  [02]   | `stage`   | Loads the archive into a closed copy beside the database                      | `RestoredCopy` |
-|  [03]   | `close`   | Refuses clients and ends their sessions, within `Server::drain`               |                |
-|  [04]   | `install` | Closes the database and gives its name to the copy                            | `RestoredCopy` |
-|  [05]   | `reopen`  | Lets clients to the copy, or before `install` back to the former data         |                |
-|  [06]   | `undo`    | Drops the copy and reopens the database, if it still exists                   |                |
-|  [07]   | `forget`  | Drops the former database                                                     |                |
+| [INDEX] | [CALL]    | [EFFECT]                                                                      | [ANSWER]               |
+| :-----: | :-------- | :---------------------------------------------------------------------------- | :--------------------- |
+|  [01]   | `admit`   | Refuses what would stop `install`, such as a replication slot of the database | `Option<RestoredCopy>` |
+|  [02]   | `stage`   | Loads the archive into a closed copy beside the database                      | `RestoredCopy`         |
+|  [03]   | `close`   | Refuses clients and ends their sessions, within `Server::drain`               |                        |
+|  [04]   | `install` | Closes the database and gives its name to the copy                            | `RestoredCopy`         |
+|  [05]   | `reopen`  | Lets clients to the copy, or before `install` back to the former data         |                        |
+|  [06]   | `undo`    | Drops the copy and reopens the database, if it still exists                   |                        |
+|  [07]   | `forget`  | Drops the former database                                                     |                        |
 
 Every call looks on the server first how far the restoration came and does what is left, so it can be repeated after an interruption. The value you saved is enough to go on:
 - `stage` returns at once where the copy is complete or serves already, without reading the archive
-- `staged` does the same without an archive, and refuses where no copy is complete, as `close` and `install` do
+- `admit` answers with the copy that is complete or serves already, and with `None` before that. `close` and `install` then refuse
 - `undo` refuses when the copy serves, as an interrupted `install` can have reached the server
 - `forget` refuses while the former database still serves
 - When you no longer know how far a restoration came, call `settle`
-- `settle` undoes a restoration whose copy does not serve yet, and finishes the `install` of one whose copy does
+- `settle` undoes a restoration whose copy does not serve yet, and answers with the copy where it does
 - When `close` or `install` fails, the database takes connections as before. After an interruption, `reopen` or `undo` opens it
 
 Restore databases that belong together in this order: `stage` and `admit` all, `close` all, `install` all, then `reopen` them. Run one restoration of a database at a time, as a closed database does not say who closed it.
@@ -321,7 +323,7 @@ Restore databases that belong together in this order: `stage` and `admit` all, `
 
 ### [02.2]-[SNAPSHOTS]
 
-`dump` fixes the moment of the archive and writes it in one call. `Instance::snapshot` passes a `Dump` to a closure as soon as the moment is fixed. While a snapshot is open, [maintenance](#08-maintenance) and changes of the declared schema wait, as a table rewritten after it would look empty. To archive more than one database at one moment, pause their writers, open each snapshot, resume the writers and call `Dump::write`. `Dump::snapshot` holds the time.
+`dump` fixes the moment of the archive, passes it to the closure you give it and then writes. From that moment until the archive is written, [maintenance](#08-maintenance) and changes of the declared schema wait, as a table rewritten after it would look empty. To archive more than one database at one moment, pause their writers, start a `dump` of each and resume the writers once every closure was called. Pass `drop` where nobody waits for the moment.
 
 `Connection::load` loads an archive into a new database of a server without a container, such as one at a supplier. Its administrator needs `CREATEDB` and `CREATEROLE`, and the programs run in a container of `Docker`. It creates the missing roles of the archive without passwords and marks the database as yours. An interrupted call leaves part of the database behind, so load into a server you can discard.
 
@@ -336,7 +338,7 @@ use std::path::Path;
 
 use tokio::fs::File;
 use zirbana_docker::ProjectClient;
-use zirbana_postgres::docker::{ArchivedDatabase, Preparation, sanitize};
+use zirbana_postgres::docker::{Preparation, sanitize};
 
 async fn sanitized(docker: &ProjectClient, archive: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     let sql = "UPDATE customer SET email = format('customer%s@example.com', id), phone = NULL;";
@@ -345,8 +347,7 @@ async fn sanitized(docker: &ProjectClient, archive: &Path, output: &Path) -> Res
         omit: ["audit.*".to_owned()].into(),
         statements: Vec::new(),
     };
-    let image = ArchivedDatabase::read(&mut File::open(archive).await?).await?.snapshot.image;
-    let (_, prepared) = sanitize(docker, &image, File::open(archive).await?, &preparation, &mut File::create(output).await?).await?;
+    let (_, prepared) = sanitize(docker, None, File::open(archive).await?, &preparation, &mut File::create(output).await?).await?;
     prepared.cleared.iter().for_each(|cleared| println!("{cleared}"));
     Ok(())
 }
@@ -363,6 +364,7 @@ Steps run in this order, so nothing an earlier one leaves behind reaches the arc
 |  [05]   | Derived data | Materialized views refresh, and planner statistics are deleted and made again                      |
 |  [06]   | Settings     | Settings of the database and its roles stay out of the archive, as one can hold the salt of a hash |
 
+- Without an image, `sanitize` pulls and takes the one of the source, as `rehearse` does
 - Each file is a script for `psql` without its backslash commands
 - One session runs all files, so a temporary table of the first is there for the second
 - Large objects stay as they are, and `Cleared::LargeObjects` counts them. Remove them with `lo_unlink`
@@ -372,7 +374,7 @@ Steps run in this order, so nothing an earlier one leaves behind reaches the arc
 - Leave room on the host for the dump and for a second copy of the database
 - Labels work as well: request the extension `anon` for the database, and state `SELECT anon.anonymize_database();` as the SQL
 
-Servers of a provider have no archive of yours, and their administrator is no superuser. `ServerCopy::sanitize` reaches such a server from a container on the Docker host and changes the rows on the server itself, so the original ones never leave the provider. It overwrites the database it connects to. Point it at a [copy of the server](../managed-databases/README.md#041-copies) that the provider made for this, state in `captured` which moment that copy holds, and delete it afterwards.
+Servers of a provider have no archive of yours, and their administrator is no superuser. `Connection::sanitize` reaches such a server from a container on the Docker host and changes the rows on the server itself, so the original ones never leave the provider. It overwrites the database it connects to. Point it at a [copy of the server](../managed-databases/README.md#041-copies) that the provider made for this, state which moment that copy holds, and delete it afterwards.
 
 On such a copy, the administrator first takes membership in the roles that own objects there, as far as it may grant them. A policy that would hide rows from it is an error, never a smaller update.
 
@@ -392,32 +394,32 @@ url = "2"
 #![feature(default_field_values)]
 
 use std::error::Error;
+use std::path::Path;
 use std::time::Duration;
 
 use jiff::Timestamp;
 use secrecy::SecretString;
 use zirbana_postgres::docker::{Configuration, Instance};
-use zirbana_postgres::pgbackrest::{AccessKey, Archive, Archiving, Policy, Repository, Service, StanzaLock, UriStyle};
+use zirbana_postgres::pgbackrest::{AccessKey, Archiving, LocalLock, Policy, Repository, Service, StanzaLock, UriStyle};
 use zirbana_registry::PinnedImage;
 
-async fn archive(instance: &Instance<'_>, image: PinnedImage, id: SecretString, secret: SecretString, lock: &impl StanzaLock) -> Result<(), Box<dyn Error>> {
+async fn archive(instance: &Instance<'_>, image: PinnedImage, id: SecretString, secret: SecretString, locks: &Path) -> Result<(), Box<dyn Error>> {
     let (day, week) = (Duration::from_hours(24), Duration::from_hours(7 * 24));
     let repository = Repository {
         endpoint: "https://s3.eu-central-1.amazonaws.com".parse()?,
         bucket: "archives".to_owned(),
-        service: Service::S3 { region: "eu-central-1".to_owned(), uri_style: UriStyle::Host, key: Some(AccessKey { id, secret, token: None }) },
+        service: Service::S3 { region: "eu-central-1".to_owned(), uri_style: UriStyle::Host, key: Some(AccessKey { id, secret, .. }) },
         path: "production".to_owned(),
-        authority: None,
-        passphrase: None,
+        ..
     };
     let policy = Policy { objective: Duration::from_mins(5), every: day, full: week, keep: 2 * week };
-    let archiving = Archiving { stanza: lock.stanza().clone(), repository, policy, .. };
-    instance.run(&Configuration { image, archiving: Some(archiving.clone()), .. }).await?;
-    instance.back_up(&archiving, lock, None).await?;
+    let lock = LocalLock::acquire(locks, Archiving { stanza: "orders".to_owned().try_into()?, repository, policy, .. })?;
+    instance.run(&Configuration { image, archiving: Some(lock.archiving().clone()), .. }).await?;
+    instance.back_up(&lock, None).await?;
 
-    let archive = instance.archive(&archiving.stanza, &Archive::default()).await?;
+    let archive = instance.archive(&lock.archiving().stanza, None).await?;
     for interval in archive.intervals() {
-        println!("timeline {} from {} until {}", interval.timeline, interval.instants.start(), interval.instants.end());
+        println!("{interval}");
     }
     archive.problems(&policy, Timestamp::now()).for_each(|problem| println!("{problem}"));
     Ok(())
@@ -449,7 +451,7 @@ async fn archive(instance: &Instance<'_>, image: PinnedImage, id: SecretString, 
 - On a server of your own, `replication::archive_again` archives that WAL from a position on
 - Servers that come out of a recovery archive the history of their timeline as soon as they run
 
-`back_up`, `prepare_archive` and `expire` rewrite the same files in the store, and pgBackRest locks inside one container alone. An expiry on another machine would remove a base backup that ends meanwhile. So each of them takes a `StanzaLock`, a proof that nobody else changes the stanza:
+`back_up`, `prepare_archive` and `expire` rewrite the same files in the store, and pgBackRest locks inside one container alone. An expiry on another machine would remove a base backup that ends meanwhile. So each of them takes a `StanzaLock`, which proves that nobody else changes the stanza and holds its `Archiving`:
 - Programs on one machine take `LocalLock::acquire` with a folder they share. It fails with `WouldBlock` while another one has the lock
 - Programs on different machines implement `StanzaLock` for a lease in a store they all reach, and drop the call when they lose it
 - Make one change under a lock at a time, also within one program
@@ -460,23 +462,21 @@ async fn archive(instance: &Instance<'_>, image: PinnedImage, id: SecretString, 
 
 With the feature `accounts`, `Repository::in_bucket` takes a [`Bucket`](../../cloud/accounts/README.md) that you opened with any login of its supplier. It refuses a login that ends or that pgBackRest cannot use, such as a session token.
 
-`Repository<Secret>` serializes for any `Secret` that does, such as the name of a variable. With `SecretString`, the default, it does not. `try_map` turns one into the other.
-
 #### [02.4.1]-[INTERVALS]
 
 `Archive` holds what is in the store: clusters, the WAL of each timeline as ranges without a gap, the history files, and base backups with image, size and the settings a recovered server needs. A base backup made without this package has neither image nor settings. `intervals` derives from it to which instants you can return:
 
-| [INDEX] | [FIELD]      | [MEANING]                                                                                         |
-| :-----: | :----------- | :------------------------------------------------------------------------------------------------ |
-|  [01]   | `instants`   | First moment a base backup is consistent, to the last one known to be stored                      |
-|  [02]   | `positions`  | Same as LSN. Replay that stops before the last one missed something. It can go on in that segment |
-|  [03]   | `timeline`   | Timeline that was written at these instants                                                       |
-|  [04]   | `followed`   | Timeline to replay along. It is a later one when that holds the last WAL before the fork          |
-|  [05]   | `is_current` | Whether the server that answered still writes it                                                  |
-|  [06]   | `backups`    | Base backups from which replay reaches it, oldest first                                           |
+| [INDEX] | [FIELD]         | [MEANING]                                                                                  |
+| :-----: | :-------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | `from`, `until` | First moment a base backup is consistent, and the last one known to be stored              |
+|  [02]   | `start`, `end`  | Same as LSN. Replay that stops before `end` missed something. It can go on in that segment |
+|  [03]   | `timeline`      | Timeline that was written at these instants                                                |
+|  [04]   | `followed`      | Timeline to replay along. It is a later one when that holds the last WAL before the fork   |
+|  [05]   | `is_current`    | Whether the server that answered still writes it                                           |
+|  [06]   | `backups`       | Base backups from which replay reaches it, oldest first                                    |
 
-- Everything written until the end of `instants` is stored. An instant after it is refused, also when no change followed
-- While the server answers, it says itself until when that holds. Otherwise the end is the last commit or rollback in the WAL
+- Everything written up to `until` is stored. An instant after it is refused, also when no change followed
+- While the server answers, it says itself until when that holds. Otherwise `until` is the last commit or rollback in the WAL
 - `Instance::archive_through` closes the WAL file the server writes, and waits until everything up to an instant is stored
 - Before you return to a moment of the last minutes, call `Instance::archive_through`
 - All instants are on the clock of the server that wrote them. The clock of the store counts for nothing
@@ -487,7 +487,7 @@ With the feature `accounts`, `Repository::in_bucket` takes a [`Bucket`](../../cl
 - `Problem::Elsewhere` is a segment the server counts as archived and the store does not have, as after a change of bucket on one side
 - Once the newest base backup is older than one and a half times `Policy::every`, `problems` names that too
 
-Pass the `Archive` of the last review as the second argument, and save the new one for the next review. pgBackRest asks the store once for every 256 segments, which are some 750 requests for 30 days of a server with 100 GB of WAL a day. With the former archive, `archive` asks for the folders alone, then for the oldest and the newest one of each timeline. What a lost server had confirmed stays known too. Pass `Archive::default()` for the first review, and now and then to notice segments that somebody deleted in the middle.
+Pass the `Archive` of the last review as the second argument, and save the new one for the next review. pgBackRest asks the store once for every 256 segments, which are some 750 requests for 30 days of a server with 100 GB of WAL a day. With the former archive, `archive` asks for the folders alone, then for the oldest and the newest one of each timeline. What a lost server had confirmed stays known too. Pass `None` for the first review, and now and then to notice segments that somebody deleted in the middle.
 
 `Reader` does the same for programs without Docker. It takes a closure that runs a command where pgBackRest and the programs of PostgreSQL are installed.
 
@@ -501,17 +501,17 @@ Nothing expires by itself. `ArchiveClient` needs no server. It runs pgBackRest i
 use zirbana_docker::ProjectClient;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::ArchiveClient;
-use zirbana_postgres::pgbackrest::{Archiving, StanzaLock};
+use zirbana_postgres::pgbackrest::StanzaLock;
 use zirbana_registry::PinnedImage;
 
-async fn expire(docker: &ProjectClient, image: &PinnedImage, archiving: &Archiving, lock: &impl StanzaLock) -> Result<(), PostgresError> {
-    let client = ArchiveClient { docker, image, archiving, .. };
+async fn expire(docker: &ProjectClient, image: &PinnedImage, lock: &impl StanzaLock) -> Result<(), PostgresError> {
+    let client = ArchiveClient { docker, image, .. };
     client.expire(lock).await?.iter().for_each(|backup| println!("removed {}", backup.label));
     Ok(())
 }
 ```
 
-- Pass the `Archiving` of the server with the deletion login in its `Repository`. Stanza, path, policy and passphrase have to be the same
+- Lock the `Archiving` of the server with the deletion login in its `Repository`. Stanza, path, policy and passphrase have to be the same
 - Each instant within `Policy::keep` can be reached, as the newest full backup older than that stays, with everything after it
 - Expiry in pgBackRest counts over all clusters of the stanza. Backups of a former one go once the new one has a full backup of that age
 - WAL in front of the oldest remaining backup goes with the backups that needed it
@@ -566,11 +566,11 @@ use std::path::Path;
 use jiff::Timestamp;
 use tokio::fs;
 use zirbana_postgres::docker::{Instance, Restoration};
-use zirbana_postgres::pgbackrest::{Archive, Archiving, Target};
+use zirbana_postgres::pgbackrest::{Archiving, Target};
 
 async fn undo_a_drop(server: &Instance<'_>, archiving: &Archiving, before: Timestamp, saved: &Path) -> Result<(), Box<dyn Error>> {
     let target = Target::Instant { at: before, timeline: None };
-    let recovery = target.resolve(&server.archive(&archiving.stanza, &Archive::default()).await?)?;
+    let recovery = target.resolve(&server.archive(&archiving.stanza, None).await?)?;
     let restoration = Restoration::of(server, "orders").await?;
     fs::write(saved, serde_json::to_vec(&(&restoration, &recovery))?).await?;
     let copies = server.stage_recovered(&[&restoration], archiving, &recovery, None).await?;
@@ -584,14 +584,16 @@ async fn undo_a_drop(server: &Instance<'_>, archiving: &Archiving, before: Times
 
 - `Target::Newest` takes everything the archive holds. `Target::Position` ends before the first change after a [position](#071-reads_after_writes)
 - `Unrecoverable` names the instants of each timeline when a target lies outside of them, or on more than one. State the `timeline` then
-- `RecoveryEnd` prints as a sentence for whoever decides: where replay ended, on which timeline, with which last transaction
+- `Recovery::until` is the instant it leads to: the one you state, or for `Target::Newest` the last one stored
+- For a `Position`, it is the end of the base backup, as nobody knows the time of a position before its replay
+- `RecoveryEnd` prints as a sentence for whoever decides: where replay ended, on which timeline, and `until` which instant it holds every transaction
 - Its `reached` is `EndOfWal` when no transaction ended after the target. For a `Position`, that means the archive ends before it
 - Any failure of the store ends the recovery with an error. It never passes for the end of the WAL
 - When the base backup of a saved `Recovery` expired, another one that leads to the same target along the same timeline takes its place
 - Unlogged tables are empty, sequences can be up to 32 ahead, and rows of a prepared transaction stay out
 - Pass an `Archiving` whose login may only read, if you have one. Stanza, path and passphrase have to be the same
 
-`Container::with_recovered` gives a closure of yours the recovered server, to look at it, to `verify` tables and indexes or to `dump` a database. That server publishes no port, archives nothing and runs neither scheduled jobs nor subscriptions. When the closure ends, fails or is canceled, the server goes with its folder. The next recovery on the volume removes what a killed program left.
+`Container::with_recovered` gives a closure of yours the recovered server, to look at it, to `verify` the tables and indexes of the databases you name, or of all, or to `dump` a database. That server publishes no port, archives nothing and runs neither scheduled jobs nor subscriptions. When the closure ends, fails or is canceled, the server goes with its folder. The next recovery on the volume removes what a killed program left.
 
 - Name databases, and the files of all others stay empty. Without a name, all are there
 - Each is the database with that name at the instant, whatever it was called before
@@ -655,6 +657,7 @@ Each step refuses where the one before it is missing, and `undo` once the succes
 Nothing serves from the end of `prepare`, when the server stops, until `install` returns. Before that, `prepare` has started the successor once, so what keeps it from starting is found while the server still runs.
 
 - How far the successor came stands in a record on the volume. Each step reads it first, and settles an exchange of containers that was cut
+- That record names the recovery that was replayed. It has another base backup than yours when that one had expired
 - When the former server ran again after `prepare`, `install` refuses, and `prepare` stops it once more and archives what it wrote
 - `Instance::successors` lists every successor on the volume with its `SuccessorProgress`, also one whose saved value is lost
 - `with_recovered` reads the recovered data before it serves, and `with_former` what it replaced
@@ -675,11 +678,11 @@ Nothing serves from the end of `prepare`, when the server stops, until `install`
 ### [02.6]-[MISSING_EXTENSIONS]
 
 Databases of a provider have extensions that your image can lack, such as `pg_cron`, `supabase_vault` and `aws_s3`. Archives and copies come without them as long as nothing in the database needs them:
-- `Connection::dump` and `ServerCopy::sanitize` leave out what the image they are given lacks
+- `Connection::dump` and `Connection::sanitize` leave out what the image they are given lacks
 - Restores and `rehearse` leave out what their server lacks
 - Extensions that require a missing one go with it
 - `Snapshot::excluded` names each with its version, and with the tables whose rows left with it, such as `cron.job` with the jobs of `pg_cron`
-- `Admission::archive` is the archive as its server can hold it. `snapshot.excluded` there and `VerifiedRestore::excluded` name those of both
+- `RestoreReview::source` and `VerifiedRestore::excluded` name those left out of the archive and those its server lacks
 - Extensions left out of an archive stay away on every server, as their rows are not there
 
 When an object of the database needs a missing extension, nothing is read or loaded. `PostgresError::Extensions` lists every such object: columns, defaults, indexes, constraints, functions, triggers, views, policies, types that hold one of the extension, and what stands in a schema the extension made.
@@ -690,13 +693,13 @@ PostgreSQL records no dependency for the text of a function. One that calls `cro
 
 ## [03]-[DECLARED_SCHEMAS]
 
-`schema::read` takes the `.sql` files at the top of a folder, which describe the whole schema. `Server::plan` runs them on a temporary server from the image in `Evaluation` and compares the result with the live database. It rehearses the difference on a copy without rows. `DatabasePlan::schema` holds the proposal, and `apply` [runs it](#034-runs).
+`schema::read` takes the SQL files of a folder and the folders below it, which describe the whole schema and run in the order of their paths. `Server::plan` runs them on a temporary server from the image in `Declaration::evaluation` and compares the result with the live database. It rehearses the difference on a copy without rows. `DatabasePlan::schema` holds the proposal, and `apply` [runs it](#034-runs).
 
 | [INDEX] | [PROPOSAL]                | [STATES]                                                                                          |
 | :-----: | :------------------------ | :------------------------------------------------------------------------------------------------ |
 |  [01]   | `steps`                   | Statements in order, each with its `effects`. Renames open before the others and close after them |
 |  [02]   | `effects()`               | What all steps block, and whether they scan, build, fill or rewrite how many bytes                |
-|  [03]   | `space`                   | Disk that rewrites and fills need at most at one time, and tables with indexes to build           |
+|  [03]   | `needed_bytes`            | Disk that rewrites and fills need at most at one time                                             |
 |  [04]   | `hazards`, `dispositions` | Losses, and what becomes of each object the files lack                                            |
 |  [05]   | `compatibility`           | Which releases in `needed_versions` still work afterwards                                         |
 |  [06]   | `has_changes()`           | Whether it runs a statement, or records files the database does not know                          |
@@ -704,9 +707,9 @@ PostgreSQL records no dependency for the text of a function. One that calls `cro
 |  [08]   | `limitations`             | What a former name loses, and tables whose partitions take too many locks                         |
 |  [09]   | `fired_triggers`          | Triggers of the app that fire for each row a run fills                                            |
 
-Plans are refused when the copy or one of its steps fails, as nobody knows what they would block, and when a server of your own has less free disk than `space` needs. A plan you saved is measured again when you apply it. PostgreSQL cannot tell the size of an index before it is built, so leave room for those.
+Plans are refused when the copy or one of its steps fails, as nobody knows what they would block, and when a server of your own has less free disk than `needed_bytes`. A plan you saved is measured again when you apply it. PostgreSQL cannot tell the size of an index before it is built, so leave room for each effect with `Work::Build`.
 
-What the files lack is dropped, also when somebody made it by hand. For a loss of data, the plan is refused until `allowed_hazards` holds it, such as `Hazard { kind: HazardKind::DropColumn, path: "public.orders.fax".to_owned() }`. Without an entry in `Declaration::renames`, another name in a file gives a new, empty object and drops the old one. Releases that still run stay usable when `Declaration::needed_versions` holds the `Declaration::digest` of their files. For those in `Declaration::former_versions`, the database keeps no object and remembers only what they use, so that it can say later whether they still work.
+What the files lack is dropped, also when somebody made it by hand. For a loss of data, the plan is refused until `allowed_hazards` holds it, such as `Hazard { kind: HazardKind::DropColumn, path: "public.orders.fax".to_owned() }`. Without an entry in `Declaration::renames`, another name in a file gives a new, empty object and drops the old one. Releases that still run stay usable when `Declaration::needed_versions` holds the `schema::version` of their files. For those in `Declaration::former_versions`, the database keeps no object and remembers only what they use, so that it can say later whether they still work.
 
 Changing a stored generated column to an ordinary column keeps its values through PostgreSQL 19's [`DROP EXPRESSION`](https://www.postgresql.org/docs/19/sql-altertable.html#SQL-ALTERTABLE-DESC-DROP-EXPRESSION). A type change still requires `HazardKind::AlterColumnType`. Virtual columns have no stored values to keep.
 
@@ -856,7 +859,7 @@ Store the `Proposal` that somebody approves, and state it as `Review::Changes` i
 
 `Create`, `Adopt` and `Contents` hold what you declare inside the database. The others have no place for it.
 
-State every active database and login in each call. List previously managed databases and roles in `ServerSpec::recorded`. Databases missing from `databases` keep their data and lose their logins. List any additional former login names in `ServerSpec::recorded_logins` so reconciliation can disable them even when no current database lists them. The default list is empty. `Server::drop_databases` deletes the databases of a `ServerSpec` with their roles and issued logins, and refuses one without your mark. It ends the sessions there. For those your administrator may not end, such as a superuser's, it waits up to `drain`.
+State every active database and login in each call. List previously managed databases and roles in `ServerSpec::recorded`. Databases missing from `databases` keep their data and lose their logins. List any additional former login names in `ServerSpec::recorded_logins` so reconciliation can disable them even when no current database lists them. The default list is empty. Roles in `ServerSpec::revoked` stay as they are, such as those whose logins you ended already. `Server::drop_databases` deletes the databases of a `ServerSpec` with their roles and issued logins, and refuses one without your mark. It ends the sessions there. For those your administrator may not end, such as a superuser's, it waits up to `drain`.
 
 For a server of a provider, state the login it gave you as `Server::administrator` and `Hosting::Managed`. Archives need an `Instance`. `Hosting::SelfHosted` is for a server whose superuser you are.
 
@@ -878,7 +881,7 @@ For a server of a provider, state the login it gave you as `Server::administrato
 ```rust
 #![feature(default_field_values)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZero;
 use std::path::Path;
 
@@ -891,9 +894,8 @@ use zirbana_postgres::{Connection, DatabaseSpec, Hosting, PostgresError, Server,
 use zirbana_registry::PinnedImage;
 
 async fn change(docker: &ProjectClient, image: &PinnedImage, login: Connection<'_>, folder: &Path) -> Result<(), PostgresError> {
-    let (files, allowed_hazards, roles) = (read(folder).await?, BTreeSet::new(), RoleNames::single(login.user));
-    let declaration = Declaration { files: &files, allowed_hazards: &allowed_hazards, .. };
-    let schema = Some(Desired::Declared { declaration, evaluation: Evaluation { docker, image } });
+    let (files, roles) = (read(folder).await?, RoleNames::single(login.user));
+    let schema = Some(Desired::Declared(Declaration { files: &files, evaluation: Evaluation { docker, image }, .. }));
     let acquisition = Acquisition::Contents(Contents { undeclared_settings: UndeclaredSettings::Keep, schema, .. });
     let orders = DatabaseSpec { name: login.database, roles: &roles, acquisition, .. };
     let server = Server { administrator: login, hosting: Hosting::Managed, owner: login.user, concurrency: NonZero::<usize>::MIN, .. };
@@ -925,10 +927,10 @@ use std::num::NonZero;
 
 use secrecy::SecretString;
 use url::Host;
-use zirbana_postgres::connection::{Connection, Tls};
+use zirbana_postgres::connection::{Connection, Transport, Trust};
 
 async fn url_of_an_app(authority: String, password: &SecretString) -> Result<String, Box<dyn std::error::Error>> {
-    let (host, tls) = (Host::parse("orders.example.com")?, Tls::Authority(authority));
+    let (host, tls) = (Host::parse("orders.example.com")?, Transport::Tls(Trust::Authority(authority)));
     let orders = Connection { host: &host, port: NonZero::new(25060).unwrap(), tls: &tls, user: "orders", password, database: "orders", .. };
     orders.with_session(async |_| Ok(())).await?;
     Ok(orders.url("/etc/ssl/orders.pem")?.into())
@@ -936,18 +938,20 @@ async fn url_of_an_app(authority: String, password: &SecretString) -> Result<Str
 ```
 
 - `url` takes the path at which the app finds the certificate authority
-- `Tls::Authority` is for an authority that signs more than one server
-- With `Tls::Authority`, `verify-full` applies, so the certificate has to name the host or address you connect to
-- `Tls::Server` is for an authority that signs this server alone, as Cloud SQL makes for each instance
-- With `Tls::Server`, `verify-ca` applies, as that authority already proves which server answers
-- `Tls::PublicRoots` is for a certificate of a public authority. `psql`, Psycopg and Postgres.js read `sslrootcert=system` in its URL
+- `Trust::Authority` is for an authority that signs more than one server
+- With `Trust::Authority`, `verify-full` applies, so the certificate has to name the host or address you connect to
+- `Trust::Server` is for an authority that signs this server alone, as Cloud SQL makes for each instance
+- With `Trust::Server`, `verify-ca` applies, as that authority already proves which server answers
+- `Trust::Public` is for a certificate of a public authority. `psql`, Psycopg and Postgres.js read `sslrootcert=system` in its URL
 - `sqlx` takes `system` for a file name. Remove that parameter for it, and `verify-full` alone checks against public roots
 - `options` are for `sqlx`, which checks the certificate against the text in `authority`. `psql` returns the command and its password variable
 - Sessions are refused while `PGOPTIONS` or another variable is set that would change them
 - Set `address` to connect somewhere else than `host`, such as to the local end of a tunnel. The certificate still has to be that of `host`
-- `Pool::connection` turns a direct connection into the one through a [pooler](#051-poolers), or a pool that a provider named for a database and login
+- `Pool::connection` takes the direct connection and the `Access` a program needs
+- It answers with the connection through a [pooler](#051-poolers), or through a pool that a provider named for a database and login
+- Where a pool does not serve that access, such as sessions, the answer is the direct connection
 - `Pool::Shared` is a pooler at another address than the server, for programs that have none beside them
-- Name the database by its `Access` there, as in `orders~tx`
+- Databases have a name for each access there, such as `orders~tx`. Pass what `Access::name` gives
 
 ### [05.1]-[POOLERS]
 
@@ -970,9 +974,9 @@ use zirbana_registry::PinnedImage;
 
 async fn pool(server: &Server<'_>, docker: &ProjectClient, image: PinnedImage, console: &SecretString, limits: PoolerLimits) -> Result<(), Box<dyn std::error::Error>> {
     let pooler = Container { docker, name: "main", .. }.pooler(NonZero::new(6432).unwrap(), console);
-    let logins = server.login_secrets(&["orders", "orders_read"]).await?;
+    let logins = server.login_secrets(["orders", "orders_read"]).await?;
     let routes = Routes::fixed(["orders"], &Host::parse("main")?, PORT);
-    pooler.run(&PoolerConfiguration { logins, limits, routes, .. }, pooler.spec(image)?, Duration::from_secs(30)).await?;
+    pooler.run(&PoolerConfiguration { logins, limits, routes, .. }, pooler.spec(image), Duration::from_secs(30)).await?;
     Ok(())
 }
 ```
@@ -1008,6 +1012,8 @@ Every operation can be repeated, also after an interruption. Each reads what the
 |  [02]   | `route`   | Leads each name where `Routes` says, and tells whether all sessions on former servers have ended      |
 |  [03]   | `observe` | Reads limits, routes and logins                                                                       |
 |  [04]   | `sample`  | Reads the pools: active and waiting clients, connections, the longest wait, and names that are paused |
+
+`PoolerSample::observe` reads the same from any PgBouncer whose console a `Connection` reaches, also without the feature `docker`.
 
 `run` returns the ID of the container once nobody holds more connections than the new limits allow. State `renews_sessions` for a pooler that was left out of `Server::poolers` during a change, so that it replaces its sessions between transactions too.
 
@@ -1053,12 +1059,12 @@ use std::time::Duration;
 
 use secrecy::SecretString;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::connection::Tls;
+use zirbana_postgres::connection::Transport;
 use zirbana_postgres::docker::{MemberAddress, Router};
 use zirbana_postgres::pgbouncer::Pooler;
 use zirbana_postgres::replication::{MemberName, Timeline};
 
-async fn lead(pooler: &Pooler<'_>, timeline: Timeline, members: BTreeMap<MemberName, MemberAddress>, password: SecretString, tls: Tls) -> Result<(), PostgresError> {
+async fn lead(pooler: &Pooler<'_>, timeline: Timeline, members: BTreeMap<MemberName, MemberAddress>, password: SecretString, tls: Transport) -> Result<(), PostgresError> {
     let databases = BTreeMap::from([("orders".to_owned(), Some(Duration::from_secs(10)))]);
     let router = Router { timeline, members, databases, user: "router".to_owned(), password, tls };
     let Err(unusable) = router.run(pooler, |turn| match turn {
@@ -1255,17 +1261,16 @@ async fn orders_after_a_write(writer: &mut PgConnection, standby: &mut PgConnect
 
 Each member streams under its name as `application_name`, and has it as `primary_slot_name` too. A `Policy` names the standbys that vote for a writer and how many of them flush a commit before the writer acknowledges it. `Policy::synchronous_standby_names` is the setting for that writer. Give every member the setting it needs as a writer from the start, so a promoted one acknowledges nothing alone.
 
-`Policy::enforce` changes the policy of a running writer and returns the `Quorum` that then holds:
+`Server::enforce_quorum` changes the policy of a running writer and returns the `Quorum` that then holds:
 
 ```rust
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use sqlx::PgConnection;
-use zirbana_postgres::PostgresError;
 use zirbana_postgres::replication::{MemberName, Policy, Quorum};
+use zirbana_postgres::{PostgresError, Server};
 
-async fn one_of(voters: BTreeSet<MemberName>, recorded: Option<&Quorum>, writer: &mut PgConnection) -> Result<Quorum, Box<dyn std::error::Error>> {
+async fn one_of(voters: BTreeSet<MemberName>, recorded: Option<&Quorum>, writer: &Server<'_>) -> Result<Quorum, Box<dyn std::error::Error>> {
     let configure = async |names: &str| {
         println!("write synchronous_standby_names = '{names}' and reload");
         Ok::<_, PostgresError>(())
@@ -1274,38 +1279,24 @@ async fn one_of(voters: BTreeSet<MemberName>, recorded: Option<&Quorum>, writer:
         println!("save {quorum:?}");
         Ok(())
     };
-    Ok(Policy::new(voters, 1)?.enforce(recorded, writer, Duration::from_secs(30), configure, record).await?)
+    Ok(writer.enforce_quorum(Policy::new(voters, 1)?, recorded, Duration::from_secs(30), configure, record).await?)
 }
 ```
 
 - `record` saves what an election may rely on. It gets a weaker quorum before `configure` runs, and a stronger one once PostgreSQL keeps to it
-- After a reload, PostgreSQL still acknowledges commits alone for a moment. `enforce` waits until the standbys have flushed all of them
-- When `enforce` fails, the last recorded quorum still holds. Repeat it with that one
-- When the writer runs with a weaker setting than was recorded, `enforce` first records that nothing is known, then proves the quorum again
-- After a promotion the former quorum says nothing. Pass it on, and `enforce` starts again for the new timeline
-- One caller at a time can change the quorum, and another one is refused. Connect all to the same database, as the lock holds within one
+- After a reload, PostgreSQL still acknowledges commits alone for a moment. `enforce_quorum` waits until the standbys have flushed all of them
+- When it fails, the last recorded quorum still holds. Repeat it with that one
+- When the writer runs with a weaker setting than was recorded, it first records that nothing is known, then proves the quorum again
+- After a promotion the former quorum says nothing. Pass it on, and `enforce_quorum` starts again for the new timeline
+- One caller at a time can change the quorum, and another one is refused
 - Logins, limits, grants and settings that this library writes do not wait for a standby, so an absent one blocks none of them
 - After a failover, write logins, limits, grants and settings again
 - Everything else waits like an app, such as a retired login, a dropped role or a restored database that takes its place
 
-Some commits can be on a single voter. Before a copy replaces its data, save the quorum that does without it:
-
-```rust
-use zirbana_postgres::PostgresError;
-use zirbana_postgres::replication::{MemberName, Nonvoter, Quorum};
-
-fn replace(member: MemberName, recorded: Option<Quorum>) -> Result<(), PostgresError> {
-    let recorded = recorded.map(|quorum| quorum.without(&member));
-    println!("save {recorded:?}");
-    let nonvoter = Nonvoter::new(member, recorded.as_ref())?;
-    println!("make {} again", nonvoter.member());
-    Ok(())
-}
-```
+Some commits can be on a single voter. Before a copy replaces its data, save `Quorum::without` that member, and pass the saved quorum to [`join`](#0772-rejoining), which refuses a member it still relies on.
 
 - `Quorum::without` needs no answer from the writer, whose setting stays as it is
-- `Nonvoter` exists only while the saved quorum does not rely on that member. Another process can read it from a file
-- Once the member streams again, `enforce` proves the whole quorum anew
+- Once the member streams again, `enforce_quorum` proves the whole quorum anew
 - Let no copy in the making stream under the name of a voter, as PostgreSQL would count it as one. `join` copies without a name
 
 ### [07.4]-[ELECTION]
@@ -1317,10 +1308,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::time::Duration;
 
-use sqlx::PgConnection;
-use zirbana_postgres::PostgresError;
 use zirbana_postgres::replication::{Election, Fence, Former, Member, MemberName, Promotion};
 use zirbana_postgres::statistics::Sample;
+use zirbana_postgres::{PostgresError, Server};
 
 struct PoweredOff<'operator> {
     member: &'operator MemberName,
@@ -1333,21 +1323,21 @@ impl Fence for PoweredOff<'_> {
 async fn fail_over(
     lost: &MemberName,
     former: Former<'_>,
-    standbys: &mut BTreeMap<MemberName, PgConnection>,
+    standbys: &BTreeMap<MemberName, Server<'_>>,
     restore_logins: impl AsyncFnOnce(&MemberName) -> Result<BTreeSet<String>, PostgresError>,
 ) -> Result<Promotion, Box<dyn Error>> {
     let (fence, minute) = (PoweredOff { member: lost }, Duration::from_secs(60));
     let ask = async || {
         let mut answers = BTreeMap::new();
-        for (name, connection) in standbys.iter_mut() {
-            answers.insert(name.clone(), Member::observe(connection).await);
+        for (name, server) in standbys {
+            answers.insert(name.clone(), server.with_cluster("postgres", Member::observe).await);
         }
         answers
     };
     let election = Election::hold(&fence, former, 0, minute, ask).await?;
     println!("{} takes over and loses {}", election.member(), election.loss());
-    let connection = standbys.get_mut(election.member()).ok_or("no connection to the elected member")?;
-    let (promotion, ended) = election.promote(&fence, connection, minute, async |promotion: &Promotion| restore_logins(&promotion.member).await).await?;
+    let elected = standbys.get(election.member()).ok_or("no login at the elected member")?;
+    let (promotion, ended) = elected.promote(&election, &fence, minute, async |promotion: &Promotion| restore_logins(&promotion.member).await).await?;
     println!("{} writes, and {ended:?} can no longer sign in", promotion.member);
     Ok(promotion)
 }
@@ -1365,20 +1355,14 @@ async fn fail_over(
 | [INDEX] | [FIELD]     | [SOURCE]                                                                                                                 |
 | :-----: | :---------- | :----------------------------------------------------------------------------------------------------------------------- |
 |  [01]   | `last`      | `Member::last_positions` of an earlier observation of the writer or a standby. `LastPosition::latest` picks the best     |
-|  [02]   | `quorum`    | What `Policy::enforce` recorded last                                                                                     |
+|  [02]   | `quorum`    | What `Server::enforce_quorum` recorded last                                                                              |
 |  [03]   | `ancestors` | `Member::ancestors` of the writer. A standby that has yet to follow its timeline can take over only if its fork is known |
 
 For a writer that was shut down, `LastPosition::of_shutdown` takes the final position from the output of `LC_ALL=C pg_controldata`. It refuses one that crashed. On Docker, `ReplicatedServer::shutdown_checkpoint` reads it from the stopped server. `Member::observe` needs a superuser, or a login that `Server::issue_service_login` made with `Service::Replication`.
 
-`Election::loss` says what is missing on the elected member:
+`Election::loss` says how many `bytes` up to the position `until` the elected member lacks. Without a time in `observed`, nothing was written after that position, as enough voters know every acknowledged commit, or the writer was stopped in order. With one, somebody saw the writer at that position then, and what it wrote afterwards is unknown.
 
-| [INDEX] | [LOSS]    | [KNOWN_FROM]                                                                                       |
-| :-----: | :-------- | :------------------------------------------------------------------------------------------------- |
-|  [01]   | `Nothing` | Enough voters to know every acknowledged commit, or the last position of a writer that was stopped |
-|  [02]   | `Exactly` | Same sources, where the elected member lacks a part                                                |
-|  [03]   | `AtLeast` | Last position somebody saw. What the writer wrote afterwards is unknown                            |
-
-With a limit of 0, only `Nothing` is allowed, so a silent writer without a quorum is never replaced. With a higher limit, the bytes missing up to the last known position count. A voter counts once it stands on the timeline of the lost writer. After a session with `synchronous_commit = local`, commits can be lost that no quorum knows of.
+With a limit of 0, only a loss of 0 bytes without that time is allowed, so a silent writer without a quorum is never replaced. With a higher limit, the bytes missing up to the last known position count. A voter counts once it stands on the timeline of the lost writer. After a session with `synchronous_commit = local`, commits can be lost that no quorum knows of.
 
 | [INDEX] | [ERROR]       | [MEANING]                                                              | [NEXT]                                       |
 | :-----: | :------------ | :--------------------------------------------------------------------- | :------------------------------------------- |
@@ -1393,15 +1377,15 @@ With a limit of 0, only `Nothing` is allowed, so a silent writer without a quoru
 
 ### [07.5]-[PROMOTION]
 
-- Save the `Election` before you promote. After an interruption, prove the fence again and call `promote` with the saved one
+- Save the `Election` before you call `Server::promote` on the elected member
+- After an interruption, prove the fence again and repeat the call with the saved `Election`
 - `promote` goes on with a promotion that has begun, also by hand. It runs your closure again and returns the same `Promotion`
-- Connect to the database `postgres`. `promote` holds the elected member there until your closure is over, so no last writer starts meanwhile
+- `promote` holds the elected member until your closure is over, so no last writer starts meanwhile
 - From its first moment as the writer until then, [routers](#051-poolers) read `Activity::Leaving` there and keep their poolers closed
 - Poolers open whatever the closure returns, so try again inside it
 - Inside the closure, do not call `with_poolers_drained` on the new writer, as it would wait for `promote`
 - When your program dies in the closure, its session ends and the poolers open. Repeat the promotion to run the closure again
 - Allow more time than the end of the recovery takes. Past it, `promote` fails, and poolers open once the member writes
-- `promote` releases every advisory lock of its session when it returns. After you drop its future, repeat it on the same connection or close that one
 - Members that never heard of the last timeline begin the one after it, so timelines never share a number
 - `promote` refuses a server that names itself differently in `primary_slot_name`, as the address of a member can lead to another one
 - `Promotion::end` is the fork. WAL of the former writer behind it is on no other member
@@ -1419,37 +1403,33 @@ use std::collections::BTreeSet;
 use secrecy::SecretString;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::Instance;
-use zirbana_postgres::roles::{ClientLogin, Login, ValidLogins};
+use zirbana_postgres::roles::{Login, ValidLogin, ValidLogins};
 
 async fn restore_logins(writer: &Instance<'_>, administrator: Login<'_>, app: &SecretString, guest: &SecretString) -> Result<BTreeSet<String>, PostgresError> {
-    let valid = ValidLogins {
-        administrator,
-        roles: vec![Login { user: "orders", password: app }],
-        clients: vec![ClientLogin { login: Login { user: "reports", password: guest }, principal: "orders_viewer".into(), acts_as_principal: false }],
-        ..
-    };
-    writer.restore_logins(&valid).await
+    let orders = ValidLogin { login: Login { user: "orders", password: app }, .. };
+    let reports = ValidLogin { login: Login { user: "reports", password: guest }, principal: Some("orders_viewer".into()), acts_as_principal: false };
+    writer.restore_logins(&ValidLogins { administrator, logins: vec![orders, reports], .. }).await
 }
 ```
 
 - `restore_logins` works inside the container, so it needs none of the logins the server still knows
-- `roles` sign in themselves
-- Clients with `acts_as_principal` assume their principal, like [`ServerSpec::issued`](#011-issued_logins), also when that role no longer signs in
-- All other clients inherit the rights of their principal alone, like `ServerSpec::clients`
+- Without a `principal`, a `ValidLogin` is that of a role itself
+- Others assume their principal, like [`ServerSpec::issued`](#011-issued_logins), also when that role no longer signs in
+- Without `acts_as_principal`, they inherit the rights of their principal alone, like `ServerSpec::clients`
 - `services` are the logins of members and routers
 - During a rotation, state the former login of a `Service` beside the next, as members change theirs one after the other
 - Logins of your own that are in no field end at once, with their open transactions, so nobody waits for them. Logins somebody made by hand stay
-- Sessions of `roles` and `clients` whose password changes end too, as they signed in with a former one
-- `roles` the server does not know were lost with their databases
-- Lost roles and clients without their principal are left out, and named in the error once all others are back
+- Sessions of `logins` whose password changes end too, as they signed in with a former one
+- Roles the server does not know were lost with their databases
+- Logins of lost roles are left out, and named in the error once all others are back
 - After such an error, reconcile the lost databases, then repeat the call
 - One transaction holds all changes and waits for no standby, so repeat the call after an interruption
 - New clients of another program have no limit on their connections until the next `reconcile`
 
 On Docker, `Instance::promote` does both. It takes the saved election, your fence and the valid logins:
 - It signs in as `administrator`, or as `former_administrator` where the standby has not heard of the change of its password yet
-- `Promoted::promotion` stands although `Promoted::logins` is an error, as the server writes by then
-- `promote` repeats a failed attempt at the logins once. When `Promoted::logins` is still an error, call `restore_logins` again
+- It returns the `Promotion` and how the logins ended. The promotion stands although the logins are an error, as the server writes by then
+- `promote` repeats a failed attempt at the logins once. When they are still an error, call `restore_logins` again
 
 ### [07.6]-[ROUTES]
 
@@ -1492,36 +1472,32 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::time::Duration;
 
-use zirbana_docker::ProjectClient;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::connection::Tls;
-use zirbana_postgres::docker::{Configuration, Instance, ReplicatedServer, Turn};
-use zirbana_postgres::replication::{Address, MemberName, Membership, Nonvoter, Policy};
-use zirbana_postgres::roles::{Login, Service, ServiceLogin};
+use zirbana_postgres::connection::{Transport, Trust};
+use zirbana_postgres::docker::{Configuration, Container, Instance, Turn};
+use zirbana_postgres::replication::{Address, MemberName, Membership, Policy};
+use zirbana_postgres::roles::{Login, Service};
 
 fn membership(name: MemberName, others: BTreeMap<MemberName, Address>, Login { user, password }: Login<'_>, authority: String) -> Membership {
     let (user, password) = (user.to_owned(), password.clone());
-    Membership { name, others, user, password, tls: Tls::Authority(authority), policy: Policy::default(), .. }
+    Membership { name, others, user, password, tls: Transport::Tls(Trust::Authority(authority)), policy: Policy::default(), .. }
 }
 
-async fn add_standby(docker: &ProjectClient, writer: &Instance<'_>, standby: &Instance<'_>, configuration: Configuration, membership: Membership) -> Result<(), Box<dyn Error>> {
+async fn add_standby(writer: &Instance<'_>, standby: &Instance<'_>, configuration: Configuration, membership: &Membership) -> Result<(), Box<dyn Error>> {
     let login = Login { user: &membership.user, password: &membership.password };
-    writer.issue_service_login(ServiceLogin { service: Service::Replication, login }).await?;
-    let server = ReplicatedServer::new(&standby.container(), membership.clone());
-    if let Some(Turn::Empty) = standby.run(&Configuration { membership: Some(membership), ..configuration }).await? {
-        let nonvoter = Nonvoter::new(server.membership.name.clone(), None)?;
-        server.join(docker, &nonvoter, Duration::from_secs(600), async |_, _| Ok::<_, PostgresError>(())).await?;
+    writer.issue_service_login(Service::Replication, login).await?;
+    if let Some(Turn::Empty) = standby.run(&Configuration { membership: Some(membership.clone()), ..configuration }).await? {
+        standby.container().member(membership).join(None, Duration::from_secs(600), async |_, _| Ok::<_, PostgresError>(())).await?;
     }
     Ok(())
 }
 
-async fn attend(docker: &ProjectClient, server: &ReplicatedServer, nonvoter: Option<&Nonvoter>) {
-    server
-        .attend(docker, Duration::from_secs(5), nonvoter, async |turn| match turn {
-            Ok(turn) => println!("{} {turn}", server.name),
-            Err(failure) => eprintln!("{failure}"),
-        })
-        .await
+async fn attend(container: Container<'_>, membership: &Membership) {
+    let report = async |turn: Result<Turn, PostgresError>| match turn {
+        Ok(turn) => println!("{} {turn}", membership.name),
+        Err(failure) => eprintln!("{failure}"),
+    };
+    container.member(membership).attend(Duration::from_secs(5), report).await
 }
 ```
 
@@ -1529,8 +1505,9 @@ async fn attend(docker: &ProjectClient, server: &ReplicatedServer, nonvoter: Opt
 - For a server without `others`, `run` starts a new cluster on an empty volume, unless you state `Server::system`
 - `run` refuses to restart a writer while another member is silent, as the writer would wait for that one afterwards
 - Docker never starts a member by itself. Run `attend` in a process on each machine. Dropping it leaves the server running
-- With a [`Nonvoter`](#073-quorum), `attend` copies the data of a member that has none, or that lacks changes nobody else has any more
-- `ReplicatedServer` serializes with the password of its login, so that such a process can read it from a file
+- State `votes: false` in the `Membership` while no saved [quorum](#073-quorum) relies on this member
+- `attend` then copies its data where it has none, or lacks changes nobody else has any more
+- `Membership` serializes with the password of its login, so that such a process can read it from a file
 - `Turn` prints what the server does. `Turn::is_settled` tells when it writes or streams, and `Turn::lacks_data` when only a new copy helps
 - State the same settings for all members, so that a promotion alone needs no restart
 - Settings need no restart at the value they have, but one that leaves the file does
@@ -1538,7 +1515,7 @@ async fn attend(docker: &ProjectClient, server: &ReplicatedServer, nonvoter: Opt
 - Standbys stream from whoever writes. After a promotion they change over without being told
 - Other machines have to reach each `Address`, and so does the container. `run` publishes the port on `127.0.0.1` alone
 - Addresses at which a member with another name answers count as silent
-- `Membership::policy` holds the standbys that vote for this server while it writes. [`Policy::enforce`](#073-quorum) says when to change it
+- `Membership::policy` holds the standbys that vote for this server while it writes. [`Server::enforce_quorum`](#073-quorum) says when to change it
 - Members are asked from the machine of the `ProjectClient` you pass, so `join` and `run` work from a computer that reaches this machine alone
 - `Membership::silence` is how long a connection may stay without an answer. A silent standby or client delays no stop and no promotion for longer
 
@@ -1562,14 +1539,16 @@ Members have these settings in a file beside the configuration of the server, an
 - Last writers go on with their timeline, so a recorded [quorum](#073-quorum) survives a power cut. Only elections begin a new one
 - `Verdict::Undecided` is that of a server nobody is ahead of. It has the `Objection` to each member that is silent or can still move
 - Last writers wait until no such `Objection` is left
-- While a member writes, `attend` holds a lock at all others. `Election::promote` needs the same one, so whoever comes second waits
+- While a member writes, `attend` holds a lock at all others. A last writer takes it for the start that lets it write
+- Last writers that wait ask the others without it, so they hold up no election and no other member
+- `Server::promote` needs the same lock, so whoever comes second waits
 - That lock ends with its session, also when the program or the machine dies
 - Members that will never return hold it back too. Leave them out of `Membership::others` of all that remain, or elect a writer
 - When your records say that nobody was elected, one `turn` with a `Membership` without the silent members lets the writer go on
 - When a last writer is `Verdict::Behind` a standby, its disk was set back to an earlier state. Elect that standby
 - `Turn::Started` has the reason why the server ended before, such as a full disk
 - `Turn::Busy` means that another program changes the data of this member. Programs can call `run`, `turn` and `join` at the same time
-- Keep the `WriterLocks` you pass to `turn` for the next one
+- `ReplicatedServer` holds these locks between its turns. Keep it for the next one
 
 Streaming standbys also prepare a later failover:
 - Each keeps a slot for every other member. After a promotion the others lack no WAL, and a former writer is rewound without an archive
@@ -1591,7 +1570,7 @@ Behind a writer, a standby is `Turn::Streaming` or `Turn::CatchingUp`. `Turn::Ou
 
 Change `user` and `password` of a `Membership` only once every member has replayed the new login. Members that refuse a login count as silent, and a last writer waits for them.
 
-`DataDirectory::judge` holds this rule for programs that run their servers without Docker. State the end of the WAL a stopped writer has, such as `pg_waldump --stats` prints, and not its last checkpoint.
+`DataDirectory::judge` holds this rule for programs that run their servers without Docker. A writer that was stopped is `Mode::Waiting` there. State the end of the WAL it has, such as `pg_waldump --stats` prints, and not its last checkpoint.
 
 #### [07.7.2]-[REJOINING]
 
@@ -1601,12 +1580,11 @@ Change `user` and `password` of a `Membership` only once every member has replay
 use std::error::Error;
 use std::time::Duration;
 
-use zirbana_docker::ProjectClient;
-use zirbana_postgres::docker::{Divergence, Joined, OfflineServer, ReplicatedServer};
-use zirbana_postgres::replication::Nonvoter;
+use zirbana_postgres::docker::{Divergence, IsolatedServer, Joined, ReplicatedServer};
+use zirbana_postgres::replication::Quorum;
 
-async fn rejoin(docker: &ProjectClient, former: &ReplicatedServer, nonvoter: Nonvoter) -> Result<(), Box<dyn Error>> {
-    let report = async |divergence: &Divergence, server: OfflineServer<'_>| {
+async fn rejoin(mut former: ReplicatedServer<'_>, recorded: Option<&Quorum>) -> Result<(), Box<dyn Error>> {
+    let report = async |divergence: &Divergence, server: IsolatedServer<'_>| {
         for commit in &divergence.commits {
             println!("{} changed {:?}", commit.at, commit.tables);
         }
@@ -1614,7 +1592,7 @@ async fn rejoin(docker: &ProjectClient, former: &ReplicatedServer, nonvoter: Non
         println!("orders of the last hour: {orders:?}");
         Ok::<_, Box<dyn Error>>(())
     };
-    match former.join(docker, &nonvoter, Duration::from_secs(600), report).await? {
+    match former.join(recorded, Duration::from_secs(600), report).await? {
         Joined::Following => println!("it followed already"),
         Joined::Copied(origin) => println!("copied from {origin:?}"),
         Joined::Rewound(()) => println!("rewound"),
@@ -1629,7 +1607,7 @@ async fn rejoin(docker: &ProjectClient, former: &ReplicatedServer, nonvoter: Non
 - `Commit::tables` includes tables made after the divergence
 - `Commit::unnamed_files` counts files whose table was dropped or rewritten since
 - `Divergence::fork` is the last position both had. Without one, no commits are listed
-- [`Nonvoter`](#073-quorum) proves that no quorum relies on the data to be replaced
+- `recorded` is the [quorum](#073-quorum) you saved last. `join` refuses a member whose data it relies on
 - Without a connection to the writer, `join` fails and the data stays. When the rewind itself is impossible, the data is copied
 - Copies are made beside the old data, so a standby answers meanwhile. Without room for both, the old data goes first
 - After an interruption, the next `turn` completes a copy that had begun to replace the data, and starts the server with it
@@ -1692,7 +1670,7 @@ Steps 2 to 4 hold an advisory lock of the database, which a change of its schema
 - Repeatable reads that began before a table was repacked see it as empty. Run no dump beside a call that repacks
 - Without the rights of a superuser, the administrator takes the role of the owner of the database for these steps
 - `Server::repack` rewrites one table, on request in the order of an index
-- `Server::outdated_indexes` lists indexes to rebuild after an update of their extension
+- `Server::outdated_indexes` lists indexes to rebuild after an update of their extension, and in `uncovered` what a rebuild leaves as it was
 - Reports name each table that autovacuum left above twice its threshold
 
 ## [09]-[LOSSES_AND_LIMITS]

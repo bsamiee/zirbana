@@ -108,7 +108,8 @@ pub struct Account {
 impl Account {
     pub fn connect(key: &str, region: Option<&str>) -> Result<Self, ProviderError> {
         let client = Client::hosted(PROVIDER, "https://console.neon.tech/api/v2/")?.authorized("Bearer", key)?;
-        Ok(Self { location: Location { region: region.map(str::to_owned), .. }, ..client.into() })
+        let limits = Limits { pauses: Limits { .. }.pauses.with_min_delay(Duration::from_millis(100)), .. };
+        Ok(Self { client: client.with_protocol(Protocol { open, limits, .. }), id: None, location: Location { region: region.map(str::to_owned), .. } })
     }
 
     pub async fn organization(&self) -> Result<Organization, ProviderError> {
@@ -119,13 +120,6 @@ impl Account {
     async fn organizations(&self) -> Result<Vec<Organization>, ProviderError> {
         let list = async || self.client.get::<Organizations>(["users", "me", "organizations"], &[]).await.map(|listed| listed.organizations);
         self.client.cache.get("organizations", list).await
-    }
-}
-
-impl From<Client> for Account {
-    fn from(client: Client) -> Self {
-        let limits = Limits { pauses: Limits { .. }.pauses.with_min_delay(Duration::from_millis(100)), .. };
-        Self { client: client.with_protocol(Protocol { open, limits, .. }), id: None, location: Location { .. } }
     }
 }
 

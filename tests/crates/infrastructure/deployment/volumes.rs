@@ -4,7 +4,7 @@ use rstest::rstest;
 use zirbana::literal;
 use zirbana_backup::Selection;
 use zirbana_deployment::containers::volumes::versions::Origin;
-use zirbana_deployment::state::volumes::Loss;
+use zirbana_deployment::state::volumes::StoredVolume;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -28,11 +28,11 @@ fn a_version_comes_from(#[case] text: &str, #[case] want: Option<Origin>) {
 }
 
 #[rstest]
-#[case::the_recorded_volume(Some(MADE), Some(made(MADE)), None)]
-#[case::one_made_again_under_its_name(Some(MADE), Some(made(REMADE)), Some(Loss::Remade { made: Some(REMADE), expected: MADE }))]
-#[case::one_without_a_date(Some(MADE), Some(Volume::default()), Some(Loss::Remade { made: None, expected: MADE }))]
-#[case::none_after_its_creation(Some(MADE), None, Some(Loss::Gone))]
-#[case::one_seen_for_the_first_time(None, Some(made(MADE)), None)]
-fn a_volume_is_the_recorded_one_by_its_creation(#[case] created: Option<Timestamp>, #[case] observed: Option<Volume>, #[case] want: Option<Loss>) {
-    assert_eq!(Loss::of(created, observed.as_ref()), want);
+#[case::the_recorded_volume(Some(MADE), Some(made(MADE)), true)]
+#[case::one_made_again_under_its_name(Some(MADE), Some(made(REMADE)), false)]
+#[case::one_without_a_date(Some(MADE), Some(Volume::default()), false)]
+#[case::none_after_its_creation(Some(MADE), None, false)]
+#[case::one_seen_for_the_first_time(None, Some(made(MADE)), true)]
+fn a_volume_is_the_recorded_one_by_its_creation(#[case] created: Option<Timestamp>, #[case] observed: Option<Volume>, #[case] is_recorded: bool) {
+    assert_eq!(StoredVolume::in_docker("files".to_owned(), created).mismatch(observed.as_ref()).is_none(), is_recorded);
 }

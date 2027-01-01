@@ -10,10 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::environment::Environment;
-use crate::errors::{Pointer, Refusal, Segment, Site, Subject};
+use crate::errors::{Pointer, Refusal, Segment, Site};
 use crate::project::Document;
-use crate::reference::Address;
-use crate::values::View;
+use crate::reference::{self, Address};
+use crate::view::View;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,11 +85,11 @@ impl Serialize for SourceMap {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn pointer(declared: &BTreeMap<Address, Site>, within: Option<&Address>, Site { subject, field }: &Site) -> Pointer {
-    match subject {
-        Subject::Backend => field.clone(),
-        Subject::Declared(address) if let Some(held) = declared.get(address) => pointer(declared, within, held).join(field.0.iter().cloned()),
-        Subject::Declared(address) => {
-            let mut owners = iter::successors(address.parent(), Address::parent).chain(within.cloned());
+    match declared.get(subject) {
+        Some(held) => pointer(declared, within, held).join(field.0.iter().cloned()),
+        None if *subject.root() == reference::Segment::Backend => field.clone(),
+        None => {
+            let mut owners = iter::successors(subject.parent(), Address::parent).chain(within.cloned());
             owners.find_map(|owner| declared.get(&owner)).map_or_else(Pointer::default, |held| pointer(declared, within, held))
         }
     }

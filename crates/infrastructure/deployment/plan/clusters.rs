@@ -11,26 +11,25 @@ use zirbana::cluster::Cluster;
 use zirbana::names::Name;
 use zirbana::program::Destination;
 use zirbana::reference::{Address, ComputeTarget, ProcessReference, Segment};
-use zirbana::route::{Ingress, Visibility};
+use zirbana::route::{Exposure, Ingress};
 use zirbana_kubernetes::claims::Claim;
-use zirbana_kubernetes::program::{self, Exposure, File};
+use zirbana_kubernetes::program::{self, File};
 use zirbana_kubernetes::proposal::Finding;
 use zirbana_placement::resources::Run;
 use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::OnChange;
 
-use super::graph::Assignment;
+use super::graph::Planning;
 use super::inventory::Findings;
-use super::notes::{Guarantee, Note};
 use super::rollouts::Rollout;
 use crate::DeploymentError;
 use crate::application::image::Runnable;
 use crate::application::pods;
-use crate::clusters::{service_name, version};
 use crate::containers::pinned;
 use crate::containers::volumes::claims;
 use crate::definition::values::{Program, mode};
-use crate::state::Snapshot;
+use crate::host::ownership::{service_name, version};
+use crate::notes::{Guarantee, Note};
 use crate::state::release::{Contents, ReleaseVersion};
 use crate::state::work;
 
@@ -65,12 +64,32 @@ enum Object<'plan> {
     Service(&'plan ProcessReference, NonZero<u16>),
 }
 
-struct Clusters<'plan> {
-    assignment: &'plan Assignment<'plan>,
-    state: &'plan Snapshot,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Clusters<'_> {
+impl Planning<'_> {
+    pub(super) async fn cluster_answers(&self, rollouts: &BTreeMap<Name, Rollout>) -> Findings {
+        let placement = &self.placement;
+        let starting = placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
+            let (reference, app) = (&run.process, run.process.app.name());
+            let contents = self.contents.get(app).filter(|_| rollouts.get(app).is_some_and(|rollout| *rollout != Rollout::Unchanged))?;
+            let process = contents.app.process(&reference.process)?;
+            let program = self.values().process(&contents.app, &reference.process);
+            let start = Start { contents, run: Run::of(process, None), program, copies: run.on.copies() };
+            Some((run.address(), run.on.clusters().next()?, Object::Program(Box::new(start))))
+        });
+        let unclaimed = placement.resources.volumes.iter().filter(|volume| self.state.volumes.declared(&volume.id).is_none());
+        let claims = unclaimed.filter_map(|volume| Some((Address::from(&volume.id), volume.on.clusters().next()?, Object::Claim(claims::declared(&self.state.volumes, volume).ok()?))));
+        let calling = placement.dependencies.calls().filter_map(|(called, caller)| Some((placement.run(caller)?.on.clusters().next()?, placement.run(called)?)));
+        let public = placement.routes.iter().filter(|routed| routed.route.exposure == Exposure::Public);
+        let gateways = self.environment.ingress.iter().flat_map(Ingress::gateways).collect_vec();
+        let entering = public.filter_map(|routed| placement.run(routed.route.target.declared()?)).cartesian_product(&gateways).map(|(run, gateway)| (&gateway.cluster, run));
+        let outside = calling.chain(entering).filter(|(_, run)| run.on.machines().next().is_some()).unique_by(|(on, run)| (*on, &run.process));
+        let services = outside.filter_map(|(on, run)| Some((run.address(), on, Object::Service(&run.process, run.port?))));
+
+        let asked = starting.chain(claims).chain(services).filter(|_| !self.review.is_drift()).filter_map(|(subject, on, object)| Some((subject, self.find::<Cluster>(on)?, object)));
+        join_all(asked.map(async |(subject, cluster, object)| self.answer(subject, cluster, object).await)).await.into_iter().collect()
+    }
+
     async fn answer(&self, subject: Address, on: &Cluster, object: Object<'_>) -> Findings {
         let mut findings = Findings::default();
         let (answers, is_published) = findings.settle(subject.clone(), self.findings(on, &object).await).unwrap_or_default();
@@ -92,7 +111,7 @@ impl Clusters<'_> {
         if !is_installed {
             return Ok((Vec::new(), true));
         }
-        let namespace = self.assignment.namespace(&cluster.id, self.state).await?;
+        let namespace = self.namespace(&cluster.id, self.state).await?;
         let Start { contents, run, program, copies } = match object {
             Object::Program(start) => start.as_ref(),
             Object::Claim(claim) => return Ok((namespace.propose_claim(claim).await?, true)),
@@ -104,19 +123,19 @@ impl Clusters<'_> {
             let Destination::File(path, file) = input.destination else { return None };
             Some((path.to_owned(), File { contents: Vec::<u8>::new().into(), mode: u16::try_from(mode(&input.content, file)).unwrap_or(0o600) }))
         });
-        let outline = pods::outline(&contents.app, run, image, &config.unwrap_or_default(), Exposure::Nodes, &self.state.volumes)?;
+        let outline = pods::outline(&contents.app, run, image, &config.unwrap_or_default(), program::Exposure::Nodes, &self.state.volumes)?;
         let version = version(&namespace, &run.process, Uuid::new_v4());
         let workload = version.workload(&program::Program { files: files.collect(), ..outline });
         Ok((version.propose(&workload, u16::try_from(*copies).unwrap_or(u16::MAX)).await?, is_published))
     }
 
     async fn image(&self, contents: &Contents, on: &ComputeTarget) -> Result<(Option<PinnedImage>, Option<ImageConfig>), DeploymentError> {
-        let serving = self.state.record(&Address::from(&contents.app.id).child(Segment::Release)).and_then(|record| ReleaseVersion::read(record.current.as_ref()?));
+        let serving = self.state.current(&Address::from(&contents.app.id).child(Segment::Release)).and_then(ReleaseVersion::read);
         let image = match &contents.app.source {
             Source::Image(image) => Some(pinned(&image.reference)),
             Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => serving.and_then(|serving| serving.published(on)),
         };
-        let registry = self.assignment.registry()?;
+        let registry = self.registry()?;
         let published = OptionFuture::from(image.as_ref().map(async |image| Runnable::published(&registry, &image.reference).await)).await.and_then(Result::ok);
         let awaited = || {
             let digest = format!("sha256:{:064x}", 0).parse::<Digest>().ok()?;
@@ -124,30 +143,4 @@ impl Clusters<'_> {
         };
         Ok((image.or_else(awaited), published.map(|published| published.config)))
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn answers(assignment: &Assignment<'_>, rollouts: &BTreeMap<Name, Rollout>, state: &Snapshot) -> Findings {
-    let placement = &assignment.placement;
-    let starting = placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
-        let (reference, app) = (&run.process, run.process.app.name());
-        let contents = assignment.contents.get(app).filter(|_| rollouts.get(app).is_some_and(|rollout| *rollout != Rollout::Unchanged))?;
-        let process = contents.app.process(&reference.process)?;
-        let program = assignment.values().process(&contents.app, &reference.process);
-        let start = Start { contents, run: Run::of(&contents.app, reference.clone(), process), program, copies: run.on.copies() };
-        Some((run.address(), run.on.clusters().next()?, Object::Program(Box::new(start))))
-    });
-    let unclaimed = placement.resources.volumes.iter().filter(|volume| state.volumes.declared(&volume.id).is_none());
-    let claims = unclaimed.filter_map(|volume| Some((Address::from(&volume.id), volume.on.clusters().next()?, Object::Claim(claims::declared(&state.volumes, volume).ok()?))));
-    let calling = placement.dependencies.calls().filter_map(|(called, caller)| Some((placement.run(caller)?.on.clusters().next()?, placement.run(called)?)));
-    let public = placement.routes.iter().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none());
-    let gateways = assignment.environment.ingress.iter().flat_map(Ingress::gateways).collect_vec();
-    let entering = public.filter_map(|routed| placement.run(routed.route.target.declared()?)).cartesian_product(&gateways).map(|(run, gateway)| (&gateway.cluster, run));
-    let outside = calling.chain(entering).filter(|(_, run)| run.on.machines().next().is_some()).unique_by(|(on, run)| (*on, &run.process));
-    let services = outside.filter_map(|(on, run)| Some((run.address(), on, Object::Service(&run.process, run.port?))));
-
-    let clusters = Clusters { assignment, state };
-    let asked = starting.chain(claims).chain(services).filter(|_| !assignment.review.is_drift()).filter_map(|(subject, on, object)| Some((subject, assignment.find::<Cluster>(on)?, object)));
-    join_all(asked.map(async |(subject, cluster, object)| clusters.answer(subject, cluster, object).await)).await.into_iter().collect()
 }

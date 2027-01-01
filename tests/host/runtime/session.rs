@@ -98,10 +98,10 @@ async fn a_killed_test_process_or_up_takes_along_what_it_held_and_nothing_else()
     let homes = Homes::of(Checkout::new("killed").await?).await?;
     let Homes { trial, elsewhere, site } = &homes;
     let _beside = elsewhere.session_process().await?;
-    let theirs = elsewhere.fixtures()?.fixture(DB).await?;
+    let theirs = elsewhere.fixtures().fixture(DB).await?;
     let beside = elsewhere.objects().await?;
     let _process = trial.session_process().await?;
-    let lasting = trial.fixtures()?.fixture(NOTES).await?;
+    let lasting = trial.fixtures().fixture(NOTES).await?;
     let mut observer = PgConnection::connect(&lasting.resource(DB)?.url).await?;
     let (leased, granted) = (homes.objects().await?, tenants(&mut observer).await?);
     let up = Up::start(&mut trial.engine(&["up", &site.address()])).await?;
@@ -134,7 +134,7 @@ async fn a_reaper_ends_what_a_killed_session_process_held_and_a_session_process_
     let clean = homes.allocate_for_strangers().await?;
     let mut process = trial.session_process().await?;
     let left = homes.allocate_for_former_engine().await?;
-    let lost = trial.fixtures()?.fixture(NOTES).await?;
+    let lost = trial.fixtures().fixture(NOTES).await?;
     let artifacts = homes.objects().await?.into_iter().filter(|(kind, _)| matches!(kind, Kind::Folder | Kind::Image)).collect::<BTreeSet<_>>();
     assert_eq!(artifacts.iter().map(|(kind, _)| *kind).dedup().collect_vec(), [Kind::Folder, Kind::Image], "what a leased app has: {artifacts:?}");
     process.kill().await?;
@@ -144,7 +144,7 @@ async fn a_reaper_ends_what_a_killed_session_process_held_and_a_session_process_
     let mut next = trial.session_process().await?;
     assert_eq!(homes.objects().await?, clean, "once the next session process runs, which ends what is left of all former ones");
     let left = homes.allocate_for_former_engine().await?;
-    let lost = trial.fixtures()?.fixture(NOTES).await?;
+    let lost = trial.fixtures().fixture(NOTES).await?;
     trial.docker.remove(&homes.reaper().await?).await?;
     settles(async || homes.objects().await, left, "after the reaper was killed").await?;
     next.wait().await?.exit_ok()?;
@@ -160,7 +160,7 @@ async fn prune_ends_what_a_session_process_without_a_reaper_left_and_the_image_o
     trial.docker.tag_image(busybox.id.as_ref(), &format!("{NAMESPACE}/{}.local-elsewhere-0123456789ab/site:kept", trial.backend)).await?;
     let clean = homes.allocate_for_strangers().await?;
     let mut process = trial.session_process().await?;
-    let lost = trial.fixtures()?.fixture(NOTES).await?;
+    let lost = trial.fixtures().fixture(NOTES).await?;
     let up = Up::start(&mut trial.engine(&["up", &site.address()])).await?;
     homes.allocate_for_former_engine().await?;
 

@@ -17,7 +17,7 @@ use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 
 use crate::server::{self, Broker};
-use crate::{Client, LeaseError};
+use crate::{Client, LeaseError, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,10 +33,9 @@ impl Endpoint {
         Ok(Claim { endpoint: self.clone(), _server: server })
     }
 
-    pub fn try_reclaim(&self) -> Result<Option<Reclaimed>, LeaseError> {
-        let Some(start) = try_lock(&self.start_lock())? else { return Ok(None) };
-        let Some(server) = try_lock(&self.server_lock())? else { return Ok(None) };
-        unlink_socket(&self.socket).map(|()| Some(Reclaimed { start, _server: server }))
+    pub fn try_reclaim(&self) -> Result<Option<Claim>, LeaseError> {
+        let Some(_start) = try_lock(&self.start_lock())? else { return Ok(None) };
+        Ok(try_lock(&self.server_lock())?.map(|server| Claim { endpoint: self.clone(), _server: server }))
     }
 
     pub async fn connect(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
@@ -48,10 +47,8 @@ impl Endpoint {
     }
 
     pub async fn status<S: DeserializeOwned>(&self) -> Result<Option<S>, LeaseError> {
-        match self.connect().await? {
-            Some(mut client) => client.status().await.map(Some),
-            None => Ok(None),
-        }
+        let Some(mut client) = self.connect().await? else { return Ok(None) };
+        client.status().await.map(Some)
     }
 
     pub async fn connect_or_start(&self, limit: Duration, server: impl AsyncFnOnce() -> io::Result<Command>) -> Result<Client<UnixStream>, LeaseError> {
@@ -59,7 +56,9 @@ impl Endpoint {
             loop {
                 match self.admitted().await? {
                     Some(client) => break Ok(client),
-                    None if let Some(_starting) = self.try_reclaim()?.map(|Reclaimed { start, .. }| start) => break self.start(server).await,
+                    None if let Some(_starting) = try_lock(&self.start_lock())?
+                        && !self.is_served()? =>
+                        break self.start(server).await,
                     None => sleep(Duration::from_millis(20)).await,
                 }
             }
@@ -69,16 +68,15 @@ impl Endpoint {
 
     fn start_lock(&self) -> PathBuf { self.socket.with_added_extension("start.lock") }
     fn server_lock(&self) -> PathBuf { self.socket.with_added_extension("server.lock") }
+    fn is_served(&self) -> Result<bool, LeaseError> { LockFile::new(self.server_lock()).is_locked().map_err(at(&self.socket)) }
 
     async fn admitted(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
-        let (start, server) = (self.start_lock(), self.server_lock());
-        let _coming = LockFile::new(&start).lock_async(Access::Shared).await.map_err(at(&start))?;
         let connected = match self.connect().await {
             Err(busy) if busy.kind() == ErrorKind::WouldBlock => None,
             connected => connected?,
         };
         match connected {
-            Some(mut client) if LockFile::new(&server).is_locked().map_err(at(&server))? => match client.status::<IgnoredAny>().await {
+            Some(mut client) if self.is_served()? => match client.status::<IgnoredAny>().await {
                 Ok(_) => Ok(Some(client)),
                 Err(LeaseError::Closed | LeaseError::Io(_)) => Ok(None),
                 Err(refused) => Err(refused),
@@ -94,13 +92,7 @@ impl Endpoint {
         let mut child = DropGuard::new(child, |mut child| drop(child.start_kill()));
         let started = async {
             server::wait_ready(reader).await?;
-            let stream = UnixStream::connect(&self.socket).await.map_err(at(&self.socket))?;
-            let started = child.id().ok_or(LeaseError::Closed)?;
-            let actual = stream.peer_cred().map_err(at(&self.socket))?.pid().and_then(|pid| u32::try_from(pid).ok());
-            (actual == Some(started)).ok_or(LeaseError::Peer { started, actual })?;
-            let mut client = Client::new(stream);
-            client.status::<IgnoredAny>().await?;
-            Ok::<_, LeaseError>(client)
+            self.admitted().await?.ok_or(LeaseError::Closed)
         }
         .await;
         match started {
@@ -120,13 +112,6 @@ impl Endpoint {
 }
 
 #[derive(Debug)]
-#[must_use = "callers can start a server again once this is dropped"]
-pub struct Reclaimed {
-    start: Lock,
-    _server: Lock,
-}
-
-#[derive(Debug)]
 #[must_use = "another server can start once this is dropped"]
 pub struct Claim {
     endpoint: Endpoint,
@@ -134,28 +119,11 @@ pub struct Claim {
 }
 
 impl Claim {
-    pub fn bind(self, report: impl Write) -> Result<Listener, LeaseError> {
-        unlink_socket(&self.endpoint.socket)?;
-        let socket = UnixListener::bind(&self.endpoint.socket).map_err(at(&self.endpoint.socket))?;
-        server::report(report, Ok(&()))?;
-        Ok(Listener { socket, claim: self })
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) { unlink_socket(&self.endpoint.socket).unwrap_or_else(|error| tracing::warn!(%error, "could not remove the lease socket")); }
-}
-
-#[derive(Debug)]
-pub struct Listener {
-    socket: UnixListener,
-    claim: Claim,
-}
-
-impl Listener {
-    pub async fn serve<B: Broker>(self, broker: &B, idle: Duration, shutdown: impl Future<Output = ()>) -> Claim {
-        let Self { socket, claim } = self;
-        let accepted = UnixListenerStream::new(socket).filter_map(async |accepted| match accepted {
+    pub async fn serve<B: Broker>(self, report: impl Write, broker: &B, idle: Duration, shutdown: impl Future<Output = ()>) -> Result<Self, LeaseError> {
+        let path = &self.endpoint.socket;
+        let socket = unlink_socket(path).and_then(|()| UnixListener::bind(path).map_err(at(path)));
+        server::report(report, socket.as_ref().map(|_| ()).map_err(Refusal::internal))?;
+        let accepted = UnixListenerStream::new(socket?).filter_map(async |accepted| match accepted {
             Ok(stream) => Some(stream),
             Err(error) if error.kind() == ErrorKind::ConnectionAborted => None,
             Err(error) => {
@@ -167,31 +135,36 @@ impl Listener {
         let mut accepted = pin!(accepted);
         let mut shutdown = pin!(shutdown);
         let closing = CancellationToken::new();
-        let mut connections = FuturesUnordered::new();
         let pools = broker.pools();
         let mut expiring = pools.iter().map(|pool| pool.expire()).collect::<FuturesUnordered<_>>();
-        let is_awaited = || matches!(try_lock(&claim.endpoint.start_lock()), Ok(None));
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => break,
-                Some(stream) = accepted.next() => connections.push(async {
-                    let (served, unreleased) = server::answer(stream, broker, closing.cancelled()).await;
-                    served.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "a lease connection failed"));
-                    unreleased.into_iter().for_each(|error| tracing::warn!(error = %Report::new(error), "could not release a lease of a closed connection"));
-                }),
-                Some(()) = connections.next() => (),
-                Some(never) = expiring.next() => never,
-                () = sleep(idle) => if connections.is_empty() && pools.iter().all(|pool| pool.is_settled()) && !is_awaited() { break },
+        let serving = async {
+            let mut connections = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => break,
+                    Some(stream) = accepted.next() => connections.push(async {
+                        let (served, unreleased) = server::answer(stream, broker, closing.cancelled()).await;
+                        served.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "a lease connection failed"));
+                        unreleased.into_iter().for_each(|error| tracing::warn!(error = %Report::new(error), "could not release a lease of a closed connection"));
+                    }),
+                    Some(()) = connections.next() => (),
+                    () = sleep(idle) => if connections.is_empty() && pools.iter().all(|pool| pool.is_settled()) { break },
+                }
             }
-        }
-        closing.cancel();
+            closing.cancel();
+            connections.collect::<()>().await;
+        };
         tokio::select! {
-            () = connections.collect::<()>() => (),
+            () = serving => (),
             Some(never) = expiring.next() => never,
         }
-        claim
+        Ok(self)
     }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) { unlink_socket(&self.endpoint.socket).unwrap_or_else(|error| tracing::warn!(%error, "could not remove the lease socket")); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

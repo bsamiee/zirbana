@@ -9,7 +9,7 @@ use crate::declaration::Body;
 crate::declaration::types! {
     Endpoint;
     /// Image and network of an Incus VM to create.
-    Launch from serde_json::Value;
+    Launch;
     Machine by machine;
 }
 

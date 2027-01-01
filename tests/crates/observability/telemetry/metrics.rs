@@ -1,15 +1,15 @@
 use itertools::Itertools;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{
-    AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Histogram as ExplicitHistogram, HistogramDataPoint, Metric, Sum, exponential_histogram_data_point::Buckets, metric,
+    AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Histogram as ExplicitHistogram, HistogramDataPoint, Metric, NumberDataPoint, Sum,
+    exponential_histogram_data_point::Buckets, metric, number_data_point,
 };
 use proptest::sample::{select, subsequence};
 use proptest::{collection::vec, prop_assert, prop_assert_eq, prop_oneof, property_test, strategy::Strategy, test_runner::TestCaseError};
 use rstest::rstest;
-use zirbana_telemetry::metrics::{Instrument, Observation, Point, number, points};
+use zirbana_telemetry::metrics::{Instrument, Point, points, states};
 use zirbana_telemetry::{Histogram, Spacing};
 
-use crate::fixtures::{Failure, at, attributes};
+use crate::fixtures::Failure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -130,15 +130,16 @@ fn a_percentile_carries_the_bounds_that_are_certain(
 
 #[test]
 fn a_sum_of_an_unstated_period_claims_none() {
-    let data_points = Observation { time: at(1), start: None }.points([], [("jobs", "", Instrument::Counter, Some(number(4)))]).map(|(_, point)| point).collect();
-    let metric = Metric { data: Some(metric::Data::Sum(Sum { data_points, aggregation_temporality: AggregationTemporality::Unspecified.into(), is_monotonic: true })), ..Metric::default() };
+    let data_points = vec![NumberDataPoint { value: Some(number_data_point::Value::AsInt(4)), ..NumberDataPoint::default() }];
+    let sum = Sum { data_points, aggregation_temporality: AggregationTemporality::Unspecified.into(), is_monotonic: true };
+    let metric = Metric { data: Some(metric::Data::Sum(sum)), ..Metric::default() };
     assert_eq!(points(&metric).flat_map(Point::readings).map(|reading| (reading.instrument, reading.value)).collect::<Vec<_>>(), [(Instrument::Gauge, Some(4.0))]);
 }
 
 #[rstest]
 #[case::left("down", &[("down", 1), ("up", 0)])]
 #[case::unknown("lost", &[("down", 0), ("lost", 1), ("up", 0)])]
-fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] expected: &[(&str, i64)]) {
-    let sent = Observation { time: at(1), start: None }.states("link", "", "state", &["down", "up"], [held]).map(|(_, point)| (point.attributes, point.value)).collect::<Vec<_>>();
-    assert_eq!(sent, expected.iter().map(|(state, count)| (attributes(&[("state", *state)]), Some(Value::AsInt(*count)))).collect::<Vec<_>>());
+fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] expected: &[(&str, u64)]) {
+    let sent = states("link", "", "state", &["down", "up"], [held]).flatten().map(|sent| (sent.attributes, sent.value)).collect::<Vec<_>>();
+    assert_eq!(sent, expected.iter().map(|&(state, count)| ([("state".to_owned(), state.into())].into(), count.into())).collect::<Vec<_>>());
 }

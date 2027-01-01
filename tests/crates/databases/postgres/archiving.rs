@@ -1,7 +1,4 @@
-use core::assert_matches;
-use core::error::Error;
-use core::num::NonZero;
-use core::time::Duration;
+use core::{assert_matches, error::Error, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
@@ -18,6 +15,8 @@ use zirbana_postgres::pgbackrest::{
 use zirbana_postgres::replication::{Lsn, Position};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+type Span<'case> = ([u32; 2], [i64; 2], bool, &'case str);
 
 #[derive(Debug, Clone, Copy)]
 struct Stored {
@@ -55,34 +54,26 @@ impl Stored {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Span<'archive> {
-    along: [u32; 2],
-    instants: [i64; 2],
-    is_current: bool = false,
-    backups: Vec<&'archive str>,
-}
-
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const AZURE: &str = "https://shop.blob.core.windows.net";
 
 const DAY: i64 = 86_400;
 const SYSTEM: u64 = 7_431_804_457_120_934_401;
-const POLICY: Policy = Policy { objective: Duration::from_mins(5), every: Duration::from_hours(24), full: Duration::from_hours(7 * 24), keep: Duration::from_hours(14 * 24) };
+const POLICY: Policy = Policy { keep: Duration::from_hours(14 * 24), .. };
 const FORKED: Stored = Stored { wal: &[(1, [2, 8], 0), (2, [6, 9], 60)], forks: &[(2, "1\t0/6000148")], backups: &[(1, [3, 3]), (1, [7, 7])], .. };
 const CONTINUED: Stored = Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], -60)], backups: &[(1, [3, 3])], ..FORKED };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn spans(archive: &Archive) -> Vec<Span<'_>> {
-    let spans = archive.intervals().map(|interval| Span {
-        along: [interval.timeline, interval.followed],
-        instants: [interval.instants.start(), interval.instants.end()].map(|instant| instant.as_second()),
-        is_current: interval.is_current,
-        backups: interval.backups.iter().map(|backup| backup.label.as_str()).collect(),
+#[track_caller]
+fn assert_spans(archive: &Archive, expected: &[Span<'_>]) {
+    let spans = archive.intervals().map(|interval| {
+        let backups = interval.backups.iter().map(|backup| backup.label.as_str()).collect::<Vec<_>>();
+        ([interval.timeline, interval.followed], [interval.from, interval.until].map(Timestamp::as_second), interval.is_current, backups.join(" "))
     });
-    spans.collect()
+    let expected = expected.iter().map(|&(along, instants, is_current, backups)| (along, instants, is_current, backups.to_owned()));
+    assert_eq!(spans.collect::<Vec<_>>(), expected.collect::<Vec<_>>(), "timeline and the one to follow, seconds, whether it is written, base backups");
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -152,7 +143,7 @@ fn reader<'case>(stanza: &'case Stanza, clusters: &'case [Stored]) -> Reader<'ca
     Reader { stanza, concurrency: const { NonZero::new(2).unwrap() }, run }
 }
 
-async fn read(clusters: &[Stored], known: &Archive, writer: impl Into<Option<Writer>>) -> Result<Archive, PostgresError> {
+async fn read(clusters: &[Stored], known: Option<&Archive>, writer: impl Into<Option<Writer>>) -> Result<Archive, PostgresError> {
     reader(&Stanza::try_from("main".to_owned())?, clusters).archive(known, writer.into()).await
 }
 
@@ -195,11 +186,10 @@ fn a_stanza_that_no_shell_word_section_and_folder_can_share_is_refused(#[values(
 
 #[test]
 fn one_program_at_a_time_changes_a_stanza() -> Result<(), Box<dyn Error>> {
-    let folder = tempfile::tempdir()?;
-    let acquire = |stanza: &str| Ok::<_, PostgresError>(LocalLock::acquire(folder.path(), stanza.to_owned().try_into()?));
-    let (held, other) = (acquire("shop.main")??, acquire("other")??);
+    let (folder, archiving) = (tempfile::tempdir()?, google("archives", None)?);
+    let acquire = |stanza: &str| Ok::<_, PostgresError>(LocalLock::acquire(folder.path(), Archiving { stanza: stanza.to_owned().try_into()?, ..archiving.clone() }));
+    let (held, _other) = (acquire("shop.main")??, acquire("other")??);
     assert_matches!(acquire("shop.main")?, Err(refused) if refused.kind() == ErrorKind::WouldBlock);
-    assert_matches!(google("archives", None)?.admit(&other), Err(PostgresError::Refused { .. }), "a change under the lock of another stanza");
     held.release()?;
     Ok(acquire("shop.main")??.release()?)
 }
@@ -217,66 +207,43 @@ fn a_segment_is_closed_well_before_the_objective_ends() -> Result<(), Box<dyn Er
 
 #[rstest]
 #[case::server_is_gone_and_the_wal_of_a_backup_expired(
-    &[Stored { wal: &[(1, [5, 9], 0)], backups: &[(1, [3, 3]), (1, [6, 7])], .. }],
-    None::<Writer>,
-    vec![Span { along: [1, 1], instants: [391, 540], backups: vec!["1-6F"], .. }]
+    &[Stored { wal: &[(1, [5, 9], 0)], backups: &[(1, [3, 3]), (1, [6, 7])], .. }], None,
+    &[([1, 1], [391, 540], false, "1-6F")]
 )]
 #[case::gap_and_a_backup_after_it(
-    &[Stored { wal: &[(1, [2, 5], 0), (1, [7, 12], 0)], backups: &[(1, [3, 3]), (1, [8, 9])], .. }],
-    writer(1, 900),
-    vec![Span { along: [1, 1], instants: [151, 300], backups: vec!["1-3F"], .. }, Span { along: [1, 1], instants: [511, 900], is_current: true, backups: vec!["1-8F"] }]
+    &[Stored { wal: &[(1, [2, 5], 0), (1, [7, 12], 0)], backups: &[(1, [3, 3]), (1, [8, 9])], .. }], Some(writer(1, 900)),
+    &[([1, 1], [151, 300], false, "1-3F"), ([1, 1], [511, 900], true, "1-8F")]
 )]
 #[case::promoted_standby(
-    &[Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], 0)], backups: &[(1, [3, 3]), (2, [7, 7])], ..FORKED }],
-    writer(2, 600),
-    vec![Span { along: [1, 2], instants: [151, 300], backups: vec!["1-3F"], .. }, Span { along: [2, 2], instants: [360, 600], is_current: true, backups: vec!["1-3F", "2-7F"] }]
+    &[Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], 0)], backups: &[(1, [3, 3]), (2, [7, 7])], ..FORKED }], Some(writer(2, 600)),
+    &[([1, 2], [151, 300], false, "1-3F"), ([2, 2], [360, 600], true, "1-3F 2-7F")]
 )]
-#[case::former_writer_went_on_after_the_fork(
-    &[FORKED],
-    writer(2, 700),
-    vec![Span { along: [1, 1], instants: [151, 480], backups: vec!["1-3F", "1-7F"], .. }, Span { along: [2, 2], instants: [420, 700], is_current: true, backups: vec!["1-3F"] }]
-)]
+#[case::former_writer_went_on_after_the_fork(&[FORKED], Some(writer(2, 700)), &[([1, 1], [151, 480], false, "1-3F 1-7F"), ([2, 2], [420, 700], true, "1-3F")])]
 #[case::only_backup_was_taken_from_a_writer_already_replaced(
-    &[Stored { wal: &[(1, [2, 7], 0), (2, [6, 9], 0)], backups: &[(1, [7, 7])], ..FORKED }],
-    writer(2, 600),
-    vec![Span { along: [1, 1], instants: [391, 391], backups: vec!["1-7F"], .. }]
+    &[Stored { wal: &[(1, [2, 7], 0), (2, [6, 9], 0)], backups: &[(1, [7, 7])], ..FORKED }], Some(writer(2, 600)),
+    &[([1, 1], [391, 391], false, "1-7F")]
 )]
 #[case::segments_missing_before_the_fork(
-    &[Stored { wal: &[(1, [2, 4], 0), (2, [6, 9], 0)], backups: &[(1, [3, 3]), (2, [8, 8])], ..FORKED }],
-    writer(2, 600),
-    vec![Span { along: [1, 1], instants: [151, 240], backups: vec!["1-3F"], .. }, Span { along: [2, 2], instants: [451, 600], is_current: true, backups: vec!["2-8F"] }]
+    &[Stored { wal: &[(1, [2, 4], 0), (2, [6, 9], 0)], backups: &[(1, [3, 3]), (2, [8, 8])], ..FORKED }], Some(writer(2, 600)),
+    &[([1, 1], [151, 240], false, "1-3F"), ([2, 2], [451, 600], true, "2-8F")]
 )]
 #[case::recovered_from_a_timeline_that_was_given_up(
-    &[Stored { wal: &[(1, [2, 8], 0), (2, [9, 10], 0), (3, [5, 14], 360)], forks: &[(2, "1\t0/9000028"), (3, "1\t0/5000148")], ..FORKED }],
-    writer(3, 1_300),
-    vec![
-        Span { along: [1, 2], instants: [151, 480], backups: vec!["1-3F", "1-7F"], .. },
-        Span { along: [2, 2], instants: [540, 600], backups: vec!["1-3F", "1-7F"], .. },
-        Span { along: [3, 3], instants: [660, 1_300], is_current: true, backups: vec!["1-3F"] },
-    ]
+    &[Stored { wal: &[(1, [2, 8], 0), (2, [9, 10], 0), (3, [5, 14], 360)], forks: &[(2, "1\t0/9000028"), (3, "1\t0/5000148")], ..FORKED }], Some(writer(3, 1_300)),
+    &[([1, 2], [151, 480], false, "1-3F 1-7F"), ([2, 2], [540, 600], false, "1-3F 1-7F"), ([3, 3], [660, 1_300], true, "1-3F")]
 )]
 #[case::cluster_returned_after_another_had_its_place(
     &[
         Stored { wal: &[(1, [2, 5], 0)], backups: &[(1, [3, 3])], .. },
         Stored { system: 12, wal: &[(1, [1, 4], 600)], backups: &[(1, [2, 2])], .. },
         Stored { wal: &[(1, [6, 9], 600)], backups: &[(1, [8, 8])], .. },
-    ],
-    writer(1, 1_500),
-    vec![
-        Span { along: [1, 1], instants: [151, 300], backups: vec!["1-3F"], .. },
-        Span { along: [1, 1], instants: [691, 840], backups: vec!["1-2F"], .. },
-        Span { along: [1, 1], instants: [1_051, 1_500], is_current: true, backups: vec!["1-8F"] },
-    ]
+    ], Some(writer(1, 1_500)),
+    &[([1, 1], [151, 300], false, "1-3F"), ([1, 1], [691, 840], false, "1-2F"), ([1, 1], [1_051, 1_500], true, "1-8F")]
 )]
 #[tokio::test]
-async fn intervals_end_at_gaps_and_with_the_last_change_of_a_timeline(
-    #[case] clusters: &[Stored],
-    #[case] writer: impl Into<Option<Writer>> + Copy,
-    #[case] expected: Vec<Span<'static>>,
-) -> Result<(), Box<dyn Error>> {
-    let archive = read(clusters, &Archive::default(), writer).await?;
-    assert_eq!(spans(&archive), expected, "timeline and the one to follow, seconds, whether it is written, base backups");
-    assert_eq!(spans(&read(clusters, &archive, writer).await?), expected, "a review of what has not changed");
+async fn intervals_end_at_gaps_and_with_the_last_change_of_a_timeline(#[case] clusters: &[Stored], #[case] writer: Option<Writer>, #[case] expected: &[Span<'_>]) -> Result<(), Box<dyn Error>> {
+    let archive = read(clusters, None, writer).await?;
+    assert_spans(&archive, expected);
+    assert_spans(&read(clusters, Some(&archive), writer).await?, expected);
     Ok(())
 }
 
@@ -284,12 +251,13 @@ async fn intervals_end_at_gaps_and_with_the_last_change_of_a_timeline(
 async fn a_review_finds_all_that_changed_since_the_last_one() -> Result<(), Box<dyn Error>> {
     let before = Stored { wal: &[(1, [100, 599], 0)], backups: &[(1, [120, 121])], .. };
     let after = [Stored { wal: &[(1, [110, 599], 0), (2, [600, 1_100], 0)], forks: &[(2, "1\t2/58000148")], ..before }];
-    let known = read(&[before], &Archive::default(), writer(1, 36_100)).await?;
-    let (whole, review) = (read(&after, &Archive::default(), writer(2, 66_100)).await?, read(&after, &known, writer(2, 66_100)).await?);
+    let known = read(&[before], None, writer(1, 36_100)).await?;
+    let (whole, review) = (read(&after, None, writer(2, 66_100)).await?, read(&after, Some(&known), writer(2, 66_100)).await?);
     let wal = |archive: &Archive| archive.clusters.iter().flat_map(|cluster| cluster.timelines.values()).map(|timeline| timeline.wal.clone()).collect::<Vec<_>>();
-    let instants = |archive: &Archive| spans(archive).into_iter().map(|span| span.instants).collect::<Vec<_>>();
     assert_eq!(wal(&review), wal(&whole));
-    assert_eq!([instants(&whole), instants(&review)], [35_940, 36_100].map(|end| vec![[7_231, end], [36_000, 66_100]]), "what the former writer had confirmed is known in a review alone");
+    for (archive, confirmed) in [(whole, 35_940), (review, 36_100)] {
+        assert_spans(&archive, &[([1, 2], [7_231, confirmed], false, "1-120F"), ([2, 2], [36_000, 66_100], true, "1-120F")]);
+    }
     Ok(())
 }
 
@@ -330,10 +298,10 @@ async fn a_target_leads_to_one_backup_and_timeline_or_says_between_which_to_choo
     #[case] expected: Result<(&str, u32), Vec<u32>>,
     #[case(default(FORKED))] stored: Stored,
 ) -> Result<(), Box<dyn Error>> {
-    let resolved = target.resolve(&read(&[stored], &Archive::default(), writer(2, 700)).await?);
+    let resolved = target.resolve(&read(&[stored], None, writer(2, 700)).await?);
     let found = match &resolved {
         Ok(recovery) => Ok((recovery.backup().label.as_str(), recovery.timeline())),
-        Err(Unrecoverable::Ambiguous { windows, .. }) => Err(windows.iter().map(|window| window.timeline).collect()),
+        Err(Unrecoverable::Ambiguous { intervals, .. }) => Err(intervals.iter().map(|interval| interval.timeline).collect()),
         Err(Unrecoverable::Outside { .. }) => Err(Vec::new()),
         Err(Unrecoverable::Empty) => return Err("no base backup leads anywhere".into()),
     };
@@ -348,7 +316,7 @@ async fn a_target_leads_to_one_backup_and_timeline_or_says_between_which_to_choo
 #[tokio::test]
 async fn a_recovery_whose_base_backup_expired_takes_another_one_on_the_same_line(#[case] stored: Stored, #[case] expected: Option<&str>) -> Result<(), Box<dyn Error>> {
     let planned = Stored { wal: &[(1, [2, 5], 0)], backups: &[(1, [3, 3]), (1, [4, 4])], .. };
-    let recovery = instant(300, None).resolve(&read(&[planned], &Archive::default(), None).await?)?;
+    let recovery = instant(300, None).resolve(&read(&[planned], None, None::<Writer>).await?)?;
     let available = reader(&Stanza::try_from("main".to_owned())?, &[stored]).available(&recovery).await;
     assert_eq!(available.as_ref().ok().map(|recovery| (recovery.backup().label.as_str(), recovery.timeline())), expected.map(|label| (label, 1)), "{available:?}");
     assert_matches!(available, Ok(_) | Err(PostgresError::Refused { .. }));
@@ -358,7 +326,7 @@ async fn a_recovery_whose_base_backup_expired_takes_another_one_on_the_same_line
 #[tokio::test]
 async fn a_backup_with_a_tablespace_is_refused_as_its_folder_belongs_to_the_running_server() -> Result<(), Box<dyn Error>> {
     let (stanza, stored) = (Stanza::try_from("main".to_owned())?, Stored { backups: &[(1, [3, 3])], ..FORKED });
-    let recovery = Target::Newest.resolve(&read(&[stored], &Archive::default(), writer(2, 700)).await?)?;
+    let recovery = Target::Newest.resolve(&read(&[stored], None, writer(2, 700)).await?)?;
     assert_eq!(reader(&stanza, &[stored]).databases_beside(&recovery, &["shop"]).await?, [16_500], "databases whose files a recovery of one of them leaves out");
     let refused = reader(&stanza, &[Stored { tablespaces: &["fast"], ..stored }]).databases_beside(&recovery, &[]).await;
     assert_matches!(refused, Err(PostgresError::Refused { subject, .. }) if subject == "base backup 1-3F");
@@ -378,6 +346,12 @@ fn a_base_backup_follows_at_the_run_nearest_to_its_time(#[case] backups: &[(Back
     assert_eq!(POLICY.next_backup(&backups, Timestamp::constant(now, 0)), expected);
 }
 
+#[test]
+fn a_damaged_base_backup_counts_for_nothing_and_is_made_again_at_the_next_run() {
+    let damaged = BaseBackup { is_damaged: true, ..base_backup("", BackupKind::Full, 7) };
+    assert_eq!(POLICY.next_backup(&[base_backup("", BackupKind::Full, 0), damaged], Timestamp::constant(7 * DAY, 0)), Some(BackupKind::Full));
+}
+
 #[tokio::test]
 async fn a_review_names_gaps_lost_histories_and_what_nobody_expired() -> Result<(), Box<dyn Error>> {
     let segment = |timeline, number| Segment { timeline, number };
@@ -385,7 +359,7 @@ async fn a_review_names_gaps_lost_histories_and_what_nobody_expired() -> Result<
     let stored = Stored { wal: &[(1, [2, 3], 0), (1, [5, 6], 0), (2, [8, 9], 0), (3, [10, 11], 0)], forks: &[(2, "1\t0/8000148")], .. };
     let backups @ [oldest, following, _, newest] =
         &[("0F", BackupKind::Full, 0), ("0F_1I", BackupKind::Incremental, 1), ("7F", BackupKind::Full, 7), ("8F", BackupKind::Full, 14)].map(|(label, kind, day)| base_backup(label, kind, day));
-    let Archive { clusters, writer } = read(&[stored], &Archive::default(), elsewhere).await?;
+    let Archive { clusters, writer } = read(&[stored], None, elsewhere).await?;
     let archive = Archive { clusters: clusters.into_iter().map(|cluster| Cluster { backups: backups.to_vec(), ..cluster }).collect(), writer };
     let always = [
         Problem::Overdue(newest),

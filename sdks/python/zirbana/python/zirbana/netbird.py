@@ -2,22 +2,16 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
-__all__ = ["Network", "network"]
-
-
-class Network(_values.Declaration):
-    """NetBird network, hosted or on your own server."""
-
-    __slots__ = ()
+__all__ = ["network"]
 
 
 
-def network(endpoint: str, /, *, credential: str | None = None, groups: ListOf[str] | None = None) -> Network:
+def network(endpoint: str, /, *, credential: str | None = None, groups: ListOf[str] | None = None) -> zirbana.Mesh:
     """NetBird network, hosted or on your own server.
 
     Args:
@@ -25,7 +19,7 @@ def network(endpoint: str, /, *, credential: str | None = None, groups: ListOf[s
         groups: Names of the groups that machines join. Policies of the network admit these groups.
     """
     return _values.build(
-        Network,
+        zirbana.Mesh,
         {"endpoint": endpoint, "credential": credential, "groups": groups},
         tag="netbird.network",
     )

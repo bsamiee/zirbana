@@ -2,10 +2,9 @@ use core::iter;
 
 use itertools::{Itertools, chain};
 
-use super::column_id;
-use super::columns::{Link, Name, Table, depth, joined, side};
+use super::columns::{Name, Table, depth, joined, side};
 use crate::schema::catalog::{ColumnValue, Id};
-use crate::schema::versions::RenamedColumns;
+use crate::schema::versions::{ColumnRename, RenamedColumns};
 use crate::server::literal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,14 +22,14 @@ enum Omitted<'schema> {
 fn is_equal(left: &str, right: &str) -> String { format!("record_image_eq(ROW({left}), ROW({right}))") }
 
 impl<'schema> Name<'schema> {
-    fn omitted(&self, links: &[Link<'schema>]) -> Omitted<'schema> {
+    fn omitted(&self, links: &[ColumnRename<Self>]) -> Omitted<'schema> {
         let column = self.settled();
-        let refuses_null = || column.is_not_null && (self.is_declared() || side(links, self.as_str(), None).all(|name| name.settled().is_not_null));
+        let refuses_null = column.is_not_null && (self.is_declared() || side(links, self.as_str(), None).all(|name| name.settled().is_not_null));
+        let absent = if refuses_null { Omitted::Refused } else { Omitted::Null };
         match &column.value {
             ColumnValue::Default { is_volatile: true, .. } => Omitted::Volatile,
             ColumnValue::Default { expression, is_volatile: false } => Omitted::Stable(expression.as_str()),
-            ColumnValue::Absent | ColumnValue::IdentityAlways | ColumnValue::IdentityByDefault | ColumnValue::Stored | ColumnValue::Virtual if refuses_null() => Omitted::Refused,
-            ColumnValue::Absent | ColumnValue::IdentityAlways | ColumnValue::IdentityByDefault | ColumnValue::Stored | ColumnValue::Virtual => Omitted::Null,
+            ColumnValue::Absent | ColumnValue::IdentityAlways | ColumnValue::IdentityByDefault | ColumnValue::Stored | ColumnValue::Virtual => absent,
         }
     }
 
@@ -61,16 +60,16 @@ impl<'schema> Name<'schema> {
 // --- [PROPAGATIONS]
 
 impl RenamedColumns {
-    pub(super) fn new(links: &[Link<'_>]) -> Self {
+    pub(super) fn new(links: &[ColumnRename<Name<'_>>]) -> Self {
         let links = links.iter().sorted_by_cached_key(|link| (depth(links, link.former.as_str()), link.ends().map(Name::as_str))).cloned().collect_vec();
         let roots = links.iter().filter(|link| !link.is_computed()).map(|link| &link.former).unique_by(|name| name.as_str()).filter(|name| depth(&links, name.as_str()) == 1);
         let propagations = roots.map(|root| propagation(root, &links)).collect_vec();
         let body = (!propagations.is_empty()).then(|| format!("\n#variable_conflict use_variable\nBEGIN\n{}\n    RETURN new;\nEND\n", propagations.join("\n")));
-        Self { body, columns: links.iter().map(Link::rename).collect() }
+        Self { body, columns: links.iter().map(ColumnRename::recorded).collect() }
     }
 }
 
-fn propagation<'schema>(root: &Name<'schema>, links: &[Link<'schema>]) -> String {
+fn propagation<'schema>(root: &Name<'schema>, links: &[ColumnRename<Name<'schema>>]) -> String {
     let names = joined(links, root.as_str(), None);
     let (filled, filling): (Vec<_>, Vec<_>) = links.iter().filter(|link| names.contains(link.former.as_str())).partition(|link| link.is_filled);
     let passed = filling.into_iter().map(|link| format!("    {}", link.current.assigned(&link.former, link.up()))).collect_vec();
@@ -83,10 +82,10 @@ fn propagation<'schema>(root: &Name<'schema>, links: &[Link<'schema>]) -> String
     let given = given.map(|name| format!("WHEN {} THEN {}", name.is_given(name.omitted(links)), literal(name.as_str()))).join(" ");
     let left_out = literal(written.iter().find(|name| name.omitted(links) != Omitted::Refused).unwrap_or(&root).as_str());
     let changed = written.iter().map(|name| format!("WHEN NOT {} THEN {}", name.is_unchanged(), literal(name.as_str()))).join(" ");
-    let beyond = |link: &Link<'_>| joined(links, link.current.as_str(), Some(link.former.as_str())).into_iter().map(literal).join(", ");
+    let beyond = |link: &ColumnRename<Name<'_>>| joined(links, link.current.as_str(), Some(link.former.as_str())).into_iter().map(literal).join(", ");
     let upward = filled.iter().rev().map(|link| format!("        IF source IN ({}) THEN {} END IF;", beyond(link), link.former.assigned(&link.current, link.down())));
     let downward = filled.iter().map(|link| {
-        let Link { former, current, .. } = link;
+        let ColumnRename { former, current, .. } = link;
         let assigned = current.assigned(former, link.up());
         let assigned = match link.down() {
             None => assigned,
@@ -108,7 +107,7 @@ fn propagation<'schema>(root: &Name<'schema>, links: &[Link<'schema>]) -> String
 // --- [JUDGEMENTS]
 
 impl<'schema> Table<'schema> {
-    pub(super) fn differing(&self, link: &Link<'schema>) -> Option<String> {
+    pub(super) fn differing(&self, link: &ColumnRename<Name<'schema>>) -> Option<String> {
         let [former, current] = link.ends();
         let differs = former.settled().is_computed() != current.settled().is_computed()
             || match link.ends().map(|name| name.omitted(&self.links)) {
@@ -127,11 +126,11 @@ impl<'schema> Table<'schema> {
 
     pub(super) fn judgements(&self) -> impl Iterator<Item = (Id, Vec<String>)> {
         let kept_equal = self.links.iter().filter(|link| !link.is_computed());
-        kept_equal.map(|link| (column_id(self.path, link.current.as_str()), self.judged(link))).filter(|(_, statements)| !statements.is_empty())
+        kept_equal.map(|link| (self.current.column(link.current.as_str()), self.judged(link))).filter(|(_, statements)| !statements.is_empty())
     }
 
-    fn judged(&self, link: &Link<'schema>) -> Vec<String> {
-        let Link { former, current, conversion, .. } = link;
+    fn judged(&self, link: &ColumnRename<Name<'schema>>) -> Vec<String> {
+        let ColumnRename { former, current, conversion, .. } = link;
         let (is_shared, omitted) = (self.is_shared(link), link.ends().map(|name| name.omitted(&self.links)));
         let [held, given] = omitted;
         let nulls = iter::zip(link.ends(), omitted).skip(usize::from(!is_shared)).filter(|(_, omitted)| matches!(omitted, Omitted::Refused | Omitted::Null));

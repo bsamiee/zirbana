@@ -24,14 +24,13 @@ pub struct SettingChanges {
 }
 
 #[derive(Deserialize)]
-struct Reading {
+pub(crate) struct Reading {
     overridden: Vec<String>,
     unavailable: Vec<String>,
     errors: Vec<String>,
     stale: Option<String>,
-    configured: BTreeMap<String, String>,
-    #[cfg(feature = "docker")]
-    outdated: Vec<i32>,
+    pub(crate) configured: BTreeMap<String, String>,
+    pub(crate) outdated: Vec<i32>,
     #[serde(flatten)]
     changes: SettingChanges,
 }
@@ -60,11 +59,9 @@ pub(crate) async fn plan(connection: &mut PgConnection, desired: &BTreeMap<Strin
     Ok(SettingChanges { loaded: errors.is_empty() && stale.is_none(), ..changes })
 }
 
-pub(crate) async fn configured_settings(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> { Ok(read(connection, const { &BTreeMap::new() }).await?.configured) }
-
 pub(crate) async fn reload(connection: &mut PgConnection, within: Duration) -> Result<(), PostgresError> {
     let usable = |errors: &[String]| errors.is_empty().ok_or_else(|| PostgresError::refused("server", format_args!("cannot use its configuration files: {}", errors.iter().format(", "))));
-    usable(&read(connection, const { &BTreeMap::new() }).await?.errors)?;
+    usable(&current(connection).await?.errors)?;
     let signalled = sqlx::query_scalar::<_, bool>("SELECT pg_reload_conf()").fetch_one(&mut *connection).await?;
     signalled.ok_or_else(|| PostgresError::refused("server", "could not signal a reload of its configuration"))?;
     let overdue = |reason: String| {
@@ -72,14 +69,13 @@ pub(crate) async fn reload(connection: &mut PgConnection, within: Duration) -> R
         PostgresError::refused("server", format_args!("did not load its configuration file within {within}, as {reason}"))
     };
     let loading = poll(within, async || {
-        let Reading { errors, stale, .. } = read(connection, const { &BTreeMap::new() }).await?;
+        let Reading { errors, stale, .. } = current(connection).await?;
         Ok(usable(&errors).and_then(|()| stale.map_or(Ok(()), |reason| Err(overdue(reason)))))
     });
     loading.await?.map_err(|pending| pending.unwrap_or_else(|| overdue("it does not answer".to_owned())))
 }
 
-#[cfg(feature = "docker")]
-pub(crate) async fn outdated(connection: &mut PgConnection) -> Result<Vec<i32>, PostgresError> { Ok(read(connection, const { &BTreeMap::new() }).await?.outdated) }
+pub(crate) async fn current(connection: &mut PgConnection) -> Result<Reading, PostgresError> { read(connection, const { &BTreeMap::new() }).await }
 
 async fn read(connection: &mut PgConnection, desired: &BTreeMap<String, String>) -> Result<Reading, PostgresError> {
     Ok(sqlx::query_scalar::<_, Json<Reading>>(include_str!("configuration.sql")).bind(Json(desired)).bind(REVISION).fetch_one(connection).await?.0)

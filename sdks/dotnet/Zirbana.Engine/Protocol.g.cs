@@ -100,21 +100,10 @@ public sealed record Schedule
 
 internal static partial class Protocol
 {
-    internal const string Spoken = "efdb8d33";
+    internal const string Spoken = "62f05fc2";
 
-    [JsonUnion(TypeClassifier = typeof(ActionClassifier))]
+    [JsonUnion(TypeClassifier = typeof(CaseClassifier))]
     internal union Action(ActionOpen, ActionRecord, ActionName);
-
-    internal sealed class ActionClassifier : Operations.AlternativeClassifier<Action>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("open") => typeof(ActionOpen),
-            _ when value.Has("record") => typeof(ActionRecord),
-            _ when value.ValueKind is JsonValueKind.String => typeof(ActionName),
-            _ => null,
-        };
-    }
 
     [JsonConverter(typeof(JsonStringEnumConverter<ActionName>))]
     internal enum ActionName
@@ -124,10 +113,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ActionOpen
-    {
-        [JsonPropertyName("open")] public required ActionOpenFields Open { get; init; }
-    }
+    internal sealed record ActionOpen { [JsonPropertyName("open")] public required ActionOpenFields Open { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record ActionOpenFields
@@ -137,10 +123,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ActionRecord
-    {
-        [JsonPropertyName("record")] public required ActionRecordFields Record { get; init; }
-    }
+    internal sealed record ActionRecord { [JsonPropertyName("record")] public required ActionRecordFields Record { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record ActionRecordFields
@@ -149,30 +132,14 @@ internal static partial class Protocol
         [JsonPropertyName("result")] public JsonElement? Result { get; init; }
     }
 
-    [JsonUnion(TypeClassifier = typeof(AnswerClassifier))]
+    [JsonUnion(TypeClassifier = typeof(CaseClassifier))]
     internal union Answer(AnswerOpened, AnswerRecorded);
 
-    internal sealed class AnswerClassifier : Operations.AlternativeClassifier<Answer>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("opened") => typeof(AnswerOpened),
-            _ when value.Has("recorded") => typeof(AnswerRecorded),
-            _ => null,
-        };
-    }
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record AnswerOpened { [JsonPropertyName("opened")] public required Reservation Opened { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record AnswerOpened
-    {
-        [JsonPropertyName("opened")] public required Reservation Opened { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record AnswerRecorded
-    {
-        [JsonPropertyName("recorded")] public required JsonElement Recorded { get; init; }
-    }
+    internal sealed record AnswerRecorded { [JsonPropertyName("recorded")] public required JsonElement Recorded { get; init; } }
 
     internal sealed record Envelope
     {
@@ -198,33 +165,7 @@ internal static partial class Protocol
     {
         [JsonPropertyName("name")] public required string Name { get; init; }
         /// <summary>(default: "start")</summary>
-        [JsonPropertyName("from")] public InitialPosition? From { get; init; }
-    }
-
-    [JsonUnion(TypeClassifier = typeof(InitialPositionClassifier))]
-    internal union InitialPosition(InitialPositionAt, InitialPositionName);
-
-    internal sealed class InitialPositionClassifier : Operations.AlternativeClassifier<InitialPosition>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("at") => typeof(InitialPositionAt),
-            _ when value.ValueKind is JsonValueKind.String => typeof(InitialPositionName),
-            _ => null,
-        };
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record InitialPositionAt
-    {
-        [JsonPropertyName("at")] public required ulong At { get; init; }
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter<InitialPositionName>))]
-    internal enum InitialPositionName
-    {
-        [JsonStringEnumMemberName("start")] Start,
-        [JsonStringEnumMemberName("end")] End,
+        [JsonPropertyName("from")] public string? From { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -237,21 +178,8 @@ internal static partial class Protocol
         [JsonPropertyName("worker")] public WorkerConfig? Worker { get; init; }
     }
 
-    [JsonUnion(TypeClassifier = typeof(OperationClassifier))]
+    [JsonUnion(TypeClassifier = typeof(CaseClassifier))]
     internal union Operation(OperationStep, OperationEffect, OperationSleep, OperationWait, OperationCompletion);
-
-    internal sealed class OperationClassifier : Operations.AlternativeClassifier<Operation>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("step") => typeof(OperationStep),
-            _ when value.Has("effect") => typeof(OperationEffect),
-            _ when value.Has("sleep") => typeof(OperationSleep),
-            _ when value.Has("wait") => typeof(OperationWait),
-            _ when value.ValueKind is JsonValueKind.String => typeof(OperationCompletion),
-            _ => null,
-        };
-    }
 
     [JsonConverter(typeof(JsonStringEnumConverter<OperationCompletion>))]
     internal enum OperationCompletion
@@ -260,46 +188,25 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationEffect
-    {
-        [JsonPropertyName("effect")] public required OperationEffectFields Effect { get; init; }
-    }
+    internal sealed record OperationEffect { [JsonPropertyName("effect")] public required OperationEffectFields Effect { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationEffectFields
-    {
-        [JsonPropertyName("name")] public required string Name { get; init; }
-    }
+    internal sealed record OperationEffectFields { [JsonPropertyName("name")] public required string Name { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationSleep
-    {
-        [JsonPropertyName("sleep")] public required OperationSleepFields Sleep { get; init; }
-    }
+    internal sealed record OperationSleep { [JsonPropertyName("sleep")] public required OperationSleepFields Sleep { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationSleepFields
-    {
-        [JsonPropertyName("duration")] public required TimeSpan Duration { get; init; }
-    }
+    internal sealed record OperationSleepFields { [JsonPropertyName("duration")] public required TimeSpan Duration { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationStep
-    {
-        [JsonPropertyName("step")] public required OperationStepFields Step { get; init; }
-    }
+    internal sealed record OperationStep { [JsonPropertyName("step")] public required OperationStepFields Step { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationStepFields
-    {
-        [JsonPropertyName("name")] public required string Name { get; init; }
-    }
+    internal sealed record OperationStepFields { [JsonPropertyName("name")] public required string Name { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OperationWait
-    {
-        [JsonPropertyName("wait")] public required OperationWaitFields Wait { get; init; }
-    }
+    internal sealed record OperationWait { [JsonPropertyName("wait")] public required OperationWaitFields Wait { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationWaitFields
@@ -308,31 +215,14 @@ internal static partial class Protocol
         [JsonPropertyName("timeout")] public required TimeSpan Timeout { get; init; }
     }
 
-    [JsonUnion(TypeClassifier = typeof(OutcomeClassifier))]
+    [JsonUnion(TypeClassifier = typeof(CaseClassifier))]
     internal union Outcome(OutcomeRetry, OutcomeFailed, OutcomeName);
 
-    internal sealed class OutcomeClassifier : Operations.AlternativeClassifier<Outcome>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("retry") => typeof(OutcomeRetry),
-            _ when value.Has("failed") => typeof(OutcomeFailed),
-            _ when value.ValueKind is JsonValueKind.String => typeof(OutcomeName),
-            _ => null,
-        };
-    }
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record OutcomeFailed { [JsonPropertyName("failed")] public required OutcomeFailedFields Failed { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OutcomeFailed
-    {
-        [JsonPropertyName("failed")] public required OutcomeFailedFields Failed { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OutcomeFailedFields
-    {
-        [JsonPropertyName("reason")] public string? Reason { get; init; }
-    }
+    internal sealed record OutcomeFailedFields { [JsonPropertyName("reason")] public string? Reason { get; init; } }
 
     [JsonConverter(typeof(JsonStringEnumConverter<OutcomeName>))]
     internal enum OutcomeName
@@ -342,10 +232,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record OutcomeRetry
-    {
-        [JsonPropertyName("retry")] public required OutcomeRetryFields Retry { get; init; }
-    }
+    internal sealed record OutcomeRetry { [JsonPropertyName("retry")] public required OutcomeRetryFields Retry { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OutcomeRetryFields
@@ -354,20 +241,8 @@ internal static partial class Protocol
         [JsonPropertyName("reason")] public string? Reason { get; init; }
     }
 
-    [JsonUnion(TypeClassifier = typeof(RequestClassifier))]
+    [JsonUnion(TypeClassifier = typeof(CaseClassifier))]
     internal union Request(RequestCall, RequestEnd, RequestComplete, RequestShutdown);
-
-    internal sealed class RequestClassifier : Operations.AlternativeClassifier<Request>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("call") => typeof(RequestCall),
-            _ when value.Has("end") => typeof(RequestEnd),
-            _ when value.Has("complete") => typeof(RequestComplete),
-            _ when value.ValueKind is JsonValueKind.String => typeof(RequestShutdown),
-            _ => null,
-        };
-    }
 
     [JsonConverter(typeof(JsonStringEnumConverter<RequestShutdown>))]
     internal enum RequestShutdown
@@ -376,10 +251,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record RequestCall
-    {
-        [JsonPropertyName("call")] public required RequestCallFields Call { get; init; }
-    }
+    internal sealed record RequestCall { [JsonPropertyName("call")] public required RequestCallFields Call { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestCallFields
@@ -390,10 +262,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record RequestComplete
-    {
-        [JsonPropertyName("complete")] public required RequestCompleteFields Complete { get; init; }
-    }
+    internal sealed record RequestComplete { [JsonPropertyName("complete")] public required RequestCompleteFields Complete { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestCompleteFields
@@ -403,10 +272,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record RequestEnd
-    {
-        [JsonPropertyName("end")] public required RequestEndFields End { get; init; }
-    }
+    internal sealed record RequestEnd { [JsonPropertyName("end")] public required RequestEndFields End { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestEndFields
@@ -423,22 +289,8 @@ internal static partial class Protocol
         [JsonPropertyName("receipt")] public string? Receipt { get; init; }
     }
 
-    [JsonUnion(TypeClassifier = typeof(ResponseClassifier))]
+    [JsonUnion(TypeClassifier = typeof(CaseClassifier))]
     internal union Response(ResponseWork, ResponseAnswer, ResponseRefused, ResponseCancel, ResponseRevoke, ResponseShutdown);
-
-    internal sealed class ResponseClassifier : Operations.AlternativeClassifier<Response>
-    {
-        protected override System.Type? Select(JsonElement value) => value switch
-        {
-            _ when value.Has("work") => typeof(ResponseWork),
-            _ when value.Has("answer") => typeof(ResponseAnswer),
-            _ when value.Has("refused") => typeof(ResponseRefused),
-            _ when value.Has("cancel") => typeof(ResponseCancel),
-            _ when value.Has("revoke") => typeof(ResponseRevoke),
-            _ when value.ValueKind is JsonValueKind.String => typeof(ResponseShutdown),
-            _ => null,
-        };
-    }
 
     [JsonConverter(typeof(JsonStringEnumConverter<ResponseShutdown>))]
     internal enum ResponseShutdown
@@ -447,10 +299,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseAnswer
-    {
-        [JsonPropertyName("answer")] public required ResponseAnswerFields Answer { get; init; }
-    }
+    internal sealed record ResponseAnswer { [JsonPropertyName("answer")] public required ResponseAnswerFields Answer { get; init; } }
 
     internal sealed record ResponseAnswerFields
     {
@@ -460,10 +309,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseCancel
-    {
-        [JsonPropertyName("cancel")] public required ResponseCancelFields Cancel { get; init; }
-    }
+    internal sealed record ResponseCancel { [JsonPropertyName("cancel")] public required ResponseCancelFields Cancel { get; init; } }
 
     internal sealed record ResponseCancelFields
     {
@@ -472,10 +318,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseRefused
-    {
-        [JsonPropertyName("refused")] public required ResponseRefusedFields Refused { get; init; }
-    }
+    internal sealed record ResponseRefused { [JsonPropertyName("refused")] public required ResponseRefusedFields Refused { get; init; } }
 
     internal sealed record ResponseRefusedFields
     {
@@ -485,10 +328,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseRevoke
-    {
-        [JsonPropertyName("revoke")] public required ResponseRevokeFields Revoke { get; init; }
-    }
+    internal sealed record ResponseRevoke { [JsonPropertyName("revoke")] public required ResponseRevokeFields Revoke { get; init; } }
 
     internal sealed record ResponseRevokeFields
     {
@@ -497,10 +337,7 @@ internal static partial class Protocol
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseWork
-    {
-        [JsonPropertyName("work")] public required Envelope Work { get; init; }
-    }
+    internal sealed record ResponseWork { [JsonPropertyName("work")] public required Envelope Work { get; init; } }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record Source

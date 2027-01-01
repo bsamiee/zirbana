@@ -1,21 +1,18 @@
-INSERT OR IGNORE INTO telemetry_resource (attributes) SELECT value ->> 0 FROM json_each(?1, '$[0]');
+insert or ignore into telemetry_resource (attributes) select value ->> 0 from json_each(?1, '$[0]');
 
-INSERT INTO telemetry_source (batch, position, resource, severity)
-SELECT ?2, key, resource.id, value ->> 1 FROM json_each(?1, '$[0]') CROSS JOIN telemetry_resource AS resource ON attributes = value ->> 0;
+insert into telemetry_source (batch, position, resource, severity)
+select ?2, key, resource.id, value ->> 1 from json_each(?1, '$[0]') cross join telemetry_resource as resource on attributes = value ->> 0;
 
-INSERT INTO telemetry_text (rowid, text, keys) SELECT ?2 << 28 | value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1, '$[1]');
+insert into telemetry_text (rowid, text, keys) select ?2 << 28 | value ->> 0, value ->> 1, value ->> 2 from json_each(?1, '$[1]');
 
-INSERT INTO telemetry_record (id, resource, first, last, trace, span, severity, kind, route, server, method, failed)
-SELECT ?2 << 28 | value ->> 0, resource, value ->> '$[1].first', value ->> '$[1].last', unhex(value ->> '$[1].traces[0]'), unhex(value ->> '$[1].span'), value ->> '$[1].severity',
-       value ->> '$[1].request.kind', value ->> '$[1].request.route', value ->> '$[1].request.server', value ->> '$[1].request.method', value ->> '$[1].request.failed'
-FROM jsonb_each(?1, '$[2]') CROSS JOIN telemetry_source ON batch = ?2 AND position = value ->> '$[1].source';
+insert into telemetry_record (batch, position, resource, first, last, trace, span, severity, kind, route, address, method, failed, errors)
+select batch, value ->> 'position', resource, value ->> 'first', value ->> 'last', unhex(value ->> '$.traces[0]'), unhex(value ->> 'span'), value ->> 'severity', value ->> 'kind', value ->> 'route',
+       (value ->> 'server') || (value ->> 'route'), value ->> 'method', value ->> 'failed', jsonb_extract(value, '$.errors')
+from jsonb_each(?1, '$[2]') cross join telemetry_source on batch = ?2 and position = value ->> 'source';
 
-INSERT INTO telemetry_exception (identity, first, deployment)
-SELECT error.value ->> 'identity' AS identity, min(error.value ->> 'at'), error.value ->> 'deployment'
-FROM jsonb_each(?1, '$[2]') AS entry CROSS JOIN jsonb_each(entry.value, '$[1].errors') AS error
-WHERE identity IS NOT NULL GROUP BY identity
-ON CONFLICT (identity) DO UPDATE SET first = excluded.first, deployment = excluded.deployment WHERE excluded.first < first;
-
-INSERT INTO telemetry_error (record, at, name, message, exception)
-SELECT ?2 << 28 | entry.value ->> 0, error.value ->> 'at', error.value ->> 'name', error.value ->> 'message', (SELECT id FROM telemetry_exception WHERE identity = error.value ->> 'identity')
-FROM jsonb_each(?1, '$[2]') AS entry CROSS JOIN jsonb_each(entry.value, '$[1].errors') AS error;
+insert into telemetry_exception (id, first, deployment, latest_batch)
+select error.value ->> 'identity' as identity, min(error.value ->> 'at'), attributes ->> 'deployment.id', batch
+from telemetry_record cross join telemetry_resource as origin on origin.id = resource cross join jsonb_each(errors) as error
+where batch = ?2 and identity is not null group by identity
+on conflict (id) do update
+set first = min(first, excluded.first), deployment = iif(excluded.first < first, excluded.deployment, deployment), latest_batch = max(latest_batch, excluded.latest_batch);

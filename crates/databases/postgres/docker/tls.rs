@@ -52,18 +52,20 @@ pub(super) fn server(tls: Option<&ServerTls>, data_directory: &str) -> [Upload; 
     [upload(SETTINGS, settings), upload(CERTIFICATE, certificate), upload(RULES, rules)].map(|file| Upload { on_change: UploadChange::Reload, ..file })
 }
 
-pub(super) fn pooler(tls: Option<&ServerTls>, own: impl IntoIterator<Item: Display>) -> [Upload; 3] {
+pub(super) fn pooler(tls: Option<&ServerTls>, networks: impl IntoIterator<Item = IpNet>) -> [Upload; 3] {
     const POOLER_CERTIFICATE: &str = "/etc/pgbouncer/certificate.pem";
     const POOLER_RULES: &str = "/etc/pgbouncer/hba.conf";
     let (settings, certificate, rules) = match tls {
         None => ("auth_type = scram-sha-256\n".to_owned(), String::new(), EVERYONE.to_owned()),
         Some(tls) => {
             let files = ["ca", "cert", "key"].into_iter().format_with("", |file, write| write(&format_args!("client_tls_{file}_file = {POOLER_CERTIFICATE}\n")));
-            (format!("auth_type = hba\nauth_hba_file = {POOLER_RULES}\nclient_tls_sslmode = allow\n{files}"), tls.certificate(), tls.rules(own))
+            (
+                format!("auth_type = hba\nauth_hba_file = {POOLER_RULES}\nclient_tls_sslmode = allow\n{files}"),
+                tls.certificate(),
+                tls.rules(iter::once(Ipv4Net::from(Ipv4Addr::LOCALHOST).into()).chain(networks)),
+            )
         }
     };
     [(POOLER_SETTINGS, settings, UploadChange::Reload), (POOLER_CERTIFICATE, certificate, UploadChange::Reload), (POOLER_RULES, rules, UploadChange::Keep)]
         .map(|(path, contents, on_change)| Upload { on_change, ..upload(path, contents) })
 }
-
-pub(super) fn own_networks(pooler: &zirbana_docker::containers::Container) -> impl Iterator<Item = IpNet> { iter::once(Ipv4Net::from(Ipv4Addr::LOCALHOST).into()).chain(pooler.subnets()) }

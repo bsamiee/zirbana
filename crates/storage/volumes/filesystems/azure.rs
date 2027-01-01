@@ -9,7 +9,7 @@ use serde_with::skip_serializing_none;
 use url::Host;
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, PROVIDER, Reference, Resource, ResourceId, ResourceIndex, ResourceType, Subscription};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal};
 
 use super::{Capabilities, Files, MountTarget, MountTargetRequest, MountTargets, Redundancy, Request, Setting, SharedFilesystem, Snapshot, Tls};
 use crate::export::{Export, Transport, Tunnel, Version};
@@ -183,15 +183,13 @@ impl Kind<Subscription> for SharedFilesystem {
         native.observe(immutable, observed)
     }
 
-    fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> { FileShare::provisioned(request).map(drop) }
-
-    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    fn order(_: &Subscription, request: &Self::Request<'_>, _: Uuid) -> Result<Option<Value>, ProviderError> {
         let redundancy = match request.redundancy {
             Redundancy::Regional => "Zone",
             Redundancy::Zonal => "Local",
         };
-        let share = FileShare { public_network_access: Some("Disabled".to_owned()), redundancy: Some(redundancy.to_owned()), ..FileShare::provisioned(&request)?.of_nfs().encrypted() };
-        subscription.put::<Self>(&request, owner, json!({ "properties": share })).await
+        let share = FileShare { public_network_access: Some("Disabled".to_owned()), redundancy: Some(redundancy.to_owned()), ..FileShare::provisioned(request)?.of_nfs().encrypted() };
+        Ok(Some(json!({ "properties": share })))
     }
 
     async fn apply(subscription: &Subscription, filesystem: &Observation<Self>, desired: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
@@ -239,14 +237,12 @@ impl Kind<Subscription> for MountTarget {
         Ok(Observation { condition: if target.is_ready() { connection } else { target.condition }, ..target })
     }
 
-    fn check(_: &Subscription, MountTargetRequest { filesystem, security_groups, .. }: &MountTargetRequest<'_>) -> Result<(), ProviderError> {
-        security_groups.is_none().ok_or_else(|| PROVIDER.refuse(&filesystem.identity.id, Refusal::Unsupported("the network rules of its subnet decide who reaches it")))
-    }
-
-    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let share = json!({ "privateLinkServiceId": request.filesystem.identity.id, "groupIds": ["FileShare"] });
+    fn order(_: &Subscription, MountTargetRequest { filesystem, subnet, security_groups }: &Self::Request<'_>, owner: Uuid) -> Result<Option<Value>, ProviderError> {
+        let id = &filesystem.identity.id;
+        security_groups.is_none().ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("the network rules of its subnet decide who reaches it")))?;
+        let share = json!({ "privateLinkServiceId": id, "groupIds": ["FileShare"] });
         let connection = json!({ "name": Owner::name("share", owner), "properties": share });
-        subscription.put::<Self>(&request, owner, json!({ "properties": { "subnet": { "id": request.subnet }, "privateLinkServiceConnections": [connection] } })).await
+        Ok(Some(json!({ "properties": { "subnet": { "id": subnet }, "privateLinkServiceConnections": [connection] } })))
     }
 }
 
@@ -281,11 +277,11 @@ impl Kind<Subscription> for Snapshot {
         Ok(Observation { owner, condition: snapshot_time.is_some().into(), ..native.observe(immutable, observed)? })
     }
 
-    fn id(_: &Subscription, filesystem: &&Observation<SharedFilesystem>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(snapshot_id(filesystem, owner))) }
-
-    async fn create(subscription: &Subscription, filesystem: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        subscription.place(SNAPSHOTS, &snapshot_id(filesystem, owner), owner, json!({ "properties": { "metadata": { (OWNER): owner } } })).await
+    fn id(_: &Subscription, filesystem: &&Observation<SharedFilesystem>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        Ok(Some(format!("{}/fileShareSnapshots/{}", filesystem.identity.id, Owner::name("snapshot", owner))))
     }
+
+    fn order(_: &Subscription, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<Value>, ProviderError> { Ok(Some(json!({ "properties": { "metadata": { (OWNER): owner } } }))) }
 
     async fn mark(subscription: &Subscription, snapshot: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
         let recorded = Self::current(subscription, snapshot).await?.properties.metadata;
@@ -293,5 +289,3 @@ impl Kind<Subscription> for Snapshot {
         subscription.patch(snapshot, owner, json!({ "properties": { "metadata": metadata } })).await
     }
 }
-
-fn snapshot_id(filesystem: &Observation<SharedFilesystem>, owner: Uuid) -> String { format!("{}/fileShareSnapshots/{}", filesystem.identity.id, Owner::name("snapshot", owner)) }

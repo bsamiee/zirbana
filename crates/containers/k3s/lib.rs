@@ -12,7 +12,7 @@ pub mod members;
 pub mod membership;
 pub mod observation;
 mod planning;
-pub mod recovery;
+mod recovery;
 pub mod release;
 pub mod snapshots;
 

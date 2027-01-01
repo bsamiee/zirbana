@@ -17,9 +17,9 @@ const FIRING: AlertState = AlertState::Firing;
 
 fn address(address: &str) -> BTreeMap<String, String> { BTreeMap::from([("address".to_owned(), address.to_owned())]) }
 
-fn drift<const COUNT: usize>(machines: [&str; COUNT], state: AlertState, coverage: Coverage) -> Evaluation<()> {
+fn drift<const COUNT: usize>(second: i64, machines: [&str; COUNT], state: AlertState, coverage: Coverage) -> Evaluation<()> {
     let alerts = machines.map(|machine| Alert { subject: address(machine), ..alert("drift", "", state) });
-    Evaluation { coverage, ..evaluation("drift", alerts) }
+    Evaluation { coverage, ..evaluation(SHOP, second, "drift", alerts) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -27,26 +27,26 @@ fn drift<const COUNT: usize>(machines: [&str; COUNT], state: AlertState, coverag
 // --- [EVALUATIONS]
 
 #[rstest]
-#[case::it_leaves_out(&[(drift([], CLEAR, Coverage::default()), 2)], [CLEAR; 4])]
+#[case::it_leaves_out(&[drift(2, [], CLEAR, Coverage::default())], [CLEAR; 4])]
 #[case::beside_a_source_nobody_read(
-    &[(drift(["machine:edge", "machine:edge/ingress", "machine:edge2"], CLEAR, Coverage::Except([address("machine:edge")].into())), 2)],
+    &[drift(2, ["machine:edge", "machine:edge/ingress", "machine:edge2"], CLEAR, Coverage::Except([address("machine:edge")].into()))],
     [AlertState::Undetermined, AlertState::Undetermined, CLEAR, CLEAR]
 )]
-#[case::beside_a_source_without_labels(&[(drift([], CLEAR, Coverage::Except([BTreeMap::new()].into())), 2)], [AlertState::Undetermined; 4])]
-#[case::whose_rule_it_lacks(&[(Evaluation { coverage: Coverage::Except([BTreeMap::new()].into()), ..Evaluation::default() }, 2)], [CLEAR; 4])]
-#[case::with_the_labels_it_states(&[(drift([], CLEAR, Coverage::Only(address("machine:edge"))), 2)], [CLEAR, FIRING, FIRING, FIRING])]
-#[case::none_while_pages_follow(&[(drift([], CLEAR, Coverage::Continued), 2)], [FIRING; 4])]
-#[case::that_no_page_of_it_named(&[(drift(["machine:web"], FIRING, Coverage::Continued), 2), (drift([], CLEAR, Coverage::default()), 2)], [CLEAR, CLEAR, CLEAR, FIRING])]
-#[case::for_good_before_a_late_page(&[(drift([], CLEAR, Coverage::default()), 2), (drift(["machine:web"], FIRING, Coverage::Continued), 2)], [CLEAR; 4])]
-#[case::none_before_the_latest(&[(drift([], CLEAR, Coverage::default()), 0)], [FIRING; 4])]
+#[case::beside_a_source_without_labels(&[drift(2, [], CLEAR, Coverage::Except([BTreeMap::new()].into()))], [AlertState::Undetermined; 4])]
+#[case::whose_rule_it_lacks(&[Evaluation { rules: BTreeSet::new(), ..drift(2, [], CLEAR, Coverage::Except([BTreeMap::new()].into())) }], [CLEAR; 4])]
+#[case::with_the_labels_it_states(&[drift(2, [], CLEAR, Coverage::Only(address("machine:edge")))], [CLEAR, FIRING, FIRING, FIRING])]
+#[case::none_while_pages_follow(&[drift(2, [], CLEAR, Coverage::Continued)], [FIRING; 4])]
+#[case::that_no_page_of_it_named(&[drift(2, ["machine:web"], FIRING, Coverage::Continued), drift(2, [], CLEAR, Coverage::default())], [CLEAR, CLEAR, CLEAR, FIRING])]
+#[case::for_good_before_a_late_page(&[drift(2, [], CLEAR, Coverage::default()), drift(2, ["machine:web"], FIRING, Coverage::Continued)], [CLEAR; 4])]
+#[case::none_before_the_latest(&[drift(0, [], CLEAR, Coverage::default())], [FIRING; 4])]
 #[tokio::test]
-async fn an_evaluation_ends_the_alerts(#[case] evaluations: &[(Evaluation<()>, i64)], #[case] states: [AlertState; 4]) -> Result<(), Failure> {
+async fn an_evaluation_ends_the_alerts(#[case] evaluations: &[Evaluation<()>], #[case] states: [AlertState; 4]) -> Result<(), Failure> {
     let machines = ["machine:edge", "machine:edge/ingress", "machine:edge2", "machine:web"];
     let site = Site::open(Transport::Webhook).await?;
     let monitor = site.monitor("only");
-    monitor.store.observe(SHOP, &drift(machines, FIRING, Coverage::default()), at(1), &[]).await?;
-    for (evaluated, second) in evaluations {
-        monitor.store.observe(SHOP, evaluated, at(*second), &[]).await?;
+    monitor.store.observe(&drift(1, machines, FIRING, Coverage::default()), &[]).await?;
+    for evaluated in evaluations {
+        monitor.store.observe(evaluated, &[]).await?;
     }
     let alerts = monitor.occurrences(false).await?.into_iter().map(|occurrence| (occurrence.alert.subject, occurrence.state));
     assert_eq!(alerts.collect::<BTreeMap<_, _>>(), iter::zip(machines.map(address), states).collect::<BTreeMap<_, _>>());
@@ -58,7 +58,7 @@ async fn alerts_of_a_definition_nobody_keeps_recover_with_what_lies_below_it() -
     let site = Site::open(Transport::Webhook).await?;
     let monitor = site.monitor("only");
     for definition in ["shop/web/metrics", "shop/web/objectives/pages", "shop/website", "shop/db"] {
-        monitor.store.observe(definition, &evaluation("availability", [alert("availability", "cart", FIRING)]), at(1), &[]).await?;
+        monitor.store.observe(&evaluation(definition, 1, "availability", [alert("availability", "cart", FIRING)]), &[]).await?;
     }
     monitor.store.retain_definitions(WEB, &["shop/web/objectives".to_owned()].into(), at(2)).await?;
     let open = monitor.occurrences(true).await?.into_iter().map(|occurrence| occurrence.alert.definition).collect::<BTreeSet<_>>();
@@ -91,7 +91,7 @@ async fn checks_leave_with_their_age_unless_a_firing_alert_covers_them() -> Resu
     for (probe, second) in [(cart, 10), (cart, 20), (mail, 20)] {
         record(probe, &[second]).await?;
     }
-    store.observe(SHOP, &evaluation("availability", [Alert { subject: BTreeMap::from(cart), ..alert("availability", "", FIRING) }]), at(15), &[]).await?;
+    store.observe(&evaluation(SHOP, 15, "availability", [Alert { subject: BTreeMap::from(cart), ..alert("availability", "", FIRING) }]), &[]).await?;
     record(ship, &[100, 10, 50]).await?;
     let recorded = async |probe| Ok::<_, Failure>(store.results(probe, at(0)..at(200)).await?.iter().map(|check| check.started.as_second()).collect::<Vec<_>>());
     assert_eq!((recorded(cart).await?, recorded(mail).await?, recorded(ship).await?), (vec![20], vec![], vec![50, 100]), "checks recorded together leave by the latest of them");

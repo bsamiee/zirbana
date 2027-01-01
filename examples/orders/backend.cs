@@ -24,7 +24,7 @@ var shop = App("shop", Dotnet("./Shop/Shop.csproj"),
         ["work"] = new() { Entry = ["./Shop", "work"] },
     });
 
-var server = Machine("server", Ssh(host: "203.0.113.7"));
+var server = Machine("server", Ssh("203.0.113.7"));
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 

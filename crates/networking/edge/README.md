@@ -9,7 +9,6 @@ You install and run `cloudflared` yourself. The package needs the nightly Rust o
 ```toml
 [dependencies]
 reqwest = "0.13"
-secrecy = "0.10"
 url = "2"
 uuid = "1"
 zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
@@ -26,23 +25,23 @@ use core::error::Error;
 use core::time::Duration;
 use std::process::Command;
 
-use secrecy::ExposeSecret;
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::Supplier;
-use zirbana_edge::{Routes, RunParameters, Tunnel, Tunnels};
+use zirbana_edge::{Routes, Tunnel, Tunnels};
 
 pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<(String, Uuid), Box<dyn Error>> {
     let within = Duration::from_mins(2);
     let tunnels = Tunnels::open(Account::connect(token)?).await?;
     let supplier: &dyn Supplier<Tunnel> = &tunnels;
     let routes = Routes::new([("www.example.com", Some(origin))])?;
-    let (tunnel, _) = supplier.order(&(), owner, None, &[routes], within).await?;
+    let (tunnel, _) = supplier.order(&(), owner, None, within).await?;
+    supplier.change(&tunnel, &routes, owner, within).await?;
 
-    let connector = tunnels.connector(&tunnel, RunParameters { .. }).await?;
-    let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
-    let process = RefCell::new(Command::new(connector.program).args(&connector.arguments).envs(environment).spawn()?);
+    let connector = tunnels.connector(&tunnel).await?;
+    let [program, arguments @ ..] = connector.command();
+    let process = RefCell::new(Command::new(program).args(arguments).envs([connector.environment()]).spawn()?);
 
     let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
     let ask = async |path: &'static str| -> Result<Option<Vec<u8>>, Box<dyn Error>> {
@@ -78,13 +77,13 @@ One tunnel leads visitors to up to 25 connectors with the same routes. Cloudflar
 ### [02.1]-[JOIN]
 
 1. Start the server on the new host
-2. Publish the routes once for all hosts, with `Supplier::settle` or `Supplier::change`
+2. Publish the routes once for all hosts, with `Supplier::change`
 3. Run what `Tunnels::connector` describes
 4. Call `Tunnels::confirm`. It returns the ID of this connector once it runs the current routes and Cloudflare counts it as connected
 
 Keep `TUNNEL_TOKEN` secret. It does not expire, and whoever has it can receive the requests of your visitors.
 
-`confirm` looks at this one connector. Others can be stopped, unreachable or behind. It asks the connector for `/ready`, `/config` and `/ready` again through your closure, as only you know how to reach the address in `RunParameters::metrics`. Both `/ready` have to name the same ID, or a restart lay between the answers and `confirm` asks again. Return the body whatever the status is, and `None` while nothing listens there yet. An error ends `confirm` at once, so return one when the connector is gone. Give each request a time limit.
+`confirm` looks at this one connector. Others can be stopped, unreachable or behind. It asks the connector for `/ready`, `/config` and `/ready` again through your closure, as only you know how to reach the address in `Connector::metrics`. Both `/ready` have to name the same ID, or a restart lay between the answers and `confirm` asks again. Return the body whatever the status is, and `None` while nothing listens there yet. An error ends `confirm` at once, so return one when the connector is gone. Give each request a time limit.
 
 When the tunnel no longer has the routes, `confirm` ends at once with `Refusal::State`. Publish them again, as another writer replaced them.
 
@@ -92,7 +91,7 @@ When the tunnel no longer has the routes, `confirm` ends at once with `Refusal::
 
 ### [02.2]-[LEAVE]
 
-Send `SIGTERM` once and wait for the process to end. The connector takes no new requests from then on, and visitors reach the others. Open requests have `RunParameters::grace_period` to end, 30 seconds by default. With more than 3 minutes, `cloudflared` refuses to start. Without open requests it ends within seconds.
+Send `SIGTERM` once and wait for the process to end. The connector takes no new requests from then on, and visitors reach the others. Open requests have `Connector::grace_period` to end, 30 seconds by default. With more than 3 minutes, `cloudflared` refuses to start. Without open requests it ends within seconds.
 
 Give whoever stops it at least `Connector::stop_timeout` before the kill. Docker waits 10 seconds unless the container states a `StopTimeout`, systemd reads `TimeoutStopSec`, and Kubernetes `terminationGracePeriodSeconds`. A second signal ends the open requests.
 

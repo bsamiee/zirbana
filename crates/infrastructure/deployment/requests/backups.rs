@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::{As, DeserializeFromStr, DisplayFromStr};
+use serde::Deserialize;
+use serde_with::DeserializeFromStr;
 use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::{Key, Name};
@@ -12,22 +12,20 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_backup::{ArchiveId, InvalidArchiveId, Selection, Versions};
 use zirbana_postgres::pgbackrest::Target;
 
+use super::releases::Review;
 use super::{Moment, choice, operations};
 use crate::DeploymentError;
 use crate::continuity::pruning::Pruned;
 use crate::continuity::recovery::data::RestorePoint;
-use crate::continuity::recovery::hosted::Restorable;
-use crate::continuity::recovery::{FormerContents, Restore, RestoreSelection, Withdrawal};
+use crate::continuity::recovery::{FormerContents, RestorePlan, RestoreSelection};
 use crate::continuity::rehearsal::Rehearsal;
 use crate::continuity::removal::Removal;
 use crate::continuity::{Backups, CreatedArchives};
-use crate::releases::reviews::{Payload, Rendered, Reviewable, Reviewed};
+use crate::releases::reviews::Reviewed;
 use crate::state::work::continuity::Selector;
 use crate::state::work::duties::ArchiveFolder;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [ARGUMENTS]
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(try_from = "RecoveryArguments")]
@@ -106,19 +104,20 @@ impl FromStr for Recoverable {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, InvalidValue> {
-        if let Ok(instance) = Name::try_new(text) {
-            return Ok(Self::Server(instance));
-        }
-        let selector = text.parse::<Selector>()?;
-        if let Selector::Resource(address) = &selector {
-            match address.segments() {
-                [Segment::Bucket(name)] => Name::try_new(name.as_ref()).map(drop),
-                [Segment::App(_), Segment::Bucket(key)] => Key::try_new(key.as_ref()).map(drop),
-                [Segment::Volume(_) | Segment::Database(_) | Segment::Kv(_)] | [Segment::App(_), Segment::Database(_) | Segment::Kv(_)] => Ok(()),
-                _ => Err(InvalidValue::new("a service, a database of it, or the address of a database, key-value store, volume or bucket", text)),
-            }?;
-        }
-        Ok(Self::Data(selector))
+        let data = || match text.parse()? {
+            Selector::Resource(address) if !is_recoverable(&address) => Err(InvalidValue::new("a service, a database of it, or the address of a database, key-value store, volume or bucket", text)),
+            data => Ok(Self::Data(data)),
+        };
+        text.parse().map(Self::Server).or_else(|_| data())
+    }
+}
+
+fn is_recoverable(address: &Address) -> bool {
+    match address.segments() {
+        [Segment::Bucket(name)] => name.as_ref().parse::<Name>().is_ok(),
+        [Segment::App(_), Segment::Bucket(key)] => key.as_ref().parse::<Key>().is_ok(),
+        [Segment::Volume(_) | Segment::Database(_) | Segment::Kv(_)] | [Segment::App(_), Segment::Database(_) | Segment::Kv(_)] => true,
+        _ => false,
     }
 }
 
@@ -127,16 +126,12 @@ impl FromStr for Recoverable {
 pub enum RehearsalSource {
     Live(Address),
     Archived {
-        #[schemars(with = "String")]
-        #[serde(deserialize_with = "As::<DisplayFromStr>::deserialize")]
         data: Selector,
         #[serde(default)]
         archive: Selection,
         machine: Option<Id<{ Kind::Machine }>>,
     },
     Instant {
-        #[schemars(with = "String")]
-        #[serde(deserialize_with = "As::<DisplayFromStr>::deserialize")]
         data: Selector,
         at: Moment,
         timeline: Option<u32>,
@@ -169,39 +164,11 @@ choice! {
     }
 }
 
-// --- [REPORTS]
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
-#[schemars(rename = "RestoreReport")]
-pub enum RestorePlan {
-    Plan(Restore),
-    Withdrawal(Withdrawal),
-    HostedBackups(Restorable),
-}
-
-impl Reviewable for RestorePlan {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) {
-        let payload = match self {
-            Self::Plan(restore) => Ok(restore.into()),
-            Self::Withdrawal(withdrawal) => Ok(withdrawal.into()),
-            Self::HostedBackups(Restorable { instance, .. }) => Err(DeploymentError::refused(&instance, "state a supplier backup ID or a time with --at")),
-        };
-        (None, payload)
-    }
-}
-
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
     backup create: Create BackupCreate(environment) {
         #[arg(help = "The address of a resource, such as app:shop/database:db or volume:uploads, or a database by its server, such as main/shop_db. Defaults to all data")]
-        #[schemars(with = "Option<String>")]
-        #[serde(default, deserialize_with = "As::<Option<DisplayFromStr>>::deserialize")]
         data: Option<Selector>,
         #[arg(long, help = "Make those for checkouts and previews, without what `copies` of each resource leaves out. A supplier bills a temporary copy of a PostgreSQL server meanwhile")]
         sanitized: bool,
@@ -210,8 +177,6 @@ operations! {
 
     backup list: Read BackupList(environment) {
         #[arg(help = "The address of a resource, such as app:shop/database:db or volume:uploads, or a database by its server, such as main/shop_db. Defaults to all data")]
-        #[schemars(with = "Option<String>")]
-        #[serde(default, deserialize_with = "As::<Option<DisplayFromStr>>::deserialize")]
         data: Option<Selector>,
         #[arg(long, help = "List those for checkouts and previews, without what `copies` of each resource leaves out")]
         sanitized: bool,
@@ -234,30 +199,28 @@ operations! {
         }
     } => Rehearsal, "Rehearse a database, key-value, volume or bucket restore in temporary storage";
 
-    backup remove: Change BackupRemove(review) {
+    backup remove: Change BackupRemove(environment)[review: Review] {
         #[arg(help = "What the archive holds, such as app:shop/database:db, volume:uploads, main/shop_db, or main/0 for a key-value store")]
-        #[schemars(with = "String")]
-        #[serde(deserialize_with = "As::<DisplayFromStr>::deserialize")]
         data: Selector,
         #[arg(help = "Archive UUID or UUID@VERSION from backup list")]
         archive: ArchiveId,
         #[arg(long, help = "Remove a sanitized archive")]
         sanitized: bool,
-    } = |reviewer| {
-        reviewer.answer(|| reviewer.archive_removal(if sanitized { ArchiveFolder::Sanitized } else { ArchiveFolder::Backups }, data, &archive))
+    } = |operator| {
+        review.answer(operator, || operator.archive_removal(if sanitized { ArchiveFolder::Sanitized } else { ArchiveFolder::Backups }, data, &archive))
     } => Reviewed<Removal>, "Plan the removal of one archive by its ID or remove it";
 
-    backup restore: Change BackupRestore(review)[recovery: Recovery] = |reviewer| reviewer.answer(async || match recovery {
-        Recovery::Restore { selection, keep_until, unsent } => Box::pin(reviewer.restore(selection, keep_until, unsent)).await.map(RestorePlan::Plan),
-        Recovery::HostedBackups(instance) => reviewer.hosted_backups(&instance).await.map(RestorePlan::HostedBackups),
-        Recovery::Withdrawal(instance) => reviewer.withdrawal(instance.as_ref()).await.map(RestorePlan::Withdrawal),
+    backup restore: Change BackupRestore(environment)[recovery: Recovery, review: Review] = |operator| review.answer(operator, async || match recovery {
+        Recovery::Restore { selection, keep_until, unsent } => Box::pin(operator.restore(selection, keep_until, unsent)).await,
+        Recovery::HostedBackups(instance) => operator.hosted_backups(&instance).await.map(RestorePlan::HostedBackups),
+        Recovery::Withdrawal(instance) => operator.withdrawal(instance.as_ref()).await,
     }) => Reviewed<RestorePlan>,
         "Review or restore database, key-value, volume or bucket archives, or return a PostgreSQL server or one database of it to a time or, at a provider, to a backup";
 
-    backup forget: Change BackupForget(review) {
+    backup forget: Change BackupForget(environment)[review: Review] {
         #[arg(help = "Restore UUID whose retained former data can be removed")]
         id: Uuid,
-    } = |reviewer| reviewer.answer(|| reviewer.former_data(id)) => Reviewed<FormerContents>, "Review or remove the former data of a completed restore after its retention ends";
+    } = |operator| review.answer(operator, || operator.former_data(id)) => Reviewed<FormerContents>, "Review or remove the former data of a completed restore after its retention ends";
 
     backup prune: Replace BackupPrune(environment) {
         #[arg(long, help = "Delete expired scheduled archives and abort unfinished uploads")]

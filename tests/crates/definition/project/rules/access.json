@@ -84,7 +84,7 @@
                     "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:preview"] }]
                 }
             ],
-            "routes": [{ "target": "app:site/process:web", "edge": { "cloudflare.tunnel": {} } }]
+            "routes": [{ "target": "app:site/process:web", "exposure": { "cloudflare.tunnel": {} } }]
         },
         {
             "id": "environment:plain",
@@ -108,7 +108,7 @@
                 },
                 { "id": "network:heir", "provider": { "digitalocean.vpc": { "region": "sfo3" } }, "blocks": ["10.21.0.0/16"], "subnets": [{ "cidr": "10.21.0.0/24", "machines": ["machine:heir"] }] }
             ],
-            "routes": [{ "target": "app:site/process:web", "visibility": "private" }, { "target": "app:site/process:web", "subdomain": "www" }]
+            "routes": [{ "target": "app:site/process:web", "exposure": "private" }, { "target": "app:site/process:web", "subdomain": "www" }]
         }
     ]
 }

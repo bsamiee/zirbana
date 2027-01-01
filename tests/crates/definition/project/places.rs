@@ -1,6 +1,6 @@
 use core::iter;
 
-use serde_json::{Value, json};
+use serde_json::{Deserializer, Value, json};
 use serde_path_to_error::Error;
 use zirbana::decoding;
 use zirbana::diagnostics::{Position, SourceMap};
@@ -20,7 +20,8 @@ pub(crate) struct Places {
 
 impl Places {
     pub(crate) fn read(marked: &str) -> Result<(Value, Self), Error<serde_json::Error>> {
-        decoding::read::<Value>(marked.replace("<version>", Version::VERSION).as_bytes()).map(|document| Self::of(&document))
+        let document = serde_path_to_error::deserialize(&mut Deserializer::from_str(&marked.replace("<version>", Version::VERSION)));
+        document.map(|document: Value| Self::of(&document))
     }
 
     pub(crate) fn of(marked: &Value) -> (Value, Self) {

@@ -93,7 +93,7 @@ impl Firewall {
 
     pub(crate) fn matches(&self, request: &FirewallRequest<'_>) -> bool { self.managed(request) == self.ingress }
 
-    fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|open| open.covers(rule)) }
+    fn is_open(&self, rule: &IngressRule) -> bool { rule.without(&self.unmanaged.iter().copied().collect_vec()).next().is_none() }
 
     fn missing<'rules>(&'rules self, desired: &'rules BTreeSet<IngressRule>) -> impl Iterator<Item = IngressRule> + 'rules {
         desired.difference(&self.ingress).filter(move |rule| !self.is_open(rule)).copied()
@@ -108,13 +108,14 @@ impl zirbana_accounts::Resource for Firewall {
 
     fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, (): ()) -> Comparison {
         let (held, is_covered) = (&found.observed, found.observed.covers(wanted.subnets.keys()));
+        let admitted = wanted.ingress.iter().filter(|rule| held.admits(rule));
         let rows = [
             held.obstacle(wanted).map(|reason| (Difference::new("obstacle", None::<&str>, reason), Some(Refusal::State("another owner closes what it opens")))),
             held.exposes_machines.then(|| (Difference::new("exposesMachines", false, true), None)),
             (!is_covered && found.owner.is_none()).then(|| (Difference::new("firewall", true, false), None)),
             (wanted.internet && held.internet_gateway.is_none()).then(|| (Difference::new("internetGateway", true, false), None)),
             (!is_covered && !held.exposes_machines).then(|| (Difference::new("subnets", wanted.subnets.keys().collect::<Vec<_>>(), &held.subnets), None)),
-            (!held.matches(wanted)).then(|| (Difference::new("ingress", &wanted.ingress, &held.ingress), None)),
+            (!held.matches(wanted)).then(|| (Difference::new("ingress", &wanted.ingress, held.ingress.iter().chain(admitted).collect::<BTreeSet<_>>()), None)),
         ];
         compared(!found.is_ready(), rows)
     }
@@ -125,6 +126,7 @@ pub struct FirewallRequest<'input> {
     pub owner: Uuid,
     pub network: &'input str,
     pub subnets: BTreeMap<IpNet, &'input str> = BTreeMap::new(),
+    pub planned: BTreeSet<Option<&'input str>> = BTreeSet::new(),
     pub private: BTreeSet<IpNet> = BTreeSet::new(),
     pub ingress: BTreeSet<IngressRule>,
     pub internet: bool = false,
@@ -150,11 +152,6 @@ impl InternetAccess {
         let login = IngressRule { protocol: Protocol::Tcp(port.get().into()), source: caller.to_canonical().into() };
         let closed = Firewall { ingress: self.desired.clone(), ..self.observed.clone() };
         self.observed.admits(&login) && !closed.admits(&login)
-    }
-
-    pub fn effective(&self, recorded: Option<&BTreeSet<IngressRule>>) -> BTreeSet<IngressRule> {
-        let covered = recorded.unwrap_or(&self.desired).difference(&self.observed.ingress).filter(|rule| self.observed.admits(rule));
-        self.observed.ingress.iter().chain(covered).copied().collect()
     }
 
     fn is_open(&self, rule: &IngressRule) -> bool { self.ready && self.observed.admits(rule) }

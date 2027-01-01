@@ -23,7 +23,10 @@ impl<'account> Quote<'account> {
         Self { estimate: estimate.map(Into::into).boxed(), limits: limits.map(Into::into).boxed() }
     }
 
-    pub fn unknown(reason: &ProviderError) -> Self { Self::new(ready(Gap::from(reason)), ready(Gap::from(reason))) }
+    pub fn unknown(reason: &ProviderError) -> Self {
+        let gap = Gap::from(reason);
+        Self::new(ready(gap.clone()), ready(gap))
+    }
 
     pub async fn read(self) -> (Partial<Price>, Partial<Quota>) { join(self.estimate, self.limits).await }
 }
@@ -56,9 +59,10 @@ impl From<Quota> for Partial<Quota> {
 impl<Id: Ord + Clone> QuotaDemand<Id> {
     pub fn of<'reading>(orders: impl IntoIterator<Item = (Id, &'reading [Quota])>) -> Vec<Self> {
         let readings = orders.into_iter().flat_map(|(id, quotas)| quotas.iter().map(move |quota| (id.clone(), quota)));
-        let readings = readings.sorted_by_key(|(_, quota)| (&quota.scope, &quota.name)).collect_vec();
-        let demands = readings.chunk_by(|(_, left), (_, right)| (&left.scope, &left.name) == (&right.scope, &right.name)).filter_map(|readings| {
-            let (_, Quota { scope, name, .. }) = readings.first()?;
+        let key = |(_, quota): &(Id, &'reading Quota)| (&quota.scope, &quota.name);
+        let readings = readings.sorted_by_key(key);
+        let demands = readings.as_slice().chunk_by(|left, right| key(left) == key(right)).filter_map(|readings| {
+            let (scope, name) = key(readings.first()?);
             Some(Self {
                 scope: scope.to_string(),
                 name: name.clone(),
@@ -75,13 +79,12 @@ impl<Id: Ord + Clone> QuotaDemand<Id> {
 impl<Id: Ord + Clone> Slots<Id> {
     fn shared(readings: &[(Id, &Quota)]) -> Vec<Self> {
         let fitting = readings.iter().filter_map(|order| Some((order.1.reservations.iter().map(|slots| (&slots.account, &slots.zone, &slots.id)).min()?, order)));
-        let shared = fitting.sorted_by_key(|(first, _)| *first).chunk_by(|(first, _)| *first);
-        let slots = shared.into_iter().filter_map(|(_, orders)| {
-            let orders = orders.map(|(_, order)| order).collect_vec();
+        let shared = fitting.sorted_by_key(|(first, _)| *first);
+        let slots = shared.as_slice().chunk_by(|(left, _), (right, _)| left == right).filter_map(|orders| {
             Some(Self {
-                orders: orders.iter().map(|(id, _)| id.clone()).collect(),
-                available: orders.iter().map(|(_, quota)| quota.reservations.iter().map(|slots| u64::from(slots.available)).sum()).min()?,
-                units: orders.iter().map(|(_, quota)| quota.required).min()?,
+                orders: orders.iter().map(|(_, (id, _))| id.clone()).collect(),
+                available: orders.iter().map(|(_, (_, quota))| quota.slots()).min()?,
+                units: orders.iter().map(|(_, (_, quota))| quota.required).min()?,
             })
         });
         slots.filter(|slots| slots.available > 0).collect()

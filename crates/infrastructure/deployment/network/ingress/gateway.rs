@@ -3,24 +3,23 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::error::Report;
 
-use bollard::errors::Error;
 use bollard::models::{
     ContainerCreateBody, EndpointSettings, HostConfig, Mount, MountType, NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest, NetworkingConfig, Volume, VolumeCreateRequest,
 };
-use bollard::query_parameters::KillContainerOptions;
 use futures::future::OptionFuture;
 use ipnet::IpNet;
 use nonempty_collections::NEBTreeSet;
 use secrecy::SecretSlice;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::Instant;
+use zirbana::app::source::ImageDigest;
 use zirbana::names::Hostname;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
 use zirbana_certificates::{ExternalAccountKey, SubjectName};
+use zirbana_docker::containers;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::{self, Signal};
 use zirbana_docker::ports::publish;
-use zirbana_docker::projects::plan::{Adjustment, Desired, Plan, Step, at_once};
+use zirbana_docker::projects::plan::{Adjustment, Desired, Plan, Step};
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, Docker, Label, Project, ProjectClient, Resource, projects};
 use zirbana_placement::catalog::ServiceEngine;
@@ -28,8 +27,8 @@ use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_registry::PinnedImage;
 use zirbana_reverse_proxy::traefik::docker::Container;
-use zirbana_reverse_proxy::traefik::startup::{Authority, EntryPoint, Metrics, Profile, Resolver, Shutdown, Startup};
-use zirbana_reverse_proxy::traefik::{Endpoint, LoadedConfiguration, Proxy, Routes};
+use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Metrics, Resolver, Shutdown, Startup};
+use zirbana_reverse_proxy::traefik::{CertificateName, Endpoint, LoadedConfiguration, Proxy, Routes};
 
 use super::exposure::Entry;
 use super::tls::CertificateFiles;
@@ -41,11 +40,12 @@ use crate::host::ownership::{Component, NAMESPACE, labelled};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::network::connectivity::private_routes::private_only;
 use crate::operator::Operator;
+use crate::state::work::certificates::directory;
 use crate::state::work::routes::Exposure;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DIRECTORY: &str = "/var/lib/traefik";
+pub(crate) const DIRECTORY: &str = "/var/lib/traefik";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -84,9 +84,8 @@ impl Gateway<'_> {
         Ok(ResourceObservation { state, effects: Some((interruption, DataEffect::Retained)), .. })
     }
 
-    pub(super) fn service(project: &Project, component: &Component, name: &str, engine: ServiceEngine, probe: Probe, body: ContainerCreateBody) -> ContainerSpec {
+    pub(super) fn service(project: &Project, component: &Component, name: &str, image: &ImageDigest, probe: Probe, body: ContainerCreateBody) -> ContainerSpec {
         let labels = Some(HashMap::from([component.label(), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
-        let image = engine.image();
         let service = ContainerSpec::service(project, name, PinnedImage::new(&image.reference, image.digest.clone()), &[], ContainerCreateBody { labels, ..body });
         ContainerSpec { name: name.to_owned(), probe, ..service }
     }
@@ -160,7 +159,7 @@ impl Gateway<'_> {
         }
         self.docker.ensure_network(NetworkCreateRequest { name: edge_network(&self.frontend.project), ..self.frontend.project.network() }).await?;
         let plan = self.plan(&self.edge_ranges().await?)?;
-        let mut started = self.frontend.apply(plan, at_once).await.into_result()?;
+        let mut started = self.frontend.apply(plan).await?;
         started.remove(&Resource::Container(self.name.clone())).ok_or_else(|| refused(&self.owner.into(), format!("proxy {} did not start", self.name)))
     }
 
@@ -171,7 +170,7 @@ impl Gateway<'_> {
 
     fn plan(&self, edge: &[IpNet]) -> Result<Plan, DeploymentError> {
         let ended = self.installed().filter(|proxy| self.shared().is_none() && proxy.has_ended() && !proxy.is_completed());
-        let desired = Desired { restarting: ended.map(|proxy| proxy.id.clone()).into_iter().collect(), keeps_undeclared: true, ..self.spec(edge).into() };
+        let desired = Desired { restarting: ended.map(|proxy| proxy.id.clone()).into_iter().collect(), ..self.spec(edge).into() };
         let plan = self.frontend.plan(&desired, &self.observed)?;
         let conflicts = self.installed().is_some_and(|proxy| self.serves_others(proxy)) && plan.installed().next().is_some();
         (!conflicts)
@@ -180,17 +179,18 @@ impl Gateway<'_> {
     }
 
     fn spec(&self, edge: &[IpNet]) -> ContainerSpec {
-        const PROFILE_LIFETIME: Duration = Duration::from_hours(6 * 24);
         let Self { exposure, public, account, .. } = self;
         let open = [public.map(|_| Entry::Public), public.and_then(|public| public.certificates.as_ref()).map(|_| Entry::Tls)].into_iter().flatten().collect::<Vec<_>>();
         let tunnel = EntryPoint { forwarded_headers: edge, ..Entry::Edge.point() };
         let entry_points = [Entry::Private, Entry::PrivateTls].iter().chain(&open).map(|entry| entry.opened(*public)).chain([tunnel]).collect::<Vec<_>>();
-        let directory = account.as_ref().and_then(|(account, _)| Some(account.authority.as_ref()?.directory.as_ref().to_string()));
-        let resolver = account.as_ref().map(|(account, key)| Resolver {
+        let directory = account.as_ref().map(|(account, _)| directory(account.authority.as_ref()));
+        let resolver = account.as_ref().zip(directory.as_deref()).map(|((account, key), directory)| Resolver {
             email: account.email.as_ref(),
             http: Entry::Public.point(),
-            authority: directory.as_deref().map(|directory| Authority { directory, external_account: key.as_ref() }),
-            profile: account.profile.as_ref().map(|profile| Profile { name: profile.as_ref(), lifetime: PROFILE_LIFETIME }),
+            directory,
+            external_account: key.as_ref(),
+            profile: account.profile.as_ref().map(AsRef::as_ref),
+            ..
         });
         let startup = Startup { directory: DIRECTORY, entry_points: &entry_points, resolver: resolver.as_ref(), metrics: Some(Metrics { .. }), .. };
         let named = EndpointSettings { aliases: Some(vec![self.name.clone()]), ..EndpointSettings::default() };
@@ -208,7 +208,7 @@ impl Gateway<'_> {
             ..ContainerCreateBody::default()
         };
         let probe = Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN, .. };
-        let service = Self::service(&self.frontend.project, &Component::Ingress, &self.name, ServiceEngine::Traefik, probe, body);
+        let service = Self::service(&self.frontend.project, &Component::Ingress, &self.name, ServiceEngine::Traefik.image(), probe, body);
         ContainerSpec { keeps_predecessor: true, allow_extra_networks: self.shared().is_some(), ..service }
     }
 }
@@ -257,18 +257,9 @@ pub(crate) async fn detach(operator: &Operator<'_>, docker: &ProjectClient) -> R
     let Some(proxy) = running_proxy(docker, &operator.entrance()).await? else { return Ok(()) };
     let (loaded, nothing) = (proxy.answering(LOADS_WITHIN).await?, Routes::default());
     let own = loaded.files().filter(|file| is_own(operator.preview(), file));
-    proxy.install(own.map(|file| (file, &nothing)), LOADS_WITHIN).await?;
-    Ok(CertificateFiles::new(operator.preview(), iter::empty(), None).install(&proxy, true).await?)
-}
-
-pub(crate) async fn finish(docker: &Docker, container: &str, within: Duration, is_idle: impl AsyncFn() -> bool) -> Result<(), DeploymentError> {
-    let has_ended = async || Ok::<_, DeploymentError>(!docker.container(container).await?.is_some_and(|container| container.is_active()) || is_idle().await);
-    match docker.api().kill_container(container, Some(KillContainerOptions { signal: Signal::Term.to_string() })).await {
-        Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => return Ok(()),
-        asked => asked?,
-    }
-    until(within, has_ended).await?;
-    Ok(docker.kill(container).await?)
+    proxy.install(&loaded, own.map(|file| (file, &nothing)), LOADS_WITHIN).await?;
+    let is_leaving = |name: CertificateName<'_>| matches!(name, CertificateName::Named(file) if is_own(operator.preview(), file));
+    Ok(proxy.install_certificates(&loaded.certificate_changes([], is_leaving, |_| false), LOADS_WITHIN).await?)
 }
 
 pub(super) fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
@@ -295,20 +286,25 @@ pub(super) async fn close(operator: &Operator<'_>, docker: &ProjectClient, machi
     detach(operator, docker).await?;
     match serving_others {
         Some(proxy) if bridges(&proxy, &frontend.project).contains(network.as_str()) => {
-            answered(docker, &proxy, &network, left()).await?;
+            docker.drain_network(&proxy, &network, left()).await?;
             leave(docker, &network, &proxy.id).await?;
-            Ok(serving(docker, proxy.id).forget_certificates(names, LOADS_WITHIN).await?)
+            let proxy = serving(docker, proxy.id);
+            let loaded = proxy.answering(LOADS_WITHIN).await?;
+            Ok(proxy.install_certificates(&loaded.certificate_changes([], |_| false, |name| names.contains(name)), LOADS_WITHIN).await?)
         }
         Some(_) => Ok(()),
         None => {
-            finish(docker, &name, left(), async || false).await?;
+            docker.terminate(&name, left(), async || false).await?;
             remove(docker).await?;
             if let Cow::Owned(previews) = &frontend {
                 remove(previews).await?;
                 previews.remove_owned_network(&previews.project.network().name).await?;
             }
             frontend.remove_owned_network(&edge_network(&frontend.project)).await?;
-            remove_state(&frontend, machine, &name).await
+            let volume = state_volume(&name);
+            let Some(state) = frontend.volume(&volume).await? else { return Ok(()) };
+            owns_state(&frontend.project, &state, &name).ok_or_else(|| refused(&machine.into(), format!("the proxy does not own volume {volume}")))?;
+            Ok(frontend.remove_volume(&volume).await?)
         }
     }
 }
@@ -332,25 +328,6 @@ async fn installed(frontend: &ProjectClient) -> Result<Option<containers::Contai
 
 fn owns_state(frontend: &Project, volume: &Volume, name: &str) -> bool { frontend.owns_volume(volume, None) && labelled(Some(&volume.labels), Label::Name) == Some(name) }
 
-async fn answered(docker: &ProjectClient, proxy: &containers::Container, network: &str, within: Duration) -> Result<(), DeploymentError> {
-    let ranges = proxy.subnets().filter(|range| proxy.addresses(network).any(|address| range.contains(&address))).collect::<Vec<_>>();
-    let is_quiet = async || Ok::<_, DeploymentError>(!docker.tcp_peers(&proxy.id).await?.iter().any(|peer| ranges.iter().any(|range| range.contains(&peer.ip()))));
-    until(within, is_quiet).await
-}
-
-async fn until(within: Duration, is_over: impl AsyncFn() -> Result<bool, DeploymentError>) -> Result<(), DeploymentError> {
-    const PAUSE: Duration = Duration::from_secs(1);
-    let waiting = async {
-        loop {
-            sleep(PAUSE).await;
-            if is_over().await? {
-                break Ok(());
-            }
-        }
-    };
-    timeout(within, waiting).await.unwrap_or(Ok(()))
-}
-
 async fn leave(docker: &Docker, network: &str, proxy: &str) -> Result<(), DeploymentError> {
     Ok(docker.api().disconnect_network(network, NetworkDisconnectRequest { container: proxy.to_owned(), force: None }).await?)
 }
@@ -360,12 +337,5 @@ async fn remove(docker: &ProjectClient) -> Result<(), DeploymentError> {
     Ok(docker.remove_owned(proxies.iter().map(String::as_str)).await?)
 }
 
-async fn remove_state(docker: &ProjectClient, machine: &Id<{ Kind::Machine }>, proxy: &str) -> Result<(), DeploymentError> {
-    let name = state_volume(proxy);
-    let Some(volume) = docker.volume(&name).await? else { return Ok(()) };
-    owns_state(&docker.project, &volume, proxy).ok_or_else(|| refused(&machine.into(), format!("the proxy does not own volume {name}")))?;
-    Ok(docker.remove_volume(&name).await?)
-}
-
 fn state_volume(proxy: &str) -> String { format!("{proxy}.state") }
-fn serving(docker: &ProjectClient, id: String) -> Proxy<Container> { Proxy { host: Container { docker: docker.clone(), id }, directory: DIRECTORY.to_owned(), .. } }
+pub(crate) fn serving(docker: &ProjectClient, id: String) -> Proxy<Container> { Proxy { host: Container { docker: docker.clone(), id }, directory: DIRECTORY.to_owned(), .. } }

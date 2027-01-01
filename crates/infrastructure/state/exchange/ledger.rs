@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use uuid::Uuid;
 
-use super::publication::{Admission, Contract, ContractId, Issued, Permit, Publication, Use};
+use super::publication::{Contract, ContractId, Issued, Permit, Publication, Use};
 use super::reading::Reading;
-use super::{Exchange, Home, Lending, Offer};
+use super::{Declaration, Exchange, Home, Offer};
 use crate::Scope;
 use crate::encryption::{Readers, Sealed};
 use crate::errors::StateFailure;
@@ -62,6 +62,8 @@ impl<E: Exchange> Login<E> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
 pub struct Lease<E: Exchange> {
+    identity: Uuid,
+    rotation: Option<Uuid>,
     pub terms: E::Terms,
     pub permit: Permit,
     #[serde_as(as = "Vec<(_, _)>")]
@@ -77,13 +79,15 @@ impl<E: Exchange> Lease<E> {
 
     pub fn holds_former(&self) -> bool {
         let current = self.current().map(|login| login.generation);
-        self.uses.values().flat_map(|used| used.holding.generations()).any(|generation| Some(generation) != current)
+        self.uses.values().flat_map(|used| &used.taken).flatten().any(|generation| Some(*generation) != current)
     }
 
     pub fn sources(&self) -> impl Iterator<Item = (&E::Target, &E::Host)> { self.reached(|_| !self.logins.is_empty()) }
-    pub fn holders(&self, generation: Uuid) -> impl Iterator<Item = (&E::Target, &E::Host)> { self.reached(move |used| !used.holding.is_taken() || used.holding.includes(generation)) }
+    pub fn holders(&self, generation: Uuid) -> impl Iterator<Item = (&E::Target, &E::Host)> { self.reached(move |used| used.taken.as_ref().is_none_or(|taken| taken.contains(&generation))) }
 
-    fn new(terms: &E::Terms) -> Self { Self { terms: terms.clone(), permit: Permit::Offered, uses: BTreeMap::new(), hosts: BTreeMap::new(), logins: Vec::new(), unused: None } }
+    fn new(identity: Uuid, rotation: Option<Uuid>, terms: &E::Terms) -> Self {
+        Self { identity, rotation, terms: terms.clone(), permit: Permit::Offered, uses: BTreeMap::new(), hosts: BTreeMap::new(), logins: Vec::new(), unused: None }
+    }
 
     fn reached(&self, concerns: impl Fn(&Use<E>) -> bool) -> impl Iterator<Item = (&E::Target, &E::Host)> {
         self.hosts.iter().filter(move |(target, _)| self.uses.values().any(|used| concerns(used) && used.on.contains(*target)))
@@ -100,12 +104,12 @@ impl<E: Exchange> Lease<E> {
         }
     }
 
-    fn observe(self, (revision, consumer): &(Uuid, E::Environment), server: Option<&E::Server>, reading: &Reading<E>) -> Option<Self> {
+    fn observe(self, (_, revision, consumer): &(E::Address, Uuid, E::Environment), server: Option<&E::Server>, reading: &Reading<E>) -> Option<Self> {
         let observed = match reading.publication(consumer) {
             Ok(publication) if self.permit != Permit::Revoked => {
                 let contract = ContractId { producer: reading.participant.environment.clone(), revision: *revision };
-                let uses = publication.uses_of(&contract).filter(|(_, used)| self.permit == Permit::Offered || used.holding.is_taken());
-                let uses = uses.map(|(program, used)| (program.clone(), used.clone())).collect();
+                let uses = publication.uses.iter().filter(|((_, of), used)| *of == contract && (self.permit == Permit::Offered || used.taken.is_some()));
+                let uses = uses.map(|((program, _), used)| (program.clone(), used.clone())).collect();
                 let is_sealable = publication.readers.is_some() || reading.participant.readers.is_none();
                 Self { uses, hosts: publication.hosts.clone(), ..self }.renew(server.filter(|_| is_sealable), publication.readers.as_ref()).end_former(reading)
             }
@@ -126,14 +130,14 @@ impl<E: Exchange> Lease<E> {
 
     fn end_former(self, reading: &Reading<E>) -> Self {
         let current = self.current().filter(|_| !self.uses.is_empty()).map(|login| login.generation);
-        let held = self.uses.values().flat_map(|used| used.holding.generations()).chain(current).collect::<BTreeSet<_>>();
+        let held = self.uses.values().flat_map(|used| &used.taken).flatten().copied().chain(current).collect::<BTreeSet<_>>();
         self.map(|login| Some(if held.contains(&login.generation) || !reading.has_withdrawn(login.generation) { login } else { login.end() }))
     }
 
-    fn rotate(self) -> Self {
-        let current = self.current().filter(|login| matches!(login.stage, Stage::Active(_)) && !self.uses.is_empty());
+    fn rotate(self, rotation: Uuid) -> Self {
+        let current = self.current().filter(|login| self.rotation != Some(rotation) && matches!(login.stage, Stage::Active(_)) && !self.uses.is_empty());
         let next = current.map(|login| Login::<E>::draw(&login.server, &self.terms, login.readers.as_ref()));
-        Self { logins: self.logins.into_iter().chain(next).collect(), ..self }
+        Self { rotation: Some(rotation), logins: self.logins.into_iter().chain(next).collect(), ..self }
     }
 
     fn revoke(self) -> Self { Self { permit: Permit::Revoked, uses: BTreeMap::new(), ..self.map(|login| Some(login.end())) } }
@@ -141,79 +145,21 @@ impl<E: Exchange> Lease<E> {
     fn map(self, change: impl FnMut(Login<E>) -> Option<Login<E>>) -> Self { Self { logins: self.logins.into_iter().filter_map(change).collect(), ..self } }
 }
 
-// --- [GRANTS]
-
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound = "", deny_unknown_fields)]
-pub struct Grant<E: Exchange> {
-    identity: Uuid,
-    rotation: Option<Uuid>,
-    #[serde_as(as = "Vec<(_, _)>")]
-    leases: BTreeMap<(Uuid, E::Environment), Lease<E>>,
-}
-
-impl<E: Exchange> Grant<E> {
-    pub fn leases(&self) -> impl Iterator<Item = (&E::Environment, Uuid, &Lease<E>)> { self.leases.iter().map(|((revision, consumer), lease)| (consumer, *revision, lease)) }
-
-    const fn new(identity: Uuid) -> Self { Self { identity, rotation: None, leases: BTreeMap::new() } }
-
-    fn offered<'offers>(&self, object: &E::Address, offers: &'offers [Offer<E>]) -> Result<BTreeMap<(Uuid, E::Environment), &'offers E::Terms>, serde_json::Error> {
-        let offered = offers.iter().filter(|offer| offer.object == *object).map(|Offer { terms, consumers, .. }| {
-            let revision = Uuid::new_v5(&self.identity, Fingerprint::of(terms)?.to_string().as_bytes());
-            Ok(consumers.iter().map(move |consumer| ((revision, consumer.clone()), terms)))
-        });
-        offered.flatten_ok().collect()
-    }
-
-    fn contracts(&self, object: &E::Address, home: Option<&Home<E>>, former: &Publication<E>) -> Result<Vec<(Uuid, Contract<E>)>, StateFailure> {
-        let revisions = self.leases.iter().chunk_by(|((revision, _), lease)| (*revision, &lease.terms));
-        let contracts = revisions.into_iter().map(|((revision, terms), leases)| {
-            let admitted = leases.map(|((_, consumer), lease)| {
-                let mut active = lease.logins.iter().rev().filter(|login| !lease.uses.is_empty() && matches!(login.stage, Stage::Active(_)));
-                let issued = active.find_map(|login| login.issued(home, former)).transpose()?;
-                Ok::<_, StateFailure>((consumer.clone(), Admission { permit: lease.permit, issued }))
-            });
-            let is_known = |(_, admission): &(_, Admission<E>)| admission.permit != Permit::Withdrawn || admission.issued.is_some();
-            let consumers = admitted.filter_ok(is_known).collect::<Result<BTreeMap<_, _>, _>>()?;
-            Ok((revision, Contract { identity: self.identity, object: object.clone(), terms: terms.clone(), consumers }))
-        });
-        contracts.filter_ok(|(_, contract)| !contract.consumers.is_empty()).collect()
-    }
-
-    fn observe(self, object: &E::Address, reading: &Reading<E>, lending: &Lending<E>) -> Result<Option<Self>, StateFailure> {
-        let offered = self.offered(object, &lending.offers)?;
-        let server = lending.homes.get(object).map(|home| &home.server);
-        let revoked = self.leases.iter().filter(|(_, lease)| lease.permit == Permit::Revoked).map(|((_, consumer), _)| consumer.clone());
-        let revoked = revoked.filter(|consumer| offered.keys().any(|(_, to)| to == consumer)).collect::<BTreeSet<_>>();
-        let opened = offered.iter().map(|(key, terms)| (key.clone(), Lease::<E>::new(terms))).collect::<BTreeMap<_, _>>();
-        let leases = opened.into_iter().chain(self.leases).collect::<BTreeMap<_, _>>().into_iter().filter_map(|(key, lease)| {
-            let permit = match (revoked.contains(&key.1), offered.contains_key(&key)) {
-                (true, _) => Permit::Revoked,
-                (false, true) => Permit::Offered,
-                (false, false) => Permit::Withdrawn,
-            };
-            Lease { permit, ..lease }.observe(&key, server, reading).map(|lease| (key, lease))
-        });
-        let leases = leases.collect::<BTreeMap<_, _>>();
-        Ok((!leases.is_empty()).then_some(Self { leases, ..self }))
-    }
-}
+// --- [LEDGERS]
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(bound = "", transparent)]
 pub struct Ledger<E: Exchange> {
     #[serde_as(as = "Vec<(_, _)>")]
-    pub grants: BTreeMap<E::Address, Grant<E>>,
+    pub leases: BTreeMap<(E::Address, Uuid, E::Environment), Lease<E>>,
 }
 
 impl<E: Exchange> Ledger<E> {
-    pub fn leases(&self) -> impl Iterator<Item = (&E::Address, &E::Environment, &Lease<E>)> {
-        self.grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
-    }
+    pub const fn is_empty(&self) -> bool { self.leases.is_empty() }
+    pub fn leases(&self) -> impl Iterator<Item = (&E::Address, &E::Environment, &Lease<E>)> { self.leases.iter().map(|((object, _, consumer), lease)| (object, consumer, lease)) }
 
-    pub fn consumers(&self, Lending { scope, offers, .. }: &Lending<E>) -> BTreeSet<E::Environment> {
+    pub fn consumers(&self, Declaration { scope, offers, .. }: &Declaration<E>) -> BTreeSet<E::Environment> {
         let leased = self.leases().filter(|(object, ..)| scope.writes(*object)).map(|(_, consumer, _)| consumer);
         leased.chain(offers.iter().filter(|offer| scope.writes(&offer.object)).flat_map(|offer| &offer.consumers)).cloned().collect()
     }
@@ -225,22 +171,32 @@ impl<E: Exchange> Ledger<E> {
             .collect()
     }
 
-    pub fn observe(self, reading: &Reading<E>, lending: &Lending<E>) -> Result<Self, StateFailure> {
-        let Lending { scope, offers, .. } = lending;
-        let known = self.grants.values().map(|grant| grant.identity).collect::<BTreeSet<_>>();
-        let (lent, others) = self.grants.into_iter().partition::<BTreeMap<_, _>, _>(|(object, _)| scope.writes(object));
-        let opened = offers.iter().map(|offer| &offer.object).filter(|object| scope.writes(*object) && !lent.contains_key(*object));
-        let opened = opened.map(|object| (object.clone(), Grant::new(reading.identity(object, &known).unwrap_or_else(Uuid::new_v4)))).collect::<BTreeMap<_, _>>();
-        let observed = lent.into_iter().chain(opened).map(|(object, grant)| Ok(grant.observe(&object, reading, lending)?.map(|grant| (object, grant))));
-        let observed = observed.filter_map(Result::transpose).collect::<Result<Vec<_>, StateFailure>>()?;
-        Ok(Self { grants: others.into_iter().chain(observed).collect() })
+    pub fn observe(self, reading: &Reading<E>, Declaration { scope, offers, homes, .. }: &Declaration<E>) -> Result<Self, StateFailure> {
+        let known = self.leases.values().map(|lease| lease.identity).collect::<BTreeSet<_>>();
+        let (lent, others) = self.leases.into_iter().partition::<BTreeMap<_, _>, _>(|((object, ..), _)| scope.writes(object));
+        let opened = offers.iter().map(|offer| &offer.object).filter(|object| scope.writes(*object));
+        let opened = opened.map(|object| (object, (reading.identity(object, &known).unwrap_or_else(Uuid::new_v4), None)));
+        let objects = opened.chain(lent.iter().map(|((object, ..), lease)| (object, (lease.identity, lease.rotation)))).collect::<BTreeMap<_, _>>();
+        let opening = offers.iter().filter_map(|offer| Some((offer, *objects.get(&offer.object)?))).map(|(Offer { object, terms, consumers }, (identity, rotation))| {
+            let revision = Uuid::new_v5(&identity, Fingerprint::of(terms)?.to_string().as_bytes());
+            Ok(consumers.iter().map(move |consumer| ((object.clone(), revision, consumer.clone()), Lease::<E>::new(identity, rotation, terms))))
+        });
+        let offered = opening.flatten_ok().collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
+        let revoked = lent.iter().filter(|(_, lease)| lease.permit == Permit::Revoked).map(|((object, _, consumer), _)| (object.clone(), consumer.clone()));
+        let revoked = revoked.filter(|revoked| offered.keys().any(|(object, _, consumer)| (object, consumer) == (&revoked.0, &revoked.1))).collect::<BTreeSet<_>>();
+        let leases = offered.clone().into_iter().chain(lent).collect::<BTreeMap<_, _>>().into_iter().filter_map(|(key, lease)| {
+            let permit = match (revoked.contains(&(key.0.clone(), key.2.clone())), offered.contains_key(&key)) {
+                (true, _) => Permit::Revoked,
+                (false, true) => Permit::Offered,
+                (false, false) => Permit::Withdrawn,
+            };
+            let server = homes.get(&key.0).map(|home| &home.server);
+            Lease { permit, ..lease }.observe(&key, server, reading).map(|lease| (key, lease))
+        });
+        Ok(Self { leases: others.into_iter().chain(leases).collect() })
     }
 
-    pub fn rotate(mut self, object: &E::Address, rotation: Uuid) -> Self {
-        let is_new = self.grants.get_mut(object).is_some_and(|grant| grant.rotation.replace(rotation) != Some(rotation));
-        self.map(|lent, _, lease| if is_new && lent == object { lease.rotate() } else { lease })
-    }
-
+    pub fn rotate(self, object: &E::Address, rotation: Uuid) -> Self { self.map(|lent, _, lease| if lent == object { lease.rotate(rotation) } else { lease }) }
     pub fn revoke(self, object: &E::Address, consumer: &E::Environment) -> Option<Self> { self.change(object, |of, _| of == consumer, Lease::revoke) }
 
     pub fn restore(self, object: &E::Address, consumer: &E::Environment, is_offered: impl Fn(&E::Terms) -> bool) -> Option<Self> {
@@ -250,9 +206,13 @@ impl<E: Exchange> Ledger<E> {
 
     pub fn vacate(self, is_gone: impl Fn(&E::Server) -> bool) -> Self { self.map(|_, _, lease| lease.map(|login| (!is_gone(&login.server)).then_some(login))) }
 
-    pub(super) fn publication(&self, former: Publication<E>, Lending { scope, homes, .. }: &Lending<E>) -> Result<Publication<E>, StateFailure> {
-        let lent = self.grants.iter().filter(|(object, _)| scope.writes(*object)).map(|(object, grant)| grant.contracts(object, homes.get(object), &former));
-        let lent = lent.flatten_ok().collect::<Result<Vec<_>, _>>()?;
+    pub(super) fn publication(&self, former: Publication<E>, Declaration { scope, homes, .. }: &Declaration<E>) -> Result<Publication<E>, StateFailure> {
+        let lent = self.leases.iter().filter(|((object, ..), _)| scope.writes(object)).map(|((object, revision, consumer), lease)| {
+            let mut active = lease.logins.iter().rev().filter(|login| !lease.uses.is_empty() && matches!(login.stage, Stage::Active(_)));
+            let issued = active.find_map(|login| login.issued(homes.get(object), &former)).transpose()?;
+            Ok(((*revision, consumer.clone()), Contract { identity: lease.identity, object: object.clone(), terms: lease.terms.clone(), permit: lease.permit, issued }))
+        });
+        let lent = lent.filter_ok(|(_, contract)| contract.permit != Permit::Withdrawn || contract.issued.is_some()).collect::<Result<Vec<_>, StateFailure>>()?;
         let others = former.contracts.into_iter().filter(|(_, contract)| !scope.writes(&contract.object));
         Ok(Publication { contracts: others.chain(lent).collect(), ..former })
     }
@@ -279,15 +239,11 @@ impl<E: Exchange> Ledger<E> {
     }
 
     fn map(self, change: impl Fn(&E::Address, &E::Environment, Lease<E>) -> Lease<E>) -> Self {
-        let grants = self.grants.into_iter().map(|(object, grant)| {
-            let leases = grant.leases.into_iter().map(|((revision, consumer), lease)| {
-                let lease = change(&object, &consumer, lease);
-                ((revision, consumer), lease)
-            });
-            let grant = Grant { leases: leases.collect(), ..grant };
-            (object, grant)
+        let changed = self.leases.into_iter().map(|(key, lease)| {
+            let lease = change(&key.0, &key.2, lease);
+            (key, lease)
         });
-        Self { grants: grants.collect() }
+        Self { leases: changed.collect() }
     }
 
     fn change(self, object: &E::Address, concerns: impl Fn(&E::Environment, &Lease<E>) -> bool, change: impl Fn(Lease<E>) -> Lease<E>) -> Option<Self> {
@@ -297,7 +253,7 @@ impl<E: Exchange> Ledger<E> {
 }
 
 impl<E: Exchange> Default for Ledger<E> {
-    fn default() -> Self { Self { grants: BTreeMap::new() } }
+    fn default() -> Self { Self { leases: BTreeMap::new() } }
 }
 
 // --- [TASKS]

@@ -4,8 +4,7 @@ use secrecy::SecretBox;
 use secrecy::zeroize::Zeroize;
 use serde::{Deserialize, Serialize};
 use url::Url;
-use zirbana::names::{Endpoint, HttpsEndpoint, PrivateText, redacted_url};
-use zirbana::provider::DatabaseUrl;
+use zirbana::names::{DatabaseUrl, Endpoint, HttpsEndpoint, PrivateText, redacted_url};
 use zirbana::reference::{Rewrite, Rewriter};
 use zirbana::values::Expression;
 use zirbana_accounts::ProviderError;
@@ -18,12 +17,6 @@ use zirbana_telemetry::prometheus::ScrapeError;
 use zirbana_valkey::ValkeyError;
 
 use crate::DeploymentError;
-use crate::accounts::AccountError;
-use crate::clusters::namespaces::Contents;
-use crate::machines::configuration::HostSettings;
-use crate::machines::filesystems::hosted::Observed;
-use crate::network::meshes::DeclaredMesh;
-use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,15 +25,10 @@ pub auto trait Printable {}
 #[diagnostic::on_unimplemented(message = "`{Self}` holds a secret, which a report never shows", note = "implement `Disclose` for the record that holds it, and leave the secret out there")]
 pub auto trait Disclosable {}
 
-pub trait Disclose {
+pub trait Disclose: Sized {
     fn disclosed(self) -> Self;
+    fn withheld(self) -> Withheld<Self> { Withheld(self.disclosed()) }
 }
-
-#[derive(derive_more::Debug, Default)]
-#[debug("Kept")]
-pub struct Kept<T>(pub T);
-
-impl<T> Printable for Kept<T> {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::Display, schemars::JsonSchema)]
 #[serde(from = "T", bound(deserialize = "Withheld<T>: From<T>, T: Deserialize<'de>"))]
@@ -50,10 +38,6 @@ impl<T> Printable for Withheld<T> {}
 
 impl<T: Rewrite + Disclosable> From<T> for Withheld<T> {
     fn from(value: T) -> Self { Self(disclosed(value)) }
-}
-
-impl From<Snapshot> for Withheld<Snapshot> {
-    fn from(state: Snapshot) -> Self { Self(state.disclosed()) }
 }
 
 #[derive(Debug)]
@@ -73,35 +57,18 @@ impl Rewriter for Disclosure {
 
 pub(crate) fn disclosed<Owner, T: Rewrite<Owner> + Disclosable>(value: T) -> T { value.rewritten(&mut Disclosure) }
 
-macro_rules! printed_as_errors {
-    ($($error:ty),+ $(,)?) => { $(impl Printable for $error {})+ };
+macro_rules! printable {
+    ($($shown:ty),+; not $($private:ty),+) => { $(impl Printable for $shown {})+ $(impl !Printable for $private {})+ };
 }
 
-printed_as_errors! { AccountError, DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, ScrapeError, ValkeyError }
+printable! {
+    DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, ScrapeError, ValkeyError, zirbana_service_manager::Observation, zirbana_ssh::Client;
+    not DatabaseUrl, Endpoint, Expression, HttpsEndpoint, PrivateText
+}
 
 impl<T: Printable + ?Sized> Printable for NonNull<T> {}
 
 impl<Secret: Zeroize + ?Sized> !Printable for SecretBox<Secret> {}
-
-impl !Printable for DatabaseUrl {}
-
-impl !Printable for Endpoint {}
-
-impl !Printable for HttpsEndpoint {}
-
-impl !Printable for Expression {}
-
-impl !Printable for PrivateText {}
-
-impl Printable for Contents {}
-
-impl Printable for DeclaredMesh {}
-
-impl Printable for HostSettings {}
-
-impl Printable for Observed {}
-
-impl Printable for zirbana_service_manager::Observation {}
 
 impl<T: Disclosable + ?Sized> Disclosable for NonNull<T> {}
 

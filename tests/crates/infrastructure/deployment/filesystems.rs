@@ -3,7 +3,7 @@ use zirbana::provider::google;
 use zirbana::reference::Address;
 use zirbana_accounts::Owner;
 use zirbana_accounts_tests::{Objects, Outcome, Shelf};
-use zirbana_declarations::{backend, environment, json};
+use zirbana_declarations::{environment, json};
 use zirbana_deployment::retirement::report::{Settlement, Target};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::work::filesystems::{FilesystemDetails, HostedFilesystem};
@@ -44,7 +44,7 @@ fn kept(objects: &mut Objects) {
 #[case::named(&["shared-filesystem:media"], Some(format!("delete {MEDIA} with its snapshots {MEDIA}/snapshots/nightly")))]
 fn a_hosted_filesystem_that_left_the_definition_stays_until_it_is_named(#[case] data: &[&str], #[case] deleted: Option<String>) -> Outcome {
     supplied(Shelf::google(kept), async || {
-        let checkout = Checkout::declaring(&backend("tools").environments(environment("production")))?;
+        let checkout = Checkout::with(&environment("production"))?;
         checkout.update(filestore).await??;
         let (planned, media) = (checkout.removal(naming(data)?).await?, Target::from("shared-filesystem:media".parse::<Address>()?));
         let is_kept = planned.outcomes.iter().any(|outcome| outcome.target == media && matches!(outcome.settlement, Settlement::Kept(_)));

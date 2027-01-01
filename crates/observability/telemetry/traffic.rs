@@ -38,14 +38,8 @@ impl fmt::Display for Outcomes {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, derive_more::Add)]
 pub struct Traffic {
     pub outcomes: Outcomes,
     pub latencies: Histogram,
-}
-
-impl Add for Traffic {
-    type Output = Self;
-
-    fn add(self, other: Self) -> Self { Self { outcomes: self.outcomes + other.outcomes, latencies: self.latencies + other.latencies } }
 }

@@ -20,7 +20,6 @@ cfg_select! {
         mod errors;
         mod folders;
         pub mod handshake;
-        mod ledger;
         pub mod mounts;
         mod obstacles;
         pub mod server;
@@ -42,10 +41,10 @@ cfg_select! {
     feature = "machine" => {
         pub use catalog::{Listing, Volume};
         pub use directory::Use;
-        pub use errors::{HandshakeError, Look, MountRefusal, ServerError, VolumeError, VolumeRefusal};
+        pub use errors::{MountRefusal, VolumeError, VolumeRefusal};
         pub use folders::{Contents, Data, Dataset, Kind, Permissions, Restored, StoredVersion, subpath};
         pub use obstacles::Obstacle;
-        pub use trees::{Attribute, Basis, Copied, Tree, Writers};
+        pub use trees::{Pause, Tree};
         pub use versions::Publication;
     }
     _ => {}

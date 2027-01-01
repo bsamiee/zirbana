@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time::{Instant, timeout};
 use zirbana_filesystem::{Download, replace};
-use zirbana_lima::{Allocation, Change, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Requirement, RequirementState, Status, Template};
+use zirbana_lima::{Allocation, Change, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Requirement, Status, Template};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -37,7 +37,7 @@ impl Home {
         let release = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lima");
         Lima::install(&release).await?;
         let (directory, program) = (TempDir::new_in("/tmp")?, release.join(Lima::PROGRAM));
-        let lima = Lima::new(&program)?.with_home(directory.path())?;
+        let lima = Lima { program: program.clone(), home: Some(directory.path().to_owned()), search_path: None };
         Ok(Self { directory, program, lima })
     }
 
@@ -70,7 +70,7 @@ impl Home {
     fn answering(&self, commands: &str) -> Result<Lima, Box<dyn Error>> {
         let program = self.directory.path().join("limactl");
         replace(&program, Some(0o755), format!("#!/bin/sh\ncase \"$1\" in\n{commands}\n*) exec '{}' \"$@\" ;;\nesac\n", self.program.display()).as_bytes())?;
-        Ok(Lima::new(&program)?.with_home(self.directory.path())?)
+        Ok(Lima { program, ..self.lima.clone() })
     }
 }
 
@@ -173,7 +173,7 @@ async fn an_instance_is_absent_beside_the_empty_directory_of_an_interrupted_crea
     home.apply_without_an_image(&without_an_image()).await?;
     assert_eq!(home.instance().await?.status, Status::Stopped);
     let program = home.directory.path().join("limactl");
-    assert_matches!(Lima::new(&program)?.instance("linux", LIMIT).await, Err(LimaError::NotInstalled { program: absent }) if absent == program);
+    assert_matches!(Lima { program: program.clone(), ..home.lima.clone() }.instance("linux", LIMIT).await, Err(LimaError::NotInstalled { program: absent }) if absent == program);
     Ok(())
 }
 
@@ -204,7 +204,7 @@ async fn a_plan_refuses_exactly_the_homes_in_which_lima_creates_no_instance(#[ca
     let root = fs_err::canonicalize(home.directory.path())?;
     let nested = |length: usize| root.join("x".repeat(length));
     let longest = (1..128).rfind(|&length| SocketAddr::from_pathname(nested(length).join("linux/ssh.sock.1234567890123456")).is_ok()).ok_or("no home is short enough")?;
-    let lima = home.lima.clone().with_home(&nested(longest + beyond))?;
+    let lima = Lima { home: Some(nested(longest + beyond)), ..home.lima.clone() };
     let is_planned = match lima.plan("linux", LIMIT, &without_an_image()).await {
         Ok(_) => true,
         Err(LimaError::PathTooLong { .. }) => false,
@@ -360,14 +360,14 @@ async fn startup_progress_reaches_the_caller_while_the_instance_starts() -> Resu
         start) while test ! -e "$LIMA_HOME/received"; do sleep 0.01; done ;;"#;
     let home = Home::with_instance().await?;
     let mut requirements = Vec::new();
-    let progress = |Requirement { step, state, .. }| {
-        requirements.push((step, state));
+    let progress = |Requirement { step, done, failed, .. }| {
+        requirements.push((step, done, failed));
         drop((step == 2).then(|| fs_err::write(home.directory.path().join("received"), [])));
     };
     let lima = home.answering(STARTING)?;
     let plan = lima.resume("linux", LIMIT).await?.ok_or("the instance is absent")?;
     timeout(LIMIT, plan.apply(progress)).await??;
-    assert_eq!(requirements, [(1, RequirementState::Pending), (1, RequirementState::Done), (2, RequirementState::Failed)]);
+    assert_eq!(requirements, [(1, false, false), (1, true, false), (2, false, true)]);
     Ok(())
 }
 

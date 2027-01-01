@@ -9,8 +9,7 @@ use jiff::Timestamp;
 use zirbana_accounts::google::{PROVIDER, Project, applicable_limit};
 use zirbana_accounts::quotas::{Quota, QuotaScope, ServiceLimit};
 use zirbana_accounts::{ProviderError, Refusal, Scope, Supplier};
-use zirbana_costs::prices::google::{COMPUTE_ENGINE, Meters};
-use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
+use zirbana_costs::prices::{Meters, Price, PriceList, Product, Quantity, Query, google::COMPUTE_ENGINE};
 use zirbana_costs::{Partial, quotes::Quote};
 
 use super::{Offers, Order};
@@ -24,7 +23,8 @@ impl Offers for Project {
         match order {
             Order::Filesystem { request, current } => {
                 let current = current.map(|filesystem| &filesystem.observed);
-                Ok(Quote::new(instance(self, request.filesystem(current), at), capacity(self, request.filesystem(current), current, at)))
+                let ordered = request.filesystem(current);
+                Ok(Quote::new(instance(self, ordered.clone(), at), capacity(self, ordered, current, at)))
             }
             Order::MountTarget { .. } => Err(PROVIDER.refuse("a mount target", Refusal::Unsupported("a Filestore instance has its address already"))),
             Order::Snapshot(_) => Ok(Quote::new(ready(Price::free("a snapshot, which takes its space from the capacity of the instance")), ready(None::<Quota>))),
@@ -38,7 +38,7 @@ async fn instance(project: &Project, ordered: SharedFilesystem, at: Timestamp) -
     const FILESTORE: &str = "D97E-AB26-5D95";
     let region = project.region()?;
     let list = Query { service: FILESTORE, region: Some(region), terms: &[("usageType", "OnDemand")] };
-    let (products, network) = join(project.client.products(list, at), Meters::read(&project.client, COMPUTE_ENGINE, region, at)).await;
+    let (products, network) = join(project.client.products(list, at), Meters::google(&project.client, COMPUTE_ENGINE, region, at)).await;
     let products = products?;
     let tier = match tier_of(&ordered) {
         Tier::HighScaleSsd => "HIGH_SCALE".to_owned(),

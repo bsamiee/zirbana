@@ -1,118 +1,103 @@
-INSERT OR IGNORE INTO retention (subject, age) SELECT column1, 7 * 24 * 3600 * 1000000000 FROM (VALUES ('metrics'), ('logs'), ('traces'));
+-- --- [TYPES] ---------------------------------------------------------------------------
 
-CREATE TABLE IF NOT EXISTS telemetry_store (
-    identity TEXT PRIMARY KEY
-) STRICT, WITHOUT ROWID;
-
-INSERT INTO telemetry_store SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM telemetry_store);
-
-CREATE TABLE IF NOT EXISTS telemetry_checkpoint (
-    source TEXT PRIMARY KEY,
-    position TEXT NOT NULL
-) STRICT, WITHOUT ROWID;
+create table if not exists telemetry_store (
+    identity text primary key
+) strict, without rowid;
 
 -- --- [BATCHES]
 
-CREATE TABLE IF NOT EXISTS telemetry_batch (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    signal TEXT NOT NULL,
-    identity TEXT NOT NULL,
-    recorded INTEGER NOT NULL,
-    received INTEGER NOT NULL,
-    refreshed INTEGER,
-    retention_start INTEGER GENERATED ALWAYS AS (coalesce(refreshed, received)),
-    first INTEGER NOT NULL,
-    last INTEGER NOT NULL,
-    payload BLOB NOT NULL,
-    UNIQUE (signal, identity)
-) STRICT;
+create table if not exists telemetry_batch (
+    sequence integer primary key autoincrement,
+    signal text not null,
+    identity text not null,
+    recorded integer not null,
+    received integer not null,
+    refreshed integer not null,
+    first integer not null,
+    last integer not null,
+    payload blob not null,
+    unique (signal, identity)
+) strict;
 
-CREATE INDEX IF NOT EXISTS telemetry_batch_received
-    ON telemetry_batch (signal, retention_start);
+create index if not exists telemetry_batch_retention on telemetry_batch (signal, refreshed);
+create index if not exists telemetry_batch_period on telemetry_batch (last, first, signal);
+create index if not exists telemetry_batch_signal on telemetry_batch (signal);
 
-CREATE INDEX IF NOT EXISTS telemetry_batch_period
-    ON telemetry_batch (last, first, signal, received);
-
-CREATE TABLE IF NOT EXISTS telemetry_exception (
-    id INTEGER PRIMARY KEY,
-    identity TEXT NOT NULL UNIQUE,
-    kind TEXT GENERATED ALWAYS AS (identity ->> '$[1].kind'),
-    function TEXT GENERATED ALWAYS AS (identity ->> '$[1].function'),
-    file TEXT GENERATED ALWAYS AS (identity ->> '$[1].file'),
-    frame TEXT GENERATED ALWAYS AS (identity ->> '$[1].frame'),
-    first INTEGER NOT NULL,
-    deployment TEXT
-) STRICT;
+create table if not exists telemetry_exception (
+    id text primary key,
+    first integer not null,
+    deployment text,
+    latest_batch integer not null
+) strict, without rowid;
 
 -- --- [DELIVERIES]
 
-CREATE TABLE IF NOT EXISTS telemetry_destination (
-    name TEXT NOT NULL,
-    signal TEXT NOT NULL,
-    endpoint TEXT,
-    position INTEGER,
-    store TEXT,
-    history INTEGER,
-    dropped INTEGER NOT NULL DEFAULT 0,
-    refused INTEGER NOT NULL DEFAULT 0,
-    attempted INTEGER,
-    available INTEGER,
-    owner TEXT,
-    failure TEXT,
-    PRIMARY KEY (name, signal)
-) STRICT, WITHOUT ROWID;
+create table if not exists telemetry_destination (
+    name text not null,
+    signal text not null,
+    declared integer not null default false,
+    endpoint text,
+    position integer,
+    store text,
+    history integer,
+    dropped integer not null default 0,
+    refused integer not null default 0,
+    attempted integer,
+    available integer,
+    claimed integer,
+    failure text,
+    primary key (name, signal)
+) strict, without rowid;
 
-CREATE TABLE IF NOT EXISTS telemetry_delivery (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch INTEGER NOT NULL,
-    destination TEXT NOT NULL,
-    signal TEXT NOT NULL,
-    bytes INTEGER NOT NULL,
-    outcome TEXT,
-    store TEXT,
-    UNIQUE (batch, destination)
-) STRICT;
+create table if not exists telemetry_delivery (
+    batch integer not null references telemetry_batch on delete cascade,
+    destination text not null,
+    signal text not null,
+    bytes integer not null,
+    outcome text,
+    store text,
+    primary key (batch, destination)
+) strict, without rowid;
 
-CREATE INDEX IF NOT EXISTS telemetry_delivery_pending
-    ON telemetry_delivery (destination, signal, sequence, bytes) WHERE outcome IS NULL;
+create index if not exists telemetry_delivery_pending on telemetry_delivery (destination, signal, batch desc, bytes) where outcome is null;
 
-CREATE VIEW IF NOT EXISTS telemetry_owed AS
-SELECT destination, signal, batch, FALSE AS is_history FROM telemetry_delivery WHERE outcome IS NULL
-UNION ALL
-SELECT target.name, target.signal, batch.sequence, TRUE
-FROM telemetry_destination AS target CROSS JOIN telemetry_batch AS batch ON batch.signal = target.signal AND batch.sequence < target.history
-WHERE NOT EXISTS (
-    SELECT 1 FROM telemetry_delivery AS known
-    WHERE known.batch = batch.sequence AND (known.store = target.store OR (known.destination = target.name AND ifnull(known.outcome, 'refused') = 'refused'))
+create view if not exists telemetry_history as
+select target.name as destination, target.signal, batch.sequence as batch
+from telemetry_destination as target cross join telemetry_batch as batch on batch.signal = target.signal and batch.sequence < target.history
+where not exists (
+    select 1 from telemetry_delivery as known
+    where known.batch = batch.sequence and (known.store = target.store or (known.destination = target.name and ifnull(known.outcome, 'refused') = 'refused'))
 );
 
-CREATE VIEW IF NOT EXISTS telemetry_sendable AS
-SELECT own.destination, own.signal, own.sequence, own.batch, EXISTS (
-    SELECT 1 FROM telemetry_delivery AS other LEFT JOIN telemetry_destination AS taker ON (taker.name, taker.signal) = (other.destination, other.signal)
-    WHERE other.batch = own.batch AND other.destination <> own.destination AND (
-        other.outcome = 'relayed' OR (target.endpoint IS NOT NULL AND (other.outcome = 'accepted' OR (taker.name IS NOT NULL AND taker.endpoint IS NULL)))
-    )
-) AS is_copy
-FROM telemetry_delivery AS own CROSS JOIN telemetry_destination AS target ON (target.name, target.signal) = (own.destination, own.signal)
-WHERE own.outcome IS NULL AND (is_copy OR NOT EXISTS (
-    SELECT 1 FROM telemetry_delivery AS earlier CROSS JOIN telemetry_destination AS store ON (store.name, store.signal) = (earlier.destination, earlier.signal)
-    WHERE earlier.batch = own.batch AND earlier.outcome IS NULL AND store.endpoint IS NOT NULL AND store.failure IS NULL
-        AND (store.position < target.position OR target.failure IS NOT NULL)
-));
+create view if not exists telemetry_owed as
+select destination, signal, batch, false as is_history from telemetry_delivery where outcome is null
+union all
+select destination, signal, batch, true from telemetry_history;
 
-CREATE TRIGGER IF NOT EXISTS telemetry_overflowed AFTER UPDATE OF outcome ON telemetry_delivery WHEN NEW.outcome = 'dropped'
-BEGIN
-    UPDATE telemetry_destination SET dropped = dropped + (history IS NULL), history = max(history, NEW.batch + 1) WHERE (name, signal) = (NEW.destination, NEW.signal);
-END;
+-- --- [VALUES] --------------------------------------------------------------------------
 
-CREATE TRIGGER IF NOT EXISTS telemetry_destination_ended AFTER DELETE ON telemetry_destination
-BEGIN
-    DELETE FROM telemetry_delivery WHERE (destination, signal) = (OLD.name, OLD.signal) AND outcome IS NULL;
-END;
+insert or ignore into retention (subject, age) select column1, 7 * 24 * 3600 * 1000000000 from (values ('metrics'), ('logs'), ('traces'));
 
-CREATE TRIGGER IF NOT EXISTS telemetry_batch_evicted AFTER DELETE ON telemetry_batch
-BEGIN
-    UPDATE telemetry_destination SET dropped = dropped + 1
-    WHERE (name, signal) IN (SELECT destination, signal FROM telemetry_delivery WHERE batch = OLD.sequence AND outcome IS NULL);
-    DELETE FROM telemetry_delivery WHERE batch = OLD.sequence;
-END;
+insert into telemetry_store select lower(hex(randomblob(16))) where not exists (select 1 from telemetry_store);
+
+-- --- [OPERATIONS] ----------------------------------------------------------------------
+
+create trigger if not exists telemetry_delivery_overflowed after update of outcome on telemetry_delivery when new.outcome = 'dropped'
+begin
+    update telemetry_destination set dropped = dropped + (history is null), history = max(history, new.batch + 1) where (name, signal) = (new.destination, new.signal);
+end;
+
+create trigger if not exists telemetry_batch_stored after insert on telemetry_batch
+begin
+    update retention set used = used + length(new.payload) where subject = new.signal;
+end;
+
+create trigger if not exists telemetry_batch_evicted before delete on telemetry_batch
+begin
+    update retention set used = used - length(old.payload) where subject = old.signal;
+    update telemetry_destination set dropped = dropped + 1
+    where signal = old.signal and name in (select destination from telemetry_delivery where batch = old.sequence and outcome is null);
+    delete from telemetry_resource where id in (select resource from telemetry_source where batch = old.sequence)
+        and not exists (select 1 from telemetry_source where resource = telemetry_resource.id and batch <> old.sequence);
+    delete from telemetry_text where rowid between old.sequence << 28 and (old.sequence + 1 << 28) - 1;
+end;

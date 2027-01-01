@@ -17,6 +17,7 @@ use zirbana_service_manager::{ServiceGroup, ServiceManager};
 use super::bootstrap::{cleanup_name, while_locked};
 use super::daemons::service_prefix;
 use crate::errors::both;
+use crate::errors::failure::report;
 use crate::host::ownership::{NAMESPACE, labelled};
 use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use crate::operator::Context;
@@ -47,7 +48,7 @@ pub enum DockerCleanup {
     Removed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 pub struct Uninstall {
     pub units: BTreeSet<String>,
     pub paths: BTreeSet<PathBuf>,

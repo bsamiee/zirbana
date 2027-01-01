@@ -9,7 +9,7 @@
     <None Include="Zirbana.targets" Pack="true" PackagePath="buildTransitive" />
     <Compile Include="../../../crates/definition/configuration/csharp/Reading.cs" />
     <InternalsVisibleTo Include="Zirbana.Engine" />
-    <PackageReference Include="Corvus.Text.Json" Version="5.8.19" PrivateAssets="compile;contentfiles;analyzers;build" />
+    <PackageReference Include="Corvus.Text.Json" Version="5.8.20" PrivateAssets="compile;contentfiles;analyzers;build" />
     <PackageReference Include="Npgsql" Version="10.0.4" />
   </ItemGroup>
 </Project>

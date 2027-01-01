@@ -1,16 +1,14 @@
-WITH matching AS MATERIALIZED (
-    SELECT 'text : "' || replace(?1 ->> 'contains', '"', '""') || '" *' AS words
-), period AS MATERIALIZED (
-    SELECT sequence FROM telemetry_batch INDEXED BY telemetry_batch_period
-    WHERE last >= ?1 ->> 'since' AND first <= ?1 ->> 'until' AND ifnull(signal = ?4, ?4 IS NULL) AND sequence > ?1 ->> 'after' AND ifnull(sequence < ?1 ->> 'before', TRUE)
-        AND (?2 IS NULL OR sequence IN (SELECT rowid >> 28 FROM telemetry_text WHERE telemetry_text MATCH ?2))
-        AND (?1 ->> 'contains' IS NULL OR sequence IN (SELECT rowid >> 28 FROM telemetry_text WHERE telemetry_text MATCH (SELECT words FROM matching)))
+with matching as materialized (
+    select sequence, (
+        select json_group_array(position) from telemetry_source
+        where batch = sequence and resource in (select value from json_each(?1, '$.resources')) and ifnull(severity >= ?3, ?3 is null)
+    ) as sources
+    from telemetry_batch indexed by telemetry_batch_period
+    where last >= ?1 ->> 'since' and first <= ?1 ->> 'until' and signal = ifnull(?4, signal) and sequence > ?1 ->> 'after' and ifnull(sequence < ?1 ->> 'before', true)
+        and (?2 is null or sequence in (select batch from telemetry_passage where words match ?2)) and (?5 is null or sequence in (select batch from telemetry_passage where words match ?5))
+    order by sequence desc
 )
-SELECT sequence, received, signal, payload, (
-    SELECT json_group_array(position) FROM telemetry_source
-    WHERE batch = sequence AND resource IN (SELECT value FROM json_each(?1, '$.resources')) AND ifnull(severity >= ?3, ?3 IS NULL)
-) AS sources, iif(?1 ->> 'contains' IS NULL, '[]', (
-    SELECT json_group_array(rowid & (1 << 28) - 1) FROM telemetry_text
-    WHERE telemetry_text MATCH (SELECT words FROM matching) AND rowid BETWEEN sequence << 28 AND (sequence + 1 << 28) - 1
-)) AS positions
-FROM period CROSS JOIN telemetry_batch USING (sequence) WHERE sources <> '[]' ORDER BY sequence DESC
+select sequence, received, signal, payload, sources, (
+    select json_group_array(position) from telemetry_passage where ?5 is not null and words match ?5 and id between sequence << 28 and (sequence + 1 << 28) - 1
+) as positions
+from matching cross join telemetry_batch using (sequence) where sources <> '[]' order by sequence desc

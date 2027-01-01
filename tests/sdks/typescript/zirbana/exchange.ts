@@ -15,7 +15,7 @@ export interface Exchange {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const { opening: { source: { pool_url: poolUrl, ...source }, slots, worker: { message: _message, grace_period: gracePeriod, origin: _origin, ...worker } } } = contract;
+const { opening: { source: { pool_url: poolUrl, ...source }, slots, worker: { message: _message, grace_period: gracePeriod, ...worker } } } = contract;
 export const queue = { ...source, poolUrl, store: 'postgres', tls: false, role: 'receiver' } as const;
 export const options = { ...worker, slots, gracePeriod } as const;
 export const SHUTDOWN = { engine: ['shutdown'], worker: [] };

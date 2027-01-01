@@ -20,9 +20,9 @@ pub struct Snapshot {
     pub captured: Timestamp,
     pub system: u64,
     pub image: String,
-    pub settings: BTreeMap<String, String>,
+    pub settings: BTreeMap<String, String> = BTreeMap::new(),
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub excluded: BTreeSet<ExcludedExtension>,
+    pub excluded: BTreeSet<ExcludedExtension> = BTreeSet::new(),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -62,7 +62,7 @@ impl Inventory {
             rows: relations.map(|(_, holding)| holding.rows()).sum(),
             large_objects: restored.0.get(&Object::LargeObjects).map_or_default(Holding::rows),
             changed,
-            excluded: BTreeSet::new(),
+            ..
         })
     }
 }
@@ -147,5 +147,5 @@ pub struct VerifiedRestore {
     pub large_objects: u64,
     pub changed: Vec<InventoryDifference>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub excluded: BTreeSet<ExcludedExtension>,
+    pub excluded: BTreeSet<ExcludedExtension> = BTreeSet::new(),
 }

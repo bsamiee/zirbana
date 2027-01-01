@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::join3, stream};
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Owner;
-use zirbana_accounts::{Discovery, ProviderError, Supplier};
+use zirbana_accounts::{Discovery, ProviderError, Refusal, Supplier};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-use zirbana_accounts::{Observation, Refusal};
+use zirbana_accounts::{Observation, Provider};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
+use crate::topology::{NetworkSpec, Part};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -35,6 +36,7 @@ const NAME: &str = "network";
 pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<NatGateway> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
     async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
     async fn check_gateway_zone(&self, _: Option<&str>) -> Result<(), ProviderError> { Ok(()) }
+    fn refusals(&self, _: &NetworkSpec) -> Vec<(Part, Refusal)> { Vec::new() }
 }
 
 impl dyn Networks + '_ {
@@ -80,6 +82,16 @@ async fn check_unused(tables: &dyn Supplier<RouteTable>, forwarding: &Observatio
     let leads = |table: &RouteTable| table.network == *network && table.routes.iter().chain(&table.inherited).filter_map(|route| route.next_hop.as_ref()).any(|hop| next_hops.contains(hop));
     let is_used = tables.list().try_any(|table| ready(leads(&table.observed))).await?;
     (!is_used).ok_or_else(|| tables.provider().refuse(&forwarding.identity.id, Refusal::State("a route still leads to the machine")))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+async fn reserved<T: Send>(
+    provider: Provider,
+    wanted: &BTreeSet<core::net::Ipv4Addr>,
+    addresses: impl futures::Stream<Item = Result<(core::net::Ipv4Addr, T), ProviderError>> + Send,
+) -> Result<Vec<T>, ProviderError> {
+    let mut held = stream::iter((!wanted.is_empty()).then_some(addresses)).flatten().try_collect::<std::collections::BTreeMap<_, _>>().await?;
+    wanted.iter().map(|ip| held.remove(ip).ok_or_else(|| provider.refuse(ip, Refusal::State("no address that the account reserved in this region has it")))).collect()
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]

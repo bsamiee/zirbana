@@ -1,7 +1,6 @@
 use core::net::IpAddr;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::machine::assets::{self, Asset};
 use zirbana::machine::{BootDisk, Capacity, Machine, ServerConnection, StorageDisposition};
@@ -13,15 +12,16 @@ use zirbana_compute::attachments::Attachment;
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::hardware::DiskKind;
 use zirbana_compute::machines::{self, AddressScope, DiskDisposition, DiskRetention, Launch, MachineOrder, Size};
-use zirbana_compute::offers::{DiskOrder, Offering, Order};
+use zirbana_compute::offers::{DiskOrder, Offer, Order};
 use zirbana_costs::{Partial, prices::Price};
 
-use super::{AccountError, Accounts, credentials::supplier};
+use super::{Accounts, credentials::supplier};
+use crate::DeploymentError;
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, derive_more::From)]
 pub enum AssetDetails {
     Disk(Disk),
     Snapshot(Snapshot),
@@ -58,19 +58,19 @@ pub(crate) struct SubnetAttachment {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn offering(&self, machine: &Machine, environment: &Environment, at: Timestamp) -> Result<Option<Offering>, AccountError> {
+    pub(crate) async fn machine_offer(&self, machine: &Machine, environment: &Environment, at: Timestamp) -> Result<Option<Offer>, DeploymentError> {
         let Some(order) = machine_order(machine, SubnetAttachment { public_ip: assigned(machine, environment), .. }) else { return Ok(None) };
-        Ok(Some(self.compute(&machine.capacity, None).await?.compute().offering(&order, at).await?))
+        Ok(Some(self.compute(&machine.capacity, None).await?.offer(&order, at).await?))
     }
 
-    pub(crate) async fn asset_price(&self, asset: Asset<'_>, environment: &Environment, at: Timestamp) -> Result<Option<Partial<Price>>, AccountError> {
+    pub(crate) async fn asset_price(&self, asset: Asset<'_>, environment: &Environment, at: Timestamp) -> Result<Option<Partial<Price>>, DeploymentError> {
         let is_ordered = !matches!(asset.origin(), Origin::Existing(_));
         let order = match asset {
             Asset::Address(assets::ReservedAddress { family: assets::AddressFamily::Ipv4, .. }) if asset.attachment().is_some() => Some(Order::PublicAddress),
             Asset::Address(_) | Asset::Disk(_) | Asset::Snapshot(_) | Asset::Image(_) => order(asset),
         };
         let Some((site, order)) = environment.asset_site(asset).filter(|_| is_ordered).zip(order) else { return Ok(None) };
-        Ok(Some(self.account(site.scope, &site.machine.capacity, None).await?.compute().quote(&order, at).await?.estimate.await))
+        Ok(Some(self.account(site.scope, None).await?.quote(&order, at).await?.estimate.await))
     }
 }
 

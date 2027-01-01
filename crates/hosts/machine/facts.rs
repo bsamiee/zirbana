@@ -26,12 +26,14 @@ pub mod storage;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, JsonSchema)]
-#[schemars(with = "Reading<T>")]
-pub struct Fact<T>(pub Result<T, Arc<MachineError>>);
+#[schemars(with = "Reading<T>", bound = "T: JsonSchema")]
+pub struct Fact<T, E = Arc<MachineError>>(pub Result<T, E>);
+
+impl<T, E> Fact<T, E> {
+    pub fn failure(&self) -> Option<&E> { self.0.as_ref().err() }
+}
 
 impl<T> Fact<T> {
-    fn failure(&self) -> Option<&Arc<MachineError>> { self.0.as_ref().err() }
-
     fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
 
     fn describe(&self, subject: &str, show: impl FnOnce(&T) -> Option<String>) -> Option<String> {
@@ -43,8 +45,14 @@ impl<T> From<Result<T, MachineError>> for Fact<T> {
     fn from(result: Result<T, MachineError>) -> Self { Self(result.map_err(Arc::new)) }
 }
 
-impl<T: Serialize> Serialize for Fact<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { outcome(&self.0, serializer) }
+impl<T: Serialize, E: core::error::Error> Serialize for Fact<T, E> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            Ok(value) => Reading::Measured(value),
+            Err(error) => Reading::Unavailable(UnavailableReading { error: Report::new(error).to_string() }),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -107,16 +115,12 @@ impl Host {
 
 impl fmt::Display for Host {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let usage_percent = |filesystem: &&Filesystem| {
-            let used = filesystem.capacity_bytes.saturating_sub(filesystem.free_bytes);
-            used.saturating_mul(100) / used.saturating_add(filesystem.available_bytes).max(1)
-        };
         let parts = [
             self.cpus.describe("CPUs", |count| Some(format!("{count} CPUs"))),
             self.memory.describe("memory", |memory| Some(format!("{} memory", bytesize::ByteSize(memory.total.get())))),
             self.filesystems.describe("filesystems", |filesystems| {
-                let fullest = filesystems.iter().filter(|filesystem| !filesystem.read_only).max_by_key(usage_percent)?;
-                Some(format!("{} {}% full", fullest.mount.display(), usage_percent(&fullest)))
+                let fullest = filesystems.iter().filter(|filesystem| !filesystem.read_only).max_by(|one, other| one.utilization().total_cmp(&other.utilization()))?;
+                Some(format!("{} {:.0}% full", fullest.mount.display(), 100.0 * fullest.utilization()))
             }),
         ];
         write!(out, "{}", parts.iter().flatten().format(" · "))
@@ -237,13 +241,8 @@ pub struct InterfaceActivity {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn outcome<T: Serialize, E: core::error::Error, S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> {
-    match outcome {
-        Ok(value) => Reading::Measured(value),
-        Err(error) => Reading::Unavailable(UnavailableReading { error: Report::new(error).to_string() }),
-    }
-    .serialize(serializer)
-}
+#[expect(clippy::cast_precision_loss, reason = "Shares of a capacity are fractions")]
+fn ratio(bytes: u64, total: u64) -> f64 { bytes as f64 / total as f64 }
 
 pub fn architecture(machine: &str) -> Arch {
     match machine {

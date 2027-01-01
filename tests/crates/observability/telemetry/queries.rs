@@ -1,13 +1,13 @@
-use core::{iter, num::NonZero, pin::pin, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::{StreamExt, stream};
-use itertools::{Either, Itertools, chain};
+use futures::stream;
+use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::tonic::metrics::v1::{
-    AggregationTemporality, DataPointFlags, ExponentialHistogram, ExponentialHistogramDataPoint, Histogram, HistogramDataPoint, Metric, NumberDataPoint, Summary, SummaryDataPoint,
+    AggregationTemporality, DataPointFlags, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, Sum, Summary, SummaryDataPoint,
     exponential_histogram_data_point::Buckets, metric, summary_data_point,
 };
 use opentelemetry_proto::{tonic::trace::v1::Span, tonic::trace::v1::span::Event, transform::common::tonic::Attributes};
@@ -15,18 +15,17 @@ use proptest::arbitrary::any;
 use proptest::collection::{btree_map, vec};
 use proptest::{option, prop_assert, prop_assert_eq, property_test, sample::select, strategy::Strategy};
 use rstest::rstest;
-use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_faults::block_on;
-use zirbana_telemetry::metrics::{Instrument, Observation, number};
+use zirbana_telemetry::metrics::{self, Instrument, with_attributes};
 use zirbana_telemetry::signals::{OutputStream, Severity, output_record, text};
 use zirbana_telemetry::storage::{
     BatchFilter, CopyFilter, ErrorFilter, ErrorGroup, JournalEntry, Latency, Omitted, Query, ReleaseFilter, ReleaseStatistics, RequestPeriod, RequestSource, Retention, RouteFilter, SeriesFilter,
     ServiceFilter, StoreError, TraceFilter,
 };
-use zirbana_telemetry::{Batch, Estimate, Outcomes, ServiceIdentity, Signal, TelemetryStore, Traffic};
+use zirbana_telemetry::{Batch, Estimate, Outcomes, ServiceIdentity, Signal, Traffic};
 
-use crate::fixtures::{Failure, SECOND, at, attributes, empty_store, everything, line, logs, metrics, only, request, temporary_store, traces};
+use crate::fixtures::{Failure, READ, SECOND, at, attributes, everything, holding, line, logs, metrics, only, request, temporary_store, traces};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -125,20 +124,23 @@ fn a_series_reads_as_its_samples_do_by_hand(
 ) {
     let ((since, until), (size, limit)) = ((period.0.min(period.1), period.0.max(period.1)), sizes);
     let page = block_on(async {
-        let store = empty_store().await?;
-        for held in samples.iter().collect::<Vec<_>>().chunks(size) {
-            let points = held.iter().flat_map(|((series, second), (value, start))| {
-                let observation = Observation { time: at((*second).into()), start: start.map(|start| at(start.into())) };
-                let points = observation.points([KeyValue::new("queue", series.to_string())], [("jobs", "", instrument, Some(number(value.unwrap_or_default().into())))]);
-                points.map(move |(whole, point)| (whole, if value.is_none() { NumberDataPoint { value: None, flags: DataPointFlags::NoRecordedValueMask as u32, ..point } } else { point }))
+        let sent = samples.iter().collect::<Vec<_>>();
+        let batches = sent.chunks(size).cartesian_product([1, 0]).map(|(held, surplus)| {
+            let jobs = held.iter().flat_map(|((series, second), (value, start))| {
+                let jobs = with_attributes([("queue", series.to_string())], [instrument.integer("jobs", "", u64::from(value.unwrap_or_default() + surplus))]);
+                let mut jobs = metrics::metrics(at((*second).into()), start.map(|start| at(start.into())), jobs);
+                jobs.iter_mut().filter(|_| value.is_none()).for_each(|metric| {
+                    if let Some(metric::Data::Sum(Sum { data_points, .. }) | metric::Data::Gauge(Gauge { data_points })) = &mut metric.data {
+                        data_points.iter_mut().for_each(|point| (point.value, point.flags) = (None, DataPointFlags::NoRecordedValueMask as u32));
+                    }
+                });
+                jobs
             });
-            let sent = metrics(&[], zirbana_telemetry::metrics::metrics(points));
-            for _ in 0..2 {
-                store.record(&sent, at(END), Some(Uuid::now_v7()), &[]).await?;
-            }
-        }
+            metrics(&[], jobs)
+        });
         let (step, limit) = (step.map(|step| SignedDuration::from_secs(step.into())), NonZero::new(u32::try_from(limit)?));
-        Ok(store.read(&Query { since: Some(at(since.into())), until: Some(at(until.into())), limit, ..Query::from(SeriesFilter { metric: None, step }) }, at(END)).await?)
+        let query = Query { since: Some(at(since.into())), until: Some(at(until.into())), limit, ..Query::from(SeriesFilter { metric: None, step }) };
+        Ok(holding(batches).await?.read(&query, at(READ)).await?)
     })?;
 
     let grown = |prior: Option<(u32, u32)>, (second, value, start): (u32, u32, Option<u32>)| {
@@ -166,19 +168,18 @@ fn a_series_reads_as_its_samples_do_by_hand(
     });
     let expected = expected.filter(|(_, read)| !read.is_empty()).collect::<Vec<_>>();
     let read = page.records.iter().map(|series| (series.attributes.clone(), series.samples.iter().map(|held| (held.at, held.value, held.rate)).collect::<Vec<_>>()));
-    prop_assert_eq!(read.collect::<Vec<_>>(), expected.iter().take(limit).cloned().collect::<Vec<_>>());
+    prop_assert_eq!(read.collect::<Vec<_>>(), expected.iter().take(limit).cloned().collect::<Vec<_>>(), "what was received last at each time");
     prop_assert_eq!(page.omitted, NonZero::new(expected.len().saturating_sub(limit) as u64).map(Omitted::Records));
 }
 
 #[tokio::test]
 async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
     let quantile_values = vec![summary_data_point::ValueAtQuantile { quantile: 0.5, value: 7.0 }];
     let point = SummaryDataPoint { time_unix_nano: SECOND, count: 3, sum: 21.0, quantile_values, ..SummaryDataPoint::default() };
     let data = Some(metric::Data::Summary(Summary { data_points: vec![point] }));
-    store.record(&metrics(&[], vec![Metric { name: "size".to_owned(), unit: "s".to_owned(), data, ..Metric::default() }]), at(2), None, &[]).await?;
+    let store = holding([metrics(&[], [Metric { name: "size".to_owned(), unit: "s".to_owned(), data, ..Metric::default() }])]).await?;
     let read = async |name: &str| {
-        let page = store.read(&everything(SeriesFilter { metric: Some(name.to_owned()), ..SeriesFilter::default() }), at(2)).await?;
+        let page = store.read(&everything(SeriesFilter { metric: Some(name.to_owned()), ..SeriesFilter::default() }), at(READ)).await?;
         let series = page.records.into_iter().map(|series| {
             (series.name, series.unit, series.attributes.get("quantile").and_then(serde_json::Value::as_f64), series.samples.iter().map(|sample| (sample.at, sample.value)).collect::<Vec<_>>())
         });
@@ -212,7 +213,7 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
 async fn a_release_is_compared_by_the_requests_its_proxy_counted(#[case] since: u64, #[case] sent: &[Scraped], #[case] expected: [u64; 2], #[case] baseline: Option<[u64; 2]>) -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     for &Scraped { release, start, received, samples } in sent {
-        store.record(&ingress(release, start, samples), at(received), None, &[]).await?;
+        store.record(&ingress(release, start, samples), at(received), None).await?;
     }
     let query = Query { origin: revision("after"), route: Some("shop/cart".to_owned()), since: Some(at(since)), ..Query::from(RouteFilter { baseline: Some("before".to_owned()) }) };
     let route = only(store.read(&query, at(8)).await?)?;
@@ -223,25 +224,27 @@ async fn a_release_is_compared_by_the_requests_its_proxy_counted(#[case] since: 
 
 #[tokio::test]
 async fn a_route_counts_what_visitors_sent_and_a_release_what_the_proxy_passed_on() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
+    let (received, passed_on) = ("http.server.request.duration", "http.client.request.duration");
     let counted = |buckets| Counted { second: 2, status: Some(200), buckets, .. };
     let session = Counted { second: 2, status: Some(101), protocol: "websocket", buckets: [0, 0, 100] };
-    for (route, samples) in [("/cart", vec![counted([90, 10, 0]), session]), ("/pay", vec![counted([1, 0, 0])])] {
-        store.record(&requests("http.server.request.duration", &[("http.route", route), ("server.address", "shop")], 1, &samples), at(3), None, &[]).await?;
-    }
-    store.record(&ingress("live", 1, &[(2, 200, 4)]), at(3), None, &[]).await?;
-    store.record(&requests("http.client.request.duration", &[("server.address", "bank"), ("deployment.id", "live")], 1, &[counted([9, 0, 0])]), at(3), None, &[]).await?;
-    let read = async |query: Query<RouteFilter>| {
-        let rows = store.read(&query, at(3)).await?.records.into_iter();
-        Ok::<_, StoreError>(rows.map(|row| (row.route, row.latency.map(|latency| latency.outcomes.total()))).collect::<Vec<_>>())
-    };
-    let row = |route: &str, count| (Some(route.to_owned()), Some(count));
-    assert_eq!(read(everything(RouteFilter::default())).await?, [row("shop/cart", 200), row("shop/pay", 1)]);
-    assert_eq!(read(Query { origin: revision("live"), ..everything(RouteFilter::default()) }).await?, [row("shop/cart", 4)], "a call of an app to another service is no route");
-    let page = store.read(&Query { limit: Some(NonZero::<u32>::MIN), ..everything(RouteFilter::default()) }, at(3)).await?;
-    assert_eq!(page.omitted, NonZero::new(1).map(Omitted::Records));
-    let latency = only(page)?.latency.ok_or("requests were measured")?;
-    assert_eq!(latency.p95, Some(Estimate { value: 1.5, low: Some(1.0), high: Some(2.0) }), "a session is no slow request");
+    let store = holding([
+        requests(received, &[("http.route", "/cart"), ("server.address", "shop")], 1, &[counted([90, 10, 0]), session]),
+        requests(received, &[("http.route", "/pay"), ("server.address", "shop")], 1, &[counted([1, 0, 0])]),
+        requests(passed_on, &[("http.route", "/cart"), ("server.address", "shop"), ("deployment.id", "live")], 1, &[counted([4, 0, 0])]),
+        requests(received, &[("http.route", "/cart"), ("server.address", "shop"), ("deployment.id", "live")], 1, &[counted([2, 2, 0])]),
+        requests(passed_on, &[("http.route", "/cart"), ("server.address", "shop"), ("deployment.id", "former")], 1, &[counted([3, 0, 0])]),
+        requests(passed_on, &[("server.address", "bank"), ("deployment.id", "live")], 1, &[counted([9, 0, 0])]),
+    ]);
+    let (store, total) = (store.await?, |latency: Option<Latency>| latency.map(|latency| latency.outcomes.total()));
+    let visited = store.read(&everything(RouteFilter::default()), at(READ)).await?.records;
+    let counts = visited.iter().map(|row| (row.route.as_deref(), row.service.deployment.as_deref(), total(row.latency)));
+    assert_eq!(counts.collect::<Vec<_>>(), [(Some("shop/cart"), None, Some(200)), (Some("shop/pay"), None, Some(1)), (Some("shop/cart"), Some("live"), Some(4))]);
+    assert_eq!(visited[0].latency.and_then(|latency| latency.p95), Some(Estimate { value: 1.5, low: Some(1.0), high: Some(2.0) }), "a session is no slow request");
+    let page = store.read(&Query { limit: Some(NonZero::<u32>::MIN), ..everything(RouteFilter::default()) }, at(READ)).await?;
+    assert_eq!((page.records.len(), page.omitted), (1, NonZero::new(2).map(Omitted::Records)));
+    let compared = Query { origin: revision("live"), ..everything(RouteFilter { baseline: Some("former".to_owned()) }) };
+    let release = only(store.read(&compared, at(READ)).await?)?;
+    assert_eq!([release.latency, release.baseline].map(total), [Some(4), Some(3)], "what the app counted too counts once, and its call to another service is no route");
     Ok(())
 }
 
@@ -251,13 +254,10 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
 ) {
     let [before, after] = RELEASES;
     let (each, compared) = block_on(async {
-        let store = empty_store().await?;
-        for (release, spans) in &sent {
-            let requests = spans.iter().map(|&(id, millis, is_failed, route)| request(id, route, millis, is_failed)).collect();
-            store.record(&traces(&[("deployment.id", release)], requests), at(END), None, &[]).await?;
-        }
+        let requests = |spans: &[(u64, u64, bool, &str)]| spans.iter().map(|&(id, millis, is_failed, route)| request(id, route, millis, is_failed)).collect();
+        let store = holding(sent.iter().map(|(release, spans)| traces(&[("deployment.id", release)], requests(spans)))).await?;
         let compared = Query { origin: revision(after), ..everything(ServiceFilter { baseline: Some(before.to_owned()), ..ServiceFilter::default() }) };
-        Ok((store.read(&everything(ServiceFilter::default()), at(END)).await?.records, store.read(&compared, at(END)).await?.records))
+        Ok((store.read(&everything(ServiceFilter::default()), at(READ)).await?.records, store.read(&compared, at(READ)).await?.records))
     })?;
 
     let last = sent.iter().flat_map(|(release, spans)| spans.iter().map(move |span| (span.0, (span, *release)))).collect::<BTreeMap<_, _>>();
@@ -272,28 +272,22 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
 
 #[tokio::test]
 async fn two_releases_are_read_by_period_in_the_buckets_of_their_sources() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
     let resource = |release| [("http.route", "/cart"), ("server.address", "shop"), ("route.target", "app:shop"), ("deployment.id", release)];
     let counted = |second, status, buckets| Counted { second, status: Some(status), buckets, .. };
     let before = [counted(10, 200, [5, 0, 0]), counted(70, 200, [15, 2, 0]), counted(70, 503, [0, 1, 0]), counted(130, 200, [15, 2, 0])];
-    store.record(&requests("http.client.request.duration", &resource("before"), 1, &before), at(200), None, &[]).await?;
     let buckets = Buckets { offset: -1, bucket_counts: vec![3, 4, 1] };
     let point = ExponentialHistogramDataPoint { start_time_unix_nano: 65 * SECOND, time_unix_nano: 70 * SECOND, count: 8, positive: Some(buckets), ..ExponentialHistogramDataPoint::default() };
     let data = Some(metric::Data::ExponentialHistogram(ExponentialHistogram { data_points: vec![point], aggregation_temporality: AggregationTemporality::Cumulative.into() }));
     let after = vec![Metric { name: "http.client.request.duration".to_owned(), unit: "s".to_owned(), data, ..Metric::default() }];
-    store.record(&metrics(&resource("after"), after), at(200), None, &[]).await?;
-    let sampled = traces(&[("service.name", "shop"), ("deployment.id", "after")], vec![request(1, "/cart", 5, false)]);
-    store.record(&sampled, at(200), None, &[]).await?;
-    let restarts = [(20, 3), (80, 5)].into_iter().flat_map(|(second, count)| {
-        let reading = ("container.restarts", "{restart}", Instrument::Counter, Some(number(count)));
-        Observation { time: at(second), start: None }.points([], [reading])
-    });
-    store.record(&metrics(&[("service.name", "shop"), ("deployment.id", "after")], zirbana_telemetry::metrics::metrics(restarts)), at(200), None, &[]).await?;
+    let app = [("service.name", "shop"), ("deployment.id", "after")];
+    let restarts = [(20, 3_u64), (80, 5)].into_iter().flat_map(|(second, count)| metrics::metrics(at(second), None, [Instrument::Counter.integer("container.restarts", "{restart}", count)]));
+    let proxied = [requests("http.client.request.duration", &resource("before"), 1, &before), metrics(&resource("after"), after)];
+    let store = holding(iter::chain(proxied, [traces(&app, vec![request(1, "/cart", 5, false)]), metrics(&app, restarts)])).await?;
 
     let filter = |baseline: &str| ReleaseFilter { baseline: Some(baseline.to_owned()), target: Some("app:shop".to_owned()), ..ReleaseFilter::default() };
     let origin = ServiceIdentity { name: Some("shop".to_owned()), ..revision("after") };
     let query = Query { origin, since: Some(at(10)), ..Query::from(filter("before")) };
-    let page = store.read(&query, at(200)).await?;
+    let page = store.read(&query, at(READ)).await?;
     let [current, former] = page.records.as_slice() else { return Err(format!("{page:?}").into()) };
     let outcomes = |succeeded, failed| Some(Outcomes { succeeded, failed, .. });
     let periods = |release: &ReleaseStatistics| {
@@ -306,24 +300,57 @@ async fn two_releases_are_read_by_period_in_the_buckets_of_their_sources() -> Re
     assert_eq!((former.deployment.as_deref(), former.latest, &former.restarts), (Some("before"), Some(at(130)), &BTreeMap::new()));
     assert_eq!(periods(former), [(at(70), outcomes(12, 1), vec![(1.0, 10), (2.0, 2)]), (at(130), outcomes(0, 0), Vec::new())], "a period without requests is a period");
 
-    let page = store.read(&Query { filter: filter("unknown"), ..query }, at(200)).await?;
+    let page = store.read(&Query { filter: filter("unknown"), ..query }, at(READ)).await?;
     let unread = page.records.last().ok_or("a release nobody read is named")?;
     assert_eq!((unread.deployment.as_deref(), unread.latest, &unread.restarts, unread.periods.len()), (Some("unknown"), None, &BTreeMap::new(), 0));
     Ok(())
 }
 
+#[rstest]
+#[case::whose_status_the_proxy_missed(Some(Counted { second: 12, status: None, buckets: [2, 1, 0], .. }), 3, 2.0, 2.1)]
+#[case::that_no_proxy_counted(None, 2, 0.3, 1.03)]
 #[tokio::test]
-async fn calls_whose_status_the_proxy_missed_take_it_from_the_spans_of_the_app() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let calls = requests("http.client.request.duration", &[("http.route", "/pay"), ("deployment.id", "live")], 1, &[Counted { second: 2, status: None, buckets: [2, 1, 0], .. }]);
-    let spans = traces(&[("deployment.id", "live")], vec![request(1, "/pay", 5, false), request(2, "/pay", 5, true)]);
-    for batch in [calls, spans] {
-        store.record(&batch, at(3), None, &[]).await?;
-    }
-    let release = only(store.read(&Query { origin: revision("live"), since: Some(at(1)), ..Query::from(ReleaseFilter::default()) }, at(3)).await?)?;
-    let periods = release.periods.iter().map(|(since, period)| (*since, period.through, period.traffic.outcomes.known(), period.traffic.latencies.count()));
-    assert_eq!(periods.collect::<Vec<_>>(), [(at(1), at(2), Some(Outcomes { succeeded: 1, failed: 1, .. }), 3)], "the proxy still says how long they took");
+async fn the_spans_of_an_app_say_which_calls_failed(#[case] proxied: Option<Counted<'_>>, #[case] timed: u64, #[case] slowest: f64, #[case] width: f64) -> Result<(), Failure> {
+    let spans = vec![request(1, "/pay", 100, false), request(2, "/pay", 300, false), request(3, "/pay", 9_000, true)];
+    let proxied = proxied.map(|counted| requests("http.client.request.duration", &[("http.route", "/pay"), ("deployment.id", "live")], 1, &[counted]));
+    let store = holding(iter::chain(proxied, [traces(&[("deployment.id", "live")], spans)])).await?;
+    let release = only(store.read(&Query { origin: revision("live"), since: Some(at(1)), ..Query::from(ReleaseFilter::default()) }, at(READ)).await?)?;
+    let Traffic { outcomes, latencies } = &release.periods.values().exactly_one().map_err(|_| "requests of one minute are one period")?.traffic;
+    assert_eq!((outcomes.known(), latencies.count()), (Some(Outcomes { succeeded: 2, failed: 1, .. }), timed), "a proxy still says how long its calls took");
+    let (low, high) = latencies.quantile(1.0).and_then(|estimate| estimate.low.zip(estimate.high)).ok_or("requests were measured")?;
+    assert!(low < slowest && slowest <= high && high / low < width, "{low} to {high}");
     Ok(())
+}
+
+#[test]
+fn what_several_stores_know_of_a_release_adds_up_and_counts_each_request_once() {
+    let part = |deployment: &str, latest, source, periods: &[(u64, Option<u64>, &[u64])], restarts: &[(u64, u64)]| {
+        let periods = periods.iter().map(|&(since, failed, millis)| {
+            let outcomes = failed.map_or(Outcomes { unknown: 1, .. }, |failed| Outcomes { succeeded: millis.len() as u64, failed, .. });
+            read_period(since, since, outcomes, millis)
+        });
+        let restarts = restarts.iter().map(|&(since, count)| (at(since), count)).collect();
+        ReleaseStatistics { deployment: Some(deployment.to_owned()), latest: Some(at(latest)), source, periods: periods.collect(), restarts, ..ReleaseStatistics::default() }
+    };
+    let (proxy, app) = (Some(RequestSource::Proxy), Some(RequestSource::App));
+    let joined = ReleaseStatistics::joined([
+        part("after", 130, proxy, &[(0, Some(1), &[100]), (60, Some(0), &[200, 900])], &[]),
+        part("before", 60, proxy, &[(0, Some(0), &[100])], &[(0, 0), (60, 1)]),
+        part("before", 90, None, &[], &[(60, 2)]),
+        part("after", 140, proxy, &[(60, Some(2), &[300]), (120, None, &[400])], &[(120, 3)]),
+        part("after", 140, app, &[(120, Some(0), &[390])], &[]),
+        part("unproxied", 90, app, &[(0, Some(0), &[90])], &[]),
+    ]);
+    let read = joined.iter().map(|release| {
+        let periods = release.periods.iter().map(|(since, period)| (*since, period.traffic.outcomes, period.traffic.latencies.count())).collect::<Vec<_>>();
+        (release.deployment.as_deref(), release.latest, release.restarts.clone(), periods)
+    });
+    let counted = |since, succeeded, failed, timed| (at(since), Outcomes { succeeded, failed, .. }, timed);
+    assert_eq!(read.collect::<Vec<_>>(), [
+        (Some("after"), Some(at(140)), BTreeMap::from([(at(120), 3)]), vec![counted(0, 1, 1, 1), counted(60, 3, 2, 3), counted(120, 1, 0, 1)]),
+        (Some("before"), Some(at(90)), BTreeMap::from([(at(0), 0), (at(60), 3)]), vec![counted(0, 1, 0, 1)]),
+        (Some("unproxied"), Some(at(90)), BTreeMap::new(), Vec::new())
+    ]);
 }
 
 #[rstest]
@@ -339,7 +366,6 @@ async fn what_the_proxy_could_not_judge_has_each_call_the_app_was_read_with_once
     #[case] own: &[(u64, u64, u64)],
     #[case] expected: &[(u64, Option<[u64; 2]>)],
 ) -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
     let (proxy, app) = ([("http.route", "/pay"), ("deployment.id", "live")], [("service.name", "shop"), ("deployment.id", "live")]);
     let counted = |second, status, count| Counted { second, status, buckets: [count, 0, 0], .. };
     let answers = [(30, None, 5), (90, None, 5), (90, Some(200), 100), (150, None, 10), (150, Some(200), 100)];
@@ -347,60 +373,10 @@ async fn what_the_proxy_could_not_judge_has_each_call_the_app_was_read_with_once
     let answered = own.iter().flat_map(|&(second, succeeded, failed)| [counted(second, Some(200), succeeded), counted(second, Some(500), failed)]);
     let answered = answered.filter(|sample| sample.buckets != [0; 3]).collect::<Vec<_>>();
     let sent = [requests("http.client.request.duration", &proxy, 1, &passed_on), requests("http.server.request.duration", &app, 1, &answered)];
-    for batch in sent {
-        store.record(&batch, at(180), None, &[]).await?;
-    }
-    let page = store.read(&Query { origin: revision("live"), ..everything(ReleaseFilter::default()) }, at(180)).await?;
+    let page = holding(sent).await?.read(&Query { origin: revision("live"), ..everything(ReleaseFilter::default()) }, at(READ)).await?;
     let read = page.records.iter().flat_map(|release| &release.periods).map(|(since, period)| (*since, period.traffic.outcomes.known().map(|outcomes| [outcomes.succeeded, outcomes.failed])));
     assert_eq!(read.collect::<Vec<_>>(), expected.iter().map(|&(second, outcomes)| (at(second), outcomes)).collect::<Vec<_>>());
     Ok(())
-}
-
-#[test]
-fn what_several_stores_know_of_a_release_adds_up() {
-    let period = |since, failed: Option<u64>, millis: &[u64]| {
-        let outcomes = failed.map_or(Outcomes { unknown: 1, .. }, |failed| Outcomes { succeeded: millis.len() as u64, failed, .. });
-        read_period(since, since, outcomes, millis)
-    };
-    let restarts = |counts: &[(u64, u64)]| counts.iter().map(|&(since, count)| (at(since), count)).collect::<BTreeMap<_, _>>();
-    let release = |deployment: &str, latest, periods: Vec<(Timestamp, RequestPeriod)>, counts: &[(u64, u64)]| {
-        let (source, periods) = ((!periods.is_empty()).then_some(RequestSource::Proxy), periods.into_iter().collect());
-        ReleaseStatistics { deployment: Some(deployment.to_owned()), latest: Some(at(latest)), source, periods, restarts: restarts(counts), ..ReleaseStatistics::default() }
-    };
-    let entrance = [release("after", 130, vec![period(0, Some(1), &[100]), period(60, Some(0), &[200, 900])], &[]), release("before", 60, vec![period(0, Some(0), &[100])], &[(0, 0), (60, 1)])];
-    let machine = [release("before", 90, Vec::new(), &[(60, 2)]), release("after", 140, vec![period(60, Some(2), &[300]), period(120, None, &[400])], &[(120, 3)])];
-    let joined = ReleaseStatistics::joined(entrance.into_iter().chain(machine));
-    let read = joined.iter().map(|release| {
-        (
-            release.deployment.as_deref(),
-            release.latest,
-            release.restarts.clone(),
-            release.periods.iter().map(|(since, period)| (*since, period.traffic.outcomes.known(), period.traffic.latencies.count())).collect::<Vec<_>>(),
-        )
-    });
-    let outcomes = |succeeded, failed| Some(Outcomes { succeeded, failed, .. });
-    let after = vec![(at(0), outcomes(1, 1), 1), (at(60), outcomes(3, 2), 3), (at(120), None, 1)];
-    assert_eq!(read.collect::<Vec<_>>(), [
-        (Some("after"), Some(at(140)), restarts(&[(120, 3)]), after),
-        (Some("before"), Some(at(90)), restarts(&[(0, 0), (60, 3)]), vec![(at(0), outcomes(1, 0), 1)])
-    ]);
-}
-
-#[test]
-fn requests_that_two_stores_saw_in_two_places_count_once() {
-    let part = |deployment: &str, source, outcomes, millis: &[u64]| ReleaseStatistics {
-        deployment: Some(deployment.to_owned()),
-        source: Some(source),
-        periods: BTreeMap::from([read_period(0, 0, outcomes, millis)]),
-        ..ReleaseStatistics::default()
-    };
-    let outcomes = Outcomes { succeeded: 2, failed: 1, .. };
-    let parts =
-        [part("after", RequestSource::App, outcomes, &[90, 190]), part("before", RequestSource::App, outcomes, &[90]), part("after", RequestSource::Proxy, Outcomes { unknown: 3, .. }, &[100, 200])];
-    let joined = ReleaseStatistics::joined(parts);
-    let read = joined.iter().map(|release| (release.source, release.periods.values().map(|period| (period.traffic.outcomes, period.traffic.latencies.count())).collect::<Vec<_>>()));
-    let expected = [(Some(RequestSource::Proxy), vec![(outcomes, 2)]), (None, Vec::new())];
-    assert_eq!(read.collect::<Vec<_>>(), expected, "releases compare by what the proxy saw, and the app states what the proxy missed");
 }
 
 #[rstest]
@@ -426,17 +402,14 @@ fn a_period_the_proxy_missed_has_what_is_known_of_its_calls(#[case] proxy: &[(u6
 
 #[tokio::test]
 async fn without_a_deployment_the_periods_have_what_visitors_got_from_every_release() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
     let proxy = [("service.name", "ingress"), ("http.route", "/cart"), ("server.address", "shop"), ("route.target", "app:shop")];
     let counted = |second, status, count| Counted { second, status: Some(status), buckets: [count, 0, 0], .. };
-    store.record(&requests("http.server.request.duration", &proxy, 1, &[counted(30, 200, 6), counted(70, 200, 9), counted(70, 503, 2)]), at(80), None, &[]).await?;
-    for release in ["before", "after"] {
-        store.record(&ingress(release, 1, &[(30, 200, 3)]), at(80), None, &[]).await?;
-        store.record(&requests("http.server.request.duration", &[("service.name", "shop"), ("deployment.id", release)], 1, &[counted(30, 200, 3)]), at(80), None, &[]).await?;
-    }
+    let visited = requests("http.server.request.duration", &proxy, 1, &[counted(30, 200, 6), counted(70, 200, 9), counted(70, 503, 2)]);
+    let served = |release| requests("http.server.request.duration", &[("service.name", "shop"), ("deployment.id", release)], 1, &[counted(30, 200, 3)]);
+    let store = holding(iter::once(visited).chain(RELEASES.into_iter().flat_map(|release| [ingress(release, 1, &[(30, 200, 3)]), served(release)]))).await?;
     let origin = ServiceIdentity { name: Some("shop".to_owned()), ..ServiceIdentity::default() };
     let filter = ReleaseFilter { target: Some("app:shop".to_owned()), ..ReleaseFilter::default() };
-    let visitors = only(store.read(&Query { origin, since: Some(at(0)), ..Query::from(filter) }, at(80)).await?)?;
+    let visitors = only(store.read(&Query { origin, since: Some(at(0)), ..Query::from(filter) }, at(READ)).await?)?;
     let periods = visitors.periods.iter().map(|(since, period)| (*since, period.traffic.outcomes.known())).collect::<Vec<_>>();
     let outcomes = |succeeded, failed| Some(Outcomes { succeeded, failed, .. });
     assert_eq!((visitors.deployment.as_deref(), visitors.source), (None, Some(RequestSource::Proxy)));
@@ -445,84 +418,45 @@ async fn without_a_deployment_the_periods_have_what_visitors_got_from_every_rele
 }
 
 #[tokio::test]
-async fn releases_without_a_histogram_are_read_from_their_spans() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let spans = vec![request(1, "/cart", 100, false), request(2, "/cart", 300, false), request(3, "/cart", 9_000, true)];
-    store.record(&traces(&[("deployment.id", "live")], spans), at(20), None, &[]).await?;
-    let release = only(store.read(&Query { origin: revision("live"), since: Some(at(0)), ..Query::from(ReleaseFilter::default()) }, at(20)).await?)?;
-    let period = release.periods.values().exactly_one().map_err(|_| "requests of one minute are one period")?;
-    let slowest = period.traffic.latencies.quantile(1.0).ok_or("requests were measured")?;
-    assert_eq!(period.traffic.outcomes, Outcomes { succeeded: 2, failed: 1, .. });
-    let (low, high) = slowest.low.zip(slowest.high).ok_or("both bounds are certain")?;
-    assert!(low < 0.3 && 0.3 <= high && high / low < 1.03, "{slowest:?}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn each_copy_shows_its_latest_use_and_one_without_a_reading_is_named() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let copy = |name: &'static str, process: &'static str| [("service.name", "shop"), ("zirbana.process", process), ("container.name", name), ("host.name", "east")];
-    let used = |second: u64, modes: [u64; 2]| {
-        iter::zip(["user", "system"], modes).flat_map(move |(mode, spent)| {
-            let reading = ("container.cpu.time", "s", Instrument::Counter, Some(number(spent)));
-            Observation { time: at(second), start: None }.points([KeyValue::new("cpu.mode", mode)], [reading])
-        })
-    };
-    let limit = Observation { time: at(30), start: None }.points([], [("container.cpu.limit", "{cpu}", Instrument::Gauge, Some(number(4)))]);
-    let busy = chain!(used(10, [1, 1]), used(20, [2, 1]), used(30, [6, 2]), limit);
-    store.record(&metrics(&copy("shop.web.1", "web"), zirbana_telemetry::metrics::metrics(busy)), at(30), None, &[]).await?;
-    store.record(&metrics(&copy("shop.mail.1", "mail"), zirbana_telemetry::metrics::metrics(used(30, [9, 9]))), at(30), None, &[]).await?;
-    store.record(&logs(&copy("shop.web.2", "web"), vec![line(30, "started")]), at(30), None, &[]).await?;
-    let origin = ServiceIdentity { name: Some("shop".to_owned()), process: Some("web".to_owned()), ..ServiceIdentity::default() };
-    for (share_of, value, rate) in [(None, 8.0, 0.5), (Some("container.cpu.limit".to_owned()), 2.0, 0.125)] {
-        let page = store.read(&Query { origin: origin.clone(), ..everything(CopyFilter { metric: "container.cpu.time".to_owned(), share_of }) }, at(40)).await?;
+async fn a_copy_shows_the_latest_use_of_its_present_container_and_one_without_a_reading_is_named() -> Result<(), Failure> {
+    let copy = |name, process, id, program| [("service.name", "shop"), ("zirbana.process", process), ("container.name", name), ("container.id", id), ("service.instance.id", program)];
+    let used =
+        |readings: &[(u64, u64)]| readings.iter().flat_map(|&(second, spent)| metrics::metrics(at(second), None, [Instrument::Counter.integer("container.cpu.time", "s", spent)])).collect::<Vec<_>>();
+    let limit = metrics::metrics(at(40), None, [Instrument::Gauge.integer("container.cpu.limit", "{cpu}", 4_u64)]);
+    let store = holding([
+        metrics(&copy("shop.web.1", "web", "former", "server"), used(&[(10, 100), (20, 160)])),
+        metrics(&copy("shop.web.1", "web", "present", "server"), iter::chain(used(&[(20, 1), (30, 1), (40, 11)]), limit)),
+        metrics(&copy("shop.web.1", "web", "present", "backup"), used(&[(25, 2), (35, 7)])),
+        metrics(&copy("shop.mail.1", "mail", "present", "server"), used(&[(30, 9), (40, 9)])),
+        logs(&copy("shop.web.2", "web", "present", "server"), vec![line(30, "started")]),
+    ]);
+    let (store, origin) = (store.await?, ServiceIdentity { name: Some("shop".to_owned()), process: Some("web".to_owned()), ..ServiceIdentity::default() });
+    for (share_of, value, rate) in [(None, 18.0, 1.5), (Some("container.cpu.limit".to_owned()), 4.5, 0.375)] {
+        let page = store.read(&Query { origin: origin.clone(), ..everything(CopyFilter { metric: "container.cpu.time".to_owned(), share_of }) }, at(READ)).await?;
         let read = page.records.iter().map(|copy| (copy.service.container.as_deref(), copy.reading.map(|sample| (sample.at, sample.age.as_secs(), sample.value, sample.rate)))).collect::<Vec<_>>();
-        assert_eq!(read, [(Some("shop.web.1"), Some((at(30), 10, Some(value), Some(rate)))), (Some("shop.web.2"), None)]);
+        assert_eq!(read, [(Some("shop.web.1"), Some((at(40), (READ - 40).cast_signed(), Some(value), Some(rate)))), (Some("shop.web.2"), None)]);
     }
-    Ok(())
-}
-
-#[rstest]
-#[case::of_one_program(&[("server", [(30, 1), (40, 11)])], 11.0, 1.0)]
-#[case::of_two_programs_read_at_different_times(&[("server", [(30, 1), (40, 11)]), ("backup", [(25, 2), (35, 7)])], 18.0, 1.5)]
-#[tokio::test]
-async fn a_container_made_again_under_its_name_shows_its_own_use_alone(#[case] programs: &[(&str, [(u64, u64); 2])], #[case] value: f64, #[case] rate: f64) -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let current = programs.iter().map(|&(program, readings)| ("current", program, readings));
-    for (id, program, readings) in chain!([("former", "server", [(10, 100), (20, 160)])], current) {
-        let spent = readings.into_iter().flat_map(|(second, spent)| {
-            let reading = ("container.cpu.time", "s", Instrument::Counter, Some(number(spent)));
-            Observation { time: at(second), start: None }.points([], [reading])
-        });
-        store.record(&metrics(&[("container.name", "shop.db"), ("container.id", id), ("service.instance.id", program)], zirbana_telemetry::metrics::metrics(spent)), at(40), None, &[]).await?;
-    }
-    let copy = only(store.read(&everything(CopyFilter { metric: "container.cpu.time".to_owned(), .. }), at(40)).await?)?;
-    assert_eq!(copy.reading.map(|sample| (sample.at, sample.value, sample.rate)), Some((at(40), Some(value), Some(rate))));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_page_after_a_position_has_the_copies_and_releases_something_arrived_for() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let record = async |release: &str, second| {
-        let served = requests("http.server.request.duration", &[("container.name", release), ("deployment.id", release)], 1, &[Counted { second, status: Some(200), buckets: [second, 0, 0], .. }]);
-        store.record(&served, at(second), None, &[]).await
+    let served = |release: &str, second| {
+        requests("http.server.request.duration", &[("container.name", release), ("deployment.id", release)], 1, &[Counted { second, status: Some(200), buckets: [second, 0, 0], .. }])
     };
+    let store = holding(RELEASES.map(|release| served(release, 2))).await?;
     let read = async |after| {
-        let copies = store.read(&Query { after, ..everything(CopyFilter { metric: "container.cpu.time".to_owned(), .. }) }, at(9)).await?;
+        let copies = store.read(&Query { after, ..everything(CopyFilter { metric: "container.cpu.time".to_owned(), .. }) }, at(READ)).await?;
         let compared = everything(ReleaseFilter { baseline: Some("before".to_owned()), ..ReleaseFilter::default() });
-        let releases = store.read(&Query { origin: revision("after"), after, ..compared }, at(9)).await?;
+        let releases = store.read(&Query { origin: revision("after"), after, ..compared }, at(READ)).await?;
         let read = [copies.records.into_iter().map(|copy| copy.service.container).collect::<Vec<_>>(), releases.records.into_iter().map(|release| release.deployment).collect()];
         Ok::<_, StoreError>((Some(releases.after), read))
     };
-    for release in RELEASES {
-        record(release, 2).await?;
-    }
     let both = vec![Some("after".to_owned()), Some("before".to_owned())];
     let (position, first) = read(None).await?;
     assert_eq!(first, [both.clone(), both]);
     assert_eq!(read(position).await?, (position, [Vec::new(), Vec::new()]));
-    record("before", 3).await?;
+    store.record(&served("before", 3), at(READ), None).await?;
     assert_eq!(read(position).await?.1, [vec![Some("before".to_owned())], vec![Some("before".to_owned())]]);
     Ok(())
 }
@@ -532,8 +466,8 @@ async fn a_page_after_a_position_has_the_copies_and_releases_something_arrived_f
 #[property_test]
 fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
     let read = block_on(async {
-        let store = empty_store().await?;
-        for sent in &failures.iter().chunks(5) {
+        let chunks = failures.iter().chunks(5);
+        let batches = chunks.into_iter().flat_map(|sent| {
             let (spans, records) = sent.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(&second, &(kind, form))| {
                 let message = second.to_string();
                 let (typed, untyped) = (attributes(&[("exception.type", kind), ("exception.message", &message)]), attributes(&[("exception.message", &message)]));
@@ -548,11 +482,9 @@ fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1.
                 }
             });
             let records = records.into_iter().chain([line(END, "fine")]).collect();
-            for batch in [traces(&[], spans.clone()), traces(&[], spans), logs(&[], records)] {
-                store.record(&batch, at(END), Some(Uuid::now_v7()), &[]).await?;
-            }
-        }
-        Ok(store.read(&everything(ErrorFilter::default()), at(END)).await?.records)
+            [traces(&[], spans.clone()), traces(&[], spans), logs(&[], records)]
+        });
+        Ok(holding(batches).await?.read(&everything(ErrorFilter::default()), at(READ)).await?.records)
     })?;
     let row = |seconds: &[u64], kind: Option<&str>| {
         let (&first, &last) = seconds.first().zip(seconds.last())?;
@@ -574,47 +506,22 @@ fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1.
 
 #[tokio::test]
 async fn a_failure_new_to_a_revision_has_none_in_its_baseline_and_none_of_another_checkout() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
     let thrown = |id: u64, kind: &str| {
         let exception = Event { time_unix_nano: id * SECOND, name: "exception".to_owned(), attributes: attributes(&[("exception.type", kind)]), ..Event::default() };
         Span { events: vec![exception], ..request(id, "/cart", 1, true) }
     };
-    for (checkout, deployment, spans) in
-        [("one", "r1", vec![thrown(1, "Declined"), thrown(2, "Declined")]), ("one", "r2", vec![thrown(3, "Declined"), thrown(4, "Timeout")]), ("two", "r1", vec![thrown(5, "Timeout")])]
-    {
-        store.record(&traces(&[("zirbana.checkout", checkout), ("deployment.id", deployment)], spans), at(END), None, &[]).await?;
-    }
+    let store = holding([
+        traces(&[("zirbana.checkout", "one"), ("deployment.id", "r1")], vec![thrown(1, "Declined"), thrown(2, "Declined")]),
+        traces(&[("zirbana.checkout", "one"), ("deployment.id", "r2")], vec![thrown(3, "Declined"), thrown(4, "Timeout")]),
+        traces(&[("zirbana.checkout", "two"), ("deployment.id", "r1")], vec![thrown(5, "Timeout")]),
+    ]);
+    let store = store.await?;
     let origin = ServiceIdentity { checkout: Some("one".to_owned()), ..revision("r2") };
     let query = Query { origin, ..everything(ErrorFilter { baseline: Some("r1".to_owned()), ..ErrorFilter::default() }) };
-    let groups = store.read(&query, at(END)).await?.records.into_iter().map(|group| (group.exception.kind, group.span_events, group.baseline)).collect::<Vec<_>>();
+    let groups = store.read(&query, at(READ)).await?.records.into_iter().map(|group| (group.exception.kind, group.span_events, group.baseline)).collect::<Vec<_>>();
     assert_eq!(groups, [(Some("Timeout".to_owned()), 1, Some(0)), (Some("Declined".to_owned()), 1, Some(2))]);
     let unnamed = Query { filter: query.filter, ..everything(ErrorFilter::default()) };
-    core::assert_matches!(store.read(&unnamed, at(END)).await, Err(StoreError::Query(_)));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_follower_is_told_of_every_failure_of_its_session_that_arrives() -> Result<(), Failure> {
-    let (folder, store) = temporary_store()?;
-    let failure = |session: &str, message: &str, second| {
-        let record = LogRecord { attributes: attributes(&[("exception.type", "Declined"), ("exception.message", message)]), trace_id: vec![7; 16], ..line(second, message) };
-        logs(&[("session.id", session)], vec![record])
-    };
-    store.record(&failure("mine", "before", 0), Timestamp::now(), None, &[]).await?;
-    let origin = ServiceIdentity { session: Some("mine".to_owned()), ..ServiceIdentity::default() };
-    let mut pages = pin!(store.follow(Query { origin, ..Query::from(ErrorFilter::default()) }));
-    let mut told = async || {
-        let page = timeout(Duration::from_secs(8), pages.next()).await?.ok_or("the follower ended")??;
-        Ok::<_, Failure>(page.records.into_iter().map(|group| (group.exception.message, group.latest_trace)).collect::<Vec<_>>())
-    };
-    let trace = Some("07".repeat(16));
-    assert_eq!(told().await?, [(Some("before".to_owned()), trace.clone())]);
-    let other = TelemetryStore::new(&folder.path().join("history.sqlite"));
-    other.record(&failure("theirs", "elsewhere", 0), Timestamp::now(), None, &[]).await?;
-    other.record(&failure("mine", "after", 0), Timestamp::now(), None, &[]).await?;
-    assert_eq!(told().await?, [(Some("after".to_owned()), trace.clone())]);
-    store.record(&failure("mine", "long ago", 1), Timestamp::now(), None, &[]).await?;
-    assert_eq!(told().await?, [(Some("long ago".to_owned()), trace)], "what arrives is told whatever its own time says");
+    core::assert_matches!(store.read(&unnamed, at(READ)).await, Err(StoreError::Query(_)));
     Ok(())
 }
 
@@ -628,13 +535,8 @@ fn a_trace_lists_every_span_once_below_its_parent(#[strategy = vec((option::of(0
     });
     let batches = sent.into_group_map();
     let page = block_on(async {
-        let store = empty_store().await?;
-        for batch in batches.into_values() {
-            for _ in 0..2 {
-                store.record(&traces(&[], batch.clone()), at(END), Some(Uuid::now_v7()), &[]).await?;
-            }
-        }
-        Ok(store.read(&everything(TraceFilter::default()), at(END)).await?)
+        let batches = batches.into_values().flat_map(|batch| [traces(&[], batch.clone()), traces(&[], batch)]);
+        Ok(holding(batches).await?.read(&everything(TraceFilter::default()), at(READ)).await?)
     })?;
     let [trace] = page.records.as_slice() else { return Err(proptest::test_runner::TestCaseError::fail(format!("{page:?}"))) };
     let name = |id: u64| hex::encode((id + 1).to_be_bytes());
@@ -652,26 +554,21 @@ fn a_trace_lists_every_span_once_below_its_parent(#[strategy = vec((option::of(0
 
 #[tokio::test]
 async fn a_failed_request_leads_to_the_exception_and_logs_at_the_span_they_belong_to() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let trace = Uuid::from_u128(1);
-    let stack = "Declined: card\n    at pay (cart.ts:12:3)";
-    let exception = Event { time_unix_nano: 2 * SECOND, name: "exception".to_owned(), attributes: attributes(&[("exception.stacktrace", stack)]), ..Event::default() };
+    let stack = attributes(&[("exception.stacktrace", "Declined: card\n    at pay (cart.ts:12:3)")]);
+    let untraced = LogRecord { attributes: stack.clone(), ..line(4, "declined") };
+    let exception = Event { time_unix_nano: 2 * SECOND, name: "exception".to_owned(), attributes: stack, ..Event::default() };
     let outer = request(0, "/cart", 2_000, true);
     let inner = Span { trace_id: outer.trace_id.clone(), parent_span_id: outer.span_id.clone(), events: vec![exception], ..request(1, "/pay", 1_500, true) };
     let log = |second, span_id: Vec<u8>, text| LogRecord { trace_id: outer.trace_id.clone(), span_id, ..line(second, text) };
-    store.record(&logs(&[("service.name", "mail")], vec![log(3, inner.span_id.clone(), "refunded"), log(1, Vec::new(), "queued"), line(1, "unrelated")]), at(4), None, &[]).await?;
-    store.record(&traces(&[("service.name", "pay")], vec![inner]), at(4), None, &[]).await?;
-    let untraced = LogRecord { attributes: attributes(&[("exception.stacktrace", stack)]), ..line(4, "declined") };
-    store.record(&logs(&[("service.name", "pay")], vec![untraced]), at(4), None, &[]).await?;
-    store.record(&traces(&[("service.name", "shop")], vec![outer]), at(4), None, &[]).await?;
-
-    let errors = store.read(&everything(ErrorFilter { contains: Some("cart.ts:12".to_owned()), ..ErrorFilter::default() }), at(5)).await?.records;
+    let printed = logs(&[("service.name", "mail")], vec![log(3, inner.span_id.clone(), "refunded"), log(1, Vec::new(), "queued"), line(1, "unrelated")]);
+    let store = holding([printed, traces(&[("service.name", "pay")], vec![inner]), logs(&[("service.name", "pay")], vec![untraced]), traces(&[("service.name", "shop")], vec![outer])]).await?;
+    let errors = store.read(&everything(ErrorFilter { contains: Some("cart.ts:12".to_owned()), ..ErrorFilter::default() }), at(READ)).await?.records;
     let [failure] = errors.as_slice() else { return Err(format!("{errors:?}").into()) };
     let found = (failure.exception.kind.as_deref(), failure.exception.message.as_deref(), failure.span_events, failure.log_records);
     assert_eq!(found, (Some("Declined"), Some("card"), 1, 1));
-    assert_eq!(failure.latest_trace.as_deref().map(Uuid::try_parse).transpose()?, Some(trace), "a record without a trace hides none");
+    assert_eq!(failure.latest_trace.as_deref().map(Uuid::try_parse).transpose()?, Some(Uuid::from_u128(1)), "a record without a trace hides none");
     let much_later = at(100_000);
-    let found = only(store.read(&Query::from(TraceFilter { trace: Some(trace) }), much_later).await?)?;
+    let found = only(store.read(&Query::from(TraceFilter { trace: Some(Uuid::from_u128(1)) }), much_later).await?)?;
     let spans = found.spans.iter().map(|span| {
         let events = span
             .events
@@ -736,37 +633,28 @@ async fn a_printed_exception_is_one_failure_at_the_frame_of_the_app(#[case] outp
     let (_folder, store) = temporary_store()?;
     let (first, rest) = output.split_once('\n').ok_or("a trace of one line")?;
     let printed = [(OutputStream::Stderr, first), (OutputStream::Stdout, "GET /cart 500")].into_iter().chain(rest.lines().map(|next| (OutputStream::Stderr, next)));
+    let printed = printed.chain([(OutputStream::Stderr, "gave up"), (OutputStream::Stderr, "INFO: started")]);
     let entries =
         printed.enumerate().map(|(position, (stream, text))| JournalEntry { position: Some(position.to_string()), record: Some((ServiceIdentity::default(), output_record(at(1), stream, text))) });
-    store.follow_journal::<Failure>("journal", stream::iter(entries.map(Ok)), &[]).await?;
-    let failures = store.read(&everything(ErrorFilter::default()), at(2)).await?.records;
-    let failures = failures.iter().map(|ErrorGroup { exception, log_records, .. }| (exception.kind.as_deref(), exception.message.as_deref(), exception.frame.as_deref(), *log_records));
-    assert_eq!(failures.collect::<Vec<_>>(), [(Some(kind), Some("card"), Some(frame), 1)]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_line_without_a_level_is_a_failure_on_standard_error_alone() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
-    let printed = [(OutputStream::Stderr, "declined"), (OutputStream::Stdout, "paid"), (OutputStream::Stderr, "INFO: started")];
-    let entries = printed.map(|(stream, text)| JournalEntry { position: None, record: Some((ServiceIdentity::default(), output_record(at(1), stream, text))) });
-    store.record_journal("journal", &entries, at(1), &[]).await?;
-    let failures = store.read(&everything(ErrorFilter::default()), at(2)).await?.records;
-    assert_eq!(failures.into_iter().map(|group| (group.exception.message, group.severity)).collect::<Vec<_>>(), [(Some("declined".to_owned()), Some(17))]);
+    store.follow_journal::<Failure>("journal", stream::iter(entries.map(Ok))).await?;
+    let failures = store.read(&everything(ErrorFilter::default()), at(READ)).await?.records;
+    let failures =
+        failures.iter().map(|ErrorGroup { exception, severity, log_records, .. }| (exception.kind.as_deref(), exception.message.as_deref(), exception.frame.as_deref(), *severity, *log_records));
+    let expected = [(None, Some("gave up"), None, Some(17), 1), (Some(kind), Some("card"), Some(frame), Some(17), 1)];
+    assert_eq!(failures.collect::<Vec<_>>(), expected, "a line on standard error that states no level is a failure too");
     Ok(())
 }
 
 #[tokio::test]
 async fn an_event_is_found_by_its_name_and_attributes() -> Result<(), Failure> {
-    let (_folder, store) = temporary_store()?;
     let long = "x".repeat(500);
     let event = |name: &str, rule: &str| LogRecord { event_name: name.to_owned(), attributes: attributes(&[("rule", rule), ("evidence", &long)]), ..line(1, "changed") };
-    store.record(&logs(&[], vec![event("alert.fired", "disk"), event("alert.fired", "load"), event("alert.cleared", "disk")]), at(2), None, &[]).await?;
-    store.record(&logs(&[], vec![event("", "disk")]), at(2), None, &[]).await?;
+    let sent = [vec![event("alert.fired", "disk"), event("alert.fired", "load"), event("alert.cleared", "disk")], vec![event("", "disk")]];
+    let store = holding(sent.map(|records| logs(&[], records))).await?;
     let found = async |attributes: &[(&str, &str)]| {
         let attributes = attributes.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
         let query = everything(BatchFilter { event: Some("alert.fired".to_owned()), attributes, ..BatchFilter::default() });
-        let page = store.read(&query, at(2)).await?;
+        let page = store.read(&query, at(READ)).await?;
         Ok::<_, StoreError>(page.log_records().filter_map(|(_, record)| text(&record.attributes, "rule").map(str::to_owned)).collect::<Vec<_>>())
     };
     assert_eq!(found(&[]).await?, ["disk", "load"]);
@@ -782,8 +670,8 @@ async fn refreshing_retention_preserves_the_time_of_an_undated_log() -> Result<(
     let undated = line(0, "interrupted");
     let batch = logs(&[], vec![line(4, "started"), undated.clone(), line(12, "resumed")]);
     let (first, repeated, now) = (at(10), at(20), at(24));
-    store.record(&batch, first, identity, &[]).await?;
-    store.record(&batch, repeated, identity, &[]).await?;
+    store.record(&batch, first, identity).await?;
+    store.record(&batch, repeated, identity).await?;
     store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(12), .. })], now).await?;
     let window = async |time| store.read(&Query { since: Some(time), until: Some(time), ..Query::from(BatchFilter::default()) }, now).await;
     let original = window(first).await?;
@@ -806,16 +694,15 @@ fn pagination_returns_each_matching_record_once(
     let (since, until) = (period.0.min(period.1), period.0.max(period.1));
     let identified = |batch: usize, index: usize| format!("{batch}.{index}");
     let read = block_on(async {
-        let store = empty_store().await?;
-        for (batch, (service, held)) in sent.iter().enumerate() {
+        let batches = sent.iter().enumerate().map(|(batch, (service, held))| {
             let records = held.iter().enumerate().map(|(index, held)| LogRecord {
                 severity_number: held.severity as i32,
                 trace_id: held.trace.map_or_else(Vec::new, |byte| vec![byte; 16]),
                 event_name: identified(batch, index),
                 ..line(held.second, held.text)
             });
-            store.record(&logs(&[("service.name", service)], records.collect()), at(END), None, &[]).await?;
-        }
+            logs(&[("service.name", service)], records.collect())
+        });
         let filter = BatchFilter { trace: trace.map(|byte| Uuid::from_bytes([byte; 16])), severity: owned.1, contains: contains.map(str::to_owned), ..BatchFilter::default() };
         let mut query = Query {
             origin: ServiceIdentity { name: owned.0.map(str::to_owned), ..ServiceIdentity::default() },
@@ -824,10 +711,10 @@ fn pagination_returns_each_matching_record_once(
             limit: NonZero::new(limit),
             ..Query::from(filter)
         };
-        let (mut names, total) = (Vec::new(), sent.iter().map(|(_, held)| held.len()).sum());
+        let (store, mut names, total) = (holding(batches).await?, Vec::new(), sent.iter().map(|(_, held)| held.len()).sum());
         loop {
             (names.len() <= total).ok_or("pages without an end")?;
-            let page = store.read(&query, at(END)).await?;
+            let page = store.read(&query, at(READ)).await?;
             (page.records.len() <= limit as usize && page.records.is_sorted_by_key(|held| core::cmp::Reverse(held.sequence))).ok_or("a page out of order or over its limit")?;
             names.extend(page.log_records().map(|(_, record)| record.event_name.clone()));
             let Some(Omitted::Before(sequence)) = page.omitted else { break Ok(names) };

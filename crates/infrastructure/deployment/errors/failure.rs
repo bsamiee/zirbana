@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::diagnostics::Diagnostic;
+use zirbana::errors::prefixed;
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana_provisioning::errors::StepError;
@@ -20,8 +21,28 @@ use super::{Cause, DeploymentError};
 
 // --- [REPORTS]
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+macro_rules! report {
+    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident $(<$param:ident $(= $argument:ty)?>)? {
+        $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)?
+    } } => {
+        #[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema $(, $derive)*)]
+        #[serde(rename_all = "camelCase")]
+        $(#[$attr])*
+        $vis struct $name $(<$param $(= $argument)?>)? {
+            $($(#[$rule])* $(#[serde(default, skip_serializing_if = "crate::errors::failure::is_empty")] ${ignore($default)})? $seen $field: $type $(= $default)?),*
+        }
+    };
+    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis enum $($shape:tt)* } => {
+        #[derive(Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema $(, $derive)*)]
+        #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+        $(#[$attr])*
+        $vis enum $($shape)*
+    };
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[schemars(extend("x-result" = stringify!(Failure)))]
+#[display("{}{message}", run.as_ref().map_or_else(String::new, |run| format!("run {}: ", run.id)))]
 pub struct Failure<T = ()> {
     pub message: String,
     pub class: FailureClass,
@@ -55,21 +76,13 @@ impl<T> Failure<T> {
     pub fn in_directory(self, directory: Option<&Path>) -> Self { Self { next: self.next.map(|call| Box::new(call.in_directory(directory))), ..self } }
 }
 
-impl<T> fmt::Display for Failure<T> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.run.iter().try_for_each(|run| write!(out, "run {}: ", run.id))?;
-        out.write_str(&self.message)
-    }
-}
-
 impl<T: fmt::Debug> Error for Failure<T> {}
 
 impl From<DeploymentError> for Failure {
     fn from(error: DeploymentError) -> Self { Self::new(&error, None) }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, derive_more::Display)]
 #[display("run {id} in {environment}\n")]
 pub struct RunHandle {
     pub environment: Name,
@@ -113,7 +126,7 @@ impl SuggestedCall {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[report(Clone, PartialEq, Eq, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 #[display("{environment}{}", located(place.as_ref()))]
 pub struct SuggestedArguments {
@@ -126,8 +139,9 @@ impl From<Name> for SuggestedArguments {
     fn from(environment: Name) -> Self { Self { environment, place: None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[report(Clone, PartialEq, Eq, derive_more::Display)]
 #[serde(deny_unknown_fields)]
+#[display("{environment}{}{selection}", located(place.as_ref()))]
 pub struct SuggestedRemoval {
     pub environment: Name,
     pub selection: RemovalSelection,
@@ -135,21 +149,12 @@ pub struct SuggestedRemoval {
     pub place: Option<SuggestedPlace>,
 }
 
-impl fmt::Display for SuggestedRemoval {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, selection, place } = self;
-        write!(out, "{environment}{}", located(place.as_ref()))?;
-        match selection {
-            RemovalSelection::Obsolete { delete } => delete.iter().try_for_each(|data| write!(out, " --delete {}", shlex::try_quote(&data.to_string()).map_err(|_| fmt::Error)?)),
-            RemovalSelection::Workloads => out.write_str(" --workloads"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[report(Clone, PartialEq, Eq, derive_more::Display)]
+#[serde(deny_unknown_fields)]
 pub enum RemovalSelection {
+    #[display("{}", delete.iter().format_with("", |data, out| out(&argument("delete", data))))]
     Obsolete { delete: BTreeSet<Address> },
+    #[display(" --workloads")]
     Workloads,
 }
 
@@ -157,7 +162,7 @@ impl Default for RemovalSelection {
     fn default() -> Self { Self::Obsolete { delete: BTreeSet::new() } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[report(Clone, PartialEq, Eq, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 #[display("{id} {environment}{}", located(place.as_ref()))]
 pub struct SuggestedRun {
@@ -171,7 +176,7 @@ impl From<RunHandle> for SuggestedRun {
     fn from(RunHandle { environment, id }: RunHandle) -> Self { Self { id, environment, place: None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SuggestedPlace {
     pub directory: PathBuf,
@@ -179,6 +184,15 @@ pub struct SuggestedPlace {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn located(place: Option<&SuggestedPlace>) -> impl fmt::Display {
-    fmt::from_fn(move |out| place.into_iter().try_for_each(|SuggestedPlace { directory }| write!(out, " --directory={}", shlex::try_quote(&directory.display().to_string()).map_err(|_| fmt::Error)?)))
+fn located(place: Option<&SuggestedPlace>) -> impl fmt::Display { prefixed("", place.map(|place| argument("directory", place.directory.display()))) }
+
+fn argument(option: &str, value: impl fmt::Display) -> impl fmt::Display { fmt::from_fn(move |out| write!(out, " --{option}={}", shlex::try_quote(&value.to_string()).map_err(|_| fmt::Error)?)) }
+
+pub(crate) fn is_empty<'field, Field>(field: &'field Field) -> bool
+where &'field Field: IntoIterator {
+    field.into_iter().next().is_none()
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use report;

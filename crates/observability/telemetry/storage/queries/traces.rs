@@ -15,7 +15,7 @@ use sqlx_sqlite::SqliteRow;
 use uuid::Uuid;
 
 use super::errors::{Exception, is_failed, nonempty};
-use super::{Line, Page, Query, elapsed, label_list, severity_name};
+use super::{Page, Query, elapsed, field, label_list, line, severity_name};
 use crate::ServiceIdentity;
 use crate::signals::timestamp;
 use crate::storage::database::UnixNanos;
@@ -26,7 +26,7 @@ use crate::storage::{StoreError, TelemetryStore, decode_stored_batch};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TraceFilter {
-    pub trace: Option<Uuid>,
+    pub trace: Option<Uuid> = None,
 }
 
 impl TraceFilter {
@@ -79,7 +79,7 @@ impl fmt::Display for Trace {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let failed = self.spans.iter().filter(|span| span.failed).count();
         let took = elapsed(SignedDuration::from_nanos(self.duration_ns.cast_signed()), Direction::Auto);
-        Line::new(out).with([self.start]).field("trace", Some(&self.id)).with([took, format!("{failed} of {} spans failed", self.spans.len())]).end()?;
+        out.write_str(&line([self.start.to_string(), format!("trace {}", self.id), took, format!("{failed} of {} spans failed", self.spans.len())]))?;
         self.spans.iter().try_for_each(|span| span.write(out, None))?;
         self.events.iter().try_for_each(|event| event.write(out, 4, None))
     }
@@ -134,16 +134,16 @@ impl TraceSpan {
 
     pub(super) fn write(&self, out: &mut fmt::Formatter<'_>, trace: Option<String>) -> fmt::Result {
         let indent = 4 + 2 * self.depth as usize;
-        write!(out, "\n{:indent$}", "")?;
-        Line::new(out)
-            .with([self.start])
-            .with([&self.name])
-            .with([elapsed(SignedDuration::from_nanos(self.duration_ns.cast_signed()), Direction::Auto)])
-            .with(self.failed.then_some("failed"))
-            .with(self.message.as_deref().map(Value::from))
-            .with([&self.service])
-            .field("trace", trace)
-            .end()?;
+        let parts = [
+            Some(self.start.to_string()),
+            Some(self.name.clone()),
+            Some(elapsed(SignedDuration::from_nanos(self.duration_ns.cast_signed()), Direction::Auto)),
+            self.failed.then(|| "failed".to_owned()),
+            self.message.as_deref().map(|message| Value::from(message).to_string()),
+            Some(self.service.to_string()),
+            field("trace", trace),
+        ];
+        write!(out, "\n{:indent$}{}", "", line(parts))?;
         self.events.iter().try_for_each(|event| event.write(out, indent + 2, None))
     }
 }
@@ -186,19 +186,19 @@ impl TraceEvent {
         let mut attributes = self.attributes.clone();
         let stacktrace = attributes.remove(EXCEPTION_STACKTRACE);
         attributes.retain(|name, _| ![EXCEPTION_TYPE, EXCEPTION_MESSAGE].contains(&name.as_str()));
-        write!(out, "\n{:indent$}", "")?;
-        Line::new(out)
-            .with([self.at])
-            .with(&self.level)
-            .with(&self.name)
-            .with(&self.body)
-            .with(thrown.and_then(|thrown| thrown.kind.as_ref()))
-            .with(thrown.and_then(|thrown| thrown.message.as_deref()).map(Value::from))
-            .with(thrown.map(Exception::place))
-            .with([label_list(&attributes)])
-            .with([&self.service])
-            .field("trace", trace)
-            .end()?;
+        let parts = [
+            Some(self.at.to_string()),
+            self.level.clone(),
+            self.name.clone(),
+            self.body.as_ref().map(Value::to_string),
+            thrown.and_then(|thrown| thrown.kind.clone()),
+            thrown.and_then(|thrown| thrown.message.as_deref()).map(|message| Value::from(message).to_string()),
+            thrown.map(Exception::place),
+            Some(label_list(&attributes)),
+            Some(self.service.to_string()),
+            field("trace", trace),
+        ];
+        write!(out, "\n{:indent$}{}", "", line(parts))?;
         let stacktrace = stacktrace.as_ref().and_then(Value::as_str).unwrap_or_default();
         stacktrace.lines().try_for_each(|line| write!(out, "\n{:1$}{line}", "", indent + 2))
     }

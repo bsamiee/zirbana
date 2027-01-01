@@ -133,12 +133,12 @@ def test_a_cancelled_csharp_call_tells_which_run_the_engine_began(call: Call, tm
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_an_evaluated_definition_is_the_definition_of_a_later_call(call: Call, tmp_path: Path, language: str) -> None:
-    """Lose nothing of a document in the types of the language."""
+    """Lose nothing of a document in the types of the language, such as a builder that a newer engine added."""
     local = {"containers": [], "daemons": [], "docker": {}, "instances": [], "overrides": [], "postgres": {}, "selfHosted": [], "volumes": []}
     document = {
         "schema": "0.0.0",
         "backend": "studio",
-        "builds": {},
+        "builds": {"builders": ["local", "elsewhere"]},
         "timeout": "90s",
         "apps": [],
         "environments": [],
@@ -152,8 +152,8 @@ def test_an_evaluated_definition_is_the_definition_of_a_later_call(call: Call, t
     status, output, errors = call(language, "config")
 
     assert (status, json.loads(output)["result"]["backend"]) == (0, "studio"), errors
-    first, second, passed = (json.loads(line) for line in (tmp_path / "calls").read_text(encoding="utf-8").splitlines())
-    assert (first, second, {**passed, "local": local}) == ({}, {}, document)
+    first, second = (json.loads(line) for line in (tmp_path / "calls").read_text(encoding="utf-8").splitlines())
+    assert (first, {**second["in"]["definition"], "local": local}) == ({}, document)
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
@@ -186,7 +186,7 @@ def test_a_report_of_a_newer_engine_reaches_a_csharp_program_whole(call: Call, t
     letter = {"id": RUN["id"], "attempt": 5, "cause": "postponed", "enqueued": "2026-12-26T12:00:00Z", "finished": "2026-12-26T12:01:00Z", "headers": {}, "payload": json.loads(payload)}
     letters = {"address": "queue:receipts", "databases": [{"database": {"instance": "main", "name": "mail"}, "result": {f"2026-12-26T12:01:00Z/{RUN['id']}": letter}}]}
     captured = {"digest": "sha256:0"}
-    output = {"exitCode": 0, "signal": None, "interruption": None, "stdout": {"value": captured, "omittedBytes": 0}, "stderr": {"value": "", "omittedBytes": 0}}
+    output = {"exitCode": 0, "signal": None, "interruption": None, "stdout": captured, "stderr": ""}
     answers = {name: json.dumps({"status": "completed", "result": result}, separators=(",", ":")) for name, result in (("LETTERS", letters), ("OUTPUT", output))}
     status, printed, errors = call("dotnet", "newer", CHANGE=json.dumps({"kind": "rehearsal", "address": "app:shop"}), **answers)
 

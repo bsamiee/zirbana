@@ -7,21 +7,22 @@ use crate::resources::Resources;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Attempt<Work, E> {
+struct Attempt<Work, Refusal> {
     work: Work,
-    refusal: Option<E>,
+    ended: Option<Result<(), Refusal>>,
 }
 
 #[derive(Debug)]
-pub struct History<R: Resources, E>(BTreeMap<R::Address, Attempt<R::Work, E>>);
+pub struct History<R: Resources, Refusal>(BTreeMap<R::Address, Attempt<R::Work, Refusal>>);
 
-impl<R: Resources, E: Clone> History<R, E> {
-    pub fn completed(&self, address: &R::Address) -> Option<&R::Work> { self.0.get(address).filter(|attempt| attempt.refusal.is_none()).map(|attempt| &attempt.work) }
+impl<R: Resources, Refusal: Clone> History<R, Refusal> {
+    pub fn completed(&self, address: &R::Address) -> Option<&R::Work> { self.0.get(address).filter(|attempt| attempt.ended.as_ref().is_some_and(Result::is_ok)).map(|attempt| &attempt.work) }
 
     pub fn retain(&mut self, keeps: impl Fn(&R::Address) -> bool) { self.0.retain(|address, _| keeps(address)); }
 
-    pub fn resume(&mut self, graph: Graph<R>, is_repeated: impl Fn(&R::Address) -> bool) -> (Graph<R>, BTreeMap<R::Address, E>) {
-        let is_attempted = |change: &Change<R>| self.0.get(&change.address).is_some_and(|attempt| attempt.work == change.work && (attempt.refusal.is_some() || !is_pending(change)));
+    pub fn resume(&mut self, graph: Graph<R>, is_repeated: impl Fn(&R::Address) -> bool) -> (Graph<R>, BTreeMap<R::Address, Refusal>) {
+        let is_attempted =
+            |change: &Change<R>| self.0.get(&change.address).is_some_and(|attempt| attempt.work == change.work && attempt.ended.as_ref().is_some_and(|ended| ended.is_err() || !is_pending(change)));
         let mut followers = BTreeMap::<_, Vec<_>>::new();
         for change in graph.iter().filter(|change| !is_repeated(&change.address)) {
             change.required().chain(&change.after).for_each(|earlier| followers.entry(earlier).or_default().push(&change.address));
@@ -35,24 +36,24 @@ impl<R: Resources, E: Clone> History<R, E> {
             }
         }
         self.0.retain(|address, _| !changed.contains(address) && !is_repeated(address));
-        let refused = graph.iter().filter_map(|change| Some((change.address.clone(), self.0.get(&change.address)?.refusal.clone()?))).collect();
+        graph.iter().for_each(|change| _ = self.0.entry(change.address.clone()).or_insert_with(|| Attempt { work: change.work.clone(), ended: None }));
+        let refused = graph.iter().filter_map(|change| Some((change.address.clone(), self.0.get(&change.address)?.ended.as_ref()?.as_ref().err()?.clone()))).collect();
         let resumed = graph.into_iter().map(|change| if self.completed(&change.address).is_some() { Change { action: Action::Keep, ..change } } else { change });
         (Graph(resumed.collect()), refused)
     }
 
-    pub fn record(&mut self, works: BTreeMap<R::Address, R::Work>, Execution { completed, unfinished }: &Execution<R, E>, is_lasting: impl Fn(&E) -> bool) {
-        for (address, work) in works {
-            match unfinished.get(&address) {
-                None if completed.contains_key(&address) => drop(self.0.insert(address, Attempt { work, refusal: None })),
-                Some(Unfinished::Failed(refusal)) if is_lasting(refusal) => drop(self.0.insert(address, Attempt { work, refusal: Some(refusal.clone()) })),
-                Some(Unfinished::Failed(_)) => drop(self.0.remove(&address)),
+    pub fn record(&mut self, Execution { completed, unfinished }: &Execution<R>, lasting: impl Fn(&R::Error) -> Option<Refusal>) {
+        for (address, attempt) in &mut self.0 {
+            match unfinished.get(address) {
+                None if completed.contains_key(address) => attempt.ended = Some(Ok(())),
+                Some(Unfinished::Failed(failure)) => attempt.ended = lasting(failure).map(Err),
                 Some(Unfinished::Withheld(_)) | None => (),
             }
         }
     }
 }
 
-impl<R: Resources, E> Default for History<R, E> {
+impl<R: Resources, Refusal> Default for History<R, Refusal> {
     fn default() -> Self { Self(BTreeMap::new()) }
 }
 

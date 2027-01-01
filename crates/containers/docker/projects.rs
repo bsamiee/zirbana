@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerSummary, Network, Volume};
-use bollard::query_parameters::ListNetworksOptions;
-use futures::{TryFutureExt, future};
+use futures::future;
 use jiff::Timestamp;
 use oci_spec::image::Digest;
 use serde::Serialize;
@@ -38,9 +37,9 @@ impl Observation {
     pub fn running(&self, name: &str) -> Option<&Container> { self.container(name).filter(|container| container.is_running()) }
     pub fn revision(&self, name: &str) -> Option<&Digest> { self.contents.get(&self.container(name)?.id)?.revision() }
     pub fn volume(&self, name: &str) -> Option<&Volume> { self.volumes.iter().find(|volume| volume.name == name) }
-    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
+    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volume(name).is_none() }
 
-    pub fn members<'held>(&'held self, network: &'held Network) -> impl Iterator<Item = (&'held str, &'held ContainerSummary)> {
+    pub fn members<'held>(&'held self, network: &'held Network) -> impl Iterator<Item = &'held str> {
         network.id.as_deref().zip(network.name.as_deref()).into_iter().flat_map(|(id, name)| members(&self.listed, id, name))
     }
 
@@ -86,9 +85,7 @@ impl ProjectClient {
             listed.retain(|held| !project.manages(held.labels.as_ref()) || held.id.as_ref().is_some_and(|id| contents.contains_key(id)));
             Ok::<_, DockerError>((listed, containers, contents))
         };
-        let networks = self.api().list_networks(None::<ListNetworksOptions>).map_err(DockerError::from);
-        let volumes = self.volume_inventory(HashMap::new());
-        let (inspected, networks, volumes) = future::join3(inspecting, networks, volumes).await;
+        let (inspected, networks, volumes) = future::join3(inspecting, self.networks(HashMap::new()), self.volume_inventory(HashMap::new())).await;
         let ((listed, containers, contents), networks, (mut volumes, volumes_complete)) = (inspected?, networks?, volumes?);
         volumes.retain(|held| held.name.starts_with(&prefix) || project.owns(Some(&held.labels)));
         Ok(Observation { project: project.clone(), time, containers, contents, listed, networks, volumes, volumes_complete })

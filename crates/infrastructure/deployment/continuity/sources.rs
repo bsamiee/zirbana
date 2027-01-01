@@ -18,6 +18,7 @@ use zirbana::errors::Site;
 use zirbana::quantities::{self, Interval};
 use zirbana::reference::Address;
 use zirbana::resource::Request;
+use zirbana::resource::connection::Connection;
 use zirbana_backup::{Capture, Expiry, Repository, Subject, Versions};
 use zirbana_docker::ProjectClient;
 use zirbana_jobs::postgres::schema::{History, Schema};
@@ -30,10 +31,10 @@ use zirbana_valkey::Server;
 use super::archiving::{self, archived};
 use super::data::{Captured, Contents, declared, sources};
 use super::rehearsal::image;
-use super::{ArchiveAccess, CreatedArchives, Exclusion, ExclusionReason, lock_end, lost_machine, named, sanitized};
+use super::{ArchiveAccess, CreatedArchives, Exclusion, ExclusionReason, lock_end, named, sanitized};
 use crate::accounts::Accounts;
 use crate::containers::pinned;
-use crate::containers::volumes::records::RecordedVolume;
+use crate::containers::volumes::RecordedVolume;
 use crate::host::paths::EngineHome;
 use crate::host::{Run, boxed};
 use crate::operator::Operator;
@@ -77,10 +78,7 @@ impl ArchiveSource {
         let Self { data, omission, volume, .. } = self;
         let omits = |name: &[u8]| omission.as_ref().is_some_and(|omission| omission.omits(name));
         if self.reads_server() {
-            let opened = match volume {
-                Some(volume) => data.open_recorded(docker, EngineHome::System, state, Some(volume)).await?,
-                None => data.open(docker, EngineHome::System, state).await?,
-            };
+            let opened = data.open(docker, EngineHome::System, state, volume.as_ref()).await?;
             return Ok((opened.capture(omits, drop).await?, Vec::new()));
         }
         let (_, Captured { at, contents, file: archive }) =
@@ -90,7 +88,7 @@ impl ArchiveSource {
         let mut output = File::from_std(file.reopen()?);
         let (contents, cleared) = match (contents, data) {
             (Contents::Postgres(snapshot), Data::Database(database)) if snapshot.database == database.name => {
-                let (snapshot, prepared) = Box::pin(sanitize(docker, &image, copy, &self.preparation(), &mut output)).await?;
+                let (snapshot, prepared) = Box::pin(sanitize(docker, Some(&image), copy, &self.preparation(), &mut output)).await?;
                 (Contents::Postgres(snapshot), prepared.cleared)
             }
             (Contents::KeyValue(dataset), Data::Keys { namespace, .. }) => {
@@ -201,9 +199,8 @@ impl Operator<'_> {
             }
             ArchiveFolder::Backups => {}
         }
-        let lost = lost_machine::Awaited::of(state);
         let selected = declared(instances, volumes).filter(|declared| selector.is_none_or(|selector| selector.selects(&declared.data)));
-        let (found, excluded): (Vec<_>, _) = selected.map(|declared| declared.exclusion(state, &lost, self.name()).map_or(Ok(declared), Err)).partition_result();
+        let (found, excluded): (Vec<_>, _) = selected.map(|declared| declared.exclusion(state, self.name()).map_or(Ok(declared), Err)).partition_result();
         let found = sources(found).into_iter().map(|(data, owners)| ArchiveSource { subject: data.subject(state), data, owners, .. }).collect();
         Sources { found, unread: Vec::new(), excluded }
     }
@@ -217,16 +214,15 @@ impl Operator<'_> {
     }
 
     async fn sanitized_sources<'placed, P: ServicePlacement + 'placed>(&self, instances: impl IntoIterator<Item = &'placed Instance<P>>, state: &Snapshot, selector: Option<&Selector>) -> Sources {
-        let lost = lost_machine::Awaited::of(state);
         let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (&share.owner, (instance, share)))).collect::<BTreeMap<_, _>>();
         let is_selected = |owner: &Address| selector.is_none_or(|selector| matches!(selector, Selector::Resource(selected) if selected == owner));
-        let requests = self.apps().flat_map(|app| app.resources.iter().filter_map(move |(key, request)| Some((request.address(&app.id, key), (app, request, Omission::of(request)?)))));
-        let reading = stream::iter(requests.filter(|(owner, _)| is_selected(owner)).sorted_by(|(one, _), (next, _)| one.cmp(next))).then(async |(owner, (app, request, omission))| {
+        let requests = self.apps().flat_map(App::connections).filter_map(|connection| Some((connection.address(), (connection, Omission::of(connection.request)?))));
+        let reading = stream::iter(requests.filter(|(owner, _)| is_selected(owner)).sorted_by(|(one, _), (next, _)| one.cmp(next))).then(async |(owner, (connection, omission))| {
             let share = shares.get(&owner).copied();
             let found = match (share.and_then(|(instance, share)| Data::copied(instance, share)), share) {
                 (None, None) => Err(ExclusionReason::Endpoint),
                 (None, Some(_)) => Err(ExclusionReason::ObjectStorage),
-                (Some(data @ Data::Bucket { .. }), _) if lost.includes(&data) => Err(ExclusionReason::Awaited),
+                (Some(data @ Data::Bucket { .. }), _) if data.is_awaited(state) => Err(ExclusionReason::Awaited),
                 (Some(data), _) => data.excluded(state).map_or(Ok(data), Err),
             };
             let excluded = |reason| Either::Left(Exclusion { resource: owner.clone(), instance: share.map_or(self.name(), |(instance, _)| instance.name()).clone(), reason });
@@ -234,7 +230,7 @@ impl Operator<'_> {
             let preparing = async {
                 let hosted = share.filter(|(instance, _)| instance.hosting.engine().is_none()).and_then(|(_, share)| Some([(share.object(), &share.kind.try_as_database_ref()?.extensions)]));
                 let installation = hosted.map(postgres::installation).transpose().map_err(|unusable| DeploymentError::refused(&owner, unusable))?;
-                Ok::<_, DeploymentError>((self.sanitizer(app, request, &owner).await?, installation.map(|installation| pinned(postgres_image(&installation)))))
+                Ok::<_, DeploymentError>((self.sanitizer(connection, &owner).await?, installation.map(|installation| pinned(postgres_image(&installation)))))
             };
             let (sanitize, image) = preparing.await.map_err(|unread: DeploymentError| Either::Right(unread.at(owner.clone())))?;
             Ok::<_, Either<_, _>>(ArchiveSource { subject: sanitized::subject(&owner), data, owners: [owner].into(), omission: Some(omission), sanitize, image, .. })
@@ -244,7 +240,7 @@ impl Operator<'_> {
         Sources { found: found.into_iter().sorted_by(|one, next| one.data.cmp(&next.data)).collect(), unread, excluded }
     }
 
-    async fn sanitizer(&self, app: &App, request: &Request, owner: &Address) -> Result<BTreeMap<PathBuf, Vec<u8>>, DeploymentError> {
+    async fn sanitizer(&self, Connection { app, request, .. }: Connection<'_>, owner: &Address) -> Result<BTreeMap<PathBuf, Vec<u8>>, DeploymentError> {
         let folder = if let Request::Postgres(declared) = request { app.sanitizer(declared) } else { None };
         let Some(folder) = folder else { return Ok(BTreeMap::new()) };
         let files = Arc::unwrap_or_clone(self.host.read_sql(&folder).await?);

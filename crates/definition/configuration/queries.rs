@@ -1,9 +1,10 @@
 use core::fmt;
 use core::iter;
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::errors::grouped;
 use zirbana_bindings::{pascal, unique_names};
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::statements::{BuiltIn, Description, Type};
@@ -15,7 +16,7 @@ use crate::errors::RenderError;
 pub(crate) trait Driver {
     type Codec;
 
-    fn name(&self, file: &str) -> String;
+    fn name(&self, file: &str) -> String { pascal(file) }
     fn reserved(&self, _resource: &str, _functions: &[String]) -> Vec<String> { Vec::new() }
     fn codec(&self, place: &Place, scalar: &Scalar<'_>) -> Result<Self::Codec, Vec<&'static str>>;
 }
@@ -24,6 +25,7 @@ pub(crate) trait Driver {
 
 #[derive(Debug)]
 pub struct Query<'app> {
+    pub app: &'app str,
     pub resource: &'app str,
     pub description: Description,
 }
@@ -116,11 +118,9 @@ impl<'query, D: Driver> Database<'query, D> {
         let members = unique_names(reserved.iter().map(String::as_str), enumerations.iter().map(|(name, _)| pascal(&name.name)));
         let enumerations = iter::zip(enumerations, members).map(|((type_name, labels), name)| Enumeration { type_name, labels, name }).collect_vec();
 
-        let files = grouped::<_, _, Vec<_>>(iter::zip(&names, queries).map(|(name, query)| (name.as_str(), [*query])));
-        let repeated = files.into_iter().flat_map(|(name, queries)| {
-            let pairs = queries.array_windows();
-            pairs.map(|pair: &[_; 2]| Err(RenderError::RepeatedName { resource: resource.to_owned(), queries: pair.map(|query| query.description.name.clone()), name: name.to_owned() })).collect_vec()
-        });
+        let neighbors = iter::zip(&names, queries).sorted_by_key(|&(name, _)| name).tuple_windows().filter(|((name, _), (next, _))| name == next);
+        let repeated = neighbors
+            .map(|((name, query), (_, next))| Err(RenderError::RepeatedName { resource: resource.to_owned(), queries: [query, next].map(|query| query.description.name.clone()), name: name.clone() }));
         let repeated = repeated.collect::<Validated<(), _>>();
         let functions = iter::zip(queries, names).map(|(query, name)| Function::new(driver, query, name, &enumerations)).collect::<Validated<Vec<_>, _>>();
         functions.map2(repeated, |functions, ()| Self { resource, enumerations, functions })
@@ -184,9 +184,8 @@ impl fmt::Display for Place {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn resolve<'query, D: Driver>(driver: &D, queries: &'query [Query<'query>]) -> Validated<Vec<Database<'query, D>>, RenderError> {
-    let resources = grouped::<_, _, Vec<_>>(queries.iter().map(|query| (query.resource, [query])));
-    resources.into_iter().map(|(resource, queries)| Database::new(driver, resource, &queries)).collect()
+pub(crate) fn resolve<'query, D: Driver>(driver: &D, queries: &'query BTreeMap<&'query str, Vec<&'query Query<'query>>>) -> Result<Vec<Database<'query, D>>, NEVec<RenderError>> {
+    queries.iter().map(|(resource, queries)| Database::new(driver, resource, queries)).collect::<Validated<_, _>>().ok()
 }
 
 pub(crate) fn remedy(features: &[&str]) -> impl fmt::Display {

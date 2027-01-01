@@ -1,7 +1,7 @@
 use nonempty_collections::NEVec;
 
 use crate::app::App;
-use crate::app::process::{Grpc, Lifecycle, Probe, Process};
+use crate::app::process::{AppProcess, Grpc, Lifecycle, Probe, Process};
 use crate::names::Folder;
 use crate::reference::ProcessReference;
 use crate::schema::{builder, record};
@@ -50,20 +50,22 @@ impl Process {
         let keep = self.keep.clone();
         let implied = || match self.protocol() {
             Protocol::Http1 => None,
-            Protocol::Http2 => Some(Probe::Grpc(Grpc::default()).into()),
+            Protocol::Http2 => Some(Probe::Grpc(Grpc::default())),
         };
         Lifecycle { ready: keep.ready.or_else(implied), ..keep }
     }
 }
 
-impl App {
-    pub fn api(&self, process: &Process) -> Option<Api> {
-        process.api.clone().map(|api| match api {
-            Api::Openapi { document, print } => Api::Openapi { document: self.folder(&document), print },
-            Api::Grpc { protos } => Api::Grpc { protos: self.folder(&protos) },
+impl AppProcess<'_> {
+    pub fn api(self) -> Option<Api> {
+        self.process.api.clone().map(|api| match api {
+            Api::Openapi { document, print } => Api::Openapi { document: self.app.folder(&document), print },
+            Api::Grpc { protos } => Api::Grpc { protos: self.app.folder(&protos) },
         })
     }
+}
 
+impl App {
     pub fn calls(&self, process: &ProcessReference) -> bool { self.resources.values().any(|request| request.try_as_process_ref() == Some(process)) }
 
     pub fn without_documents(&self) -> Self {

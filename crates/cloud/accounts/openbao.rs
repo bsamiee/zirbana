@@ -26,7 +26,7 @@ impl Client {
         http::Client::new(Self::PROVIDER, transport, endpoint)?.with_protocol(Protocol { open, .. }).authorized("Bearer", token).map(Self)
     }
 
-    pub async fn secret(&self, mount: &str, path: &str, version: Option<NonZero<u64>>, namespace: Option<&str>) -> Result<Option<SecretVersion<BTreeMap<String, SecretString>>>, ProviderError> {
+    pub async fn secret(&self, mount: &str, path: &str, version: Option<NonZero<u64>>, namespace: Option<&str>) -> Result<SecretVersion<BTreeMap<String, SecretString>>, ProviderError> {
         let mount = mount.strip_suffix('/').unwrap_or(mount);
         let route = iter::once("v1").chain(mount.split('/')).chain(["data"]).chain(path.split('/'));
         let request = namespace.into_iter().fold(self.0.request(Method::GET, route)?, |request, namespace| request.header("X-Vault-Namespace", namespace));
@@ -40,7 +40,7 @@ impl Client {
         };
         let unusable = |defect, number| ProviderError::Unusable { provider: Self::PROVIDER, defect, resource: resource(number).to_string() };
         match response.secret_payload::<Entry>(resource(None))? {
-            Entry { data: Some(Revision { data, metadata }), .. } => {
+            Entry { data: Some(Revision { data, metadata }) } => {
                 let found = metadata.as_ref().map(|metadata| metadata.version);
                 let value = match metadata {
                     _ if version.is_some() && version != found => Err("a response that does not identify the requested version"),
@@ -48,11 +48,10 @@ impl Client {
                     Some(Metadata { deletion_time: Some(time), .. }) if data.is_none() && !time.is_empty() => Err("a deleted version"),
                     Some(_) | None => data.ok_or("no secret value"),
                 };
-                value.map(|value| Some(SecretVersion { value, version: found.map(|number| number.to_string()) })).map_err(|defect| unusable(defect, version.or(found)))
+                value.map(|value| SecretVersion { value, version: found.map(|number| number.to_string()) }).map_err(|defect| unusable(defect, version.or(found)))
             }
-            Entry { data: None, errors } if is_missing && errors.is_empty() => Ok(None),
-            Entry { data: None, .. } if is_missing => Err(response.refused(Status::Absent.into())),
-            Entry { data: None, .. } => Err(unusable("no secret value", version)),
+            Entry { data: None } if is_missing => Err(response.refused(Status::Absent.into())),
+            Entry { data: None } => Err(unusable("no secret value", version)),
         }
     }
 }
@@ -60,8 +59,6 @@ impl Client {
 #[derive(Deserialize)]
 struct Entry {
     data: Option<Revision>,
-    #[serde(default)]
-    errors: Vec<String>,
 }
 
 #[derive(Deserialize)]

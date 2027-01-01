@@ -24,18 +24,17 @@ use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
 use strum::VariantArray;
-use tempfile::TempDir;
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use zirbana_docker_tests::{docker, image, unique_name};
 use zirbana_faults::wire::served;
 use zirbana_telemetry::metrics::{Point, points};
-use zirbana_telemetry::signals::{log_record, resource_attributes, resource_logs, resource_metrics, resource_spans, text};
+use zirbana_telemetry::signals::{log_record, resource_attributes, text};
 use zirbana_telemetry::storage::BatchFilter;
-use zirbana_telemetry::{Batch, Payload, Protocol, ServiceIdentity, TelemetryStore};
+use zirbana_telemetry::{Batch, Protocol, ServiceIdentity};
 use zirbana_telemetry::{prometheus::Scraper, prometheus::Target, receive::Limits};
 
-use crate::fixtures::{ACCEPTED, Failure, everything, exporter, server};
+use crate::fixtures::{ACCEPTED, Failure, everything, exporter, server, temporary_store};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -149,7 +148,7 @@ async fn deliver(addresses: &[String; 2], protocol: Protocol, compression: &str,
     let [grpc, http] = addresses;
     let exporter = exporter(if protocol == Protocol::Grpc { grpc } else { http }, protocol, &[("OTEL_EXPORTER_OTLP_COMPRESSION", compression)])?;
     for batch in batches {
-        assert_eq!(exporter.send(&Payload::from(batch)).await?, ACCEPTED, "{protocol} {compression} {}", batch.signal());
+        assert_eq!(exporter.send(batch).await?, ACCEPTED, "{protocol} {compression} {}", batch.signal());
     }
     Ok(())
 }
@@ -235,7 +234,7 @@ fn sent(identity: &ServiceIdentity) -> [Batch; 3] {
         status: Some(Status::default()),
         ..Span::default()
     };
-    [resource_metrics(identity.attributes(), metrics).into(), resource_logs(identity.attributes(), vec![log]).into(), resource_spans(identity.attributes(), vec![span]).into()]
+    [Batch::new(identity.attributes(), metrics), Batch::new(identity.attributes(), [log]), Batch::new(identity.attributes(), [span])]
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -331,8 +330,7 @@ async fn a_collector_holds_what_was_sent_over_every_protocol() -> Result<(), Fai
 
 #[tokio::test]
 async fn what_a_collector_forwards_is_stored_though_the_first_answer_was_503() -> Result<(), Failure> {
-    let folder = TempDir::new()?;
-    let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
+    let (_folder, store) = temporary_store()?;
     let accepted = Arc::<Mutex<BTreeMap<(String, String), usize>>>::default();
     let seen = Arc::clone(&accepted);
     let once = from_fn(move |request: Request, next: Next| {

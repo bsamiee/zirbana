@@ -6,10 +6,9 @@ description = "Definitions and refusal assertions of the suites reading a projec
 publish = false
 
 [lib]
-path    = "lib.rs"
-test    = false
-doctest = false
-bench   = false
+path  = "lib.rs"
+test  = false
+bench = false
 
 [[test]]
 name = "project"
@@ -20,8 +19,6 @@ fs-err.workspace = true
 hex.workspace = true
 itertools.workspace = true
 nonempty-collections.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
 zirbana.workspace = true
 zirbana-declarations.workspace = true
 zirbana-filesystem = { workspace = true, features = ["digests"] }
@@ -30,6 +27,8 @@ zirbana-filesystem = { workspace = true, features = ["digests"] }
 proptest = { workspace = true, features = ["attr-macro"] }
 regex.workspace = true
 rstest.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
 toml.workspace = true
 
 [lints]

@@ -1,9 +1,7 @@
 #![cfg(target_os = "linux")]
 #![feature(default_field_values)]
 
-use core::cell::Cell;
-use core::mem::discriminant;
-use core::time::Duration;
+use core::{cell::Cell, mem::discriminant, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io::ErrorKind, sync::Arc};
 
@@ -20,11 +18,12 @@ use uuid::Uuid;
 use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::{Identity, ObjectReference, Owner, ProviderError, Refusal, Supplier};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Objects, Outcome, Shelf, bought, connected, converges, keeps_the_contract, online};
-use zirbana_edge::{Route, Routes, RunParameters, Tunnel, Tunnels, Zone};
+use zirbana_edge::{Route, Routes, Tunnel, Tunnels, Zone};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ACCOUNT: &str = "00000000000000000000000000000004";
+const WITHIN: Duration = Duration::from_hours(1);
 
 const OWNER: Uuid = Uuid::from_u128(7);
 const LOCAL: Uuid = Uuid::from_u128(9);
@@ -130,25 +129,12 @@ fn concurrent_tunnel_changes_preserve_both_routes() -> Outcome {
         let read_routes = async |held: &ObjectReference| -> Outcome<Option<BTreeSet<Route>>> { Ok(supplier.require(held).await?.observed.routes) };
         let routed = async || -> Outcome<ObjectReference> {
             let held = create_tunnel(&tunnels).await?;
-            let (first, second) = join(supplier.change(&held, &shop, Uuid::from_u128(8)), other.change(&held, &old, Uuid::from_u128(9))).await;
+            let (first, second) = join(supplier.change(&held, &shop, Uuid::from_u128(8), WITHIN), other.change(&held, &old, Uuid::from_u128(9), WITHIN)).await;
             first.and(second)?;
             assert_eq!(read_routes(&held).await?, Some([route("old.example.com", 8001), route("shop.example.com", 8000)].into()), "both changes stay");
             Ok(held)
         };
-        converges(internet, routed, async |held| Ok(supplier.change(held, &next, Uuid::from_u128(10)).await.map(drop)?), read_routes).await
-    })
-}
-
-#[test]
-fn a_change_of_another_program_is_replaced_and_reported() -> Outcome {
-    let rival = json!({ "config": { "ingress": [{ "hostname": "api.example.com", "service": origin(8001) }, { "service": UNROUTED }] } }).to_string();
-    let contested = tunnel_inventory().preceded(usize::MAX, move |request| (request.method() == Method::PUT).then(|| request.clone().map(|_| Bytes::from(rival.clone()))));
-    with_tunnel(contested, async |_, tunnels, held| {
-        let supplier: &dyn Supplier<Tunnel> = tunnels;
-        let error = supplier.change(held, &routes([("shop.example.com", Some(8000))])?, OWNER).await.err().ok_or("the lost change is not reported")?;
-        assert_eq!((error.refusal().as_ref().map(discriminant), error.is_rejected()), (Some(discriminant(&Refusal::State(""))), false), "{error:?}");
-        assert_eq!(supplier.require(held).await?.observed.routes, Some([route("shop.example.com", 8000)].into()));
-        Ok(())
+        converges(internet, routed, async |held| Ok(supplier.change(held, &next, Uuid::from_u128(10), WITHIN).await.map(drop)?), read_routes).await
     })
 }
 
@@ -158,9 +144,22 @@ fn a_tunnel_of_another_owner_and_one_configured_where_it_runs_get_no_request() -
         let foreign = ObjectReference { owner: Some(LOCAL), ..held.clone() };
         let local = ObjectReference::new::<Tunnel>(Identity { id: "local".to_owned(), immutable: "local".to_owned() }, Some(LOCAL));
         internet.written();
-        let changed = (tunnels as &dyn Supplier<Tunnel>).change(&local, &routes([("shop.example.com", Some(8000))])?, OWNER).await.map(drop);
+        let changed = (tunnels as &dyn Supplier<Tunnel>).change(&local, &routes([("shop.example.com", Some(8000))])?, OWNER, WITHIN).await.map(drop);
         let refused = [tunnels.disconnect(&foreign, DEAD).await, tunnels.rotate_token(&foreign).await, changed].map(|answer| answer.err().and_then(|error| error.refusal()).as_ref().map(discriminant));
         assert_eq!((refused, internet.written()), ([Refusal::Foreign, Refusal::Foreign, Refusal::State("")].map(|refusal| Some(discriminant(&refusal))), 0));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_change_of_another_program_is_replaced_and_reported() -> Outcome {
+    let rival = json!({ "config": { "ingress": [{ "hostname": "api.example.com", "service": origin(8001) }, { "service": UNROUTED }] } }).to_string();
+    let contested = tunnel_inventory().preceded(usize::MAX, move |request| (request.method() == Method::PUT).then(|| request.clone().map(|_| Bytes::from(rival.clone()))));
+    with_tunnel(contested, async |_, tunnels, held| {
+        let supplier: &dyn Supplier<Tunnel> = tunnels;
+        let error = supplier.change(held, &routes([("shop.example.com", Some(8000))])?, OWNER, WITHIN).await.err().ok_or("the lost change is not reported")?;
+        assert_eq!((error.refusal().as_ref().map(discriminant), error.is_rejected()), (Some(discriminant(&Refusal::State(""))), false), "{error:?}");
+        assert_eq!(supplier.require(held).await?.observed.routes, Some([route("shop.example.com", 8000)].into()));
         Ok(())
     })
 }
@@ -169,17 +168,17 @@ fn a_tunnel_of_another_owner_and_one_configured_where_it_runs_get_no_request() -
 fn a_lost_host_leaves_a_tunnel_without_its_connector_and_with_a_former_token() -> Outcome {
     let shelf = Arc::new(tunnel_inventory());
     with_tunnel(Arc::clone(&shelf), async |internet, tunnels, held| {
-        let token = async || tunnels.connector(held, RunParameters { .. }).await.map(|connector| connector.environment.get("TUNNEL_TOKEN").map(|token| token.expose_secret().to_owned()));
+        let token = async || tunnels.connector(held).await.map(|connector| connector.token.expose_secret().to_owned());
         shelf.change(|objects| [STARTED, DEAD].into_iter().for_each(|connector| connect(objects, held, connector, true)));
         for _ in 0..2 {
             tunnels.disconnect(held, DEAD).await?;
         }
         assert_eq!(tunnels.replicas(held).await?.into_iter().map(|replica| replica.id).collect::<Vec<_>>(), [STARTED], "the other connector stays");
-        let former = token().await?.ok_or("a connector has a token")?;
+        let former = token().await?;
         tunnels.rotate_token(held).await?;
-        assert!(token().await?.is_some_and(|present| present != former), "{former} still opens the tunnel");
+        assert_ne!(token().await?, former, "the former token still opens the tunnel");
 
-        (tunnels as &dyn Supplier<Tunnel>).remove(held, OWNER).await?;
+        (tunnels as &dyn Supplier<Tunnel>).remove(held, OWNER, WITHIN).await?;
         internet.written();
         tunnels.disconnect(held, STARTED).await?;
         assert_eq!(internet.written(), 0, "a deleted tunnel has no connector");
@@ -219,7 +218,7 @@ fn route_changes_preserve_unrelated_rules_and_match_the_most_specific_hostname()
             }
 
             let spelled = change.iter().map(|(name, port)| (if *name == "*" { "*".to_owned() } else { format!("{}.", name.to_uppercase()) }, *port));
-            supplier.change(&recorded, &routes(spelled)?, Uuid::from_u128(8)).await?;
+            supplier.change(&recorded, &routes(spelled)?, Uuid::from_u128(8), WITHIN).await?;
             let written = client.get::<Value>(place, &[]).await?;
             let after = written.pointer("/config/ingress").and_then(Value::as_array).unwrap_or(&before);
             let observed = supplier.require(&recorded).await?.observed;
@@ -261,7 +260,7 @@ fn a_connector_joins_beside_a_dead_one_once_it_no_longer(#[case] unready: Connec
     with_tunnel(Arc::clone(&shelf), async |_, tunnels, held| {
         let shop = routes([("shop.example.com", Some(8000))])?;
         shelf.change(|objects| connect(objects, held, DEAD, true));
-        (tunnels as &dyn Supplier<Tunnel>).settle(held, &shop, OWNER, Duration::from_mins(1)).await?;
+        (tunnels as &dyn Supplier<Tunnel>).change(held, &shop, OWNER, WITHIN).await?;
         let refused = confirmed(&shelf, tunnels, held, &shop, |_| unready).await.map_err(|error| error.refusal().as_ref().map(discriminant));
         assert_eq!(refused, Err(Some(discriminant(&Refusal::State("")))), "{unready:?} for good");
         assert_eq!(confirmed(&shelf, tunnels, held, &shop, |look| if look == 1 { unready } else { Connector { .. } }).await?, STARTED, "{unready:?} once");
@@ -281,12 +280,12 @@ fn a_connector_joins_beside_routes_of_others_and_is_refused_at_once_without_its_
             });
             (answered.await.map_err(|error| error.refusal().as_ref().map(discriminant)), looks.get())
         };
-        supplier.settle(held, &shop, OWNER, Duration::from_mins(1)).await?;
-        supplier.change(held, &routes([("api.example.com", Some(8001))])?, OWNER).await?;
+        supplier.change(held, &shop, OWNER, WITHIN).await?;
+        supplier.change(held, &routes([("api.example.com", Some(8001))])?, OWNER, WITHIN).await?;
         assert_eq!(confirm().await, (Ok(STARTED), 1));
-        supplier.change(held, &routes([("shop.example.com", Some(8001))])?, OWNER).await?;
+        supplier.change(held, &routes([("shop.example.com", Some(8001))])?, OWNER, WITHIN).await?;
         assert_eq!(confirm().await, (Err(Some(discriminant(&Refusal::State("")))), 1), "another writer replaced the route, and nobody waits for it");
-        supplier.remove(held, OWNER).await?;
+        supplier.remove(held, OWNER, WITHIN).await?;
         assert_eq!(confirm().await, (Err(Some(discriminant(&Refusal::Absent))), 1));
         Ok(())
     })

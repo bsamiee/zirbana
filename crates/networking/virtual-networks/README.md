@@ -26,15 +26,13 @@ use std::sync::Arc;
 
 use ipnet::IpNet;
 use uuid::Uuid;
-use zirbana_accounts::Location;
-use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts::aws::{Account, Credential};
 use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
 use zirbana_virtual_networks::topology::{NetworkSpec, Observed, SubnetSpec, Topology};
 
 pub async fn create_shop(owner: Uuid, office: IpNet) -> Result<Observed, Box<dyn Error>> {
-    let config = connect(Credential::Environment, Some("us-west-2")).await;
-    let account = Account::new(&config, Location { region: Some("us-west-2".to_owned()), zone: None });
+    let account = Account::connect(Credential::Environment, Some("us-west-2")).await;
     let https = IngressRule { protocol: Protocol::Tcp(443.into()), source: "0.0.0.0/0".parse()? };
     let ssh = IngressRule { protocol: Protocol::Tcp(22.into()), source: office };
     let network = NetworkSpec {
@@ -44,7 +42,7 @@ pub async fn create_shop(owner: Uuid, office: IpNet) -> Result<Observed, Box<dyn
         ingress: Some(BTreeSet::from([https, ssh])),
         ..
     };
-    let topology = Topology::new([("shop".to_owned(), Arc::new(account) as Arc<dyn Networks>, network)], BTreeMap::new())?;
+    let topology = Topology::new([("shop".to_owned(), Arc::new(account) as Arc<dyn Networks>, network)], BTreeMap::new());
     let observed = topology.observe(topology.keys()).await?;
     for (key, action) in topology.changes("shop", &observed)? {
         println!("{action} {key}");
@@ -59,8 +57,6 @@ Store `owner` before the first call. It marks the network and everything made in
 
 Change the declaration and call `reconcile` again. Pass the `Topology` of the last successful run as `previous`, or what you dropped stays and costs money. Before that run, `removals` returns what it removes, and `changes` what it creates or changes. `NetworkSpec` serializes: store the specifications, and replace them only after a run returned `Ok`.
 
-Use `Network::covers` to compare observed ranges with the prefixes and IPv6 choice of a saved declaration. AWS and Azure must report each declared block. DigitalOcean reports the default subnet range, which must lie inside a declared block. Google Cloud gives IPv4 ranges to subnets alone, so its network reports only the IPv6 range that Google picked. Ask `Observation::is_ready` separately for changes still in progress.
-
 After an error, a lost reply or a stopped program, call it again with the same values. When one change fails, the others go on, and a single error is returned. Until the next run, old and new firewall rules can be open together, and at Azure and DigitalOcean a new network can stand without a firewall.
 
 Let one process at a time reconcile a network, as nothing here holds a lock. Runs at the same time can create an AWS network twice.
@@ -72,6 +68,8 @@ Programs that keep a record of each request run the parts one by one.
 - `Topology::keys` lists the parts of all networks, and `dependencies` what each one needs first
 - `Topology::part` returns what is declared about a part. `PartSpec` serializes, so a record can keep the declaration a request had
 - `Topology::outline` answers the same without an account, from the capabilities of the supplier. Use it to plan before anybody signs in
+- `Topology::refusals` names each part of a network that its supplier cannot make as declared, without a request
+- `reconcile`, `settle` and `reconcile_part` create and change nothing of a network with such a part, and can still remove it
 - `Topology::settle` brings parts to a `Goal`, in a step of [provisioning](../../infrastructure/provisioning/README.md)
 - `Goal::Declared` creates, adopts or reads each part by its `origin`
 - `Goal::Absent` deletes a part with what it encloses, and `Goal::Released` takes your mark off it
@@ -80,8 +78,10 @@ Programs that keep a record of each request run the parts one by one.
 - `settle` returns the reference to record, and `None` where nothing stands, as after a removal or for a table whose routes all wait for a machine
 - `Provenance::Recovered` marks a network or subnet that stood under your mark already, `Provenance::Default` one that came with its network
 - `Topology::recorded` returns what a removal would find
-- `Observed::next_hop` returns the native hop that a declared route leads to
 - `Topology::compare` gives the differences of each part, and `interruption` whether a change breaks connections
+- `Topology::with_parts` puts recorded parts in place of the declared ones. What `compare` names of these has changed since you recorded it
+- `compare` accepts for the declared blocks what a supplier reports: AWS and Azure each block, DigitalOcean the range of its default subnet
+- Google Cloud reports no IPv4 block of a network, as its subnets have them
 - `Topology::reconcile_part` brings one part to a `Goal` without a record, and returns what stands then
 
 ## [03]-[DECLARATION]
@@ -124,7 +124,8 @@ Subnets that are there already take an IPv6 range in a later run. When you drop 
 
 - AWS: no public subnet is needed. A new network needs `ingress`, even empty, which gives it the internet gateway the NAT gateway leads through
 - AWS: the subnet has to report its Availability Zone. Without one, the gateway is refused before an address is reserved
-- AWS: a constrained Availability Zone takes no NAT gateway. `Topology::check_gateways` refuses a new one there and names the zones that have one
+- AWS: a constrained Availability Zone takes no NAT gateway. `reconcile` refuses one before its first change and names zones that have one
+- AWS: ask `Topology::check_gateways` for that yourself when you run the parts one by one
 - AWS: name a subnet in one of these zones as `uplink`, and a zonal gateway stands there
 - AWS: the uplink is an IPv4 subnet of the network that leads to the internet by itself. The gateway waits for its route table, and leaves before it
 - AWS: a gateway never moves. `compare` names `uplink` and refuses another one, so remove `nat` in one run and state it in the next
@@ -176,7 +177,7 @@ To read the packet filter of another supplier, state each native rule as a `Nati
 
 Azure keeps the priorities of existing rules and assigns free ones in request order, also when a subnet has to rejoin its security group. The group and a route table there outlive a network that somebody deleted, and so does a firewall at DigitalOcean. `recorded` and `discover` still name them, and a removal takes them.
 
-`reconcile` refuses a rule that a denial blocks in full. At Azure, it also refuses a denial that somebody adds between its read and its write. There, a denial from the service tag `Internet` counts for every address, including private ranges. Partial denials and denials for individual machines appear in `undecoded`. At Google Cloud, firewall policies of the organization, the network and the regions of its subnets count in their order of evaluation, and what a policy admits before the rules of the network needs no rule. Reads exclude network ACLs of private subnets at AWS and security groups of network interfaces at Azure. `discover` lists Google Cloud firewalls without policies.
+`reconcile` refuses a rule that a denial blocks in full. At Azure, it also refuses a denial that somebody adds between its read and its write. There, a denial from the service tag `Internet` counts for every address, including private ranges. Partial denials and denials for individual machines appear in `undecoded`. At Google Cloud, firewall policies of the organization, the network and the regions of its subnets count in their order of evaluation, and what a policy admits before the rules of the network needs no rule. They count as soon as the network exists, in the region of each subnet you declare. A run that creates the network meets their refusal after its subnets. Reads exclude network ACLs of private subnets at AWS and security groups of network interfaces at Azure. `discover` lists Google Cloud firewalls without policies.
 
 ## [05]-[REMOVAL]
 

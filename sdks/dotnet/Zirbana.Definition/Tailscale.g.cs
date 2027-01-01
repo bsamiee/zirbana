@@ -7,17 +7,11 @@ using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
-/// <summary>Tailscale network, reached with the account that owns it.</summary>
-public sealed partial class TailscaleTailnet : Declaration
-{
-    internal TailscaleTailnet(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Tailscale
 {
     /// <summary>Tailscale network, reached with the account that owns it.</summary>
     /// <param name="tags">Tags with which machines join. The policy file of the tailnet has to name an owner for each. Without a tag, a machine belongs to the user of the credential, and its login expires.</param>
-    public static TailscaleTailnet Tailnet(string tailnet, string? credential = null, IEnumerable<string>? tags = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Mesh Tailnet(string tailnet, string? credential = null, IEnumerable<string>? tags = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Tailscale.Tailnet", new(sourceFilePath, sourceLineNumber)) { Tag = "tailscale.tailnet", Fields = [("tailnet", tailnet), ("credential", credential), ("tags", tags)] });
 }

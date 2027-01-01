@@ -1,13 +1,10 @@
 use core::{fmt, iter};
-use std::io;
 use std::sync::Arc;
 
 use itertools::Itertools;
 use tokio::sync::OnceCell;
 use zirbana::{names::VariableName, provider::incus::Endpoint, secrets::Source};
-use zirbana_accounts::{Cache, ProviderError, Status, aws, incus};
-use zirbana_dns::DnsError;
-use zirbana_state::StateFailure;
+use zirbana_accounts::{Cache, ProviderError, aws, incus};
 
 use self::credentials::{Aws, Incus, Login, Secret, Variables};
 use crate::host::{Host, Run};
@@ -20,65 +17,16 @@ mod costs;
 pub mod credentials;
 pub(crate) mod object_storage;
 pub(crate) mod providers;
-pub mod requirements;
 mod secrets;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum AccountError {
-    #[error(transparent)]
-    Source(Arc<Self>),
-    #[error("{target} needs {credential}, which is not set")]
-    MissingCredential { target: String, credential: Secret },
-    #[error("{target} could not obtain access with {credential}")]
-    Unissued { target: String, credential: Secret, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("{target} cannot be opened")]
-    Unusable { target: String, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("{target} has no {missing}")]
-    Unavailable { target: String, missing: &'static str },
-    #[error(transparent)]
-    Provider(#[from] ProviderError),
-    #[error(transparent)]
-    Dns(#[from] DnsError),
-}
+#[error("{0} is not set")]
+pub struct MissingCredential(pub Secret);
 
-impl AccountError {
-    pub fn status(&self) -> Option<Status> {
-        match self {
-            Self::Source(error) => error.status(),
-            Self::Dns(source) => source.status(),
-            Self::Provider(source) => Some(source.status()),
-            Self::Unissued { source, .. } | Self::Unusable { source, .. } => source.downcast_ref().map(ProviderError::status),
-            Self::MissingCredential { .. } | Self::Unavailable { .. } => None,
-        }
-    }
-}
-
-impl Classified for AccountError {
-    fn class(&self) -> FailureClass {
-        match self {
-            Self::Source(source) => source.class(),
-            Self::MissingCredential { .. } => FailureClass::Forbidden,
-            Self::Unissued { .. } => self.status().unwrap_or_default().kind().into(),
-            Self::Unusable { source, .. } => match self.status().filter(|status| !status.is_open()) {
-                None => source.downcast_ref::<StateFailure>().map(Classified::class).or_else(|| source.downcast_ref::<io::Error>().map(Classified::class)).unwrap_or(FailureClass::Refused),
-                Some(status) => status.kind().into(),
-            },
-            Self::Unavailable { .. } => FailureClass::Refused,
-            Self::Provider(source) => source.class(),
-            Self::Dns(source) => source.class(),
-        }
-    }
-
-    fn raised(self) -> DeploymentError {
-        match self {
-            Self::Provider(source) => source.into(),
-            Self::Dns(source) => source.into(),
-            error @ (Self::Source(_) | Self::MissingCredential { .. } | Self::Unissued { .. } | Self::Unusable { .. } | Self::Unavailable { .. }) => Arc::new(error).into(),
-        }
-    }
+impl Classified for MissingCredential {
+    fn class(&self) -> FailureClass { FailureClass::Forbidden }
 }
 
 #[derive(Debug, Default)]
@@ -99,7 +47,7 @@ impl Accounts {
 
     fn over(supply: Supply) -> Self { Self { supply: Arc::new(supply), prefix: None, clients: Cache::default() } }
 
-    pub(crate) async fn credentials(&self) -> Result<&Secrets, AccountError> {
+    pub(crate) async fn credentials(&self) -> Result<&Secrets, DeploymentError> {
         let Supply { origin, secrets } = &*self.supply;
         let reading = async || match origin {
             Some((source, reads, host)) => Secrets::read(source, reads, host).await,
@@ -112,38 +60,41 @@ impl Accounts {
 
     // --- [LOGINS]
 
-    async fn login<L: Login>(&self, _: L, target: impl fmt::Display) -> Result<L::Access<'_>, AccountError> {
+    async fn login<L: Login>(&self, _: L) -> Result<L::Access<'_>, DeploymentError> {
         let opened = L::open(Variables::new(self.credentials().await?, self.prefix.as_ref()));
-        let missing = || AccountError::MissingCredential { target: target.to_string(), credential: Secret::credential(self.prefix.as_ref(), L::SETS) };
-        opened.ok_or_else(missing)?.map_err(self.unusable::<L>(&target))
+        let missing = || MissingCredential(Secret::credential(self.prefix.as_ref(), L::SETS));
+        opened.ok_or_else(missing)?.map_err(self.unusable::<L>())
     }
 
-    fn unusable<L: Login>(&self, target: impl fmt::Display) -> impl FnOnce(ProviderError) -> AccountError {
-        move |source| AccountError::Unusable { target: format!("{target}, which reads {},", Secret::credential(self.prefix.as_ref(), L::SETS)), source: source.into() }
+    fn unusable<L: Login>(&self) -> impl FnOnce(ProviderError) -> DeploymentError {
+        move |source| {
+            let class = Some(source.status()).filter(|status| !status.is_open()).map_or(FailureClass::Refused, |status| status.kind().into());
+            DeploymentError::reported(class, source).during(format!("sign in with {}", Secret::credential(self.prefix.as_ref(), L::SETS)))
+        }
     }
 
     // --- [CLIENTS]
 
-    async fn client<L, Client>(&self, login: L, target: impl fmt::Display) -> Result<Client, AccountError>
+    async fn client<L, Client>(&self, login: L) -> Result<Client, DeploymentError>
     where
         L: for<'source> Login<Access<'source> = Client>,
         Client: Clone + Send + Sync + 'static,
     {
-        self.clients.get(&self.key([]), async || self.login(login, target).await).await
+        self.clients.get(&self.key([]), async || self.login(login).await).await
     }
 
-    async fn aws(&self, region: Option<&str>, target: impl fmt::Display) -> Result<aws::Account, AccountError> {
-        let connect = async || Ok(Box::pin(aws::Account::connect(self.login(Aws, target).await?, region)).await);
+    async fn aws(&self, region: Option<&str>) -> Result<aws::Account, DeploymentError> {
+        let connect = async || Ok(Box::pin(aws::Account::connect(self.login(Aws).await?, region)).await);
         self.clients.get(&self.key(region), connect).await
     }
 
-    async fn incus(&self, endpoint: &Endpoint, project: &str) -> Result<incus::Project, AccountError> {
+    async fn incus(&self, endpoint: &Endpoint, project: &str) -> Result<incus::Project, DeploymentError> {
         match endpoint {
             Endpoint::Unix(socket) => Ok(self.clients.get(&format!("{}/{project}", socket.display()), async || incus::Project::unix(socket, project)).await?),
             Endpoint::Https(url) => {
                 let connect = async || {
-                    let (identity, authority) = self.login(Incus, url).await?;
-                    incus::Project::https(url.as_ref().clone(), identity.as_bytes(), authority.map(str::as_bytes), project).map_err(self.unusable::<Incus>(url))
+                    let (identity, authority) = self.login(Incus).await?;
+                    incus::Project::https(url.as_ref().clone(), identity.as_bytes(), authority.map(str::as_bytes), project).map_err(self.unusable::<Incus>())
                 };
                 self.clients.get(&self.key([url.as_ref().as_str(), project]), connect).await
             }
@@ -152,6 +103,10 @@ impl Accounts {
 
     fn key<'part>(&'part self, parts: impl IntoIterator<Item = &'part str>) -> String { iter::once(self.prefix.as_ref().map_or("", AsRef::as_ref)).chain(parts).join("/") }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn lacking(target: impl fmt::Display, missing: &str) -> DeploymentError { DeploymentError::reported(FailureClass::Refused, format!("{target} has no {missing}")) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

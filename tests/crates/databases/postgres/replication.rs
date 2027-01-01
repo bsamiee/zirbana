@@ -14,8 +14,8 @@ use rstest::rstest;
 use tokio::runtime::Builder;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::replication::{
-    Activity, BootTime, DataDirectory, Election, ElectionError, Fence, Former, InvalidMemberName, LastPosition, Loss, Lsn, Member, MemberName, Mode, Nonvoter, Objection, Policy, Position, Quorum,
-    Reading, Role, Routing, Standby, Timeline, Verdict,
+    Activity, BootTime, DataDirectory, Election, ElectionError, Fence, Former, InvalidMemberName, LastPosition, Loss, Lsn, Member, MemberName, Mode, Objection, Policy, Position, Quorum, Reading,
+    Role, Routing, Standby, Timeline, Verdict,
 };
 use zirbana_postgres::statistics::WalReceiverStatus;
 
@@ -31,31 +31,37 @@ const SYSTEM: u64 = 7_431_804_457_120_934_401;
 struct Server {
     name: MemberName,
     data: DataDirectory,
+    is_running: bool,
     commits: Vec<(u32, usize)>,
 }
 
 impl Server {
-    const fn is_writing(&self) -> bool { self.data.is_running && matches!(self.data.mode, Mode::Writing) }
+    const fn is_writing(&self) -> bool { matches!(self.data.mode, Mode::Writing) }
 
-    fn judged(&self, servers: &[Self], is_running: bool) -> Verdict {
+    fn stopped(self) -> Self {
+        let mode = if self.is_writing() { Mode::Waiting } else { self.data.mode };
+        Self { data: DataDirectory { mode, ..self.data }, is_running: false, ..self }
+    }
+
+    fn judged(&self, servers: &[Self]) -> Verdict {
         let answer = |server: &Self| {
             let member = if server.is_writing() { writer } else { standby };
-            server.data.is_running.ok_or("its port is closed").map(|()| Member { ancestors: server.data.ancestors.clone(), ..member(server.data.position, &[]) })
+            server.is_running.ok_or("its port is closed").map(|()| Member { ancestors: server.data.ancestors.clone(), ..member(server.data.position, &[]) })
         };
         let others = servers.iter().filter(|other| other.name != self.name).map(|other| (other.name.clone(), answer(other)));
-        DataDirectory { is_running, ..self.data.clone() }.judge(&others.collect())
+        self.data.judge(&others.collect())
     }
 
     fn turned(&self, servers: &[Self]) -> Result<Self, String> {
-        let verdict = self.judged(servers, self.data.is_running);
-        if !self.data.is_running || verdict.mode() != self.data.mode {
-            let mode = self.judged(servers, false).mode();
-            return Ok(Self { data: DataDirectory { mode, is_running: true, ..self.data.clone() }, ..self.clone() });
+        let verdict = self.judged(servers);
+        if !self.is_running || verdict.mode() != self.data.mode {
+            let mode = self.clone().stopped().judged(servers).mode();
+            return Ok(Self { data: DataDirectory { mode, ..self.data.clone() }, is_running: true, ..self.clone() });
         }
         let ahead = servers.iter().find(|server| server.is_writing() && matches!(&verdict, Verdict::Behind { ahead } if *ahead == server.name));
         let Some(Self { data, commits, .. }) = ahead else { return Ok(self.clone()) };
         commits.starts_with(&self.commits).ok_or_else(|| format!("{self:?} drops commits to follow {ahead:?}"))?;
-        Ok(Self { name: self.name.clone(), data: DataDirectory { mode: Mode::Following, ..data.clone() }, commits: commits.clone() })
+        Ok(Self { name: self.name.clone(), data: DataDirectory { mode: Mode::Following, ..data.clone() }, is_running: true, commits: commits.clone() })
     }
 
     fn committing(self, commit: usize) -> Self {
@@ -67,7 +73,7 @@ impl Server {
     fn promoted(self, former: u32) -> Self {
         let Position { timeline, lsn, .. } = self.data.position;
         let ancestors = iter::chain(self.data.ancestors, [(timeline, lsn)]).collect();
-        Self { data: DataDirectory { position: at(timeline.max(former) + 1, lsn.0), ancestors, mode: Mode::Writing, is_running: true }, ..self }
+        Self { data: DataDirectory { position: at(timeline.max(former) + 1, lsn.0), ancestors, mode: Mode::Writing }, ..self }
     }
 }
 
@@ -140,11 +146,11 @@ fn changed(member: Member, change: impl FnOnce(&Standby) -> Standby) -> Member {
 
 const fn reading(standby: &Standby) -> Standby { Standby { received: None, awaits_wal: false, ..*standby } }
 const fn receiving(standby: &Standby) -> Standby { Standby { receiver: Some(WalReceiverStatus::Streaming), ..*standby } }
-fn directory(position: Position, ancestors: &[(u32, u64)], mode: Mode, is_running: bool) -> DataDirectory { DataDirectory { position, ancestors: forks(ancestors), mode, is_running } }
+fn directory(position: Position, ancestors: &[(u32, u64)], mode: Mode) -> DataDirectory { DataDirectory { position, ancestors: forks(ancestors), mode } }
 
 // --- [ELECTIONS]
 
-const fn observed(timeline: u32, lsn: u64) -> LastPosition { LastPosition::observed(at(timeline, lsn), Timestamp::UNIX_EPOCH) }
+const fn observed(timeline: u32, lsn: u64) -> LastPosition { LastPosition { position: at(timeline, lsn), observed: Some(Timestamp::UNIX_EPOCH) } }
 
 fn ended(state: &str, timeline: u32, lsn: u64) -> Result<LastPosition, PostgresError> {
     let control = format!("Database system identifier: {SYSTEM}\nDatabase cluster state: {state}\nLatest checkpoint location: {}\nLatest checkpoint's TimeLineID: {timeline}\n", Lsn(lsn));
@@ -152,10 +158,10 @@ fn ended(state: &str, timeline: u32, lsn: u64) -> Result<LastPosition, PostgresE
 }
 
 fn stopped(timeline: u32, lsn: u64) -> Result<LastPosition, PostgresError> { ended("shut down", timeline, lsn) }
-const fn at_least(bytes: u64, until: Position) -> Loss { Loss::AtLeast { bytes, until, at: Timestamp::UNIX_EPOCH } }
+const fn at_least(bytes: u64, until: Position) -> Loss { Loss { bytes, until, observed: Some(Timestamp::UNIX_EPOCH) } }
 
 fn quorum(timeline: u32, voters: &[MemberName], synchronous: usize) -> Result<Quorum, PostgresError> {
-    Policy::new(voters.iter().cloned().collect(), synchronous).map(|policy| Quorum::new(timeline, policy))
+    Policy::new(voters.iter().cloned().collect(), synchronous).map(|policy| Quorum { timeline, policy })
 }
 
 fn one_of_two(timeline: u32) -> Result<Option<Quorum>, Box<dyn Error>> { Ok(Some(quorum(timeline, &names(["near", "far"])?, 1)?)) }
@@ -184,16 +190,16 @@ fn whatever_fails_the_last_writer_goes_on_alone_and_every_other_one_knows_which_
     (count, events): (usize, Vec<(Event, usize)>),
 ) {
     let modes = iter::chain([Mode::Writing], iter::repeat(Mode::Following));
-    let servers = iter::zip(numbered(count)?, modes).map(|(name, mode)| Server { name, data: directory(at(1, 0), &[], mode, true), commits: Vec::new() });
+    let servers = iter::zip(numbered(count)?, modes).map(|(name, mode)| Server { name, data: directory(at(1, 0), &[], mode), is_running: true, commits: Vec::new() });
     let (mut servers, mut last) = (servers.collect::<Vec<_>>(), 0);
     let rounds = (0..4 * count).map(|turn| (Event::Turn, turn % count));
     for (number, (event, index)) in events.into_iter().chain(rounds).enumerate() {
         match event {
             Event::Turn => servers[index] = servers[index].turned(&servers).map_err(TestCaseError::fail)?,
-            Event::PowerCut => servers[index].data.is_running = false,
+            Event::PowerCut => servers[index] = servers[index].clone().stopped(),
             Event::Commit => servers.iter_mut().filter(|server| server.is_writing()).for_each(|server| *server = server.clone().committing(number)),
             Event::Election => {
-                let candidates = servers.iter().enumerate().filter(|(_, server)| !servers[last].data.is_running && server.data.is_running && server.data.mode != Mode::Writing);
+                let candidates = servers.iter().enumerate().filter(|(_, server)| !servers[last].is_running && server.is_running && !server.is_writing());
                 if let Some((elected, server)) = candidates.max_by_key(|(_, server)| (server.data.position.timeline, server.commits.len())) {
                     servers[elected] = server.clone().promoted(servers[last].data.position.timeline);
                     last = elected;
@@ -207,7 +213,7 @@ fn whatever_fails_the_last_writer_goes_on_alone_and_every_other_one_knows_which_
     for server in servers.iter().filter(|server| server.name != writer.name) {
         let is_whole = server.commits == writer.commits && server.data.position == writer.data.position;
         prop_assert_eq!(server.data.mode, if is_whole { Mode::Following } else { Mode::Diverged }, "{:?} beside {:?}", server, writer);
-        if let Verdict::Diverged { fork, .. } = server.judged(&servers, true) {
+        if let Verdict::Diverged { fork, .. } = server.judged(&servers) {
             let shared = iter::zip(&server.commits, &writer.commits).take_while(|(own, other)| own == other).count();
             let lost = server.commits[shared..].iter().map(|&(timeline, _)| timeline).dedup_with_count().map(|(count, timeline)| (timeline, count as u64)).collect::<Vec<_>>();
             let found = fork.map(|fork| (fork.lsn, server.data.since(fork).map(|(timeline, span)| (timeline, span.end.bytes_since(span.start))).collect::<Vec<_>>()));
@@ -225,14 +231,14 @@ fn whatever_fails_the_last_writer_goes_on_alone_and_every_other_one_knows_which_
 #[case::disk_of_an_earlier_day(60, Mode::Waiting, standby(at(2, 100), &[(1, 50)]), Verdict::Behind { ahead: "other".parse()? })]
 #[case::record_cut_in_half_by_a_power_cut(100, Mode::Waiting, changed(standby(at(2, 108), &[(1, 50)]), |standby| Standby { replayed: Lsn(100), ..*standby }), Verdict::Writing)]
 fn a_last_writer_stops_for_another_one_alone(#[case] lsn: u64, #[case] mode: Mode, #[case] other: Member, #[case] expected: Verdict) -> Result<(), InvalidMemberName> {
-    let own = directory(at(2, lsn), &[(1, 50)], mode, mode == Mode::Writing);
+    let own = directory(at(2, lsn), &[(1, 50)], mode);
     assert_eq!(own.judge(&named([("other", Ok::<_, &str>(other))])?), expected);
     Ok(())
 }
 
 #[test]
 fn a_last_writer_names_everybody_it_waits_for() -> Result<(), Box<dyn Error>> {
-    let own = directory(at(2, 120), &[(1, 50)], Mode::Writing, false);
+    let own = directory(at(2, 120), &[(1, 50)], Mode::Waiting);
     let elsewhere = Position { system: own.position.system ^ 1, ..own.position };
     let answers = [
         ("absent", Err("no answer")),
@@ -285,8 +291,8 @@ fn a_quorum_never_relies_on_a_voter_that_was_taken_out(#[strategy = vec(any::<[b
 fn a_voter_is_made_again_only_once_the_recorded_quorum_does_without_it() -> Result<(), Box<dyn Error>> {
     let voters @ [one, _] = &names(["one", "two"])?;
     let recorded = quorum(2, voters, 1)?;
-    assert_matches!(Nonvoter::new(one.clone(), Some(&recorded)), Err(PostgresError::Refused { .. }), "while it can be the only one with a commit");
-    assert_matches!([Nonvoter::new(one.clone(), Some(&recorded.without(one))), Nonvoter::new(one.clone(), None)], [Ok(_), Ok(_)], "once that is recorded, and where commits wait for nobody");
+    let relies_on_it = [&recorded, &recorded.without(one)].map(|quorum| quorum.policy.relies_on(one));
+    assert_eq!(relies_on_it, [true, false], "while it can be the only one with a commit, and once a quorum without it is recorded");
     assert_matches!(Policy::new(voters.clone().into(), 3), Err(PostgresError::Refused { .. }), "two standbys cannot flush a commit three times");
     Ok(())
 }
@@ -320,9 +326,8 @@ fn an_election_never_hides_a_lost_commit(
     let held = settled.get(&member).copied();
     prop_assert_eq!(held, settled.values().copied().max(), "the member with the most WAL");
     match loss {
-        Loss::Nothing => prop_assert!(held >= Some(durable), "{held:?} lacks a commit acknowledged at {durable}"),
-        Loss::Exactly { bytes, until } => prop_assert!(is_known && until.lsn.0 >= durable && held == until.lsn.0.checked_sub(bytes), "{bytes} bytes until {until}"),
-        Loss::AtLeast { .. } => prop_assert!(!is_known, "the loss is known"),
+        Loss { bytes, until, observed: None } => prop_assert!(is_known && until.lsn.0 >= durable && held == until.lsn.0.checked_sub(bytes), "{bytes} bytes until {until}"),
+        Loss { observed: Some(_), .. } => prop_assert!(!is_known, "the loss is known"),
     }
 }
 
@@ -337,7 +342,7 @@ fn an_election_never_hides_a_lost_commit(
 )]
 #[case::promoted_member_lost_no_more_than_allowed(
     Failover { limit: 20, ..Failover::new(stopped(1, 120)?, [("promoted", writer(at(2, 500), &[(1, 100)])), ("ahead", changed(standby(at(1, 110), &[]), receiving))])? },
-    Ok(("promoted".parse()?, Loss::Exactly { bytes: 20, until: at(1, 120) }))
+    Ok(("promoted".parse()?, Loss { bytes: 20, until: at(1, 120), observed: None }))
 )]
 #[case::writer_may_have_gone_on_and_no_loss_is_allowed(
     Failover { limit: 0, ..Failover::new(observed(1, 100), [("only", standby(at(1, 100), &[]))])? },
@@ -367,7 +372,7 @@ async fn who_takes_over_and_what_is_lost_follows_from_the_answers(#[case] failov
 
 #[tokio::test]
 async fn a_member_that_cannot_take_over_is_named_with_its_reason_and_whether_that_can_pass() -> Result<(), Box<dyn Error>> {
-    let lost = |bytes| Objection::Loss(Loss::Exactly { bytes, until: at(4, 100) });
+    let lost = |bytes| Objection::Loss(Loss { bytes, until: at(4, 100), observed: None });
     let members = [
         ("behind_a_fork_it_heard_of", Ok(Member { successors: forks(&[(4, 45)]), ..standby(at(1, 40), &[]) }), lost(60), false),
         ("at_the_recorded_fork", Ok(standby(at(3, 50), &[])), lost(50), false),

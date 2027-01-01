@@ -23,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{
-    Backend, BurnRate, Collection, ContinuousArchiving, Environment, Machine, Objective, Process, Visibility, alert, alert_receiver, alert_webhook, app, backend, backups, collection, environment,
+    Backend, BurnRate, Collection, ContinuousArchiving, Environment, Exposure, Machine, Objective, Process, alert, alert_receiver, alert_webhook, app, backend, backups, collection, environment,
     external_zone, ingress, machine, monitoring, node, objective, observation_store, probe, requests, route, s3_compatible, ssh,
 };
 use zirbana_deployment::Context;
@@ -165,11 +165,11 @@ fn monitor(project: &Project, on: &str, watched: &Backend, sources: Option<Sourc
     let named = document.environments.first().ok_or("the backend declares an environment")?;
     let engine = Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?;
     let host = Host::new(project.folder.path().to_owned(), project.home.path().to_owned(), engine);
-    let run = Run::new("apply", host.started);
+    let run = Run::new("apply");
     let operator = Context::new(&run, &host, &document).operator(named.id.name())?;
     let placement = solved(&document, named, observed(named))?;
-    let monitor = Monitor::new(&operator, &placement, &format!("machine:{on}").parse()?, project.path(HISTORY))?.ok_or_else(|| format!("{on} has nothing to watch"))?;
-    project.write("monitor.json", &serde_json::to_string(&monitor.sampling(sources))?)?;
+    let monitor = Monitor::new(&operator, &placement, &placement.entrances, &format!("machine:{on}").parse()?, project.path(HISTORY))?.ok_or_else(|| format!("{on} has nothing to watch"))?;
+    project.write("monitor.json", &serde_json::to_string(&monitor.sampling(sources)?)?)?;
     project.engine(&["internal", "maintain", "monitor"]).arg(project.path("monitor.json")).start()
 }
 
@@ -239,7 +239,7 @@ async fn a_monitor_is_healthy_by_the_latest_sample_of_a_machine(#[case] former: 
     let (telemetry, now) = (TelemetryStore::new(&project.path(HISTORY)), Timestamp::now());
     for (age, container) in [(20, ("former", former)), (10, ("present", present))] {
         let at = now - SignedDuration::from_secs(age);
-        telemetry.record(&collected(MACHINE, at, container)?, at, None, &[]).await?;
+        telemetry.record(&collected(MACHINE, at, container)?, at, None).await?;
     }
     let mut monitor = monitor(&project, MACHINE, &watched(environment(PROBE.environment).machines(host(MACHINE)).collection(collection())), None)?;
     let health = monitor.until(evaluated(&telemetry, 1)).await??;
@@ -257,12 +257,12 @@ async fn a_silent_machine_is_an_alert_of_its_own_unless_it_was_switched_off_and_
     project.write("leader.json", &json!({ "session": null, "former": null, "through": now, "waiting": {}, "reached": [], "off": off }).to_string())?;
     let history = project.path(HISTORY);
     let (telemetry, store, sampled) = (TelemetryStore::new(&history), MonitoringStore::new(&history), now - SignedDuration::from_mins(6));
-    telemetry.record(&collected("db", sampled, ("app", 1.0))?, sampled, None, &[]).await?;
+    telemetry.record(&collected("db", sampled, ("app", 1.0))?, sampled, None).await?;
     let subject = [("host.name", "db"), ("metric", "collection.success")].map(|(label, value)| (label.to_owned(), value.to_owned())).into();
     let seen = json!({ "threshold": { "absent": { "held": Duration::from_mins(5) } }, "latest": [sampled, 1.0] });
     let known = Alert { rule: "sampled".to_owned(), subject, state: AlertState::Clear, severity: Severity::Warning, since: None, evidence: seen };
-    let evaluation = Evaluation { rules: ["sampled".to_owned()].into(), alerts: vec![known], coverage: Coverage::default() };
-    store.observe(&format!("{}/{}/monitor/evaluation/metrics", PROBE.namespace, PROBE.environment), &evaluation, now - SignedDuration::from_mins(5), &[]).await?;
+    let (definition, through) = (format!("{}/{}/monitor/evaluation/metrics", PROBE.namespace, PROBE.environment), now - SignedDuration::from_mins(5));
+    store.observe(&Evaluation { definition, through, rules: ["sampled".to_owned()].into(), alerts: vec![known], coverage: Coverage::default() }, &[]).await?;
 
     let ([db, web], [listen]) = (["db", MACHINE].map(host), unused_addresses()?);
     let production = environment(PROBE.environment).machines([&db, &web]).collection(stores("1s", [(&web, listen)])).alerts(alert("sampled=absent:5m", "collection.success"));
@@ -270,7 +270,7 @@ async fn a_silent_machine_is_an_alert_of_its_own_unless_it_was_switched_off_and_
     let sampling = async {
         loop {
             let at = Timestamp::now();
-            telemetry.record(&collected(MACHINE, at, ("app", 1.0))?, at, None, &[]).await?;
+            telemetry.record(&collected(MACHINE, at, ("app", 1.0))?, at, None).await?;
             sleep(Duration::from_millis(500)).await;
         }
     };
@@ -284,22 +284,20 @@ async fn a_silent_machine_is_an_alert_of_its_own_unless_it_was_switched_off_and_
     Ok(())
 }
 
-#[rstest]
-#[case::within_the_objective(200.0, &[])]
-#[case::beyond_it(400.0, &["recovery-point-late"])]
 #[tokio::test]
-async fn changes_that_no_archive_holds_in_time_are_an_alert(#[case] age: f64, #[case] expected: &[&str]) -> Outcome {
+async fn changes_that_no_archive_holds_in_time_are_an_alert_for_their_server_alone() -> Outcome {
     let project = Project::new(&[])?;
     let (history, now) = (project.path(HISTORY), Timestamp::now());
     let telemetry = TelemetryStore::new(&history);
-    let archived = reported([(vec![("host.name", MACHINE), ("service.name", "main")], gauge("postgresql.archiver.recovery_point.age", "s", now, age))])?;
-    telemetry.record(&archived, now, None, &[]).await?;
-    telemetry.record(&collected(MACHINE, now, ("app", 1.0))?, now, None, &[]).await?;
+    let aged = |server, seconds| (vec![("host.name", MACHINE), ("service.name", server)], gauge("postgresql.archiver.recovery_point.age", "s", now, seconds));
+    telemetry.record(&reported([aged("carts", 200.0), aged("orders", 400.0)])?, now, None).await?;
+    telemetry.record(&collected(MACHINE, now, ("app", 1.0))?, now, None).await?;
     let archiving = backups(s3_compatible("archives", "https://objects.test", "here")).continuous(ContinuousArchiving::new("14d").recovery_point_objective("5m"));
     let production = environment(PROBE.environment).machines(host(MACHINE)).collection(collection()).backup(archiving);
     monitor(&project, MACHINE, &watched(production), None)?.until(evaluated(&telemetry, 1)).await??;
     let open = alerts(&MonitoringStore::new(&history)).await?;
-    assert_eq!(open.iter().map(|alert| alert.alert.rule.as_str()).collect_vec(), expected, "{open:?}");
+    let named = open.iter().map(|open| (open.alert.rule.as_str(), open.alert.subject.get("service.name").map(String::as_str))).collect_vec();
+    assert_eq!(named, [("recovery-point-late", Some("orders"))], "{open:?}");
     Ok(())
 }
 
@@ -320,11 +318,11 @@ async fn an_objective_over_requests_counts_the_slow_ones_of_each_period() -> Out
     let histogram = json!({ "aggregationTemporality": 2, "dataPoints": points.collect::<Value>() });
     let attributes = vec![("host.name", MACHINE), ("service.name", "ingress"), ("server.address", "shop.example.com"), ("http.route", "/"), ("route.target", "app:shop/process:web")];
     let answers = reported([(attributes, json!({ "name": "http.server.request.duration", "unit": "s", "histogram": histogram }))])?;
-    TelemetryStore::new(&project.path(HISTORY)).record(&answers, now, None, &[]).await?;
+    TelemetryStore::new(&project.path(HISTORY)).record(&answers, now, None).await?;
 
     let (web, shop) = (host(MACHINE), app("shop", node("shop")).processes("web", Process::new().port(8080)));
     let answers = objective("answers", requests(shop.select("web")).within("300ms"), 0.9, "10m").alerts(BurnRate::new("slow", 0.1, "2m", "5m"));
-    let entered = receiving(&site).machines(&web).zone(external_zone("shop.internal")).ingress(ingress(&web)).routes(route(shop.select("web")).visibility(Visibility::Private));
+    let entered = receiving(&site).machines(&web).zone(external_zone("shop.internal")).ingress(ingress(&web)).routes(route(shop.select("web")).exposure(Exposure::private()));
     let told = monitor(&project, MACHINE, &watched(entered.objectives(answers)).apps(&shop), None)?.until(site.told("slow")).await??;
     assert!(told.firing, "{told:?}");
     let identity = ProbeIdentity { name: "answers", location: MACHINE, ..PROBE };

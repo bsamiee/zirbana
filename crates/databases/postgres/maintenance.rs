@@ -1,21 +1,22 @@
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 
 use bytesize::ByteSize;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgArguments;
 use sqlx::types::{Json, Text};
-use sqlx::{FromRow, PgConnection};
+use sqlx::{PgConnection, Postgres, query::QueryScalar};
 use tokio::time::sleep;
 
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
 use crate::installation::{Fraction, LOCK_TIMEOUT, QualifiedName};
-use crate::ownership::database_owner;
 use crate::partitions::{Partitioning, Refusal, Table};
 use crate::replication::{Lsn, is_followed};
-use crate::roles::assume;
+use crate::roles::assume_owner;
 use crate::schema::backfill::Backfill;
 use crate::schema::execution::change;
 use crate::schema::installation::SchemaObjects;
@@ -116,13 +117,32 @@ pub enum Obstacle {
     Autovacuum { times: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OutdatedIndex {
     pub name: String,
     pub extensions: Vec<String>,
-    #[sqlx(try_from = "i64")]
     pub bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct DependentIndexes {
+    outdated: Vec<OutdatedIndex>,
+    recording: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[display(
+    "{} ({}), built before an update of {}. This leaves {}",
+    indexes.iter().map(|index| &index.name).format(", "),
+    ByteSize(indexes.iter().map(|index| index.bytes).sum()),
+    indexes.iter().flat_map(|index| &index.extensions).unique().format(", "),
+    uncovered.iter().format(", and ")
+)]
+pub struct OutdatedIndexes {
+    pub indexes: Vec<OutdatedIndex>,
+    pub uncovered: Vec<Cow<'static, str>>,
 }
 
 // --- [TURNS]
@@ -156,43 +176,38 @@ struct Turn<'turn, Proceed> {
 
 impl<Proceed: AsyncFn(&Step, &Report) -> bool> Turn<'_, Proceed> {
     async fn perform(&mut self, session: &mut PgConnection, works: impl IntoIterator<Item = Work>) -> Result<(), Halt> {
-        let mut unmet = BTreeSet::new();
         for Work { step, statements, needs, obstacle, needed_bytes } in works {
-            let relation = step.relation.clone();
-            let is_done = match obstacle.or(self.shortage(needed_bytes).await?) {
-                Some(obstacle) => {
-                    self.report.left.push(Remainder::Obstructed { step, obstacle });
-                    false
-                }
-                None if needs.iter().any(|need| unmet.contains(need)) => false,
-                None => {
+            match obstacle.or(self.shortage(needed_bytes).await?) {
+                Some(obstacle) => self.report.left.push(Remainder::Obstructed { step, obstacle }),
+                None if needs.iter().all(|need| self.report.done.iter().any(|done| done.relation == *need)) => {
                     let within = needed_bytes.map(|_| self.policy.lock_timeout);
-                    self.attempt(&mut *session, step, async |connection| run(connection, statements, within).await).await?
+                    self.attempt(&mut *session, step, async |connection| run(connection, statements, within).await).await?;
                 }
-            };
-            (!is_done).then(|| unmet.insert(relation));
+                None => (),
+            }
         }
         Ok(())
     }
 
-    async fn attempt(&mut self, session: &mut PgConnection, step: Step, work: impl AsyncFnOnce(&mut PgConnection) -> Result<(), PostgresError>) -> Result<bool, Halt> {
+    async fn attempt(&mut self, session: &mut PgConnection, step: Step, work: impl AsyncFnOnce(&mut PgConnection) -> Result<(), PostgresError>) -> Result<(), Halt> {
         self.require_lock(&mut *session).await?;
         if !(self.proceed)(&step, &self.report).await {
             self.report.left.push(Remainder::Postponed { step });
-            return Ok(false);
+            return Ok(());
         }
         let worked = tokio::select! {
             biased;
             worked = work(&mut *session) => worked,
             never = self.server.give_way(self.database, self.backend) => never,
         };
-        let Err(source) = worked else {
-            self.report.done.push(step);
-            return Ok(true);
-        };
-        self.require_lock(session).await?;
-        self.report.left.push(Remainder::Failed { step, source });
-        Ok(false)
+        match worked {
+            Ok(()) => self.report.done.push(step),
+            Err(source) => {
+                self.require_lock(session).await?;
+                self.report.left.push(Remainder::Failed { step, source });
+            }
+        }
+        Ok(())
     }
 
     async fn require_lock(&self, session: &mut PgConnection) -> Result<(), Halt> { (!is_awaited(session, self.backend).await?).ok_or(Halt::Locked) }
@@ -218,40 +233,18 @@ impl<Proceed: AsyncFn(&Step, &Report) -> bool> Turn<'_, Proceed> {
         let creations = tables.iter().flat_map(|table| table.missing.iter().map(|missing| (missing.name.clone(), table.creation(missing, lock_timeout))));
         self.perform(session, creations.map(|(relation, creation)| Work { step: Step { action: Action::Create, relation }, statements: vec![creation], .. })).await
     }
-
-    async fn fill_columns(&mut self, connection: &mut PgConnection) -> Result<(), Halt> {
-        const STANDSTILL: Duration = Duration::from_mins(1);
-        let Records { renames, .. } = Records::read(&mut *connection).await?;
-        let open = renames.iter().map(|(path, renamed)| (path, renamed.open_fills())).filter(|(_, fills)| !fills.is_empty()).collect_vec();
-        if open.is_empty() {
-            return Ok(());
-        }
-        let Either::Left(mut guard) = LOCK.try_acquire(connection).await? else { return Err(Halt::Locked) };
-        let session = guard.as_mut();
-        execute_formatted(&mut *session, sqlx::query_scalar(include_str!("schema/formats.sql")).bind(&self.owner)).await?;
-        for (path, fills) in &open {
-            let mut backfill = Backfill::new(path, fills, self.policy.lock_timeout);
-            let begun = backfill.advance(&mut *session).await?;
-            let Some(relation) = QualifiedName::from_sql(path).filter(|_| begun.is_some()) else { continue };
-            let filling = async |connection: &mut PgConnection| backfill.run(connection, STANDSTILL, |_| ()).await;
-            self.attempt(&mut *session, Step { action: Action::Fill, relation }, filling).await?;
-        }
-        Ok(())
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
     pub async fn maintain(&self, database: &str, policy: &Policy<'_>, proceed: impl AsyncFn(&Step, &Report) -> bool) -> Result<Report, PostgresError> {
-        let maintaining = self.turn(database, policy, proceed, async |turn, connection| {
-            turn.create_partitions(&mut *connection).await?;
-            let Either::Left(mut guard) = LOCK.try_acquire(connection).await? else { return Err(Halt::Locked) };
-            let session = guard.as_mut();
+        let maintaining = self.turn(database, policy, proceed, async |turn, session| {
             for (name, partitioning) in policy.partitions {
                 let retirement = Table::read(&mut *session, name, partitioning).await?.map_or_default(|table| table.retirement);
                 turn.perform(&mut *session, retirement).await?;
             }
+            execute(&mut *session, "SET search_path = ''".to_owned()).await?;
             let due = sqlx::query_scalar::<_, Json<Work>>(include_str!("maintenance/due.sql")).bind(Json(policy.partitions.iter().collect_vec())).fetch_all(&mut *session).await?;
             turn.perform(&mut *session, due.into_iter().map(|Json(work)| work)).await?;
             let Some(Repacking { unused_space, .. }) = policy.repacking else { return Ok(()) };
@@ -265,31 +258,36 @@ impl Server<'_> {
     }
 
     pub async fn advance(&self, database: &str, policy: &Policy<'_>, proceed: impl AsyncFn(&Step, &Report) -> bool) -> Result<Report, PostgresError> {
-        let advancing = self.turn(database, policy, proceed, async |turn, connection| {
-            turn.create_partitions(&mut *connection).await?;
-            turn.fill_columns(connection).await
+        const STANDSTILL: Duration = Duration::from_mins(1);
+        let advancing = self.turn(database, policy, proceed, async |turn, session| {
+            let Records { renames, .. } = Records::read(&mut *session).await?;
+            for (path, renamed) in &renames {
+                let fills = renamed.open_fills();
+                let mut backfill = Backfill::new(path, &fills, policy.lock_timeout);
+                let pending = backfill.pending(&mut *session).await?;
+                let Some(relation) = QualifiedName::try_from(path.clone()).ok().filter(|_| pending.is_some()) else { continue };
+                execute_formatted(&mut *session, sqlx::query_scalar(include_str!("schema/formats.sql")).bind(&turn.owner)).await?;
+                let filling = async |connection: &mut PgConnection| backfill.run(connection, STANDSTILL, |_| ()).await;
+                turn.attempt(&mut *session, Step { action: Action::Fill, relation }, filling).await?;
+            }
+            Ok(())
         });
         advancing.await
     }
 
     pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
-        let repacking = self.with_owner(database, lock_timeout, async |connection, _| {
-            for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/repack.sql")).bind(table).bind(index).fetch_all(&mut *connection).await? {
-                change(connection, database, &statement).await?;
-            }
-            Ok(())
-        });
-        repacking.await
+        let statements = sqlx::query_scalar::<Postgres, String>(include_str!("maintenance/repack.sql")).bind(table).bind(index);
+        self.with_owner(database, lock_timeout, async |connection, _| change_each(connection, database, statements).await).await
     }
 
-    pub async fn outdated_indexes(&self, database: &str, updates: &[ExtensionChange]) -> Result<Vec<OutdatedIndex>, PostgresError> {
-        const INDEXES: &str = concat!(
-            include_str!("maintenance/extension_indexes.sql"),
-            "select index::regclass::text as name, array_agg(name order by name) as extensions, bytes from dependent
-             group by index, bytes having bool_or(is_outdated or name = any($2)) order by bytes desc, name"
-        );
+    pub async fn outdated_indexes(&self, database: &str, updates: &[ExtensionChange]) -> Result<Option<OutdatedIndexes>, PostgresError> {
+        const GEOGRAPHIES: &str = "stored lines and areas with a vertex at ±180° or a pole, which need `UPDATE t SET g = g::geometry::geography` before the rebuild";
+        const COMPUTED_VALUES: &str = "generated columns and materialized views, which can hold values from before the update and appear in no list of indexes";
         let updated = updates.iter().filter(|update| update.installed.is_some()).map(|update| update.name.as_str()).collect_vec();
-        self.with_cluster(database, async |connection| Ok(sqlx::query_as(INDEXES).bind(self.owner).bind(updated).fetch_all(connection).await?)).await
+        let DependentIndexes { outdated: indexes, .. } = self.with_cluster(database, async |connection| Ok(self.dependent_indexes(connection, &updated).await?)).await?;
+        let is_spatial = indexes.iter().flat_map(|index| &index.extensions).any(|name| name == "postgis");
+        let uncovered = is_spatial.then_some(GEOGRAPHIES).into_iter().chain([COMPUTED_VALUES]).map(Cow::Borrowed).collect();
+        Ok((!indexes.is_empty()).then_some(OutdatedIndexes { indexes, uncovered }))
     }
 
     pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
@@ -302,7 +300,7 @@ impl Server<'_> {
 
     pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> {
         cfg_select! {
-            feature = "docker" => match self.container {
+            feature = "docker" => match self.administrator.container {
                 Some(container) => container.free_bytes().await,
                 None => Ok(None),
             },
@@ -311,14 +309,13 @@ impl Server<'_> {
     }
 
     pub(crate) async fn record_builds(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        const BUILDS: &str = concat!(
-            include_str!("maintenance/extension_indexes.sql"),
-            "select format('COMMENT ON DATABASE %I IS %L', current_database(), mark || jsonb_build_object('extensions', builds)) from database cross join (
-                select jsonb_object_agg(oid, jsonb_build_object('version', extversion, 'outdated_files',
-                    array(select file from dependent where dependent.extension = oid and is_outdated order by file))) from pg_extension
-             ) recorded(builds) where coalesce(mark ->> 'owner', $1) = $1 and mark -> 'extensions' is distinct from builds"
-        );
-        execute_formatted(connection, sqlx::query_scalar(BUILDS).bind(self.owner)).await
+        let DependentIndexes { recording, .. } = self.dependent_indexes(&mut *connection, &[]).await?;
+        execute(connection, recording.unwrap_or_default()).await
+    }
+
+    async fn dependent_indexes(&self, connection: &mut PgConnection, updated: &[&str]) -> Result<DependentIndexes, sqlx::Error> {
+        let reading = sqlx::query_scalar(include_str!("maintenance/extension_indexes.sql")).bind(self.owner).bind(updated);
+        reading.fetch_one(connection).await.map(|Json(indexes)| indexes)
     }
 
     async fn turn<Proceed: AsyncFn(&Step, &Report) -> bool>(
@@ -326,7 +323,7 @@ impl Server<'_> {
         database: &str,
         policy: &Policy<'_>,
         proceed: Proceed,
-        take: impl AsyncFnOnce(&mut Turn<'_, Proceed>, &mut PgConnection) -> Result<(), Halt>,
+        work: impl AsyncFnOnce(&mut Turn<'_, Proceed>, &mut PgConnection) -> Result<(), Halt>,
     ) -> Result<Report, PostgresError> {
         let taking = self.with_owner(database, policy.lock_timeout, async |connection, owner| {
             let (backend, is_standby) = sqlx::query_as::<_, (i32, bool)>("SELECT pg_backend_pid(), pg_is_in_recovery()").fetch_one(&mut *connection).await?;
@@ -334,7 +331,12 @@ impl Server<'_> {
                 return Ok(Report { left: vec![Remainder::Standby], ..Report::default() });
             }
             let mut turn = Turn { server: self, database, owner, backend, policy, proceed, report: Report::default() };
-            match take(&mut turn, connection).await {
+            let working = async {
+                turn.create_partitions(&mut *connection).await?;
+                let Either::Left(mut guard) = LOCK.try_acquire(connection).await? else { return Err(Halt::Locked) };
+                work(&mut turn, guard.as_mut()).await
+            };
+            match working.await {
                 Err(Halt::Failed(failure)) => return Err(failure),
                 Err(Halt::Locked) => turn.report.left.push(Remainder::Locked),
                 Ok(()) => (),
@@ -346,8 +348,7 @@ impl Server<'_> {
 
     async fn with_owner<T>(&self, database: &str, lock_timeout: Duration, run: impl AsyncFnOnce(&mut PgConnection, String) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let session = async |connection: &mut PgConnection| {
-            let owner = database_owner(&mut *connection).await?;
-            assume(&mut *connection, &[&owner]).await?;
+            let owner = assume_owner(&mut *connection, &[]).await?;
             execute(&mut *connection, format!("SET lock_timeout = {}", milliseconds(lock_timeout))).await?;
             run(connection, owner).await
         };
@@ -406,7 +407,11 @@ async fn unused_tables(connection: &mut PgConnection, owner: &str, allowed: Frac
 }
 
 async fn rebuild(connection: &mut PgConnection, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
-    for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/rebuild.sql")).bind(indexes).fetch_all(&mut *connection).await? {
+    change_each(connection, database, sqlx::query_scalar(include_str!("maintenance/rebuild.sql")).bind(indexes)).await
+}
+
+async fn change_each(connection: &mut PgConnection, database: &str, statements: QueryScalar<'_, Postgres, String, PgArguments>) -> Result<(), PostgresError> {
+    for statement in statements.fetch_all(&mut *connection).await? {
         change(connection, database, &statement).await?;
     }
     Ok(())

@@ -51,21 +51,6 @@ impl Storage {
             Self::Memory => Some(mount(MountType::TMPFS, None)),
         }
     }
-
-    const fn initialization(self) -> Option<&'static str> {
-        match self {
-            Self::Durable => None,
-            Self::Unsynced | Self::Memory => Some("POSTGRES_INITDB_ARGS=--no-sync"),
-        }
-    }
-
-    fn lifetime(self) -> HostConfig {
-        match self {
-            Self::Durable => HostConfig::default(),
-            Self::Unsynced => HostConfig { restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }), ..HostConfig::default() },
-            Self::Memory => HostConfig { auto_remove: Some(true), ..HostConfig::default() },
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -101,15 +86,16 @@ impl Instance<'_> {
         let Container { docker, name, data_directory } = self.container;
         let Connection { port, user, password, .. } = self.administrator;
         let (administrator, former) = (Login { user, password }, configuration.former_administrator.as_ref().map(|(user, password)| Login { user, password }));
-        let HostConfig { auto_remove, restart_policy, .. } = configuration.storage.lifetime();
+        let (storage, is_member) = (configuration.storage, configuration.membership.is_some());
         let (command, uploads) = server(data_directory, &configuration.parameters()?, configuration.tls.as_ref(), &[]);
-        let environment = [format!("PGDATA={data_directory}"), format!("POSTGRES_PASSWORD_FILE={PASSWORD_FILE}")].into_iter().chain(configuration.storage.initialization().map(str::to_owned));
+        let unsynced = (storage != Storage::Durable).then(|| "POSTGRES_INITDB_ARGS=--no-sync".to_owned());
+        let environment = [format!("PGDATA={data_directory}"), format!("POSTGRES_PASSWORD_FILE={PASSWORD_FILE}")].into_iter().chain(unsynced);
         let archiving = configuration.archiving.as_ref().map(|archiving| archiving.uploads(data_directory)).transpose()?;
         let uploads = uploads.into_iter().chain(super::administration::bootstrap(administrator, former, self.owner)).chain(archiving.into_iter().flatten()).collect();
         let host = HostConfig {
-            mounts: configuration.storage.mount(Some(self.container.primary_name())),
-            auto_remove,
-            restart_policy: configuration.membership.as_ref().map(|_| RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }).or(restart_policy),
+            mounts: storage.mount(Some(self.container.primary_name())),
+            auto_remove: (storage == Storage::Memory).then_some(true),
+            restart_policy: (is_member || storage == Storage::Unsynced).then(|| RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }),
             init: Some(true),
             shm_size: i64::try_from(configuration.rounded_memory_bytes().unwrap_or(1 << 30)).ok(),
             ..HostConfig::default()
@@ -122,6 +108,6 @@ impl Instance<'_> {
             ..ContainerCreateBody::default()
         });
         let probe = Probe { check: Some(Check::Command(readiness(PORT, ADMINISTRATOR))), within: READY, .. };
-        Ok(ContainerSpec { started: configuration.membership.is_none(), probe, uploads, ..service })
+        Ok(ContainerSpec { started: !is_member, probe, uploads, ..service })
     }
 }

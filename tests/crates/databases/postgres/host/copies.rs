@@ -1,59 +1,49 @@
 use core::error::Error;
-use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use futures::future::join_all;
 use sqlx::Connection;
-use zirbana_postgres::databases::{Contents, DatabasePlan};
 use zirbana_postgres::docker::{Configuration, Storage};
 use zirbana_postgres::roles::{LoginSpec, RoleChange};
-use zirbana_postgres::schema::{Declaration, Desired};
 use zirbana_postgres::{PostgresError, ServerSpec};
-use zirbana_postgres_tests::{OwnServer, SharedServer, image, login};
+use zirbana_postgres_tests::{OwnServer, SharedServer, image, login, stated};
 
-use super::{App, planned};
+use super::{App, Folder, planned};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn copies_made_at_once_are_what_a_reconcile_would_have_made_and_leave_nothing() -> Result<(), Box<dyn Error>> {
-    let shared = SharedServer::of_this_run()?;
-    let table = |index| (PathBuf::from(format!("{index:03}.sql")), format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL);").into_bytes());
-    let files = (0..3).map(table).collect::<BTreeMap<_, _>>();
-    let schema = Desired::Declared { declaration: Declaration { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. }, evaluation: shared.evaluation() };
-    let copies = iter::repeat_with(|| App {
-        extensions: BTreeMap::from([("vector".to_owned(), None)]),
-        settings: BTreeMap::from([("statement_timeout".to_owned(), "1137ms".to_owned())]),
-        ..App::on(&shared, "tests")
-    });
-    let copies = copies.take(4).collect::<Vec<_>>();
+    const FOUND: &str = "SELECT count(*), bool_and(tableowner = $1), current_setting('statement_timeout') FROM pg_tables WHERE schemaname = 'public'";
+    let (shared, folder) = (SharedServer::of_this_run()?, Folder::new("CREATE TABLE stock (id bigint PRIMARY KEY);\nCREATE TABLE sale (id bigint);"));
+    let settings = stated(&[("statement_timeout", "1137ms")]);
+    let copies = [(); 4].map(|()| App { extensions: BTreeMap::from([("vector".to_owned(), None)]), settings: settings.clone(), ..App::on(&shared, "tests") });
+    let relay = |copy: &App| format!("{}_relay", copy.name);
     let entering = join_all(copies.iter().map(async |copy| {
-        let relay = format!("{}_relay", copy.name);
-        let databases = vec![copy.creating(Contents { schema: Some(schema), ..copy.contents() })];
-        let logins = vec![LoginSpec { role: &relay, direct_connections: 1, pooled_clients: BTreeMap::new(), .. }];
-        let credentials = copy.roles.iter().chain([relay.as_str()]).map(|role| (role, shared.password)).collect();
-        copy.server().copy(&ServerSpec { databases, logins, credentials, .. }).await?;
+        let relay = relay(copy);
+        let mut spec = ServerSpec { logins: vec![LoginSpec { role: &relay, .. }], ..copy.server_spec(copy.with(&folder)) };
+        spec.credentials.insert(&relay, shared.password);
+        copy.server().copy(&spec).await?;
         login(shared.port, &relay, shared.password, "postgres").await?.close().await?;
         let mut writer = copy.login(&copy.roles.writer).await?;
-        let found = "SELECT count(*), bool_and(tableowner = $1), current_setting('statement_timeout') FROM pg_tables WHERE schemaname = 'public'";
-        Ok::<_, PostgresError>(sqlx::query_as::<_, (i64, bool, String)>(found).bind(&copy.roles.owner).fetch_one(&mut writer).await?)
+        Ok::<_, PostgresError>(sqlx::query_as::<_, (i64, bool, String)>(FOUND).bind(&copy.roles.owner).fetch_one(&mut writer).await?)
     }));
     let visited = entering.await.into_iter().collect::<Result<BTreeSet<_>, _>>()?;
-    assert_eq!(visited, BTreeSet::from([(3, true, "1137ms".to_owned())]), "tables of each copy, whether its own role owns them, and its setting");
+    assert_eq!(visited, BTreeSet::from([(2, true, "1137ms".to_owned())]), "tables of each copy, whether its own role owns them, and its setting");
 
-    let first = copies.first().ok_or("no copy was made")?;
-    let spec = first.server_spec(first.creating(Contents { schema: Some(schema), ..first.contents() }));
+    let [first, ..] = &copies;
+    let spec = first.server_spec(first.with(&folder));
     let plan = planned(&first.server(), &spec).await?;
-    let is_same =
-        |database: &DatabasePlan<'_>| database.schema.as_ref().is_some_and(|proposal| proposal.steps.is_empty()) && DatabasePlan { schema: None, grants: Vec::new(), ..database.clone() }.is_empty();
-    let is_settled = plan.databases.values().all(is_same) && plan.roles.values().flat_map(|role| &role.changes).all(|change| matches!(change, RoleChange::LimitConnections(_)));
-    assert!(is_settled, "{plan:?} for a copy, where the connection limits alone may be left");
+    let changes = plan.databases.values().map(|database| database.changes.len() + database.preparation.len() + database.schema.as_ref().map_or(0, |proposal| proposal.steps.len()));
+    assert_eq!(changes.sum::<usize>(), 0, "changes, statements and steps of a schema in {:?} for a copy", plan.databases);
+    assert!(
+        plan.roles.values().flat_map(|role| &role.changes).all(|change| matches!(change, RoleChange::LimitConnections(_))),
+        "{:?} for a copy, where connection limits alone may be left",
+        plan.roles
+    );
 
     let dropped = join_all(copies.iter().map(async |copy| {
-        let relay = format!("{}_relay", copy.name);
-        let logins = vec![LoginSpec { role: &relay, direct_connections: 1, pooled_clients: BTreeMap::new(), .. }];
-        copy.server().drop_databases(&ServerSpec { databases: vec![copy.spec()], logins, .. }).await?;
+        copy.server().drop_databases(&ServerSpec { recorded: &copy.recorded(), logins: vec![LoginSpec { role: &relay(copy), .. }], .. }).await?;
         Ok::<_, PostgresError>(copy.remaining().await?)
     }));
     let remaining = dropped.await.into_iter().collect::<Result<Vec<_>, _>>()?.concat();

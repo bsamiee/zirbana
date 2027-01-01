@@ -2,7 +2,7 @@ use core::{num::NonZero, ops::Deref};
 use std::path::Path;
 
 use crate::names::{HttpsEndpoint, VariableName, text};
-use crate::provider::{AssetOption, BootDiskOption, LaunchTerms, Offering, ProviderAccount, ProviderName, ProviderScope};
+use crate::provider::{AssetOption, LaunchTerms, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Kind;
 use crate::schema::record;
@@ -29,9 +29,8 @@ impl Machine {
         Offering {
             scope: ProviderScope { placement: self.pool.as_deref(), ..ProviderAccount::Incus { endpoint: &self.endpoint, project: &self.project }.scope(self.credential.as_ref(), None) },
             launch: self.launch.as_ref().map(|_| LaunchTerms { private: Some(true), .. }),
-            boot: BootDiskOption::Size,
             assets: &[Kind::Disk, Kind::Snapshot, Kind::Image],
-            options: &[AssetOption::StoragePool, AssetOption::Device],
+            options: &[AssetOption::Placement, AssetOption::Device],
         }
     }
 }

@@ -29,9 +29,7 @@ impl Connection {
         Ok(Self::with_http(http, process))
     }
 
-    pub fn with_http(http: reqwest::Client, process: &Process) -> Self {
-        Self { http, url: process.url.clone(), headers: HeaderMap::new() }
-    }
+    pub fn with_http(http: reqwest::Client, process: &Process) -> Self { Self { http, url: process.url.clone(), headers: HeaderMap::new() } }
 
     pub fn with_headers(&self, headers: HeaderMap) -> Self {
         let mut connection = self.clone();
@@ -40,20 +38,12 @@ impl Connection {
     }
 
     pub fn request(&self, method: &str, path: &str) -> result::Result<Request<'_>, Cause> {
-        Ok(Request {
-            headers: &self.headers,
-            message: self.http.request(method.parse()?, &self.url),
-            path: path.to_owned(),
-            query: Vec::new(),
-            cookies: Vec::new(),
-        })
+        Ok(Request { headers: &self.headers, message: self.http.request(method.parse()?, &self.url), path: path.to_owned(), query: Vec::new(), cookies: Vec::new() })
     }
 }
 
 impl fmt::Debug for Connection {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Connection").field("url", &self.url).finish_non_exhaustive()
-    }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Connection").field("url", &self.url).finish_non_exhaustive() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +52,7 @@ pub enum Style {
     Exploded,
     Verbatim,
     Json,
+    Items,
 }
 
 #[must_use = "`send` makes the call"]
@@ -74,20 +65,13 @@ pub struct Request<'call> {
 }
 
 impl Request<'_> {
-    pub fn path(
-        self,
-        name: &str,
-        style: Style,
-        value: &impl Serialize,
-    ) -> result::Result<Self, Cause> {
+    pub fn path(self, name: &str, style: Style, value: &impl Serialize) -> result::Result<Self, Cause> {
         let text = joined(style, value, escaped)?.unwrap_or_default();
         let place = format!("{{{name}}}");
         let segments = self.path.split('/').map(|segment| {
             let filled = segment.replace(&place, &text);
             match filled.as_str() {
-                "" | "." | ".." if filled != segment => {
-                    Err(format!("`{name}` is {text:?}, which would call another address"))
-                }
+                "" | "." | ".." if filled != segment => Err(format!("`{name}` is {text:?}, which would call another address")),
                 _ => Ok(filled),
             }
         });
@@ -95,47 +79,22 @@ impl Request<'_> {
         Ok(Self { path, ..self })
     }
 
-    pub fn query(
-        mut self,
-        name: &str,
-        style: Style,
-        value: &impl Serialize,
-    ) -> result::Result<Self, Cause> {
-        let name = escaped(name);
-        match style {
-            Style::Exploded => self.query.extend(members(style, value)?.iter().map(|(key, text)| {
-                let key = key.as_ref().map_or_else(|| name.clone(), escaped);
-                format!("{key}={}", escaped(text))
-            })),
-            Style::Delimited | Style::Verbatim | Style::Json => {
-                let text = joined(style, value, escaped)?;
-                self.query.extend(text.map(|text| format!("{name}={text}")));
-            }
-        }
+    pub fn query(mut self, name: &str, style: Style, value: &impl Serialize) -> result::Result<Self, Cause> {
+        self.query.extend(pairs(name, style, value)?);
         Ok(self)
     }
 
-    pub fn header(
-        self,
-        name: &str,
-        style: Style,
-        value: &impl Serialize,
-    ) -> result::Result<Self, Cause> {
+    pub fn header(self, name: &str, style: Style, value: &impl Serialize) -> result::Result<Self, Cause> {
         Ok(match joined(style, value, str::to_owned)? {
             Some(text) => self.with(|message| message.header(name, text)),
             None => self,
         })
     }
 
-    pub fn cookie(
-        mut self,
-        name: &str,
-        style: Style,
-        value: &impl Serialize,
-    ) -> result::Result<Self, Cause> {
+    pub fn cookie(mut self, name: &str, style: Style, value: &impl Serialize) -> result::Result<Self, Cause> {
         let text = joined(style, value, |part| match style {
             Style::Verbatim => part.to_owned(),
-            Style::Delimited | Style::Exploded | Style::Json => escaped(part),
+            Style::Delimited | Style::Exploded | Style::Json | Style::Items => escaped(part),
         })?;
         self.cookies.extend(text.map(|text| format!("{name}={text}")));
         Ok(self)
@@ -143,34 +102,16 @@ impl Request<'_> {
 
     // --- [CONTENT]
 
-    pub fn json(self, media_type: &str, body: &impl Serialize) -> result::Result<Self, Cause> {
-        self.body(media_type, serde_json::to_vec(body)?)
+    pub fn json(self, media_type: &str, body: &impl Serialize) -> result::Result<Self, Cause> { self.body(media_type, serde_json::to_vec(body)?) }
+
+    pub fn form<const FIELDS: usize>(self, is_required: bool, fields: [Vec<String>; FIELDS]) -> result::Result<Self, Cause> {
+        let pairs = Some(fields.concat()).filter(|pairs| is_required || !pairs.is_empty());
+        self.optional(pairs, |request, pairs| request.body("application/x-www-form-urlencoded", pairs.join("&")))
     }
 
-    pub fn form<const FIELDS: usize>(
-        self,
-        fields: [(&str, Vec<Vec<u8>>); FIELDS],
-    ) -> result::Result<Self, Cause> {
-        let pairs = fields.iter().flat_map(|(name, values)| {
-            values.iter().map(move |value| format!("{}={}", escaped(*name), escaped(value)))
-        });
-        let pairs = pairs.collect::<Vec<_>>().join("&");
-        self.body("application/x-www-form-urlencoded", pairs)
-    }
+    pub fn body(self, media_type: &str, body: impl Into<reqwest::Body>) -> result::Result<Self, Cause> { Ok(self.with(|message| message.header(CONTENT_TYPE, media_type).body(body))) }
 
-    pub fn body(
-        self,
-        media_type: &str,
-        body: impl Into<reqwest::Body>,
-    ) -> result::Result<Self, Cause> {
-        Ok(self.with(|message| message.header(CONTENT_TYPE, media_type).body(body)))
-    }
-
-    pub fn optional<T>(
-        self,
-        value: Option<T>,
-        write: impl FnOnce(Self, T) -> result::Result<Self, Cause>,
-    ) -> result::Result<Self, Cause> {
+    pub fn optional<T>(self, value: Option<T>, write: impl FnOnce(Self, T) -> result::Result<Self, Cause>) -> result::Result<Self, Cause> {
         match value {
             Some(value) => write(self, value),
             None => Ok(self),
@@ -179,9 +120,7 @@ impl Request<'_> {
 
     // --- [CALLS]
 
-    pub fn accept(self, media_types: &str) -> Self {
-        self.with(|message| message.header(ACCEPT, media_types))
-    }
+    pub fn accept(self, media_types: &str) -> Self { self.with(|message| message.header(ACCEPT, media_types)) }
 
     pub async fn send<F>(self) -> Result<Reply<F>, F> {
         let Self { headers, message, path, query, cookies } = self;
@@ -201,9 +140,7 @@ impl Request<'_> {
         }
     }
 
-    pub(super) fn with(self, write: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self {
-        Self { message: write(self.message), ..self }
-    }
+    pub(super) fn with(self, write: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self { Self { message: write(self.message), ..self } }
 }
 
 pub struct Reply<F> {
@@ -218,20 +155,14 @@ impl<F> Reply<F> {
     }
 
     pub async fn json<T: DeserializeOwned>(self) -> Result<T, F> {
-        let is_json = |stated: &str| {
-            stated.is_empty() || ["/json", "+json"].iter().any(|end| stated.ends_with(end))
-        };
+        let is_json = |stated: &str| stated.is_empty() || ["/json", "+json"].iter().any(|end| stated.ends_with(end));
         let reply = self.stating(is_json).await?;
         reply.read(|body| Ok(serde_json::from_slice(body)?)).await
     }
 
-    pub async fn text(self) -> Result<String, F> {
-        self.read(|body| Ok(core::str::from_utf8(body)?.to_owned())).await
-    }
+    pub async fn text(self) -> Result<String, F> { self.read(|body| Ok(core::str::from_utf8(body)?.to_owned())).await }
 
-    pub async fn bytes(self) -> Result<Vec<u8>, F> {
-        self.whole().await.map(|answer| answer.body)
-    }
+    pub async fn bytes(self) -> Result<Vec<u8>, F> { self.whole().await.map(|answer| answer.body) }
 
     pub async fn unexpected(self) -> CallError<F> {
         match self.whole().await {
@@ -242,22 +173,12 @@ impl<F> Reply<F> {
 
     async fn stating(self, is_expected: impl FnOnce(&str) -> bool) -> Result<Self, F> {
         let stated = self.response.headers().get(CONTENT_TYPE).map(|stated| stated.as_bytes());
-        if is_expected(&essence(&String::from_utf8_lossy(stated.unwrap_or_default()))) {
-            Ok(self)
-        } else {
-            Err(self.unexpected().await)
-        }
+        if is_expected(&essence(&String::from_utf8_lossy(stated.unwrap_or_default()))) { Ok(self) } else { Err(self.unexpected().await) }
     }
 
-    async fn read<T>(
-        self,
-        decode: impl FnOnce(&[u8]) -> result::Result<T, Cause>,
-    ) -> Result<T, F> {
+    async fn read<T>(self, decode: impl FnOnce(&[u8]) -> result::Result<T, Cause>) -> Result<T, F> {
         let answer = self.whole().await?;
-        decode(&answer.body).map_err(|source| CallError::Unexpected {
-            answer: Box::new(answer),
-            source: Some(source),
-        })
+        decode(&answer.body).map_err(|source| CallError::Unexpected { answer: Box::new(answer), source: Some(source) })
     }
 
     async fn whole(self) -> Result<Answer, F> {
@@ -270,41 +191,30 @@ impl<F> Reply<F> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn contents(values: impl IntoIterator<Item: AsRef<[u8]>>) -> Vec<Vec<u8>> {
-    values.into_iter().map(|value| value.as_ref().to_vec()).collect()
+pub fn binary(name: &str, values: impl IntoIterator<Item: AsRef<[u8]>>) -> Vec<String> { values.into_iter().map(|value| format!("{}={}", escaped(name), escaped(&value))).collect() }
+
+pub fn pairs(name: &str, style: Style, value: &impl Serialize) -> result::Result<Vec<String>, Cause> {
+    let name = escaped(name);
+    Ok(match style {
+        Style::Delimited => joined(style, value, escaped)?.into_iter().map(|text| format!("{name}={text}")).collect(),
+        Style::Exploded | Style::Verbatim | Style::Json | Style::Items => {
+            let members = members(style, value)?.into_iter();
+            members.map(|(key, text)| format!("{}={}", key.as_ref().map_or_else(|| name.clone(), escaped), escaped(&text))).collect()
+        }
+    })
 }
 
-pub fn texts<Content>(
-    style: Style,
-    values: impl IntoIterator<Item: Serialize>,
-    write: fn(String) -> Content,
-) -> result::Result<Vec<Content>, Cause> {
-    let texts = values.into_iter().map(serde_json::to_value);
-    let texts = texts.map(|value| value.map(|value| text(style, value)));
-    let texts = texts.filter_map(result::Result::transpose);
-    texts.map(|text| text.map(write).map_err(Cause::from)).collect()
-}
-
-fn members(
-    style: Style,
-    value: &impl Serialize,
-) -> serde_json::Result<Vec<(Option<String>, String)>> {
+pub(super) fn members(style: Style, value: &impl Serialize) -> serde_json::Result<Vec<(Option<String>, String)>> {
     let members = match serde_json::to_value(value)? {
         value if style == Style::Json => vec![(None, value)],
         Value::Array(items) => items.into_iter().map(|item| (None, item)).collect(),
-        Value::Object(fields) => {
-            fields.into_iter().map(|(key, value)| (Some(key), value)).collect()
-        }
+        Value::Object(fields) => fields.into_iter().map(|(key, value)| (Some(key), value)).collect(),
         value => vec![(None, value)],
     };
     Ok(members.into_iter().filter_map(|(key, value)| Some((key, text(style, value)?))).collect())
 }
 
-fn joined(
-    style: Style,
-    value: &impl Serialize,
-    write: impl Fn(&str) -> String,
-) -> serde_json::Result<Option<String>> {
+fn joined(style: Style, value: &impl Serialize, write: impl Fn(&str) -> String) -> serde_json::Result<Option<String>> {
     let separator = if style == Style::Exploded { "=" } else { "," };
     let members = members(style, value)?.into_iter().map(|(key, text)| match key {
         Some(key) => [write(&key), write(&text)].join(separator),
@@ -316,21 +226,17 @@ fn joined(
 fn text(style: Style, value: Value) -> Option<String> {
     match value {
         Value::Null => None,
-        Value::String(text) if style != Style::Json => Some(text),
+        Value::String(text) if !matches!(style, Style::Json | Style::Items) => Some(text),
         value => Some(value.to_string()),
     }
 }
 
 fn escaped<Text: AsRef<[u8]> + ?Sized>(text: &Text) -> String {
     let letters = text.as_ref().iter().map(|&byte| match byte {
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-            char::from(byte).to_string()
-        }
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(byte).to_string(),
         _ => format!("%{byte:02X}"),
     });
     letters.collect()
 }
 
-fn essence(media_type: &str) -> String {
-    media_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
-}
+fn essence(media_type: &str) -> String { media_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase() }

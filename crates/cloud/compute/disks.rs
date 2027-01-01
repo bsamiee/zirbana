@@ -58,7 +58,6 @@ impl Resource for Disk {
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "disk";
-    const MANAGED: &'static [&'static str] = &["bytes", "attached"];
 
     fn review(request: &Request<'_>, provider: Provider, capabilities: Capabilities) -> Result<(), ProviderError> {
         let is_sold = capabilities.sells_rates || !request.kind.is_some_and(DiskKind::has_rates);
@@ -71,6 +70,8 @@ impl Resource for Disk {
         };
         Err(provider.refuse(&source.identity.id, refusal))
     }
+
+    fn completion<'input>(request: &Self::Request<'input>) -> Option<Self::Change<'input>> { Some(Change::Grow(request.bytes)) }
 
     fn compare(disk: &Observation<Self>, change: &Change<'_>, capabilities: Capabilities) -> Comparison {
         let Observation { identity, location, observed, .. } = disk;

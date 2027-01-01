@@ -3,17 +3,15 @@
 from typing import Literal, NotRequired, TypedDict
 
 
-PROTOCOL = "efdb8d33"
+PROTOCOL = "62f05fc2"
 
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
-
 class WorkerOrigin(TypedDict, closed=True):
     process: str
     release: str
-
 
 
 class WorkerConfig(TypedDict, closed=True):
@@ -33,13 +31,11 @@ class WorkerConfig(TypedDict, closed=True):
     version: NotRequired[str | None]
 
 
-
 class Source(TypedDict, closed=True):
     url: str
     name: str
     group: NotRequired[Group | None]
     pool_url: NotRequired[str | None]
-
 
 
 class Schedule(TypedDict, closed=True):
@@ -48,7 +44,6 @@ class Schedule(TypedDict, closed=True):
     """(default: \"newest\")"""
     name: NotRequired[str]
     """(default: \"\")"""
-
 
 
 class RetryPolicy(TypedDict, closed=True):
@@ -62,10 +57,8 @@ class RetryPolicy(TypedDict, closed=True):
     """(default: false)"""
 
 
-
 class ResponseWork(TypedDict, closed=True):
     work: Envelope
-
 
 
 class ResponseRevokeFields(TypedDict):
@@ -73,10 +66,8 @@ class ResponseRevokeFields(TypedDict):
     reason: CancellationReason
 
 
-
 class ResponseRevoke(TypedDict, closed=True):
     revoke: ResponseRevokeFields
-
 
 
 class ResponseRefusedFields(TypedDict):
@@ -85,10 +76,8 @@ class ResponseRefusedFields(TypedDict):
     reason: str
 
 
-
 class ResponseRefused(TypedDict, closed=True):
     refused: ResponseRefusedFields
-
 
 
 class ResponseCancelFields(TypedDict):
@@ -96,17 +85,14 @@ class ResponseCancelFields(TypedDict):
     reason: CancellationReason
 
 
-
 class ResponseCancel(TypedDict, closed=True):
     cancel: ResponseCancelFields
-
 
 
 class ResponseAnswerFields(TypedDict):
     delivery: str
     request: int
     value: Answer
-
 
 
 class ResponseAnswer(TypedDict, closed=True):
@@ -116,12 +102,10 @@ class ResponseAnswer(TypedDict, closed=True):
 type Response = Literal["shutdown"] | ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke
 
 
-
 class Reservation(TypedDict):
     key: str
     unknown: bool
     receipt: NotRequired[str | None]
-
 
 
 class RequestEndFields(TypedDict, closed=True):
@@ -130,10 +114,8 @@ class RequestEndFields(TypedDict, closed=True):
     failure: NotRequired[Failure | None]
 
 
-
 class RequestEnd(TypedDict, closed=True):
     end: RequestEndFields
-
 
 
 class RequestCompleteFields(TypedDict, closed=True):
@@ -141,17 +123,14 @@ class RequestCompleteFields(TypedDict, closed=True):
     outcome: Outcome
 
 
-
 class RequestComplete(TypedDict, closed=True):
     complete: RequestCompleteFields
-
 
 
 class RequestCallFields(TypedDict, closed=True):
     delivery: str
     request: int
     action: Action
-
 
 
 class RequestCall(TypedDict, closed=True):
@@ -161,11 +140,9 @@ class RequestCall(TypedDict, closed=True):
 type Request = Literal["shutdown"] | RequestCall | RequestEnd | RequestComplete
 
 
-
 class OutcomeRetryFields(TypedDict, closed=True):
     delay: NotRequired[str | None]
     reason: NotRequired[str | None]
-
 
 
 class OutcomeRetry(TypedDict, closed=True):
@@ -175,10 +152,8 @@ class OutcomeRetry(TypedDict, closed=True):
 type OutcomeName = Literal["completed", "diverged"]
 
 
-
 class OutcomeFailedFields(TypedDict, closed=True):
     reason: NotRequired[str | None]
-
 
 
 class OutcomeFailed(TypedDict, closed=True):
@@ -188,41 +163,33 @@ class OutcomeFailed(TypedDict, closed=True):
 type Outcome = OutcomeRetry | OutcomeFailed | OutcomeName
 
 
-
 class OperationWaitFields(TypedDict, closed=True):
     name: str
     timeout: str
-
 
 
 class OperationWait(TypedDict, closed=True):
     wait: OperationWaitFields
 
 
-
 class OperationStepFields(TypedDict, closed=True):
     name: str
-
 
 
 class OperationStep(TypedDict, closed=True):
     step: OperationStepFields
 
 
-
 class OperationSleepFields(TypedDict, closed=True):
     duration: str
-
 
 
 class OperationSleep(TypedDict, closed=True):
     sleep: OperationSleepFields
 
 
-
 class OperationEffectFields(TypedDict, closed=True):
     name: str
-
 
 
 class OperationEffect(TypedDict, closed=True):
@@ -235,7 +202,6 @@ type Operation = Literal["completion"] | OperationStep | OperationEffect | Opera
 type MissedTimes = Literal["newest", "all", "skip"]
 
 
-
 class Initialize(TypedDict, closed=True):
     protocol: str
     source: Source
@@ -244,19 +210,8 @@ class Initialize(TypedDict, closed=True):
     worker: NotRequired[WorkerConfig]
 
 
-type InitialPositionName = Literal["start", "end"]
-
-
-
-class InitialPositionAt(TypedDict, closed=True):
-    at: int
-
-
-type InitialPosition = InitialPositionAt | InitialPositionName
-
-
 _Group = TypedDict("_Group", {
-    "from": NotRequired["InitialPosition"],
+    "from": NotRequired["str"],
 })
 
 
@@ -264,11 +219,9 @@ class Group(_Group, closed=True):
     name: str
 
 
-
 class Failure(TypedDict, closed=True):
     code: NotRequired[str | None]
     reason: NotRequired[str | None]
-
 
 
 class Envelope(TypedDict):
@@ -285,10 +238,8 @@ class Envelope(TypedDict):
 type CancellationReason = Literal["shutdown", "timeout", "expired", "lost", "suspended"]
 
 
-
 class AnswerRecorded(TypedDict, closed=True):
     recorded: JsonValue
-
 
 
 class AnswerOpened(TypedDict, closed=True):
@@ -298,22 +249,18 @@ class AnswerOpened(TypedDict, closed=True):
 type Answer = AnswerOpened | AnswerRecorded
 
 
-
 class ActionRecordFields(TypedDict, closed=True):
     receipt: NotRequired[str | None]
     result: NotRequired[JsonValue]
-
 
 
 class ActionRecord(TypedDict, closed=True):
     record: ActionRecordFields
 
 
-
 class ActionOpenFields(TypedDict, closed=True):
     operation: Operation
     within: NotRequired[int | None]
-
 
 
 class ActionOpen(TypedDict, closed=True):

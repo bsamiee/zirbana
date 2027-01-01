@@ -9,9 +9,10 @@ use tokio::time::{Instant, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::events::{Action, ContainerEvent};
+use super::logs::capture;
 use super::{Container, Exit, ExitCause, State};
 use crate::client::{Docker, filters, joined, pauses, repeats, within};
-use crate::{errors::DockerError, output::capture};
+use crate::errors::DockerError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -90,7 +91,7 @@ impl Docker {
             };
             let acted = match looked {
                 Ok(Some(running)) if running.is_active() && left.is_zero() => within(self.response_limit(), &id, self.api().kill_container(&id, None)).await.inspect(|()| was_killed = true),
-                Ok(Some(running)) if running.is_active() => timeout(left, self.wait_once(&id, None)).await.map_or(Ok(()), |told| told.map(drop)),
+                Ok(Some(running)) if running.is_active() => timeout(left, self.woken(&id, "not-running")).await.unwrap_or(Ok(())),
                 Ok(Some(Container { state: State::Exited(exit) | State::Removing(exit) | State::Dead(exit), finished, .. })) if started.is_some() =>
                     break Ok(ended(exit, finished.unwrap_or_else(Timestamp::now))),
                 Ok(Some(_)) | Err(_) if is_starting => {

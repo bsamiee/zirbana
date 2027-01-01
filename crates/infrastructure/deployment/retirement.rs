@@ -1,11 +1,10 @@
-use core::{convert::identity, fmt, iter, mem};
+use core::{fmt, iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
-use itertools::{Either, EitherOrBoth, Itertools, chain};
+use itertools::{EitherOrBoth, Itertools, chain};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, Segment};
@@ -17,14 +16,15 @@ use zirbana_state::Scope;
 use zirbana_state::records::Fingerprint;
 
 use self::report::{Effect, Forgotten, Outcome, Reason, Removal, Settlement, Target};
-use self::selection::{Discovery, Inputs, Survey};
+use self::selection::{Discovery, Inputs, Survey, split};
 use self::workloads::Runtime;
 use crate::changes::execution::{Executed, Executor};
+use crate::errors::failure::report;
 use crate::errors::refused;
-use crate::grants::borrowers;
+use crate::grants::{borrowers, consumers};
 use crate::network::ingress::dns;
+use crate::notes::Note;
 use crate::operator::{Claimed, Operator};
-use crate::plan::notes::Note;
 use crate::state::volumes::{VolumeEntry, Volumes};
 use crate::state::work::steps::StepKind;
 use crate::state::work::{Infrastructure, Work};
@@ -33,18 +33,16 @@ use crate::{DeploymentError, FailureClass, RemovalSelection, SuggestedCall, Sugg
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod clusters;
+pub(crate) mod data;
 mod hosts;
 mod objects;
 pub mod report;
 pub(crate) mod selection;
-pub(crate) mod services;
-mod volumes;
 mod workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Retirement {
     backend: Name,
     pub(crate) environment: Name,
@@ -62,7 +60,7 @@ impl Retirement {
     pub fn is_partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 
     pub async fn apply(&self, operator: &Operator<'_>) -> Result<Applied, DeploymentError> {
-        operator.require_own(&self.backend, &self.environment)?;
+        operator.require_planned(&self.environment)?;
         operator.settle_server_copies().await?;
         let (inputs, approval) = (Inputs::read(operator, &self.selection).await?, Fingerprint::of(self)?);
         let scope = self.basis.scope.clone().writing(self.basis.parts.keys());
@@ -70,23 +68,20 @@ impl Retirement {
             let state = review.state();
             self.require_reviewed(&state, approval)?;
             self.require_settled(&state)?;
-            let replaced = state.replaced().map(|machine| {
-                let next = format!("Give that back with `zirbana machine return {} {machine}`, or let the replacement end first", self.environment);
-                refused(&machine, format!("gets a new server. {next}"))
-            });
-            DeploymentError::all(replaced)?;
+            let replaced = |machine: &Address| format!("gets a new server. Give that back with `zirbana machine return {} {machine}`, or let the replacement end first", self.environment);
+            DeploymentError::all(state.replaced().map(|machine| refused(&machine, replaced(&machine))))?;
             let reviewed = Survey { inputs: &inputs, state: &state, selection: &self.selection };
             let left = self.selection.clone().filter_map(|address| reviewed.holds(&address).then_some(address));
             let survey = Survey { selection: &left, ..reviewed };
             let found = operator.run.observing(async || survey.discover().await).await?;
-            let planned = survey.planned(self.confirm(&survey, found)?)?;
+            let (plan, graph, machines) = survey.planned(self.confirm(&survey, found)?)?;
             let is_offered = |object: &Address, users: &BTreeSet<EnvironmentAddress>| self.withdrawals.get(object).is_some_and(|known| users.is_subset(known));
-            let lent = planned.plan.withdrawals.iter().find(|(object, users)| !is_offered(object, users));
+            let lent = plan.withdrawals.iter().find(|(object, users)| !is_offered(object, users));
             lent.map_or(Ok(()), |(object, _)| Err(self.changed(object)))?;
-            planned.plan.basis.scope.excess(&scope).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now falls outside the reviewed scope"))))?;
+            plan.basis.scope.excess(&scope).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now falls outside the reviewed scope"))))?;
             let claimed = review.accept().await?;
             claimed.claim.approve(approval);
-            let retiring = async || Box::pin(planned.execute(&inputs, claimed)).await;
+            let retiring = async || Box::pin(plan.execute(graph, machines, &inputs, claimed)).await;
             if self.selection.is_whole() { Box::pin(operator.withdraw_workloads(&state, None, |address| survey.protection(address).is_some(), retiring)).await } else { retiring().await }
         });
         removing.await
@@ -109,8 +104,7 @@ impl Retirement {
     fn require_reviewed(&self, state: &Snapshot, approval: Fingerprint) -> Result<(), DeploymentError> {
         let current = Basis::of(state, self.basis.scope.clone())?;
         let is_ours = |part: &Address| !current.parts.contains_key(part) || state.changed_by(part) == Some(approval);
-        let changed = state.unreviewed_move(&self.basis.moves).or_else(|| self.basis.changed(&current).find(|part| !is_ours(part)));
-        changed.map_or(Ok(()), |part| Err(self.changed(part)))
+        self.basis.overtaken(state, &current, is_ours).map_or(Ok(()), |part| Err(self.changed(part)))
     }
 
     fn confirm(&self, survey: &Survey<'_>, Discovery { mut machines, removals, outcomes }: Discovery) -> Result<Discovery, DeploymentError> {
@@ -118,77 +112,55 @@ impl Retirement {
         let replaced = machines.iter().find(|(machine, runtime)| self.engines.get(*machine) != Some(&runtime.engine));
         replaced.map_or(Ok(()), |(machine, runtime)| Err(self.stale(format_args!("the Docker engine of machine:{machine} is now {}", runtime.engine))))?;
 
-        let told = outcomes.iter().map(|outcome| &outcome.target).collect::<BTreeSet<_>>();
-        let is_silent = |place: &Address| outcomes.iter().find(|outcome| outcome.target.resource() == Some(place) && outcome.blocks_retirement());
-        let reviewed = self.removals.iter().map(|removal| (&removal.target, &removal.effect)).collect::<BTreeMap<_, _>>();
-        let compared = reviewed.into_iter().merge_join_by(removals, |(target, _), (current, _)| (*target).cmp(current)).map(|pair| match pair {
-            EitherOrBoth::Both((_, effect), (target, current)) if effect.is_confirmed(&current) => Ok(Some(Either::Left((target, current)))),
-            EitherOrBoth::Both((_, Effect::Storage { identities, .. }), (_, Effect::Storage { identities: current, .. })) if !current.is_subset(identities) =>
+        let is_silent =
+            |place: &Address| outcomes.iter().find(|outcome| matches!(place.kind(), Kind::Machine | Kind::Cluster) && outcome.target.resource() == Some(place) && outcome.blocks_retirement());
+        let is_untold = |removal: &&Removal| removals.contains_key(&removal.target) || outcomes.iter().all(|outcome| outcome.target != removal.target);
+        let reviewed = self.removals.iter().filter(is_untold).sorted_by_key(|removal| &removal.target);
+        let compared = reviewed.merge_join_by(removals, |removal, (current, _)| removal.target.cmp(current)).map(|pair| match pair {
+            EitherOrBoth::Both(removal, (target, current)) if removal.effect.is_confirmed(&current) => Ok((target, Ok(current))),
+            EitherOrBoth::Both(Removal { effect: Effect::Storage { identities, .. }, .. }, (_, Effect::Storage { identities: current, .. })) if !current.is_subset(identities) =>
                 Err(self.stale(format_args!("somebody made {} again", current.difference(identities).map(|(name, _)| name).format(", ")))),
             EitherOrBoth::Both(_, (target, _)) => Err(self.changed(target)),
-            EitherOrBoth::Right((target, _)) => Ok(Some(Either::Right((target, Settlement::Unavailable("it was found after the review. Plan the removal again to include it".to_owned()))))),
-            EitherOrBoth::Left((target, _)) if told.contains(target) => Ok(None),
-            EitherOrBoth::Left((target, effect)) => {
-                let settlement = match (target.place().as_ref().and_then(is_silent), target.resource()) {
+            EitherOrBoth::Right((target, _)) => Ok((target, Err(Settlement::Unavailable("it was found after the review. Plan the removal again to include it".to_owned())))),
+            EitherOrBoth::Left(Removal { target, effect, step, .. }) => {
+                let settlement = match (is_silent(&step.root().clone().into()), target.resource()) {
                     (Some(Outcome { settlement, .. }), _) => settlement.clone(),
                     (None, Some(address)) if survey.holds(address) => return Err(self.changed(target)),
                     (None, Some(_)) if *effect == Effect::Units => Settlement::Unavailable("it stays while something else on its machine does".to_owned()),
                     (None, _) => Settlement::Absent,
                 };
-                Ok(Some(Either::Right((target.clone(), settlement))))
+                Ok((target.clone(), Err(settlement)))
             }
         });
-        let compared = compared.collect::<Result<Vec<_>, _>>()?;
-        let (removals, others): (BTreeMap<_, _>, Vec<_>) = compared.into_iter().flatten().partition_map(identity);
-        let others = others.into_iter().map(|(target, settlement)| Outcome { target, settlement }).collect::<Vec<_>>();
+        let (removals, others) = split(compared.collect::<Result<Vec<_>, _>>()?);
         let unmatched = others.iter().chain(outcomes.iter().filter(|outcome| outcome.is_unresolved())).next().filter(|_| survey.state.renaming());
         unmatched.map_or(Ok(()), |outcome| Err(self.changed(&outcome.target)))?;
         Ok(Discovery { machines, removals, outcomes: outcomes.into_iter().chain(others).collect() })
     }
-}
 
-impl fmt::Display for Retirement {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
-        self.withdrawals.iter().try_for_each(|(object, users)| writeln!(out, "  Withdraw the offer of {object} to {}", users.iter().format(", ")))?;
-        self.yielding.iter().try_for_each(|(object, users)| writeln!(out, "  {}", Note::YieldingUse { object: object.clone(), users: users.clone() }))?;
-        self.removals.iter().try_for_each(|removal| writeln!(out, "  {removal}"))?;
-        self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
-        writeln!(out, "Every other volume stays. State history stays in place.")
-    }
-}
-
-struct Planned {
-    plan: Retirement,
-    graph: Graph<Infrastructure>,
-    machines: BTreeMap<Name, Runtime>,
-}
-
-impl Planned {
-    async fn execute(self, inputs: &Inputs<'_>, claimed: Claimed<'_>) -> Result<Applied, DeploymentError> {
-        let Self { plan, graph, machines } = self;
+    async fn execute(&self, graph: Graph<Infrastructure>, machines: BTreeMap<Name, Runtime>, inputs: &Inputs<'_>, claimed: Claimed<'_>) -> Result<Applied, DeploymentError> {
         let claim = claimed.claim;
-        let is_leaving = |object: &Address| plan.withdrawals.keys().any(|above| above.contains(object));
-        if !plan.withdrawals.is_empty() {
-            let grants = claimed.grants(Some(&claim.state())).await;
-            let remaining = grants.unchanged(&claim.state(), claim.scope().clone()).without(is_leaving);
-            grants.settle(&claimed, &remaining, |_| false).await?;
+        let is_leaving = |object: &Address| self.withdrawals.keys().any(|above| above.contains(object));
+        if !self.withdrawals.is_empty() {
+            claimed.settle_lending(is_leaving, |_| false).await?;
             let used = borrowers(&claim.state().grants).into_iter().find(|(object, _)| is_leaving(object));
             used.map_or(Ok(()), |(object, users)| Err(Reason::Granted { object: Box::new(object), users }))?;
-            grants.settle(&claimed, &remaining, |_| true).await?;
+            claimed.settle_lending(is_leaving, |_| true).await?;
         }
+        let is_retiring = |outcome: &Outcome| outcome.target.resource().is_some_and(|address| inputs.retiring.contains_key(address));
+        let is_blocking = |outcome: &Outcome| !is_retiring(outcome) && outcome.blocks_retirement() || outcome.settlement == Settlement::Kept(Reason::Recovery);
         let recorded = claimed.with_environment(&inputs.recorded);
         let removing = Removing {
-            plan: &plan,
+            plan: self,
             inputs,
             claimed: Claimed::new(&recorded, claim),
             machines: machines.into_iter().map(|(name, runtime)| (name, runtime.fenced(claim))).collect(),
-            is_blocked: plan.outcomes.iter().any(|outcome| outcome.blocks_provider(&inputs.retiring)),
+            is_blocked: self.outcomes.iter().any(is_blocking),
             settled: Mutex::default(),
         };
         let executed = Executor { claimed: claimed.context(), .. }.execute(graph, async |step| removing.perform(step).await).await;
         let mut applied = removing.report(executed);
-        let is_finished = plan.selection.is_whole() && !applied.is_partial();
+        let is_finished = self.selection.is_whole() && !applied.is_partial();
         let left = claim.state();
         let survey = removing.survey(&left);
         let concluding = claim.update(|draft| {
@@ -206,16 +178,25 @@ impl Planned {
         applied.failures.extend(claim.forget_writers().await.err());
         applied.failures.extend(removing.claimed.settle_copies(Snapshot::left_ports).await);
         applied.failures.extend(removing.claimed.close_deserted_meshes().await);
-        let grants = claimed.grants(Some(&claim.state())).await;
-        let remaining = grants.unchanged(&claim.state(), claim.scope().clone()).without(is_leaving);
-        applied.failures.extend(grants.settle(&claimed, &remaining, |_| true).await.err());
+        applied.failures.extend(claimed.settle_lending(is_leaving, |_| true).await.err());
         let forgetting = (is_finished && applied.failures.is_empty()).then(|| claim.update(Snapshot::forget_operations));
         applied.failures.extend(OptionFuture::from(forgetting).await.and_then(Result::err).map(DeploymentError::from));
         Ok(applied)
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+impl fmt::Display for Retirement {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
+        self.withdrawals.iter().try_for_each(|(object, users)| writeln!(out, "  Withdraw the offer of {object} to {}", users.iter().format(", ")))?;
+        self.yielding.iter().try_for_each(|(object, users)| writeln!(out, "  {}", Note::YieldingUse { object: object.clone(), users: users.clone() }))?;
+        self.removals.iter().try_for_each(|removal| writeln!(out, "  {removal}"))?;
+        self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
+        writeln!(out, "Every other volume stays. State history stays in place.")
+    }
+}
+
+#[report(Default)]
 pub struct Applied {
     pub outcomes: Vec<Outcome>,
     pub failures: Vec<DeploymentError>,
@@ -291,17 +272,14 @@ struct Removing<'run> {
 
 impl Removing<'_> {
     fn leaving(&self, step: &Address) -> impl Iterator<Item = &Removal> { self.plan.removals.iter().filter(move |removal| removal.step == *step) }
-    fn runtime(&self, machine: &Name) -> Result<&Runtime, DeploymentError> { self.machines.get(machine).ok_or_else(|| self.plan.changed(Address::from(StepKind::Machine(machine)))) }
+    fn runtime(&self, step: &Address) -> Result<(&Name, &Runtime), DeploymentError> {
+        step.on_machine().0.and_then(|machine| self.machines.get_key_value(machine)).ok_or_else(|| self.plan.changed(step))
+    }
     const fn survey<'state>(&'state self, state: &'state Snapshot) -> Survey<'state> { Survey { inputs: self.inputs, state, selection: &self.plan.selection } }
 
-    fn host<'step>(&self, step: &'step Address) -> Result<(&'step Name, &Runtime), DeploymentError> {
-        let machine = step.on_machine().0.ok_or_else(|| self.plan.changed(step))?;
-        Ok((machine, self.runtime(machine)?))
-    }
-
-    async fn perform(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    async fn perform(&self, step: &mut Step<'_, Infrastructure>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = &step.change.address;
-        if address.order().is_none() && address.on_machine().0.is_some_and(|machine| self.inputs.empties(machine)) {
+        if address.order().is_none() && address.on_machine().0.is_some_and(|machine| self.inputs.emptied.contains(machine)) {
             dns::await_expiry(step, &self.claimed.state(), |_| true).await?;
         }
         let own = self.plan.removals.iter().find(|removal| removal.target.resource() == Some(address)).map(|removal| &removal.effect);
@@ -312,7 +290,6 @@ impl Removing<'_> {
             (_, Some(Effect::Units)) => self.stop(step).await,
             (_, Some(effect @ (Effect::Host { .. } | Effect::Forgotten(Forgotten::Machine(_))))) => Box::pin(self.empty(step, effect)).await,
             (_, Some(Effect::Storage { deleted, .. })) => Box::pin(self.delete_volumes(step, deleted)).await,
-            (_, Some(Effect::Claim { cluster, name, uid })) => Box::pin(self.delete_claim(step, cluster, name, uid)).await,
             (_, Some(effect @ (Effect::Server(_) | Effect::Records(_) | Effect::Object(_) | Effect::Forgotten(_)))) => return Box::pin(self.supply(step, effect)).await,
             (Some(StepKind::Proxy(_)), None) => self.close(address).await,
             (Some(StepKind::ClusterRelease(_)), None) => Box::pin(self.end_programs(step)).await,
@@ -356,9 +333,9 @@ impl Operator<'_> {
         let selection = inputs.selected(selection);
         let survey = Survey { inputs: &inputs, state: &inputs.state, selection: &selection };
         let found = self.run.observing(async || survey.discover().await).await?;
-        let planned = survey.planned(found)?.plan;
-        planned.require_settled(&inputs.state)?;
-        Ok(planned)
+        let (plan, ..) = survey.planned(found)?;
+        plan.require_settled(&inputs.state)?;
+        Ok(plan)
     }
 }
 
@@ -377,15 +354,13 @@ impl Survey<'_> {
             let clients = self.state.earlier_clients(step).into_iter().filter(|machine| *phase == Phase::Machines && steps.contains(machine));
             let work = self.retiring.get(step).map_or(Work::None, |request| Work::Retirement((*request).clone()));
             let action = if matches!(StepKind::of(step), Some(StepKind::Server(_))) { Action::Run } else { Action::Remove };
-            let is_certificate = step.kind() == Kind::Certificate;
             let removal = self.state.change(step.clone(), action, work);
+            let removal = if step.kind() == Kind::Certificate { Change::<Infrastructure> { action, conflict: Conflict::Supersede, ..removal } } else { removal };
             Change::<Infrastructure> {
                 dependencies: needed.chain(behind).map(|address| (address, BTreeSet::new())).collect(),
                 after: earlier.chain(clients).collect(),
                 part_of: servers.get(step).cloned(),
                 recorded: leaving.get(step).is_some_and(|parts| parts.iter().any(|(_, effect)| effect.is_recorded(step))),
-                action: if is_certificate { Action::Remove } else { removal.action },
-                conflict: if is_certificate { Conflict::Supersede } else { removal.conflict },
                 ..removal
             }
         });
@@ -413,7 +388,7 @@ impl Survey<'_> {
         Ok(Graph::new(changes, &records)?)
     }
 
-    fn planned(&self, Discovery { machines, removals, outcomes }: Discovery) -> Result<Planned, DeploymentError> {
+    fn planned(&self, Discovery { machines, removals, outcomes }: Discovery) -> Result<(Retirement, Graph<Infrastructure>, BTreeMap<Name, Runtime>), DeploymentError> {
         let (state, is_whole) = (self.state, self.selection.is_whole());
         let mut leaving = grouped::<_, _, Vec<_>>(removals.into_iter().map(|(target, effect)| (target.step(&effect), [(target, effect)])));
         let cleared = machines.keys().flat_map(|machine| {
@@ -432,7 +407,10 @@ impl Survey<'_> {
         let basis = Basis::of(state, self.scope(&removals, &graph))?;
         let ends = |object: &Address| removals.iter().any(|removal| removal.effect.owner() == Some(object));
         let yielding = self.yielding.iter().filter(|(object, _)| ends(object)).map(|(object, users)| (object.clone(), users.clone())).collect();
-        let withdrawals = withdrawals(state, &removals);
+        let resources = removals.iter().filter_map(|Removal { target, effect, .. }| Some((target.resource().filter(|address| address.order().is_none())?, effect)));
+        let leaving = resources.flat_map(|(owner, effect)| iter::once(owner).chain(if let Effect::Storage { data, .. } = effect { Some(data) } else { None }.into_iter().flatten()));
+        let leaving = leaving.collect::<BTreeSet<_>>();
+        let withdrawals = consumers(&state.grants, |object, _| leaving.iter().any(|above| above.contains(object)));
         let plan = Retirement {
             backend: self.operator.document.backend.clone(),
             environment: self.operator.name().clone(),
@@ -444,7 +422,7 @@ impl Survey<'_> {
             yielding,
             outcomes,
         };
-        Ok(Planned { plan, graph, machines })
+        Ok((plan, graph, machines))
     }
 
     fn scope(&self, removals: &[Removal], graph: &Graph<Infrastructure>) -> Scope {
@@ -474,7 +452,7 @@ impl Survey<'_> {
         let servers = graph.iter().filter_map(|change| change.part_of.clone()).collect::<BTreeSet<_>>();
         let services = servers.iter().filter_map(|address| state.services.server(address)).flat_map(|(name, _)| state.service_volumes(name)).collect::<Vec<_>>();
         let selected = storage.clone().flat_map(|(deleted, forgotten, _)| deleted.values().chain([forgotten])).flat_map(Volumes::iter).chain(services.iter().copied());
-        let hosts = storage.flat_map(|(deleted, ..)| deleted.keys()).chain(services.iter().copied().flat_map(VolumeEntry::machines)).map(|on| StepKind::Machine(on).into());
+        let hosts = storage.flat_map(|(deleted, ..)| deleted.keys().map(Address::from)).chain(services.iter().copied().flat_map(VolumeEntry::machines).map(|on| StepKind::Machine(on).into()));
         let mounts = selected.flat_map(|volume| iter::once(volume.owner()).chain(volume.filesystem())).chain(hosts).collect::<BTreeSet<_>>();
 
         let whole = self.selection.is_whole().then(|| {
@@ -486,29 +464,6 @@ impl Survey<'_> {
         let written = chain!(leaving, affected, servers, whole.into_iter().flatten(), self.kept.yielding.keys().cloned());
         Scope::write(written).reading(mounts).reading([environment_address(), Segment::Backup.into()]).reading(state.moving.values())
     }
-}
-
-impl RemovalSelection {
-    const fn data(&self) -> Option<&BTreeSet<Address>> { if let Self::Obsolete { delete } = self { Some(delete) } else { None } }
-    const fn is_whole(&self) -> bool { self.data().is_none() }
-
-    fn filter_map(self, named: impl Fn(Address) -> Option<Address>) -> Self {
-        match self {
-            Self::Obsolete { delete } => Self::Obsolete { delete: delete.into_iter().filter_map(named).collect() },
-            Self::Workloads => Self::Workloads,
-        }
-    }
-}
-
-fn withdrawals(state: &Snapshot, removals: &[Removal]) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
-    let resources = removals.iter().filter_map(|Removal { target, effect, .. }| Some((target.resource().filter(|address| address.order().is_none())?, effect)));
-    let leaving = resources.flat_map(|(owner, effect)| {
-        let shares = if let Effect::Storage { data, .. } = effect { Some(data) } else { None };
-        iter::once(owner).chain(shares.into_iter().flatten())
-    });
-    let leaving = leaving.collect::<BTreeSet<_>>();
-    let lent = state.grants.iter().filter(|(object, _)| leaving.iter().any(|above| above.contains(object)));
-    lent.map(|(object, grant)| (object.clone(), grant.leases().map(|(consumer, ..)| consumer.clone()).collect())).collect()
 }
 
 fn refusal(reason: impl fmt::Display) -> DeploymentError { DeploymentError::reported(FailureClass::Refused, reason.to_string()) }

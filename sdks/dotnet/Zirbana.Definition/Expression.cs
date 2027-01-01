@@ -52,43 +52,29 @@ public class Expression
 
 public class Output : Expression
 {
-    private readonly IProducer? _producer;
-
-    internal Output(IProducer? producer, string field) : base(field) => (_producer, Field) = (producer, field);
+    internal Output(Declaration producer, string field) : base(field) => (Producer, Field) = (producer, field);
 
     internal string Field { get; }
 
-    internal IProducer Producer => _producer ?? (IProducer)this;
+    internal Declaration Producer { get; }
 
-    internal override string Name => $"{Producer.Name}.{char.ToUpperInvariant(Field[0])}{Field[1..]}";
+    internal override string Name => $"{Producer}.{char.ToUpperInvariant(Field[0])}{Field[1..]}";
 
     private protected sealed override string? Text => null;
 }
 
-public sealed class Setting : Output, IProducer
+public sealed class Setting : Output
 {
-    private string? _address;
+    internal Setting(Declaration producer) : base(producer, "value") { }
 
-    internal Setting(object value, Site site) : base(null, "value") => (Value, Site) = (value, site);
+    internal override string Name => $"{Producer}";
+}
 
-    internal object Value { get; }
+internal sealed class DeclaredSetting(object value, Site site) : Declaration(new("Setting", site))
+{
+    public object Value => value;
 
-    internal Site Site { get; }
-
-    internal override string Name => _address ?? "Setting(...)";
-
-    string IProducer.Name => Name;
-
-    string? IProducer.Address => _address;
-
-    string IProducer.Segment => "setting";
-
-    IProducer IProducer.At(string address)
-    {
-        Setting selected = (Setting)MemberwiseClone();
-        selected._address = address;
-        return selected;
-    }
+    internal override string Segment => "setting";
 }
 
 // --- [PRIVACY]
@@ -248,12 +234,12 @@ public static partial class Builders
     /// <summary>Value of an app that other values can use. State it under a key in the settings of the app.</summary>
     /// <param name="value">Text, a whole number, a flag or another value.</param>
     public static Setting Setting(PublicExpression value, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(value, new(sourceFilePath, sourceLineNumber));
+        new(new DeclaredSetting(value, new(sourceFilePath, sourceLineNumber)));
 
     /// <summary>Private value of an app that other values can use. State it under a key in the settings of the app.</summary>
     /// <param name="value">Secret, or another private value.</param>
     public static PrivateSetting Setting(PrivateExpression value, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Setting(value, new(sourceFilePath, sourceLineNumber)));
+        new(new Setting(new DeclaredSetting(value, new(sourceFilePath, sourceLineNumber))));
 
     /// <summary>Text or another value that has a private part. Settings, <c>Base64</c> and <c>LocalValue</c> then count as private too.</summary>
     /// <param name="value">Interpolated text with a private part, such as <c>$"{db.User}:{db.Password}"</c>.</param>

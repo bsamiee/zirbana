@@ -14,6 +14,7 @@ use sqlx::types::{Json, Text};
 use strum::VariantArray;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::retention::expire_and_commit;
@@ -24,13 +25,7 @@ use crate::{Acceptance, Batch, OtlpExporter, Payload, Protocol, Provenance, Sign
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SUBSCRIPTIONS]
-
-#[derive(Debug, Clone)]
-pub enum Subscription {
-    Arrivals(Destinations),
-    History(Url),
-}
+// --- [DESTINATIONS]
 
 #[derive(Debug, Clone, Default)]
 pub struct Forwarding {
@@ -87,12 +82,21 @@ struct Queue<'delivery> {
 }
 
 impl Queue<'_> {
-    async fn deliver(self, count: u64, now: Timestamp, running: &(dyn Fn() -> bool + Sync)) -> (Vec<Result<Option<String>, RefusedBatch>>, Option<(Signal, DeliveryError)>) {
+    async fn deliver(self, count: u64, now: Timestamp, stop: &CancellationToken) -> (Vec<Result<Option<String>, RefusedBatch>>, Option<(Signal, DeliveryError)>) {
         let (mut answers, started) = (Vec::new(), Instant::now());
         let clock = || now.saturating_add(started.elapsed()).unwrap_or(Timestamp::MAX);
         let within = self.exporter.route(self.signal).timeout.unwrap_or(Destinations::default().timeout);
         let sending = async {
-            for _ in (0..count.min(128)).take_while(|_| running()) {
+            if !self.exporter.route(self.signal).identify_batches {
+                let leaving = sqlx::query(
+                    "
+                    update telemetry_delivery as own set outcome = 'copied' where (destination, signal) = (?, ?) and outcome is null
+                        and exists (select 1 from telemetry_delivery as other where other.batch = own.batch and other.outcome = 'relayed')
+                    ",
+                );
+                leaving.bind(self.destination).bind(Text(self.signal)).execute(self.store.database.writer().await?).await.map_err(StoreError::from)?;
+            }
+            for _ in (0..count.min(128)).take_while(|_| !stop.is_cancelled()) {
                 let Some(claim) = self.claim(clock(), within).await? else { break };
                 let answer = timeout(within, self.transmit(&claim)).await.unwrap_or_else(|elapsed| Err(elapsed.into()));
                 let settled = self.settle(&claim, &answer, clock()).await;
@@ -106,24 +110,23 @@ impl Queue<'_> {
     }
 
     async fn claim(&self, now: Timestamp, within: Duration) -> Result<Option<Claim>, StoreError> {
-        let mut transaction = self.store.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.store.database.begin().await?;
         let next = sqlx::query_as::<_, (i64, Text<Uuid>, UnixNanos, Option<UnixNanos>, bool, Vec<u8>)>(include_str!("claim.sql"));
-        let next = next.bind(self.destination).bind(Text(self.signal)).bind(UnixNanos::from(now)).fetch_optional(&mut *transaction).await?;
+        let [attempted, available] = [now, now.saturating_add(within.saturating_add(Duration::from_secs(5))).unwrap_or(Timestamp::MAX)].map(UnixNanos::from);
+        let next = next.bind(self.destination).bind(Text(self.signal)).bind(attempted).bind(available).fetch_optional(&mut *transaction).await?;
         let Some((batch, Text(id), recorded, received, is_history, payload)) = next else { return Ok(None) };
-        let (owner, lease) = (Uuid::now_v7(), now.saturating_add(within.saturating_add(Duration::from_secs(5))).unwrap_or(Timestamp::MAX));
-        let leasing = sqlx::query("UPDATE telemetry_destination SET owner = ?, attempted = ?, available = ? WHERE (name, signal) = (?, ?)");
-        let leasing = leasing.bind(Text(owner)).bind(UnixNanos::from(now)).bind(UnixNanos::from(lease)).bind(self.destination).bind(Text(self.signal));
-        leasing.execute(&mut *transaction).await?;
+        let claiming = sqlx::query("update telemetry_destination set claimed = ? where (name, signal) = (?, ?)").bind(batch).bind(self.destination).bind(Text(self.signal));
+        claiming.execute(&mut *transaction).await?;
         transaction.commit().await?;
         let provenance = Provenance { id, recorded: recorded.into(), received: received.map(Timestamp::from) };
-        Ok(Some(Claim { owner, batch, is_history, provenance, payload: payload.into() }))
+        Ok(Some(Claim { attempted, batch, is_history, provenance, payload: payload.into() }))
     }
 
     async fn transmit(&self, claim: &Claim) -> Result<Result<Acceptance, RefusedBatch>, DeliveryError> {
         let (signal, payload, provenance) = (self.signal, claim.payload.clone(), Some(claim.provenance));
         let sending = async {
             let protobuf = spawn_blocking(move || read(ZlibDecoder::new(&*payload))).await.map_err(io::Error::from)??.into();
-            self.exporter.send(&Payload { signal, protobuf, provenance }).await
+            self.exporter.send(Payload { signal, protobuf, provenance }).await
         };
         let (records, reason) = match sending.await {
             Ok(accepted @ Acceptance { rejected: 0, .. }) => return Ok(Ok(Acceptance { store: accepted.store.filter(|_| self.exporter.route(signal).identify_batches), ..accepted })),
@@ -138,24 +141,24 @@ impl Queue<'_> {
     }
 
     async fn settle(&self, claim: &Claim, answer: &Result<Result<Acceptance, RefusedBatch>, DeliveryError>, now: Timestamp) -> Result<(), StoreError> {
-        let (store, failure, available) = match answer {
-            Ok(Ok(accepted)) => (accepted.store.map(Text), None, None),
-            Ok(Err(refused)) => (None, Some(refused.reason.clone()), None),
+        let (outcome, store, failure, available) = match answer {
+            Ok(Ok(Acceptance { store: None, .. })) => (Some("accepted"), None, None, None),
+            Ok(Ok(Acceptance { store, .. })) => (Some(claim.provenance.received.map_or("relayed", |_| "copied")), store.map(Text), None, None),
+            Ok(Err(refused)) => (Some("refused"), None, Some(refused.reason.clone()), None),
             Err(error) => {
                 let after = if let Disposition::Retryable { after } = error.disposition() { after } else { Duration::ZERO };
-                (None, Some(Report::new(error).to_string()), Some(UnixNanos::from(now.saturating_add(after).unwrap_or(Timestamp::MAX))))
+                (None, None, Some(Report::new(error).to_string()), Some(UnixNanos::from(now.saturating_add(after).unwrap_or(Timestamp::MAX))))
             }
         };
-        let mut transaction = self.store.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?;
-        let settling = sqlx::query(include_str!("settlement.sql")).bind(self.destination).bind(Text(self.signal)).bind(Text(claim.owner)).bind(store).bind(failure).bind(available);
-        let settled = settling.bind(claim.batch).bind(claim.provenance.received.is_some()).bind(claim.is_history).fetch_all(&mut *transaction).await?;
-        transaction.commit().await?;
-        (!settled.is_empty()).ok_or(StoreError::Displaced { sequence: claim.batch })
+        let mut transaction = self.store.database.begin().await?;
+        let settling = sqlx::query(include_str!("settlement.sql")).bind(self.destination).bind(Text(self.signal)).bind(claim.attempted).bind(outcome).bind(store).bind(claim.batch);
+        settling.bind(claim.is_history).bind(failure).bind(available).execute(&mut *transaction).await?;
+        Ok(transaction.commit().await?)
     }
 }
 
 struct Claim {
-    owner: Uuid,
+    attempted: UnixNanos,
     batch: i64,
     is_history: bool,
     provenance: Provenance,
@@ -167,46 +170,42 @@ struct Claim {
 impl TelemetryStore {
     pub async fn subscribe(
         &self,
-        subscriptions: impl IntoIterator<Item = (String, Subscription)>,
+        destinations: impl IntoIterator<Item = (String, Destinations)>,
         environment: impl IntoIterator<Item = (OsString, OsString)>,
         now: Timestamp,
     ) -> Result<Forwarding, DeliveryError> {
         let environment = environment.into_iter().collect::<Vec<_>>();
         let exporter = |destinations: &Destinations| OtlpExporter::new(destinations, environment.iter().cloned());
-        let declared = subscriptions.into_iter().map(|(name, subscription)| {
-            let (endpoint, destinations) = match subscription {
-                Subscription::Arrivals(destinations) => (None, destinations),
-                Subscription::History(endpoint) => (Some(endpoint.to_string()), Destinations::of_store(endpoint)),
-            };
-            Ok::<_, DeliveryError>(((name.clone(), endpoint), (name, exporter(&destinations)?)))
+        let declared = destinations.into_iter().map(|(name, destinations)| {
+            let store = destinations.base.as_ref().filter(|_| destinations.identify_batches).map(|store| store.endpoint.to_string());
+            Ok::<_, DeliveryError>(((name.clone(), store), (name, exporter(&destinations)?)))
         });
         let (declared, destinations) = declared.collect::<Result<(Vec<_>, BTreeMap<_, _>), _>>()?;
-        let former = self.declare(&declared, now).await?.into_iter().map(|(name, Text(endpoint))| Ok::<_, DeliveryError>((name, exporter(&Destinations::of_store(endpoint))?)));
+        let mut transaction = self.begin().await?;
+        let former = sqlx::query_as::<_, (String, Text<Url>)>(include_str!("subscriptions.sql")).bind(Json(&declared)).bind(Json(Signal::VARIANTS));
+        let former = former.fetch_all(&mut *transaction).await.map_err(StoreError::from)?;
+        expire_and_commit(transaction, now).await.map_err(StoreError::from)?;
+        let former = former.into_iter().map(|(name, Text(endpoint))| Ok::<_, DeliveryError>((name, exporter(&Destinations::of_store(endpoint))?)));
         Ok(Forwarding { destinations, former: former.collect::<Result<_, _>>()?, .. })
     }
 
-    pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp) -> Result<Export, StoreError> { self.deliver_while(exporter, destination, now, &|| true).await }
+    pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp) -> Result<Export, StoreError> {
+        self.deliver_until(exporter, destination, now, &CancellationToken::new()).await
+    }
 
-    pub(crate) async fn deliver_while(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp, running: &(dyn Fn() -> bool + Sync)) -> Result<Export, StoreError> {
+    pub(crate) async fn deliver_until(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp, stop: &CancellationToken) -> Result<Export, StoreError> {
         let owed = async || {
-            let owed = sqlx::query_as::<_, (Text<Signal>, u64)>("SELECT signal, count(*) FROM telemetry_owed WHERE destination = ? GROUP BY signal");
+            let owed = sqlx::query_as::<_, (Text<Signal>, u64)>("select signal, count(*) from telemetry_owed where destination = ? group by signal");
             owed.bind(destination).fetch_all(&self.database.reader().await?).await.map_err(StoreError::from)
         };
         let active = owed().await?;
         if !active.is_empty() {
             self.expire(now).await?;
         }
-        let queues = active.into_iter().map(async |(Text(signal), count)| Queue { store: self, exporter, destination, signal }.deliver(count, now, running).await);
+        let queues = active.into_iter().map(async |(Text(signal), count)| Queue { store: self, exporter, destination, signal }.deliver(count, now, stop).await);
         let (answers, failures): (Vec<_>, Vec<_>) = join_all(queues).await.into_iter().unzip();
         let (accepted, refused): (Vec<_>, Vec<_>) = answers.into_iter().flatten().partition_result();
         let pending = owed().await?.iter().map(|(_, count)| count).sum();
         Ok(Export { accepted: accepted.len() as u64, pending, warnings: accepted.into_iter().flatten().collect(), refused, failures: failures.into_iter().flatten().collect() })
-    }
-
-    async fn declare(&self, declared: &[(String, Option<String>)], now: Timestamp) -> Result<Vec<(String, Text<Url>)>, StoreError> {
-        let mut transaction = self.begin().await?;
-        let former = sqlx::query_as(include_str!("subscriptions.sql")).bind(Json(declared)).bind(Json(Signal::VARIANTS)).fetch_all(&mut *transaction).await?;
-        expire_and_commit(transaction, now).await?;
-        Ok(former)
     }
 }

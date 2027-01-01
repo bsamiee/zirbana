@@ -5,9 +5,10 @@ use std::{env, io};
 
 use itertools::Itertools;
 
-use super::Workspace;
-use crate::dockerfile::{FileCopy, Instruction};
-use crate::ecosystems::recipe::from_build;
+use super::lockfile::{Group, Package};
+use super::{MANIFEST, Workspace};
+use crate::dockerfile::Instruction;
+use crate::ecosystems::recipe::{folders_from_build, from_build};
 use crate::ecosystems::{EcosystemError, in_repository, join, uncontested};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -54,90 +55,74 @@ impl PackageManager {
 
 pub(super) struct Commands {
     pub(super) package: &'static str,
-    pub(super) environment: Option<Instruction>,
-    pub(super) downloads: &'static [&'static str],
+    pub(super) store: Option<&'static str> = None,
+    pub(super) environment: Option<Instruction> = None,
     pub(super) install: String,
     pub(super) link: String,
-    pub(super) packaging: String,
-    pub(super) files: Vec<FileCopy>,
+    pub(super) prune: String,
+    pub(super) files: Vec<Instruction>,
 }
 
 impl Commands {
     pub(super) fn new(workspace: &Workspace<'_>) -> Result<Self, EcosystemError> {
-        let Workspace { project, lockfile, reached, .. } = workspace;
-        let manager = lockfile.manager;
-        let frozen = format!("{manager} {}", manager.frozen_install().join(" "));
+        let Workspace { project, manager, root: installed_root, .. } = workspace;
         let quoted = |text: &str| shlex::try_quote(text).map(Cow::into_owned);
-        let app = format!("./{}", project.member().unwrap_or_default());
-        let pruned = |command: String| (format!("mkdir -p node_modules && {command}"), vec![workspace.released()]);
+        let member = |option: &str| project.member().map(|member| Ok::<_, EcosystemError>(format!(" {option} {}", quoted(&format!("./{member}"))?))).transpose();
+        let frozen = |selected: &str| format!("{manager} {} {selected}", manager.frozen_install().join(" "));
+        let folders = workspace.reached(Group::Production).into_iter().filter_map(Package::folder).map(str::to_owned);
+        let released = folders_from_build(&folders.chain([MANIFEST, "node_modules"].map(|name| join(&project.root, name))).collect());
         Ok(match manager {
             PackageManager::Pnpm => {
-                let app = quoted(&format!("{{{app}}}"))?;
-                let root = lockfile.root.as_ref().map_or_default(|_| "--filter '{.}...' ");
-                let install = format!("{frozen} {root}--filter {app}...");
-                let (packaging, files) = match project.member() {
-                    None => pruned("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned()),
-                    Some(_) => {
-                        let deployed = from_build("/out", &in_repository(&project.path));
-                        (format!("pnpm --filter {app} --prod --config.deploy-all-files=true deploy /out --prefer-offline"), vec![deployed])
-                    }
+                let app = quoted(&format!("{{./{}}}", project.member().unwrap_or_default()))?;
+                let root = installed_root.as_ref().map_or_default(|_| "--filter '{.}...' ");
+                let install = frozen(&format!("{root}--filter {app}..."));
+                let link = format!("{install} --prefer-offline --config.optimistic-repeat-install=false");
+                let login = join(&in_repository(&project.root), ".npmrc");
+                let (prune, files) = match project.member() {
+                    None => ("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned(), released),
+                    Some(_) => (format!("pnpm --filter {app} --prod --config.deploy-all-files=true deploy /out --prefer-offline"), from_build("/out", &in_repository(&project.path))),
                 };
                 Self {
                     package: "pnpm",
-                    environment: Some(Instruction::environment([
-                        ("PNPM_CONFIG_NPMRC_AUTH_FILE", join(&in_repository(&project.root), ".npmrc").as_str()),
-                        ("PNPM_CONFIG_PM_ON_FAIL", "ignore"),
-                        ("PNPM_CONFIG_VIRTUAL_STORE_TYPE", "project"),
-                    ])),
-                    downloads: &["/root/.local/share/pnpm/store", "/root/.npm"],
-                    install: install.clone(),
-                    link: format!("{install} --prefer-offline --config.optimistic-repeat-install=false"),
-                    packaging,
-                    files,
+                    store: Some("/root/.local/share/pnpm/store"),
+                    environment: Some(Instruction::environment([("PNPM_CONFIG_NPMRC_AUTH_FILE", login.as_str()), ("PNPM_CONFIG_PM_ON_FAIL", "ignore"), ("PNPM_CONFIG_VIRTUAL_STORE_TYPE", "project")])),
+                    install,
+                    link,
+                    prune,
+                    files: vec![files],
                 }
             }
             PackageManager::Bun => {
-                let member = project.member().map(|_| quoted(&app)).transpose()?.map_or_default(|app| format!(" --filter {app}..."));
-                let install = format!("{frozen} --filter ./...{member}");
-                let links = reached.iter().filter_map(|package| package.name()).map(|name| Ok(format!(" node_modules/{}", quoted(name)?))).collect::<Result<String, EcosystemError>>()?;
-                let (packaging, files) = pruned("bun prune --production".to_owned());
-                Self {
-                    package: "bun",
-                    environment: None,
-                    downloads: &["/root/.bun/install/cache", "/root/.npm"],
-                    install: install.clone(),
-                    link: format!("rm -f{links} && {install}"),
-                    packaging,
-                    files: files.into_iter().chain([from_build("/usr/local/bin/bun", "/usr/local/bin/bun")]).collect(),
-                }
+                let install = frozen(&format!("--filter ./...{}", member("--filter")?.map_or_default(|app| format!("{app}..."))));
+                let names = workspace.reached(Group::Development).into_iter().filter_map(|package| package.name.as_deref());
+                let links = names.map(|name| Ok(format!(" node_modules/{}", quoted(name)?))).collect::<Result<String, EcosystemError>>()?;
+                let files = vec![released, from_build("/usr/local/bin/bun", "/usr/local/bin/bun")];
+                let link = format!("rm -f{links} && {install}");
+                Self { package: "bun", store: Some("/root/.bun/install/cache"), install, link, prune: "bun prune --production".to_owned(), files, .. }
             }
             PackageManager::Yarn => {
-                let name = |folder: &str| Ok::<_, EcosystemError>(quoted(lockfile.name(folder).ok_or_else(|| project.unlisted())?)?);
+                let name = |folder: &str| Ok::<_, EcosystemError>(quoted(workspace.name(folder).ok_or_else(|| project.unlisted())?)?);
                 let app = name(&project.path)?;
                 let link = format!("yarn workspaces focus {} {app}", name(&project.root)?);
-                let (packaging, files) = pruned(format!("yarn workspaces focus --production {app}"));
                 Self {
                     package: "@yarnpkg/cli-dist",
+                    store: Some("/root/.yarn/berry"),
                     environment: Some(Instruction::environment([("YARN_ENABLE_GLOBAL_CACHE", "1"), ("YARN_ENABLE_TELEMETRY", "0"), ("YARN_NODE_LINKER", "node-modules")])),
-                    downloads: &["/root/.yarn/berry", "/root/.npm"],
-                    install: format!("{frozen} --mode=skip-build && {link}"),
+                    install: format!("{} && {link}", frozen("--mode=skip-build")),
                     link,
-                    packaging,
-                    files,
+                    prune: format!("yarn workspaces focus --production {app}"),
+                    files: vec![released],
                 }
             }
             PackageManager::Npm => {
-                let member = project.member().map(|_| quoted(&app)).transpose()?.map_or_default(|app| format!(" --workspace {app}"));
-                let selected = format!("--no-audit --no-fund --include-workspace-root{member}");
-                let (packaging, files) = pruned(format!("npm prune --omit=dev --ignore-scripts {selected}"));
+                let selected = format!("--no-audit --no-fund --include-workspace-root{}", member("--workspace")?.unwrap_or_default());
                 Self {
                     package: "npm",
-                    environment: None,
-                    downloads: &["/root/.npm"],
-                    install: format!("{frozen} {selected}"),
+                    install: frozen(&selected),
                     link: format!("npm install --prefer-offline --no-save {selected}"),
-                    packaging,
-                    files,
+                    prune: format!("npm prune --omit=dev --ignore-scripts {selected}"),
+                    files: vec![released],
+                    ..
                 }
             }
         })

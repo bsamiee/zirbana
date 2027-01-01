@@ -9,14 +9,14 @@ use tokio::time::Instant;
 
 use crate::errors::{ChangeError, Fault, Pending, StepError};
 use crate::execution::{Step, boxed, deadline};
-use crate::record::Record;
+use crate::record::{Record, Request};
 use crate::resources::{Recordable, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub trait Stage<R: Resources>: Into<R::Receipt> + Recordable + TryFrom<R::Receipt> {}
-
-impl<R: Resources, P: Into<R::Receipt> + Recordable + TryFrom<R::Receipt>> Stage<R> for P {}
+pub trait Stage<R: Resources>: Into<R::Receipt> + Recordable + TryFrom<R::Receipt> {
+    fn undo(self, _: &Request<R>, _: Cause<'_, R::Error>) -> Undo<Self> { Undo::Irreversible }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next<P, Outcome> {
@@ -97,20 +97,13 @@ pub enum Undo<P> {
 
 // --- [EXECUTION]
 
-impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
-    pub async fn proceed<P: Stage<R>, Outcome>(
-        &mut self,
-        first: P,
-        command: impl AsyncFnMut(&mut Self, P) -> Result<Next<P, Outcome>, E>,
-        undo: impl FnMut(P, Cause<'_, E>) -> Undo<P>,
-    ) -> Result<Outcome, E> {
+impl<R: Resources> Step<'_, R> {
+    pub async fn proceed<P: Stage<R>, Outcome>(&mut self, first: P, command: impl AsyncFnMut(&mut Self, P) -> Result<Next<P, Outcome>, R::Error>) -> Result<Outcome, R::Error> {
         let mut failed = None;
-        match (boxed(|| self.follow(first, command, undo, &mut failed)).await, failed) {
-            (Ok(Ok(outcome)), _) => Ok(outcome),
-            (Ok(Err(rejection)), failed) => Err(failed.unwrap_or_else(|| rejection.into())),
-            (Err(failure), Some(failed)) => Err(failed.with_cleanup(failure)),
-            (Err(failure), None) => Err(failure),
-        }
+        boxed(|| self.follow(first, command, &mut failed)).await.map_err(|failure| match failed {
+            Some(failed) => failed.with_cleanup(failure),
+            None => failure,
+        })
     }
 
     pub async fn enter<P: Stage<R>>(&mut self, stage: &P) -> Result<(), ChangeError<R::Address>> {
@@ -125,16 +118,15 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
     async fn follow<P: Stage<R>, Outcome>(
         &mut self,
         first: P,
-        mut command: impl AsyncFnMut(&mut Self, P) -> Result<Next<P, Outcome>, E>,
-        mut undo: impl FnMut(P, Cause<'_, E>) -> Undo<P>,
-        failed: &mut Option<E>,
-    ) -> Result<Result<Outcome, ChangeError<R::Address>>, E> {
+        mut command: impl AsyncFnMut(&mut Self, P) -> Result<Next<P, Outcome>, R::Error>,
+        failed: &mut Option<R::Error>,
+    ) -> Result<Outcome, R::Error> {
         let mut stage = self.request.receipt.clone().map_or(Ok(first), |receipt| P::try_from(receipt).map_err(|_| self.refused(Fault::Stale)))?;
         let (mut performed, mut waiting, mut failure) = (None, None, None);
-        loop {
+        let reason = loop {
             let (asked, withdrawal) = (performed.take().unwrap_or_else(|| stage.clone()), self.withdrawal());
             let cause = withdrawal.as_ref().map(Cause::Withdrawn).or(failure.as_ref().map(Cause::Failed));
-            let undoing = cause.and_then(|cause| match undo(asked.clone(), cause) {
+            let undoing = cause.and_then(|cause| match asked.clone().undo(&self.request, cause) {
                 Undo::Stage(undoing) if undoing != asked => Some(Ok(undoing)),
                 Undo::Nothing => Some(Err(cause.to_string())),
                 Undo::Stage(_) | Undo::Irreversible => None,
@@ -146,7 +138,7 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
                     *failed = failed.take().or(failure);
                     match undoing {
                         Ok(undoing) => (stage, waiting) = (undoing, None),
-                        Err(reason) => return Ok(Err(self.reject(reason).await?)),
+                        Err(reason) => break reason,
                     }
                 }
                 (None, Some(failure)) => return Err(failure),
@@ -166,15 +158,17 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
                     }
                     stage = next;
                 }
-                Ok(Next::Complete(outcome)) => return Ok(Ok(outcome)),
-                Ok(Next::Undone { reason }) => return Ok(Err(self.reject(reason).await?)),
+                Ok(Next::Complete(outcome)) => return Ok(outcome),
+                Ok(Next::Undone { reason }) => break reason,
                 Err(refused) if failed.is_some() => return Err(refused),
                 Err(refused) => failure = Some(self.undoable(refused).await?),
             }
-        }
+        };
+        let rejection = self.reject(reason).await?;
+        Err(failed.take().unwrap_or_else(|| rejection.into()))
     }
 
-    async fn advance<P: Stage<R>, Outcome>(&mut self, stage: &P, command: &mut impl AsyncFnMut(&mut Self, P) -> Result<Next<P, Outcome>, E>) -> Result<Next<P, Outcome>, E> {
+    async fn advance<P: Stage<R>, Outcome>(&mut self, stage: &P, command: &mut impl AsyncFnMut(&mut Self, P) -> Result<Next<P, Outcome>, R::Error>) -> Result<Next<P, Outcome>, R::Error> {
         self.enter(stage).await?;
         self.deadline = deadline(self.change);
         if self.request.has_open_order() { self.time_to_answer() } else { self.time_to_wait() }?;
@@ -198,9 +192,9 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
 
     fn withdrawal(&mut self) -> Option<Withdrawal> { if self.request.has_open_order() { None } else { self.request.state.try_as_open_mut()?.withdrawal.take() } }
 
-    async fn undoable(&mut self, failure: E) -> Result<E, E> {
+    async fn undoable(&mut self, failure: R::Error) -> Result<R::Error, R::Error> {
         self.deadline = deadline(self.change);
-        let is_over = matches!(failure.pending(), None | Some(Pending::Expired)) && !failure.is_unrecorded() && !self.request.has_open_order();
+        let is_over = matches!(failure.pending(), None | Some(Pending::Expired(_))) && !failure.is_unrecorded() && !self.request.has_open_order();
         if is_over && self.time_to_wait().is_ok() && self.fence().await.is_ok() { Ok(failure) } else { Err(failure) }
     }
 }
@@ -210,7 +204,7 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
 impl<R: Resources> Record<R> {
     pub fn stage<P: Stage<R>>(&self) -> Option<P> { P::try_from(self.open()?.receipt.clone()?).ok() }
 
-    pub fn revise<P: Stage<R>, E: From<Fault>>(&mut self, revision: impl FnOnce(P) -> Result<P, E>) -> Result<(), E> {
+    pub fn revise<P: Stage<R>>(&mut self, revision: impl FnOnce(P) -> Result<P, Fault>) -> Result<(), Fault> {
         let stage = self.stage::<P>().ok_or(Fault::Stale)?;
         let next = Some(<P as Into<R::Receipt>>::into(revision(stage)?));
         let Some(open) = self.open_mut().filter(|open| open.receipt != next) else { return Ok(()) };
@@ -220,14 +214,17 @@ impl<R: Resources> Record<R> {
         Ok(())
     }
 
-    pub fn withdraw<P: Stage<R>, E>(&mut self, reason: String, undo: impl FnOnce(P, Cause<'_, E>) -> Undo<P>) -> Result<(), Fault> {
-        if self.open().is_some_and(|open| !open.is_sent()) {
+    pub fn withdraw<P: Stage<R>>(&mut self, reason: String) -> Result<(), Fault> {
+        let open = self.open().ok_or(Fault::Stale)?;
+        if !open.is_sent() {
             self.reject(reason);
             return Ok(());
         }
         let (stage, withdrawal) = (self.stage::<P>().ok_or(Fault::Stale)?, Withdrawal::Requested(reason));
-        let undoing = undo(stage, Cause::Withdrawn(&withdrawal));
-        (!matches!(undoing, Undo::Irreversible)).ok_or(Fault::Irreversible)?;
-        self.open_mut().and_then(|open| open.state.try_as_open_mut()).map(|open| open.withdrawal = Some(withdrawal)).ok_or(Fault::Stale)
+        (!matches!(stage.undo(open, Cause::Withdrawn(&withdrawal)), Undo::Irreversible)).ok_or(Fault::Irreversible)?;
+        if let Some(open) = self.open_mut().and_then(|open| open.state.try_as_open_mut()) {
+            open.withdrawal = Some(withdrawal);
+        }
+        Ok(())
     }
 }

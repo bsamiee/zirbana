@@ -4,7 +4,7 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_jobs::postgres::homes::{Databases, Reading, Transfer};
 use zirbana_jobs::postgres::moves::{Obstacle, Step};
-use zirbana_jobs::postgres::schema::{Contents, Installation, Installed, QueueDefinition, QueueLocation, Receiver, Stage, StoredQueue, StreamStorage};
+use zirbana_jobs::postgres::schema::{Contents, Installation, QueueDefinition, QueueLocation, Receiver, Stage, StoredQueue, StreamStorage};
 use zirbana_jobs_tests::postgres::{local, stream};
 
 use self::Answer::{Holds, Nothing, Silent};
@@ -40,8 +40,8 @@ fn frozen_for(target: &str) -> StoredQueue { holding(sender(false), Stage::Froze
 fn reserved_from(source: &str) -> StoredQueue { empty(holding(sender(false), Stage::Reserved(origin(source)), MOVE)) }
 fn arrived_from(source: &str) -> StoredQueue { StoredQueue { former: BTreeMap::from([(origin(source), MOVE)]), ..holding(local(RECEIPTS), Stage::Arrived(origin(source)), LATER) } }
 fn taken_over_from(former: &[&str]) -> StoredQueue { StoredQueue { former: former.iter().map(|former| (origin(former), MOVE)).collect(), ..serving() } }
-fn empty(queue: StoredQueue) -> StoredQueue { StoredQueue { contents: BTreeSet::new(), ..queue } }
 fn defined(definition: QueueDefinition) -> StoredQueue { StoredQueue { definition, ..serving() } }
+fn empty(queue: StoredQueue) -> StoredQueue { StoredQueue { contents: BTreeSet::new(), ..queue } }
 fn set_back() -> StoredQueue { StoredQueue { route: Uuid::nil(), ..serving() } }
 fn brought_back() -> StoredQueue { StoredQueue { former: BTreeMap::from([(origin("archive"), Uuid::nil())]), ..serving() } }
 
@@ -51,12 +51,12 @@ fn installation(database: &str, queue: Option<StoredQueue>) -> Installation {
 
 fn exchange<T>(answers: [Answer; 3], declared: &[(&'static str, QueueDefinition)], leaving: &[&'static str], ask: impl FnOnce(&Databases<'_, &'static str>) -> T) -> T {
     let read = ["archive", "mail", "shop"].into_iter().zip(answers).map(|(database, answer)| match answer {
-        Holds(queue) => (database, Ok(Installed::Current(installation(database, Some(*queue))))),
-        Nothing => (database, Ok(Installed::Current(installation(database, None)))),
+        Holds(queue) => (database, Ok(installation(database, Some(*queue)))),
+        Nothing => (database, Ok(installation(database, None))),
         Silent { stores_it } => (database, Err(stores_it.then(|| RECEIPTS.to_owned()).into_iter().collect::<BTreeSet<_>>())),
     });
     let read = read.collect::<Vec<_>>();
-    let readings = read.iter().map(|(database, installed)| (database, Reading { installed: installed.as_ref(), is_leaving: leaving.contains(database) }));
+    let readings = read.iter().map(|(database, installed)| (database, Reading { installed: installed.as_ref().map(Some), is_leaving: leaving.contains(database) }));
     ask(&Databases::new(readings, declared.iter().map(|(database, queue)| (database, [queue]))))
 }
 
@@ -80,7 +80,7 @@ fn withheld(unread: &'static &'static str) -> Transfer<'static, &'static str> { 
 #[case::to_move_beside_a_silent_database_without_it(Silent { stores_it: false }, Nothing, holds(serving()), moved(&"shop", &"shop", None))]
 #[case::to_move_beside_a_silent_former_home(Silent { stores_it: true }, holds(reserved_from("shop")), holds(frozen_for("mail")), moved(&"shop", &"shop", None))]
 #[case::stored_as_another_kind(holds(defined(stream(RECEIPTS, StreamStorage::default()))), Nothing, Nothing, moved(&"archive", &"archive", Some(Obstacle::OtherKind)))]
-#[case::over_records_that_a_failover_brought_back(holds(frozen_for("mail")), holds(brought_back()), Nothing, moved(&"archive", &"mail", Some(Obstacle::Taken)))]
+#[case::over_records_that_a_failover_brought_back(holds(frozen_for("mail")), holds(brought_back()), Nothing, moved(&"archive", &"archive", Some(Obstacle::Taken)))]
 #[case::set_back_beside_the_home_that_took_it_over(holds(set_back()), holds(empty(taken_over_from(&["archive"]))), Nothing, moved(&"archive", &"archive", Some(Obstacle::Rewound)))]
 #[case::withheld_while_its_home_is_silent(holds(serving()), Silent { stores_it: false }, Nothing, withheld(&"mail"))]
 #[case::withheld_while_a_store_is_silent(Silent { stores_it: true }, Nothing, holds(serving()), withheld(&"archive"))]
@@ -126,10 +126,10 @@ fn a_frozen_home_from_an_archive(#[case] target: StoredQueue, #[case] next: Step
 fn a_sender_delivers_to_the_home_of_its_queue_and_a_queue_that_moves_stays_defined_where_it_is() {
     let declared = [("mail", local(RECEIPTS)), ("shop", sender(false))];
     exchange([Nothing, holds(serving()), Nothing], &declared, &[], |databases| {
-        let receiver = Receiver { origin: origin("mail"), former: BTreeSet::new() };
+        let receiver = Receiver { origin: origin("mail"), former: Vec::new() };
         let addressed = QueueLocation::Remote { destination: Some("mail".to_owned()), receiver: Some(receiver), is_stream: false };
         assert_eq!(databases.definitions(&"shop"), [QueueDefinition { location: addressed, ..local(RECEIPTS) }]);
-        assert_eq!((databases.destinations(&"shop"), databases.senders(&"mail").collect::<Vec<_>>()), ([&"mail"].into(), vec![&"shop"]));
+        assert_eq!((databases.destinations(&"shop"), databases.senders(&"mail")), ([&"mail"].into(), [&"shop"].into()));
         assert_eq!((databases.receives(&"mail"), databases.receives(&"shop")), (true, false));
     });
     exchange([holds(serving()), Nothing, Nothing], &declared, &[], |databases| {

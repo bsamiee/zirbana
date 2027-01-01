@@ -1,25 +1,78 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::path::Path;
 
 use bollard::models::{HostConfig, Mount, MountType, MountVolumeOptions, MountVolumeOptionsDriverConfig, Volume, VolumeCreateRequest};
 use bollard::query_parameters::{ListVolumesOptions, RemoveVolumeOptions};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::future;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretSlice};
 use serde::Serialize;
+use tokio::fs::File;
 use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use zirbana_machine::files::Owner;
 
 use crate::client::{Docker, ProjectClient, filters, warn};
 use crate::containers::files::{FileUpdate, Upload};
 use crate::containers::{Container, specification::ContainerSpec, summary_id, temporary};
 use crate::errors::{DockerError, allow_missing};
 use crate::ownership::{Conflict, ConflictReason, Project, Resource};
+use crate::projects::Observation;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const LOCAL_DRIVER: &str = "local";
 const MOUNT: &str = "/volume";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct MountedVolume<'helper> {
+    client: &'helper ProjectClient,
+    helper: &'helper temporary::Container,
+}
+
+impl MountedVolume<'_> {
+    pub async fn has_entries(&self) -> Result<bool, DockerError> { self.find(&["-print", "-quit"]).await.map(|listed| !listed.is_empty()) }
+
+    pub async fn bytes(&self) -> Result<u64, DockerError> {
+        const KIBIBYTE: u64 = 1 << 10;
+        let measured = self.helper.commands().exec(["du", "-s", "-k", MOUNT]).await?;
+        let blocks = String::from_utf8_lossy(&measured).split_ascii_whitespace().next().unwrap_or_default().parse::<u64>();
+        blocks.map(|blocks| blocks.saturating_mul(KIBIBYTE)).map_err(|source| DockerError::malformed("size of a volume", source))
+    }
+
+    pub async fn permit(&self, owner: Option<&Owner>, mode: Option<u32>) -> Result<(), DockerError> {
+        let changes = [owner.map(|owner| ("chown", owner.to_string())), mode.map(|mode| ("chmod", format!("{mode:o}")))];
+        for (program, value) in changes.into_iter().flatten() {
+            self.helper.commands().exec([program, "--", &value, MOUNT]).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn read(&self, path: &str) -> Result<Option<SecretSlice<u8>>, DockerError> { Ok(self.client.read_file(self.helper.id(), &format!("{MOUNT}/{path}")).await?.map(Into::into)) }
+
+    pub async fn write(&self, path: &str, bytes: SecretSlice<u8>) -> Result<(), DockerError> {
+        let is_written = self.read(path).await?.is_some_and(|held| held.expose_secret() == bytes.expose_secret());
+        let uploads = vec![Upload { path: format!("{MOUNT}/{path}"), bytes, .. }];
+        if is_written { Ok(()) } else { self.client.update_files(self.helper.id(), FileUpdate { uploads, .. }).await }
+    }
+
+    pub async fn archive(&self, mut output: impl AsyncWrite + Unpin) -> Result<u64, DockerError> {
+        let bytes = self.client.download_archive(self.helper.id(), &format!("{MOUNT}/."), &mut output).await?;
+        output.flush().await?;
+        Ok(bytes)
+    }
+
+    pub async fn clear(&self) -> Result<(), DockerError> { self.find(&["-exec", "rm", "-rf", "--", "{}", "+"]).await.map(drop) }
+
+    pub async fn extract(&self, mut contents: File) -> Result<(), DockerError> {
+        contents.rewind().await?;
+        self.clear().await?;
+        self.client.upload_archive(self.helper.id(), MOUNT, contents).await
+    }
+
+    async fn find(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> { self.helper.commands().exec(["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].iter().chain(action)).await }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -73,16 +126,10 @@ impl Docker {
         Ok((listed.volumes.unwrap_or_default(), is_complete))
     }
 
-    pub async fn volume_consumers(&self, name: &str) -> Result<Vec<(String, bool)>, DockerError> {
-        let found = self.containers(filters("volume", vec![name.to_owned()])).await?;
-        stream::iter(found)
-            .map(Ok::<_, DockerError>)
-            .try_filter_map(async |summary| {
-                let container = self.container(summary_id(&summary)?).await?.filter(|container| container.volumes().any(|volume| volume == name));
-                Ok(summary.id.zip(container.as_ref().map(Container::is_active)))
-            })
-            .try_collect()
-            .await
+    pub async fn volume_consumers(&self, name: &str) -> Result<Vec<Container>, DockerError> {
+        let listed = self.containers(filters("volume", vec![name.to_owned()])).await?;
+        let inspected = DockerError::gather(future::join_all(listed.iter().map(async |held| self.container(summary_id(held)?).await)).await)?;
+        Ok(inspected.into_iter().flatten().filter(|container| container.volumes().any(|volume| volume == name)).collect())
     }
 
     pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
@@ -99,8 +146,8 @@ impl Docker {
 
     pub(crate) async fn require_idle_volumes(&self, spec: &ContainerSpec) -> Result<(), DockerError> {
         for name in spec.volumes() {
-            let active = self.volume_consumers(name).await?.into_iter().find(|(_, is_active)| *is_active);
-            active.map_or(Ok(()), |(container, _)| Err(DockerError::VolumeInUse { volume: name.to_owned(), container }))?;
+            let active = self.volume_consumers(name).await?.into_iter().find(Container::is_active);
+            active.map_or(Ok(()), |container| Err(DockerError::VolumeInUse { volume: name.to_owned(), container: container.id }))?;
         }
         Ok(())
     }
@@ -120,98 +167,42 @@ impl ProjectClient {
         let owner = self.project.namespace.conflict(request.labels.as_ref(), Some(&volume.labels), None).or_else(|| difference(&request, &volume));
         Ok(Conflict::over(Resource::Volume(name.to_owned()), owner).map(|()| volume)?)
     }
+}
 
-    pub async fn volume_has_entries(&self, name: &str, subpath: Option<&str>) -> Result<bool, DockerError> {
-        self.with_volume(&self.required_volume(name).await?, subpath, true, async |helper| helper.find_volume_entries(&["-print", "-quit"]).await.map(|listed| !listed.is_empty())).await
-    }
-
-    pub async fn volume_bytes(&self, volume: &Volume, subpath: Option<&str>) -> Result<u64, DockerError> {
-        const KIBIBYTE: u64 = 1 << 10;
-        let measured = self.with_volume(volume, subpath, true, async |helper| helper.commands().exec(["du", "-s", "-k", MOUNT]).await).await?;
-        let blocks = String::from_utf8_lossy(&measured).split_ascii_whitespace().next().unwrap_or_default().parse::<u64>();
-        blocks.map(|blocks| blocks.saturating_mul(KIBIBYTE)).map_err(|source| DockerError::malformed(format!("size of volume `{}`", volume.name), source))
-    }
-
-    pub async fn read_volume_file(&self, name: &str, subpath: Option<&str>, path: &str) -> Result<Option<SecretSlice<u8>>, DockerError> {
-        self.with_volume(&self.required_volume(name).await?, subpath, true, async |helper| {
-            let path = format!("{MOUNT}/{path}");
-            self.read_file(helper.id(), &path).await.map(|contents| contents.map(Into::into))
-        })
-        .await
-    }
-
-    pub async fn write_volume_file(&self, name: &str, subpath: Option<&str>, path: &str, bytes: SecretSlice<u8>) -> Result<(), DockerError> {
-        self.with_volume(&self.required_volume(name).await?, subpath, false, async |helper| {
-            let path = format!("{MOUNT}/{path}");
-            let held = self.read_file(helper.id(), &path).await?;
-            match held {
-                Some(held) if held.as_slice() == bytes.expose_secret() => Ok(()),
-                _ => self.update_files(helper.id(), &FileUpdate { uploads: vec![Upload { path, bytes, .. }], .. }).await,
-            }
-        })
-        .await
-    }
-
-    pub async fn archive_volume(&self, volume: &Volume, subpath: Option<&str>, output: File) -> Result<u64, DockerError> {
-        self.with_volume(volume, subpath, true, async |helper| {
-            let mut output = tokio::fs::File::from_std(output);
-            let bytes = self.download_archive(helper.id(), &format!("{MOUNT}/."), &mut output).await?;
-            output.flush().await?;
-            Ok(bytes)
-        })
-        .await
-    }
-
-    pub async fn extract_volume(&self, volume: &Volume, subpath: Option<&str>, contents: File) -> Result<(), DockerError> {
-        let mut contents = tokio::fs::File::from_std(contents);
-        contents.rewind().await?;
-        self.with_volume(volume, subpath, false, async |helper| {
-            helper.find_volume_entries(&["-exec", "rm", "-rf", "--", "{}", "+"]).await?;
-            self.upload_archive(helper.id(), MOUNT, contents).await
-        })
-        .await
-    }
-
-    pub async fn rehearse_extraction(&self, contents: File, mut extracted: impl AsyncWrite + Unpin) -> Result<u64, DockerError> {
-        let mut contents = tokio::fs::File::from_std(contents);
-        contents.rewind().await?;
-        let unnamed = Mount { typ: Some(MountType::VOLUME), target: Some(MOUNT.to_owned()), ..Mount::default() };
-        let extracting = async |helper: &temporary::Container| {
-            self.upload_archive(helper.id(), MOUNT, contents).await?;
-            let bytes = self.download_archive(helper.id(), &format!("{MOUNT}/."), &mut extracted).await?;
-            extracted.flush().await?;
-            Ok(bytes)
-        };
-        temporary::Container::with_curl(self, holding(unnamed)).await?.scoped(extracting).await
-    }
-
-    async fn required_volume(&self, name: &str) -> Result<Volume, DockerError> { self.volume(name).await?.ok_or_else(|| DockerError::missing(format!("volume {name}"))) }
-
-    async fn with_volume<T>(&self, volume: &Volume, subpath: Option<&str>, read_only: bool, work: impl AsyncFnOnce(&temporary::Container) -> Result<T, DockerError>) -> Result<T, DockerError> {
-        Conflict::over(Resource::Volume(volume.name.clone()), self.project.conflict(Some(&volume.labels), None))?;
-        self.require_volume(volume).await?;
-        let source = Mount {
-            typ: Some(MountType::VOLUME),
-            source: Some(volume.name.clone()),
-            target: Some(MOUNT.to_owned()),
-            read_only: Some(read_only),
-            volume_options: Some(MountVolumeOptions { no_copy: Some(true), subpath: subpath.map(str::to_owned), ..MountVolumeOptions::default() }),
-            ..Mount::default()
-        };
-        temporary::Container::with_curl(self, holding(source))
-            .await?
-            .scoped(async |helper| {
-                self.require_volume(volume).await?;
-                work(helper).await
-            })
-            .await
+impl ProjectClient {
+    pub async fn remove_volumes(&self, observed: &Observation) -> Result<(), DockerError> {
+        let own = observed.volumes.iter().filter(|volume| self.project.matches(Some(&volume.labels)));
+        DockerError::gather(future::join_all(own.map(|volume| self.remove_observed_volume(volume))).await).map(drop)
     }
 }
 
-impl temporary::Container {
-    async fn find_volume_entries(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> { self.commands().exec(["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].iter().chain(action)).await }
+// --- [CONTENTS]
+
+impl ProjectClient {
+    pub async fn with_volume<T, E: From<DockerError>>(&self, volume: &Volume, subpath: Option<&str>, work: impl AsyncFnOnce(MountedVolume<'_>) -> Result<T, E>) -> Result<T, E> {
+        Conflict::over(Resource::Volume(volume.name.clone()), self.project.conflict(Some(&volume.labels), None)).map_err(DockerError::from)?;
+        self.require_volume(volume).await?;
+        let options = MountVolumeOptions { no_copy: Some(true), subpath: subpath.map(str::to_owned), ..MountVolumeOptions::default() };
+        let confirmed = async |mounted: MountedVolume<'_>| {
+            self.require_volume(volume).await?;
+            work(mounted).await
+        };
+        self.with_mount(Mount { source: Some(volume.name.clone()), volume_options: Some(options), ..Mount::default() }, confirmed).await
+    }
+
+    pub async fn rehearse_extraction(&self, contents: File, extracted: impl AsyncWrite + Unpin) -> Result<u64, DockerError> {
+        let extracting = async |unnamed: MountedVolume<'_>| {
+            unnamed.extract(contents).await?;
+            unnamed.archive(extracted).await
+        };
+        self.with_mount(Mount::default(), extracting).await
+    }
+
+    async fn with_mount<T, E: From<DockerError>>(&self, mount: Mount, work: impl AsyncFnOnce(MountedVolume<'_>) -> Result<T, E>) -> Result<T, E> {
+        let mount = Mount { typ: Some(MountType::VOLUME), target: Some(MOUNT.to_owned()), ..mount };
+        let host = HostConfig { mounts: Some(vec![mount]), network_mode: Some("none".to_owned()), ..HostConfig::default() };
+        temporary::Container::with_curl(self, host).await?.scoped(async |helper| work(MountedVolume { client: self, helper }).await).await
+    }
 }
 
 pub fn identity(volume: &Volume) -> impl Serialize + PartialEq + '_ { (&volume.name, &volume.created_at, &volume.driver, &volume.mountpoint, &volume.labels, &volume.options, &volume.scope) }
-
-fn holding(volume: Mount) -> HostConfig { HostConfig { mounts: Some(vec![volume]), network_mode: Some("none".to_owned()), ..HostConfig::default() } }

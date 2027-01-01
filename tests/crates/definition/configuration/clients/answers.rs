@@ -10,8 +10,7 @@ use tokio::time::timeout;
 use crate::embedded::Process;
 use crate::embedded::clients::CallError;
 use crate::embedded::clients::orders::{
-    Client, ExchangeBodyClaims, ExchangeForm, ImportAnswer, ImportForm, List, ListFilter, Notice, PlaceOrder, PlaceOrderAnswer, PlaceOrderError, Raised, RaisedKind, ReplaceError, WatchChangesEvent,
-    WatchEvent,
+    Client, Exchange, ExchangeClaims, Import, ImportAnswer, List, ListFilter, Notice, PlaceOrder, PlaceOrderAnswer, PlaceOrderError, Raised, RaisedKind, ReplaceError, WatchChangesEvent, WatchEvent,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -37,15 +36,15 @@ async fn parameters_and_forms() -> Result<(), Box<dyn Error>> {
     assert_eq!(request.lines().next(), Some("GET /api/clients?clients=a%2Cb,c&self=1&class=x&filter=%7B%22states%22%3A%5B%22%C3%A9%22%5D%7D HTTP/1.1"));
 
     let layout = serde_json::from_str("[1,2]")?;
-    let form = ImportForm { layout: &layout, photo: Some(Part::bytes(b"one".as_slice()).file_name("one two.png")), tags: &["a".to_owned(), "b".to_owned()] };
+    let form = Import { layout: &layout, photo: Some(Part::bytes(b"one".as_slice()).file_name("one two.png")), tags: &["a".to_owned(), "b".to_owned()] };
     let (request, imported) = exchange((202, "", ""), async |url| orders(url).import(form).await).await?;
     assert_eq!(imported?, ImportAnswer::Accepted);
     let parts =
         ["name=\"layout\"\r\nContent-Type: application/json\r\n\r\n[1,2]\r\n", "name=\"photo\"; filename=\"one two.png\"\r\n\r\none\r\n", "name=\"tags\"\r\n\r\na\r\n", "name=\"tags\"\r\n\r\nb\r\n"];
     assert!(parts.iter().all(|part| request.contains(part)), "{request}");
 
-    let claims = ExchangeBodyClaims { sub: Some("a&b".to_owned()) };
-    let form = ExchangeForm { audience: None, claims: Some(&claims), grant: "a b", proof: &[0xFF, 0], scopes: &["x".to_owned(), "y,z".to_owned()] };
+    let claims = ExchangeClaims { sub: Some("a&b".to_owned()) };
+    let form = Exchange { audience: None, claims: Some(&claims), grant: "a b", proof: &[0xFF, 0], scopes: &["x".to_owned(), "y,z".to_owned()] };
     let (request, token) = exchange((200, "content-type: text/plain\r\n", "token"), async |url| orders(url).exchange(form).await).await?;
     assert_eq!(token?, "token");
     assert!(request.ends_with("\r\n\r\nclaims=%7B%22sub%22%3A%22a%26b%22%7D&grant=a%20b&proof=%FF%00&scopes=x&scopes=y%2Cz"), "{request}");

@@ -10,7 +10,8 @@ use tokio::time::{Instant, timeout_at};
 
 use super::{Lsn, MemberName};
 use crate::errors::PostgresError;
-use crate::server::{execute, identifier, poll};
+use crate::installation::ADMINISTRATOR;
+use crate::server::{Server, execute, identifier, poll};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,23 +40,6 @@ impl Policy {
         }
     }
 
-    pub async fn enforce<E: From<PostgresError>>(
-        self,
-        recorded: Option<&Quorum>,
-        connection: &mut PgConnection,
-        within: Duration,
-        configure: impl AsyncFnOnce(&str) -> Result<(), E>,
-        record: impl AsyncFnMut(&Quorum) -> Result<(), E>,
-    ) -> Result<Quorum, E> {
-        static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new("synchronous_standby_names"));
-        let Either::Left(mut session) = LOCK.try_acquire(connection).await.map_err(PostgresError::from)? else {
-            return Err(PostgresError::refused("quorum", "is being changed by another caller. Repeat the change once that one has ended").into());
-        };
-        let changed = self.change(recorded, session.as_mut(), within, configure, record).await;
-        drop(session.release_now().await);
-        changed
-    }
-
     fn of_setting(synchronous_standby_names: &str) -> Option<Self> {
         let (synchronous, voters) = synchronous_standby_names.strip_prefix("ANY ")?.strip_suffix(')')?.split_once(" (")?;
         let voters = voters.split(", ").map(|name| name.trim_matches('"').parse::<MemberName>()).collect::<Result<BTreeSet<_>, _>>().ok()?;
@@ -78,7 +62,7 @@ impl Policy {
         let (timeline, running) = sqlx::query_as::<_, (i32, String)>(RUNNING).fetch_one(&mut *connection).await.map_err(PostgresError::from)?;
         let timeline = timeline.cast_unsigned();
         let kept = recorded.filter(|quorum| quorum.is_kept(timeline, &running)).map_or_default(|quorum| quorum.policy.clone());
-        let [during, quorum] = [kept.weakest(&self), self].map(|policy| Quorum::new(timeline, policy));
+        let [during, quorum] = [kept.weakest(&self), self].map(|policy| Quorum { timeline, policy });
         if recorded != Some(&during) {
             record(&during).await?;
         }
@@ -130,17 +114,12 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Quorum {
-    timeline: u32,
+    pub timeline: u32,
     #[serde(flatten)]
-    policy: Policy,
+    pub policy: Policy,
 }
 
 impl Quorum {
-    pub const fn new(timeline: u32, policy: Policy) -> Self { Self { timeline, policy } }
-
-    pub const fn timeline(&self) -> u32 { self.timeline }
-    pub const fn policy(&self) -> &Policy { &self.policy }
-
     pub fn knows_every_commit(&self, has_answered: impl Fn(&MemberName) -> bool) -> bool {
         let Policy { voters, synchronous } = &self.policy;
         voters.iter().filter(|name| has_answered(name)).count() + synchronous > voters.len()
@@ -159,19 +138,28 @@ impl Quorum {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Nonvoter(MemberName);
-
-impl Nonvoter {
-    pub fn new(member: MemberName, recorded: Option<&Quorum>) -> Result<Self, PostgresError> {
-        const REASON: &str = "still votes, so it can be the only one with an acknowledged commit. Record the quorum without it before its data is replaced";
-        let is_voting = recorded.is_some_and(|quorum| quorum.policy.relies_on(&member));
-        (!is_voting).ok_or_else(|| PostgresError::refused(format_args!("member `{member}`"), REASON)).map(|()| Self(member))
-    }
-
-    pub const fn member(&self) -> &MemberName { &self.0 }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Server<'_> {
+    pub async fn enforce_quorum<E: From<PostgresError>>(
+        &self,
+        policy: Policy,
+        recorded: Option<&Quorum>,
+        within: Duration,
+        configure: impl AsyncFnOnce(&str) -> Result<(), E>,
+        record: impl AsyncFnMut(&Quorum) -> Result<(), E>,
+    ) -> Result<Quorum, E> {
+        static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new("synchronous_standby_names"));
+        let enforcing = self.with_cluster(ADMINISTRATOR, async |connection| {
+            let Either::Left(mut session) = LOCK.try_acquire(connection).await? else {
+                return Err(PostgresError::refused("quorum", "is being changed by another caller. Repeat the change once that one has ended"));
+            };
+            let changed = policy.change(recorded, session.as_mut(), within, configure, record).await;
+            drop(session.release_now().await);
+            Ok(changed)
+        });
+        enforcing.await?
+    }
+}
 
 fn overdue(reason: Option<String>) -> PostgresError { PostgresError::refused("quorum", format_args!("does not hold yet, as {}", reason.unwrap_or_else(|| "the writer does not answer".to_owned()))) }

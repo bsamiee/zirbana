@@ -68,7 +68,7 @@ async fn a_branch_reads_its_own_steps_whichever_opens_first() -> Result<(), Box<
                 steps.step("ship", async |_| Ok::<_, JobsError>((first, line))).await
             }
         };
-        let shipped = delivery.join_all((0..50).map(ship)).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(JobsError::from)?;
+        let shipped = delivery.join_all((0..50).map(ship)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(shipped, (0..50).map(|line| (0, line)).collect::<Vec<_>>(), "the shipments of the first attempt, where line {first} opens first");
         delivery.complete(Outcome::Retry { delay: None, reason: None }).await?;
     }
@@ -87,7 +87,7 @@ async fn skipping_a_step_recorded_inside_another_causes_divergence() -> Result<(
             }
             Ok(())
         };
-        delivery.step("order", ship).await.map_err(JobsError::from)
+        delivery.step("order", ship).await
     });
     settling.await?;
     assert_matches!(queue.status(id), Some(JobStatus::Failed { cause: DeadLetterCause::Diverged, .. }));
@@ -121,7 +121,7 @@ async fn a_sleep_dropped_before_its_answer_is_found_again_in_the_same_attempt() 
 #[tokio::test(start_paused = true)]
 async fn an_effect_that_fails_for_good_ends_its_job() -> Result<(), Box<dyn Error>> {
     let ((queue, id), refused) = (queued_job()?, Some("the card was refused".to_owned()));
-    let charge = async |mut delivery: Delivery<'_>| -> Result<(), Outcome> { Ok(delivery.step("charge", async |_| Err::<(), _>(Outcome::Failed { reason: refused.clone() })).await?) };
+    let charge = async |mut delivery: Delivery<'_>| -> Result<(), Outcome> { delivery.step("charge", async |_| Err(Outcome::Failed { reason: refused.clone() })).await };
     settle(queue.worker(worker_config()), 1, charge).await?;
     assert_matches!(queue.status(id), Some(JobStatus::Failed { cause: DeadLetterCause::Failed, failure, .. }) if failure == refused);
     Ok(())
@@ -205,7 +205,7 @@ async fn nothing_follows_a_failed_step_until_a_retry_completes_it() -> Result<()
                 Err(unreachable())
             }
             3 => Ok(steps.step("charge", async |_| Ok::<_, JobsError>("another type".to_owned())).await.map_or(0, |_| 1)),
-            _ => Ok(steps.step("charge", async |_| Ok::<_, JobsError>(0)).await?),
+            _ => steps.step("charge", async |_| Ok::<_, JobsError>(0)).await,
         };
         let ordered = delivery.step("order", order).await;
         let ship = async |_: &mut Steps| {

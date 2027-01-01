@@ -11,9 +11,7 @@ use futures::future::join_all;
 use futures::{FutureExt, StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::OnceCell;
 use zbus::connection::socket::{BoxedSplit, ReadHalf, Split, WriteHalf};
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{self, PrimaryHeader};
@@ -34,6 +32,8 @@ use crate::supervision::{Manager, Scope};
 use crate::supervisor::Supervisor;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+type ExecCommand = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
 
 #[derive(Debug)]
 struct Reader(tokio::io::ReadHalf<Process<MachineError>>);
@@ -73,21 +73,6 @@ impl WriteHalf for Writer {
     async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> { ignore_closed(self.0.write(buffer).await, buffer.len()) }
     async fn flush(&mut self) -> io::Result<()> { ignore_closed(self.0.flush().await, ()) }
     async fn close(&mut self) -> io::Result<()> { self.0.shutdown().await }
-}
-
-#[derive(Debug, Deserialize, Type)]
-#[expect(dead_code, reason = "Their order is the signature `(sasbttttuii)` of a command")]
-struct ExecCommand {
-    path: String,
-    arguments: Vec<String>,
-    ignores_failure: bool,
-    started_at: u64,
-    started_at_monotonic: u64,
-    ended_at: u64,
-    ended_at_monotonic: u64,
-    pid: u32,
-    code: i32,
-    status: i32,
 }
 
 #[derive(Debug, DeserializeDict, Type)]
@@ -143,16 +128,6 @@ impl UnitProperties {
         let is_stopped = |ended| (self.inactive_exit_timestamp_monotonic..ended).contains(&self.active_exit_timestamp_monotonic);
         let ended = self.exec_main_exit_timestamp_monotonic.is_some_and(|ended| ended > 0 && !is_stopped(ended));
         ended && self.active_state == ActiveState::Inactive && self.result.as_deref() == Some("success")
-    }
-}
-
-impl From<UnitProperties> for Execution {
-    fn from(unit: UnitProperties) -> Self {
-        Self {
-            is_running: unit.job.0 != 0 || matches!(unit.active_state, ActiveState::Activating | ActiveState::Reloading | ActiveState::Deactivating),
-            result: unit.result.map_or(UnitResult::Success, UnitResult::from),
-            commands: unit.exec_start.into_iter().flatten().map(|command| ExecutedCommand { command: command.arguments, exit: exit_status(command.code, command.status) }).collect(),
-        }
     }
 }
 
@@ -216,7 +191,6 @@ pub struct Units {
     folder: PathBuf,
     searched: Vec<PathBuf>,
     pub(crate) manager: ManagerProxy<'static>,
-    subscribed: OnceCell<()>,
 }
 
 impl Units {
@@ -262,14 +236,19 @@ impl Units {
                 b'p' => builder.p2p(),
                 _ => builder,
             };
-            let connecting = async { ManagerProxy::builder(&routed.build().await?).cache_properties(CacheProperties::No).build().await };
+            let connecting = async {
+                let manager = ManagerProxy::builder(&routed.build().await?).cache_properties(CacheProperties::No).build().await?;
+                if manager.inner().connection().is_bus() {
+                    manager.subscribe().await?;
+                }
+                Ok(manager)
+            };
             connecting.await.map(Some).map_err(bus_error("answer its message interface"))
         };
         let reloading = ExponentialBuilder::default().with_min_delay(Duration::from_millis(100)).with_max_times(5);
         let Some(manager) = opening.retry(reloading).when(|error| matches!(error, ServiceError::Bus { .. })).await? else { return Ok(None) };
         let searched = manager.unit_path().await.map_err(bus_error("name the folders it reads units from"))?.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-        let subscribed = OnceCell::new_with((!manager.inner().connection().is_bus()).then_some(()));
-        Ok(searched.iter().any(|read| read == folder).then(|| Self { machine: machine.with_privilege(privilege), scope, folder: folder.to_owned(), searched, manager, subscribed }))
+        Ok(searched.iter().any(|read| read == folder).then(|| Self { machine: machine.with_privilege(privilege), scope, folder: folder.to_owned(), searched, manager }))
     }
 
     // --- [FILES]
@@ -290,7 +269,12 @@ impl Units {
     }
 
     pub async fn enable(&self, units: impl IntoIterator<Item: Into<UnitName>>) -> Result<(), ServiceError> {
-        self.each(units, async |unit| self.link(&unit).await).await?;
+        self.each(units, async |unit| {
+            let linking = self.manager.enable_unit_files(vec![unit.to_string()], false, true).await;
+            let linked = linking.and_then(|(has_install_section, _)| has_install_section.ok_or_else(|| zbus::Error::Failure("it has no [Install] section".to_owned())));
+            linked.map_err(bus_error(format!("enable {unit}")))
+        })
+        .await?;
         self.reload_units().await
     }
 
@@ -309,12 +293,6 @@ impl Units {
         self.unlink(names.iter().map(UnitName::to_string).collect()).await?;
         self.machine.place(names.iter().map(|name| (self.path(name), Content::Absent))).await?;
         self.reload_units().await
-    }
-
-    async fn link(&self, unit: &UnitName) -> Result<(), ServiceError> {
-        let linking = self.manager.enable_unit_files(vec![unit.to_string()], false, true).await;
-        let linked = linking.and_then(|(has_install_section, _)| has_install_section.ok_or_else(|| zbus::Error::Failure("it has no [Install] section".to_owned())));
-        linked.map_err(bus_error(format!("enable {unit}")))
     }
 
     async fn unlink(&self, units: Vec<String>) -> Result<(), ServiceError> {
@@ -341,7 +319,12 @@ impl Units {
     pub async fn status(&self, unit: &UnitName) -> Result<ServiceStatus, ServiceError> { Ok(self.unit_status(unit).await?.unwrap_or_default()) }
 
     pub async fn execution(&self, unit: &UnitName) -> Result<Option<Execution>, ServiceError> {
-        Ok(self.unit_properties(unit).await?.filter(|unit| unit.job.0 != 0 || unit.active_state != ActiveState::Inactive).map(Execution::from))
+        let begun = self.unit_properties(unit).await?.filter(|unit| unit.job.0 != 0 || unit.active_state != ActiveState::Inactive);
+        Ok(begun.map(|unit| Execution {
+            is_running: unit.job.0 != 0 || matches!(unit.active_state, ActiveState::Activating | ActiveState::Reloading | ActiveState::Deactivating),
+            result: unit.result.map_or(UnitResult::Success, UnitResult::from),
+            commands: unit.exec_start.into_iter().flatten().map(|(_, command, .., code, status)| ExecutedCommand { command, exit: exit_status(code, status) }).collect(),
+        }))
     }
 
     pub async fn start(&self, units: impl IntoIterator<Item: Into<UnitName>>) -> Result<(), ServiceError> { self.each(units, async |unit| self.activate(Job::Start, &unit).await).await }
@@ -399,22 +382,20 @@ impl Units {
     }
 
     async fn changes(&self, unit: &UnitName) -> Result<MessageStream, ServiceError> {
-        let watching = async {
-            self.subscribed.get_or_try_init(|| self.manager.subscribe()).await?;
-            let rule = MatchRule::builder().msg_type(message::Type::Signal).path(self.unit_path(unit)).interface(Self::PROPERTIES).member("PropertiesChanged").build()?;
-            MessageStream::for_match_rule(rule, self.manager.inner().connection(), None).await
-        };
-        watching.await.map_err(bus_error(format!("watch {unit}")))
+        self.signals(&self.unit_path(unit), Self::PROPERTIES, "PropertiesChanged").await.map_err(bus_error(format!("watch {unit}")))
+    }
+
+    async fn signals(&self, path: &str, interface: &str, member: &str) -> zbus::Result<MessageStream> {
+        let rule = MatchRule::builder().msg_type(message::Type::Signal).path(path).interface(interface).member(member).build()?;
+        MessageStream::for_match_rule(rule, self.manager.inner().connection(), None).await
     }
 
     // --- [JOBS]
 
     pub(crate) async fn run_job(&self, job: Job, unit: &UnitName, mode: JobMode) -> Result<(), ServiceError> {
         let run = async {
-            self.subscribed.get_or_try_init(|| self.manager.subscribe()).await?;
             let manager = self.manager.inner();
-            let rule = MatchRule::builder().msg_type(message::Type::Signal).path(manager.path().as_str()).interface(manager.interface()).member("JobRemoved").build()?;
-            let mut removed = MessageStream::for_match_rule(rule, manager.connection(), None).await?;
+            let mut removed = self.signals(manager.path().as_str(), manager.interface().as_str(), "JobRemoved").await?;
             let (earlier, queued) = heard_during(&mut removed, self.queue(job, unit, mode)).await?;
             let queued = queued?;
             let result = |signal: zbus::Result<Message>| {

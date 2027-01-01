@@ -48,7 +48,7 @@ impl Server {
 
     pub fn major(&self) -> Option<NonZero<u16>> { self.version.as_deref().and_then(major_version) }
     pub fn runs(&self, engine: Engine) -> bool { self.engine == Software::Known(engine) }
-    pub fn admits(&self, network: &IpNet) -> bool { self.sources.iter().flatten().any(|source| source.contains(network)) }
+    pub fn admits(&self, network: &IpNet) -> bool { self.sources.iter().flatten().any(|source| matches!(source, Source::Network(admitted) if admitted.contains(network))) }
     pub fn endpoint(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route).find(|endpoint| !endpoint.pooled) }
     pub fn pooler(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route).find(|endpoint| endpoint.pooled) }
 
@@ -59,37 +59,35 @@ impl Server {
 
 impl Resource for Server {
     type Request<'input> = Request<'input>;
-    type Change<'input> = Change<'input>;
+    type Change<'input> = Change<SourceChange<'input>>;
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "database server";
-    const MANAGED: &'static [&'static str] = <Setting<'static> as strum::VariantNames>::VARIANTS;
 
     fn review(request: &Request<'_>, provider: Provider, capabilities: Capabilities) -> Result<(), ProviderError> {
         let refusal = match request.origin {
             Origin::Empty { engine, .. } if !capabilities.engines.contains(&engine) => Some(Refusal::Unsupported("the provider does not run this engine")),
             Origin::Empty { administrator: Some(_), .. } if capabilities.administrator == AdministratorSource::Supplier =>
                 Some(Refusal::Unsupported("the provider draws the login of the administrator")),
-            Origin::Empty { .. } | Origin::Restored { .. } => request.change().lacking(None).iter().find_map(|setting| setting.refusal(capabilities)),
+            Origin::Empty { .. } | Origin::Restored { .. } => request.change().lacking(None).refusal(capabilities),
         };
         refusal.map_or(Ok(()), |refusal| Err(provider.refuse(request.name, refusal)))
     }
 
     fn completion<'input>(request: &Self::Request<'input>) -> Option<Self::Change<'input>> { Some(request.change()) }
 
-    fn compare(server: &Observation<Self>, change: &Change<'_>, capabilities: Capabilities) -> Comparison {
-        let (lacking, observed) = (change.lacking(Some(&server.observed)), json!(server.observed));
-        let differences = lacking.iter().map(|setting| {
-            let field = <&str>::from(setting);
-            Difference::new(field, setting, observed.get(field))
-        });
+    fn compare(server: &Observation<Self>, change: &Self::Change<'_>, capabilities: Capabilities) -> Comparison {
+        let lacking = change.lacking(Some(&server.observed));
+        let [desired, observed] = [json!(lacking), json!(server.observed)];
+        let parts = desired.as_object().into_iter().flatten().filter(|(_, desired)| !desired.is_null());
+        let differences = parts.map(|(field, desired)| Difference::new(field.clone(), desired, observed.get(field))).collect::<Vec<_>>();
         let refusal = match &server.condition {
             Condition::Leaving => Some(Refusal::State("it is being deleted")),
-            Condition::Failed(_) if lacking.is_empty() => Some(Refusal::State("it has failed or is stopped")),
+            Condition::Failed(_) if differences.is_empty() => Some(Refusal::State("it has failed or is stopped")),
             Condition::Ready if server.observed.sources.is_none() && matches!(change.sources, Some(SourceChange::Adjust { .. })) => Some(Refusal::State("its supplier does not say who reaches it")),
-            Condition::Ready | Condition::Pending | Condition::Failed(_) => lacking.iter().find_map(|setting| setting.refusal(capabilities)),
+            Condition::Ready | Condition::Pending | Condition::Failed(_) => lacking.refusal(capabilities),
         };
-        Comparison { refusal, is_changing: server.is_pending(), differences: differences.collect() }
+        Comparison { refusal, is_changing: server.is_pending(), differences }
     }
 }
 
@@ -155,4 +153,4 @@ fn serialize_text<S: Serializer>(value: &impl fmt::Display, serializer: S) -> Re
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use copying::{Backup, Billing, CopyMethod, Copying};
-pub use orders::{AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Setting, Source, SourceChange, SuspendTimeout};
+pub use orders::{AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Source, SourceChange, SuspendTimeout};

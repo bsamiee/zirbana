@@ -9,8 +9,7 @@ use crate::alerts::AlertState;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(try_from = "Duration")]
 pub(crate) struct Interval(Duration);
 

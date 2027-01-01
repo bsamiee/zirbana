@@ -14,7 +14,7 @@ use crate::{errors::PostgresError, hazards::Hazard};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const SCHEMA: SchemaObjects<'static> = SchemaObjects { name: "schema_versions", declaration: include_str!("versions.sql"), rows: "", privileges: Privileges::Owner, .. };
+pub const SCHEMA: SchemaObjects<'static> = SchemaObjects { name: "schema_versions", declaration: include_str!("versions.sql"), privileges: Privileges::Owner, .. };
 
 pub static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new(SCHEMA.name));
 
@@ -27,22 +27,22 @@ pub struct State {
 }
 
 impl State {
-    pub async fn read(connection: &mut PgConnection, scope: &Scope<'_>) -> Result<Self, PostgresError> { Self::read_within(connection, scope.settings()).await }
+    pub async fn read(connection: &mut PgConnection, scope: &Scope) -> Result<Self, PostgresError> {
+        Ok(Self { catalog: Catalog::read(&mut *connection, scope).await?, records: Records::read(connection).await? })
+    }
 
     pub fn changes(&self, declared: &Catalog, needed: &BTreeSet<String>, adopted: &BTreeSet<Id>) -> Result<Changes, Conflict> {
         let Self { catalog, records } = self;
         let versions = needed.iter().filter_map(|version| Some((version.clone(), records.interface(version)?.clone()))).collect();
-        catalog.changes(declared, &Retention { versions: &versions, excluded: &(&records.excluded | adopted), renamed: &records.renamed() })
+        let changes = catalog.changes(declared, &Retention { versions: &versions, excluded: &(&records.excluded | adopted), renamed: &records.renamed() })?;
+        let compatibility = needed.iter().map(|version| (version.clone(), Compatibility::Unrecorded)).chain(changes.compatibility).collect();
+        Ok(Changes { compatibility, ..changes })
     }
 
     pub fn compatibility(&self, versions: &BTreeSet<String>) -> BTreeMap<String, Compatibility> {
-        let (database, renamed) = (self.catalog.interface(), self.records.renamed());
-        let judged = |version: &String| self.records.interface(version).map_or(Compatibility::Unrecorded, |interface| interface.compatibility(&database, &renamed));
+        let database = Interface::new(self.catalog.objects.iter(), self.records.renamed());
+        let judged = |version: &String| self.records.interface(version).map_or(Compatibility::Unrecorded, |interface| interface.compatibility(&database));
         versions.iter().map(|version| (version.clone(), judged(version))).collect()
-    }
-
-    pub(crate) async fn read_within(connection: &mut PgConnection, scope: String) -> Result<Self, PostgresError> {
-        Ok(Self { catalog: Catalog::read_within(&mut *connection, scope).await?, records: Records::read(connection).await? })
     }
 
     pub(crate) fn digest(&self) -> String { digest([self.catalog.digest(), serde_json::json!(self.records.renames).to_string()]) }
@@ -58,7 +58,7 @@ pub struct Records {
     pub versions: BTreeMap<String, Version>,
     pub former: BTreeMap<String, Interface>,
     pub excluded: BTreeSet<Id>,
-    pub renames: BTreeMap<String, RenamedColumns>,
+    pub(crate) renames: BTreeMap<String, RenamedColumns>,
 }
 
 impl Records {
@@ -125,26 +125,26 @@ pub struct Version {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct RenamedColumns {
-    pub body: Option<String>,
-    pub columns: BTreeSet<ColumnRename>,
+pub(crate) struct RenamedColumns {
+    pub(crate) body: Option<String>,
+    pub(crate) columns: BTreeSet<ColumnRename>,
 }
 
 impl RenamedColumns {
     pub(crate) fn open_fills(&self) -> Vec<Fill> { self.columns.iter().filter(|rename| self.body.is_some() && !rename.is_filled).map(ColumnRename::fill).collect() }
 
-    pub(super) fn statement(&self, table: &str) -> String {
+    pub(crate) fn statement(&self, table: &str) -> String {
         let columns = literal(&serde_json::json!(self.columns).to_string());
         format!("CALL {}.rename_columns({}::regclass, {columns}, {})", SCHEMA.name, literal(table), self.body.as_deref().map_or_else(|| "NULL".to_owned(), literal))
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-pub struct ColumnRename {
-    pub former: String,
-    pub current: String,
-    pub conversion: Option<Conversion>,
-    pub is_filled: bool,
+pub(crate) struct ColumnRename<Name = String> {
+    pub(crate) former: Name,
+    pub(crate) current: Name,
+    pub(crate) conversion: Option<Conversion>,
+    pub(crate) is_filled: bool,
 }
 
 impl ColumnRename {
@@ -152,11 +152,7 @@ impl ColumnRename {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-pub struct Conversion {
-    pub up: String,
-    pub down: String,
-}
-
-impl Conversion {
-    pub(super) fn inverted(self) -> Self { Self { up: self.down, down: self.up } }
+pub(crate) struct Conversion {
+    pub(crate) up: String,
+    pub(crate) down: String,
 }

@@ -72,29 +72,20 @@ impl Remote<'_> {
         env::vars_os().map(|(name, _)| name).filter(is_setting).chain(["SSH_ASKPASS", "XDG_CONFIG_HOME"].map(OsString::from)).for_each(|name| _ = git.env_remove(name));
         git.current_dir(folder).envs([("HOME", NULL_DEVICE), ("GIT_CONFIG_GLOBAL", NULL_DEVICE), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_ATTR_NOSYSTEM", "1")]);
         git.envs([("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", "git:http:https")]);
-        let settings = self.settings();
-        git.env("GIT_CONFIG_COUNT", settings.len().to_string());
-        git.envs(settings.into_iter().enumerate().flat_map(|(index, (key, value))| [(format!("GIT_CONFIG_KEY_{index}"), key), (format!("GIT_CONFIG_VALUE_{index}"), value)]));
+        git.args(self.settings().flat_map(|setting| ["-c".to_owned(), setting]));
         git.envs(self.encrypted_login().into_iter().flat_map(|(username, password)| [("CHECKOUT_USERNAME", username), ("CHECKOUT_PASSWORD", password.expose_secret())]));
         git
     }
 
-    fn settings(&self) -> Vec<(String, String)> {
+    fn settings(&self) -> impl Iterator<Item = String> {
         const CREDENTIAL_HELPER: &str = r#"!login() { printf 'username=%s\npassword=%s\n' "$CHECKOUT_USERNAME" "$CHECKOUT_PASSWORD"; }; login"#;
-        const LFS: [(&str, &str); 5] =
-            [("filter.lfs.process", "git-lfs filter-process"), ("filter.lfs.required", "true"), ("lfs.fetchinclude", ""), ("lfs.fetchexclude", ""), ("lfs.skipdownloaderrors", "false")];
-        let origin = self.url.origin().ascii_serialization();
-        let host = self.url.host_str().unwrap_or_default();
-        let authentication = self.encrypted_login().map(|_| {
-            [
-                (format!("credential.{origin}.helper"), CREDENTIAL_HELPER.to_owned()),
-                (format!("http.{origin}/.proactiveAuth"), "basic".to_owned()),
-                (format!("http.{origin}/.followRedirects"), "false".to_owned()),
-            ]
-        });
+        const LFS: [&str; 5] = ["filter.lfs.process=git-lfs filter-process", "filter.lfs.required=true", "lfs.fetchinclude=", "lfs.fetchexclude=", "lfs.skipdownloaderrors=false"];
+        let (origin, host) = (self.url.origin().ascii_serialization(), self.url.host_str().unwrap_or_default());
+        let authentication =
+            self.encrypted_login().map(|_| [format!("credential.{origin}.helper={CREDENTIAL_HELPER}"), format!("http.{origin}/.proactiveAuth=basic"), format!("http.{origin}/.followRedirects=false")]);
         let addresses = [format!("git@{host}:"), format!("ssh://git@{host}/"), format!("ssh://git@{host}:22/"), format!("git://{host}/")];
-        let rewrites = addresses.into_iter().chain(self.ssh_addresses.iter().map(|&address| address.to_owned())).map(|address| (format!("url.{origin}/.insteadOf"), address));
-        authentication.into_iter().flatten().chain(rewrites).chain(LFS.map(|(key, value)| (key.to_owned(), value.to_owned()))).collect()
+        let rewrites = addresses.into_iter().chain(self.ssh_addresses.iter().map(|&address| address.to_owned())).map(move |address| format!("url.{origin}/.insteadOf={address}"));
+        authentication.into_iter().flatten().chain(rewrites).chain(LFS.map(str::to_owned))
     }
 
     fn encrypted_login(&self) -> Option<(&str, &SecretString)> { self.login.filter(|_| self.url.scheme() == "https") }

@@ -6,36 +6,34 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::query::QueryScalar;
 use sqlx::types::Json;
-use sqlx_sqlite::{Sqlite, SqliteArguments, SqliteConnection, SqliteExecutor};
+use sqlx_sqlite::{SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
 use zirbana_telemetry::storage::{StoreError, UnixNanos};
 
 use super::deliveries::{Delivery, DeliveryState, Recipient, Withheld};
 use super::receivers::{Notification, Receiver};
-use super::{Alert, AlertIdentity, AlertState, Coverage, Evaluation, Severity, labels, lies_within};
+use super::{Alert, AlertIdentity, AlertState, Coverage, Evaluation, Severity, labels};
 use crate::storage::{MonitoringStore, contents, expire};
 use crate::thresholds::metrics::{Series, remember};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Occurrence {
     #[serde(rename = "occurrence")]
     pub id: Uuid,
     pub alert: AlertIdentity,
-    pub severity: Severity,
-    pub state: AlertState,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub severity: Severity = Severity::Warning,
+    pub state: AlertState = AlertState::Clear,
+    #[schemars(with = "String")]
     pub opened: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
-    pub through: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
-    pub acknowledged: Option<Timestamp>,
-    pub evidence: Value,
-    pub recipients: BTreeMap<Uuid, Recipient>,
+    #[schemars(with = "String")]
+    pub through: Timestamp = Timestamp::MIN,
+    #[schemars(with = "Option<String>")]
+    pub acknowledged: Option<Timestamp> = None,
+    pub evidence: Value = Value::Null,
+    pub recipients: BTreeMap<Uuid, Recipient> = BTreeMap::new(),
 }
 
 impl Occurrence {
@@ -101,15 +99,14 @@ impl fmt::Display for Occurrence {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Silence {
     pub definition: String,
     pub rule: Option<String>,
     pub subject: BTreeMap<String, String>,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub until: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub created: Timestamp,
     pub reason: Option<String>,
 }
@@ -131,8 +128,7 @@ impl fmt::Display for Silence {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct History {
     pub alerts: Vec<Occurrence>,
     pub silences: Vec<Silence>,
@@ -144,21 +140,30 @@ pub struct History {
 
 pub(super) fn identifier(parts: &impl Serialize) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, json!(parts).to_string().as_bytes()) }
 
-impl AlertIdentity {
-    fn new(definition: &str, Alert { rule, subject, .. }: &Alert<Value>) -> Self { Self { definition: definition.to_owned(), rule: rule.clone(), subject: subject.clone() } }
-    fn occurrence(&self, opened: Timestamp) -> Uuid { identifier(&(self, opened.as_nanosecond().to_string())) }
-}
-
 fn has_labels(subject: &BTreeMap<String, String>, labels: &BTreeMap<String, String>) -> bool { labels.iter().all(|(label, value)| subject.get(label) == Some(value)) }
+pub(super) fn lies_within(path: &str, parent: &str) -> bool { path.strip_prefix(parent).is_some_and(|rest| parent.is_empty() || rest.is_empty() || rest.starts_with('/')) }
 
 // --- [EVALUATIONS]
 
+impl<Evidence> Evaluation<Evidence> {
+    pub(super) fn identity(&self, alert: &Alert<Evidence>) -> AlertIdentity { AlertIdentity { definition: self.definition.clone(), rule: alert.rule.clone(), subject: alert.subject.clone() } }
+}
+
 impl<Evidence: Serialize> Evaluation<Evidence> {
-    pub fn encode(&self) -> serde_json::Result<Evaluation<Value>> {
-        let judged = self.alerts.iter().filter(|alert| self.rules.contains(&alert.rule)).map(|Alert { rule, subject, state, severity, since, evidence }| {
-            Ok(Alert { rule: rule.clone(), subject: subject.clone(), state: *state, severity: *severity, since: *since, evidence: serde_json::to_value(evidence)? })
-        });
-        Ok(Evaluation { rules: self.rules.clone(), alerts: judged.collect::<serde_json::Result<_>>()?, coverage: self.coverage.clone() })
+    pub fn encode(&self) -> Result<Evaluation<Value>, StoreError> {
+        let encoded = serde_json::to_value(self).and_then(Evaluation::<Value>::deserialize).map_err(|source| sqlx::Error::Encode(source.into()))?;
+        let alerts = encoded.alerts.into_iter().filter(|alert| self.rules.contains(&alert.rule)).collect();
+        Ok(Evaluation { alerts, ..encoded })
+    }
+}
+
+impl Coverage {
+    pub(crate) fn is_unread(&self, subject: &BTreeMap<String, String>) -> bool {
+        let covers = |source: &BTreeMap<String, String>| source.iter().all(|(label, value)| subject.get(label).is_some_and(|stated| lies_within(stated, value)));
+        match self {
+            Self::Except(unread) => unread.iter().any(covers),
+            Self::Only(_) | Self::Continued => false,
+        }
     }
 }
 
@@ -172,43 +177,31 @@ impl Evaluation<Value> {
         }
     }
 
-    fn applied(&self, definition: &str, stored: Vec<Occurrence>, receivers: &[Receiver], through: Timestamp) -> Vec<Occurrence> {
+    fn applied(&self, stored: Vec<Occurrence>, receivers: &[Receiver]) -> Vec<Occurrence> {
+        let through = self.through;
         let (open, ended): (Vec<_>, Vec<_>) = stored.into_iter().partition(Occurrence::is_open);
         let ended = ended.into_iter().map(|former| (former.alert, former.through)).into_grouping_map().max();
         let open = open.into_iter().map(|occurrence| (occurrence.alert.clone(), occurrence)).into_group_map().into_iter().collect::<BTreeMap<_, _>>();
-        let alerts = self.alerts.iter().rev().map(|alert| (AlertIdentity::new(definition, alert), alert)).collect::<BTreeMap<_, _>>();
+        let alerts = self.alerts.iter().rev().map(|alert| (self.identity(alert), alert)).collect::<BTreeMap<_, _>>();
         let applied = open.into_iter().merge_join_by(alerts, |(known, _), (judged, _)| known.cmp(judged)).flat_map(|pair| {
             let (known, judged) = pair.left_and_right();
             let known = known.map_or_default(|(_, occurrences)| occurrences);
             let told = known.iter().flat_map(|occurrence| occurrence.recipients.keys().copied()).collect::<BTreeSet<_>>();
             let opened = judged.as_ref().filter(|(_, alert)| known.is_empty() && alert.state == AlertState::Firing).map(|(identity, alert)| {
                 let opened = alert.since.map_or(through, |since| ended.get(identity).map_or(since, |ended| since.max(*ended)).min(through));
-                let evidence = alert.evidence.clone();
-                Occurrence {
-                    id: identity.occurrence(opened),
-                    alert: identity.clone(),
-                    severity: alert.severity,
-                    state: alert.state,
-                    opened,
-                    through,
-                    acknowledged: None,
-                    evidence,
-                    recipients: BTreeMap::new(),
-                }
+                Occurrence { id: identifier(&(identity, opened.as_nanosecond().to_string())), alert: identity.clone(), opened, .. }
             });
-            let continued = known.into_iter().filter(|occurrence| occurrence.through < through).filter_map(|occurrence| {
+            let current = known.into_iter().filter(|occurrence| occurrence.through < through).chain(opened).filter_map(|occurrence| {
                 let alert = judged.as_ref().map(|(_, alert)| *alert);
                 let state = alert.map(|alert| alert.state).max(self.default_state(&occurrence.alert.rule, &occurrence.alert.subject))?;
                 let (severity, evidence) = alert.map_or((occurrence.severity, &occurrence.evidence), |alert| (alert.severity, &alert.evidence));
-                Some(Occurrence { severity, state, through, evidence: evidence.clone(), ..occurrence })
-            });
-            let addressed = |occurrence: Occurrence| {
-                let is_owed = |receiver: &&Receiver| occurrence.state == AlertState::Firing && receiver.minimum <= occurrence.severity && !told.contains(&receiver.id);
+                let occurrence = Occurrence { severity, state, through, evidence: evidence.clone(), ..occurrence };
+                let is_owed = |receiver: &&Receiver| state == AlertState::Firing && receiver.minimum <= severity && !told.contains(&receiver.id);
                 let added = receivers.iter().filter(is_owed).map(|receiver| (receiver.id, Recipient { receiver: receiver.name.clone(), firing: occurrence.delivery(receiver.id), recovery: None }));
                 let added = added.collect::<Vec<_>>();
-                Occurrence { recipients: iter::chain(occurrence.recipients, added).collect(), ..occurrence }
-            };
-            continued.chain(opened).map(addressed).collect::<Vec<_>>()
+                Some(Occurrence { recipients: iter::chain(occurrence.recipients, added).collect(), ..occurrence })
+            });
+            current.collect::<Vec<_>>()
         });
         applied.collect()
     }
@@ -217,94 +210,84 @@ impl Evaluation<Value> {
 // --- [STORE]
 
 impl MonitoringStore {
-    pub async fn observe<Evidence: Serialize>(&self, definition: &str, evaluation: &Evaluation<Evidence>, through: Timestamp, receivers: &[Receiver]) -> Result<(), StoreError> {
-        let evaluation = evaluation.encode().map_err(|source| sqlx::Error::Encode(source.into()))?;
-        let mut transaction = self.begin().await?;
-        apply(&mut transaction, definition, &evaluation, through, receivers, Duration::ZERO).await?;
+    pub async fn observe<Evidence: Serialize>(&self, evaluation: &Evaluation<Evidence>, receivers: &[Receiver]) -> Result<(), StoreError> {
+        let evaluation = evaluation.encode()?;
+        let mut transaction = self.database.begin().await?;
+        apply(&mut transaction, &evaluation, receivers, Duration::ZERO).await?;
         Ok(transaction.commit().await?)
     }
 
     pub async fn retain_definitions(&self, parent: &str, kept: &BTreeSet<String>, through: Timestamp) -> Result<(), StoreError> {
-        let retired = sqlx::query_scalar::<_, String>(
-            "
-            SELECT definition FROM (SELECT definition FROM monitoring_evaluation WHERE series <> '[]' UNION SELECT definition FROM monitoring_occurrence WHERE open)
-            WHERE substr(definition || '/', 1, length(?1) + 1) = ?1 || '/' AND NOT EXISTS (SELECT 1 FROM json_each(?2) WHERE substr(definition || '/', 1, length(value) + 1) = value || '/')
-            ",
-        );
-        for definition in retired.bind(parent).bind(Json(kept)).fetch_all(&self.database.reader().await?).await? {
-            self.observe(&definition, &Evaluation::<Value>::default(), through, &[]).await?;
+        let used = "select definition from monitoring_evaluation where series <> '[]' union select definition from monitoring_occurrence where open";
+        let used = sqlx::query_scalar::<_, String>(used).fetch_all(&self.database.reader().await?).await?;
+        for definition in used.into_iter().filter(|used| lies_within(used, parent) && !kept.iter().any(|kept| lies_within(used, kept))) {
+            self.observe(&Evaluation::<()> { definition, through, coverage: Coverage::default(), .. }, &[]).await?;
         }
         Ok(())
     }
 
     pub async fn history(&self, active: bool, since: Option<Timestamp>, limit: NonZero<u32>, now: Timestamp) -> Result<History, StoreError> {
         let mut snapshot = self.database.reader().await?.begin().await?;
-        let alerts = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE (NOT ?1 OR open) AND (?2 IS NULL OR through >= ?2) ORDER BY through DESC, occurrence LIMIT ?3");
+        let alerts = sqlx::query_scalar("select record from monitoring_occurrence where (not ?1 or open) and through >= ifnull(?2, -1 << 63) order by through desc, occurrence limit ?3");
         let alerts = contents(alerts.bind(active).bind(since.map(UnixNanos::from)).bind(limit.get()).fetch_all(&mut *snapshot).await?);
         Ok(History { alerts, silences: silences(&mut *snapshot).await?.into_iter().filter(|silence| silence.until > now).collect() })
     }
 
     pub async fn acknowledge_alert(&self, occurrence: Uuid, now: Timestamp) -> Result<Option<Occurrence>, StoreError> {
-        let mut transaction = self.begin().await?;
-        let acknowledged = revise(&mut transaction, named(occurrence), Duration::ZERO, |stored| {
-            stored.into_iter().filter(Occurrence::is_open).map(move |open| Occurrence { acknowledged: open.acknowledged.or(Some(now)), ..open })
-        });
-        let acknowledged = acknowledged.await?.into_iter().find(|alert| alert.id == occurrence);
+        let mut transaction = self.database.begin().await?;
+        let open = stored(&mut *transaction, occurrence).await?.filter(Occurrence::is_open);
+        let acknowledged = open.map(|open| Occurrence { acknowledged: open.acknowledged.or(Some(now)), ..open });
+        let acknowledged = merge(&mut transaction, acknowledged, Duration::ZERO).await?.into_iter().find(|alert| alert.id == occurrence);
         transaction.commit().await?;
         Ok(acknowledged)
     }
 
     pub async fn silence(&self, silence: &Silence) -> Result<(), StoreError> {
-        let mut transaction = self.begin().await?;
+        let mut transaction = self.database.begin().await?;
         enforce(&mut transaction, silence).await?;
         Ok(transaction.commit().await?)
     }
 }
 
-pub(super) async fn apply(connection: &mut SqliteConnection, definition: &str, evaluation: &Evaluation<Value>, through: Timestamp, receivers: &[Receiver], wait: Duration) -> Result<(), StoreError> {
-    let (Evaluation { alerts, coverage, .. }, until) = (evaluation, UnixNanos::from(through));
+pub(super) async fn apply(connection: &mut SqliteConnection, evaluation: &Evaluation<Value>, receivers: &[Receiver], wait: Duration) -> Result<(), StoreError> {
+    let Evaluation { definition, through, alerts, coverage, .. } = evaluation;
+    let until = UnixNanos::from(*through);
     let accepted = sqlx::query_scalar::<_, Json<Vec<Series>>>(
         "
-        INSERT INTO monitoring_evaluation (definition, through, continued) VALUES (?1, ?2, ?3)
-        ON CONFLICT (definition) DO UPDATE SET through = excluded.through, continued = excluded.continued WHERE excluded.through > through OR (excluded.through = through AND continued)
-        RETURNING series
+        insert into monitoring_evaluation (definition, through, continued) values (?1, ?2, ?3)
+        on conflict (definition) do update set through = excluded.through, continued = excluded.continued where excluded.through > through or (excluded.through = through and continued)
+        returning series
         ",
     );
     let accepted = accepted.bind(definition).bind(until).bind(!matches!(coverage, Coverage::Except(_))).fetch_optional(&mut *connection).await?;
     let Some(Json(known)) = accepted else { return Ok(()) };
     let stored = sqlx::query_scalar(
         "
-        SELECT record FROM monitoring_occurrence
-        WHERE definition = ?1 AND open AND (?3 AND through < ?2 OR (rule, subject) IN (SELECT value ->> 'rule', value -> 'subject' FROM json_each(?4)))
-        UNION ALL SELECT record FROM json_each(?5) AS began CROSS JOIN monitoring_occurrence
-        WHERE (definition, rule, subject) = (?1, began.value ->> '$[0]', began.value -> '$[1]') AND NOT open AND through > began.value ->> '$[2]'
+        select record from monitoring_occurrence where definition = ?1 and open and (?3 and through < ?2 or alert in (select value -> 0 from json_each(?4)))
+        union all
+        select record from json_each(?4) as judged cross join monitoring_occurrence where alert = judged.value -> 0 and not open and through > judged.value ->> 1
         ",
     );
-    let began = alerts.iter().filter_map(|alert| Some((&alert.rule, &alert.subject, UnixNanos::from(alert.since?)))).collect::<Vec<_>>();
-    let stored = stored.bind(definition).bind(until).bind(*coverage != Coverage::Continued).bind(Json(alerts)).bind(Json(began));
-    revise(connection, stored, wait, |stored| evaluation.applied(definition, stored, receivers, through)).await?;
+    let judged = alerts.iter().map(|alert| (evaluation.identity(alert), alert.since.map(UnixNanos::from))).collect::<Vec<_>>();
+    let stored = stored.bind(definition).bind(until).bind(*coverage != Coverage::Continued).bind(Json(judged)).fetch_all(&mut *connection).await?;
+    merge(connection, evaluation.applied(contents(stored), receivers), wait).await?;
     let kept = known.into_iter().filter(|series| evaluation.default_state(&series.rule, &series.subject) != Some(AlertState::Clear));
     remember(&mut *connection, definition, kept.chain(alerts.iter().map(|alert| Series::new(&alert.rule, &alert.subject, &alert.evidence)))).await?;
-    expire(connection, through).await
+    expire(connection, *through).await
 }
 
 pub(super) async fn enforce(connection: &mut SqliteConnection, silence: &Silence) -> Result<(), StoreError> {
-    let save = sqlx::query("INSERT OR IGNORE INTO monitoring_silence (record, until) VALUES (?, ?)");
+    let save = sqlx::query("insert or ignore into monitoring_silence (record, until) values (?, ?)");
     save.bind(Json(silence)).bind(UnixNanos::from(silence.until)).execute(&mut *connection).await?;
-    let queued = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM monitoring_queue)");
-    revise(connection, queued, Duration::ZERO, |queued| queued.into_iter().filter(move |occurrence| silence.covers(occurrence))).await.map(drop)
+    let queued = sqlx::query_scalar("select record from monitoring_occurrence where queue <> '{}'").fetch_all(&mut *connection).await?;
+    merge(connection, contents::<Occurrence>(queued).into_iter().filter(|occurrence| silence.covers(occurrence)), Duration::ZERO).await.map(drop)
 }
 
-pub(super) async fn revise<Revised: IntoIterator<Item = Occurrence>>(
-    connection: &mut SqliteConnection,
-    stored: QueryScalar<'_, Sqlite, Json<Occurrence>, SqliteArguments>,
-    wait: Duration,
-    change: impl FnOnce(Vec<Occurrence>) -> Revised,
-) -> Result<Vec<Occurrence>, StoreError> {
-    #[derive(Serialize)]
+pub(super) async fn merge(connection: &mut SqliteConnection, changed: impl IntoIterator<Item = Occurrence>, wait: Duration) -> Result<Vec<Occurrence>, StoreError> {
+    #[derive(Serialize, Deserialize)]
     struct Queued {
-        receiver: Uuid,
-        notification: Notification,
+        delivery: Uuid,
+        notification: String,
         permitted: UnixNanos,
         attempt: UnixNanos,
         hold: i64,
@@ -315,25 +298,29 @@ pub(super) async fn revise<Revised: IntoIterator<Item = Occurrence>>(
         opened: UnixNanos,
         through: UnixNanos,
         transition: Uuid,
-        queue: Vec<Queued>,
+        queue: BTreeMap<Uuid, Queued>,
         record: Occurrence,
     }
 
-    let changed = change(contents(stored.fetch_all(&mut *connection).await?)).into_iter().collect::<Vec<_>>();
-    let overlapping = sqlx::query_scalar(
+    let changed = changed.into_iter().collect::<Vec<_>>();
+    hold_back(&mut *connection, &changed).await?;
+    let overlapping = sqlx::query_as::<_, (Json<Occurrence>, Json<BTreeMap<Uuid, Queued>>)>(
         "
-        WITH RECURSIVE near (occurrence, definition, rule, subject, opened) AS (
-            SELECT value ->> '$[0]', value ->> '$[1].definition', value ->> '$[1].rule', value -> '$[1].subject', value ->> '$[2]' FROM json_each(?1)
-            UNION SELECT other.occurrence, other.definition, other.rule, other.subject, other.opened
-            FROM near JOIN monitoring_occurrence AS other USING (definition, rule, subject) WHERE other.open OR other.through > near.opened
+        with recursive near (occurrence, alert, opened) as (
+            select value ->> 0, value -> 1, value ->> 2 from json_each(?)
+            union
+            select other.occurrence, other.alert, other.opened from near join monitoring_occurrence as other using (alert) where other.open or other.through > near.opened
         )
-        SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM near EXCEPT SELECT value ->> '$[0]' FROM json_each(?1))
+        select record, queue from monitoring_occurrence where occurrence in (select occurrence from near)
         ",
     );
-    let known = changed.iter().map(|occurrence| (occurrence.id, &occurrence.alert, UnixNanos::from(occurrence.opened))).collect::<Vec<_>>();
-    let siblings = contents(overlapping.bind(Json(known)).fetch_all(&mut *connection).await?);
+    let starts = changed.iter().map(|occurrence| (occurrence.id, &occurrence.alert, UnixNanos::from(occurrence.opened))).collect::<Vec<_>>();
+    let known = overlapping.bind(Json(starts)).fetch_all(&mut *connection).await?;
+    let (known, queues): (Vec<_>, Vec<_>) = known.into_iter().map(|(Json(known), Json(queue))| (known, queue)).unzip();
+    let mut waiting = queues.into_iter().flatten().map(|(_, Queued { delivery, notification, hold, .. })| (delivery, (notification, hold))).collect::<BTreeMap<_, _>>();
+    let alerts = iter::chain(known, changed).into_grouping_map_by(|occurrence| occurrence.id).reduce(|former, _, later| former.merged(later));
     let silences = silences(&mut *connection).await?;
-    let alerts = iter::chain(changed, siblings).sorted_by(|one, other| (&one.alert, one.opened, one.id).cmp(&(&other.alert, other.opened, other.id))).collect::<Vec<_>>();
+    let alerts = alerts.into_values().sorted_by(|one, other| (&one.alert, one.opened, one.id).cmp(&(&other.alert, other.opened, other.id))).collect::<Vec<_>>();
     let reviewed = alerts.chunk_by(|one, other| one.alert == other.alert).flat_map(|siblings| {
         siblings.iter().enumerate().fold(Vec::new(), |elders, (place, occurrence)| {
             let reviewed = occurrence.reviewed(&silences, &elders, siblings.get(place + 1..).unwrap_or_default());
@@ -346,41 +333,42 @@ pub(super) async fn revise<Revised: IntoIterator<Item = Occurrence>>(
             let &Delivery { id: delivery, queued, at: attempt, .. } = recipient.deliveries().find(|delivery| delivery.is_owed())?;
             let Occurrence { id: occurrence, opened, severity, .. } = record;
             let firing = delivery == recipient.firing.id;
-            let since = if firing { opened } else { queued };
-            Some(Queued {
-                receiver,
-                notification: Notification { delivery, occurrence, alert: record.alert.clone(), firing, since, through: queued, severity, evidence: record.evidence.clone() },
-                permitted: silenced.filter(|_| firing).map_or(queued, |until| until.max(queued)).into(),
-                attempt: attempt.into(),
-                hold: i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX),
-            })
+            let (since, permitted) = if firing { (opened, silenced.map_or(queued, |until| until.max(queued)).into()) } else { (queued, queued.into()) };
+            let first = || {
+                let notification = Notification { delivery, occurrence, alert: record.alert.clone(), firing, since, through: queued, severity, evidence: record.evidence.clone() };
+                (json!(notification).to_string(), i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX))
+            };
+            let (notification, hold) = waiting.remove(&delivery).unwrap_or_else(first);
+            Some((receiver, Queued { delivery, notification, permitted, attempt: attempt.into(), hold }))
         });
         Row { opened: record.opened.into(), through: record.through.into(), transition: record.transition(), queue: queue.collect(), record }
     });
     let rows = rows.collect::<Vec<_>>();
     let save = sqlx::query(
         "
-        INSERT INTO monitoring_occurrence (occurrence, opened, through, transition, record)
-        SELECT value ->> '$.record.occurrence', value ->> 'opened', value ->> 'through', value ->> 'transition', value -> 'record' FROM json_each(?1) WHERE TRUE
-        ON CONFLICT (occurrence) DO UPDATE SET opened = excluded.opened, through = excluded.through, transition = excluded.transition, record = excluded.record;
-        DELETE FROM monitoring_queue
-        WHERE occurrence IN (SELECT value ->> '$.record.occurrence' FROM json_each(?1))
-            AND delivery NOT IN (SELECT next.value ->> '$.notification.delivery' FROM json_each(?1) AS saved CROSS JOIN json_each(saved.value, '$.queue') AS next);
-        INSERT INTO monitoring_queue (occurrence, delivery, receiver, notification, permitted, attempt, hold)
-        SELECT next.value ->> '$.notification.occurrence', next.value ->> '$.notification.delivery', next.value ->> 'receiver', next.value -> 'notification',
-            next.value ->> 'permitted', next.value ->> 'attempt', next.value ->> 'hold'
-        FROM json_each(?1) AS saved CROSS JOIN json_each(saved.value, '$.queue') AS next WHERE TRUE
-        ON CONFLICT (occurrence, delivery) DO UPDATE SET permitted = excluded.permitted, attempt = excluded.attempt;
+        insert into monitoring_occurrence (occurrence, opened, through, transition, record, queue)
+        select value ->> '$.record.occurrence', value ->> 'opened', value ->> 'through', value ->> 'transition', value -> 'record', value -> 'queue' from json_each(?) where true
+        on conflict (occurrence) do update set through = excluded.through, transition = excluded.transition, record = excluded.record, queue = excluded.queue
         ",
     );
     save.bind(Json(&rows)).execute(connection).await?;
     Ok(rows.into_iter().map(|row| row.record).collect())
 }
 
-pub(super) fn named(occurrence: Uuid) -> QueryScalar<'static, Sqlite, Json<Occurrence>, SqliteArguments> {
-    sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence = ?").bind(occurrence.to_string())
+async fn hold_back(connection: &mut SqliteConnection, alerts: &[Occurrence]) -> Result<(), StoreError> {
+    let deliveries = alerts.iter().flat_map(|alert| &alert.recipients).flat_map(|(receiver, recipient)| recipient.deliveries().map(move |delivery| (receiver, delivery)));
+    let throttled = deliveries.filter(|(_, delivery)| delivery.state == DeliveryState::Throttled).map(|(receiver, delivery)| (receiver, UnixNanos::from(delivery.at))).into_grouping_map().max();
+    let throttle =
+        sqlx::query("insert into monitoring_throttle (receiver, until) select key, value from json_each(?) where true on conflict (receiver) do update set until = max(until, excluded.until)");
+    throttle.bind(Json(throttled)).execute(connection).await?;
+    Ok(())
+}
+
+pub(super) async fn stored(connection: impl SqliteExecutor<'_>, occurrence: Uuid) -> Result<Option<Occurrence>, StoreError> {
+    let stored = sqlx::query_scalar::<_, Json<Occurrence>>("select record from monitoring_occurrence where occurrence = ?");
+    Ok(stored.bind(occurrence.to_string()).fetch_optional(connection).await?.map(|Json(occurrence)| occurrence))
 }
 
 async fn silences(connection: impl SqliteExecutor<'_>) -> Result<Vec<Silence>, StoreError> {
-    Ok(contents(sqlx::query_scalar("SELECT record FROM monitoring_silence ORDER BY until, record").fetch_all(connection).await?))
+    Ok(contents(sqlx::query_scalar("select record from monitoring_silence order by until, record").fetch_all(connection).await?))
 }

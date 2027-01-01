@@ -2,8 +2,7 @@ use core::iter;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::future::{OptionFuture, join_all};
 use zirbana::environment::Environment;
 use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
@@ -17,9 +16,10 @@ use zirbana_provisioning::execution::Step;
 use zirbana_state::Scope;
 
 use super::Entrances;
-use super::dns::{TURN, address};
+use super::dns::{TURN, address, declared};
 use crate::DeploymentError;
 use crate::errors::refused;
+use crate::notes::Note;
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
 use crate::state::work::Infrastructure;
@@ -60,6 +60,20 @@ impl Operator<'_> {
         }
     }
 
+    pub(crate) async fn obstacles_of_moves(&self, state: &Snapshot) -> Vec<Note> {
+        let due = declared(self.environment).into_values().filter(|(zone, _)| state.zone_move(zone.id()).is_none());
+        let reviewing = due.filter_map(|(zone, _)| Some((zone, state.at_former_supplier(zone)?))).map(async |(zone, known)| {
+            let refusals = async {
+                let (former, next) = (known.authority(&self.accounts).await?, self.accounts.zone_client(zone).await?);
+                let former = former.ok_or_else(|| gone(zone.id(), &known.publication.zone))?.zone;
+                Ok::<_, DeploymentError>(if next.is(former.zone()) { Vec::new() } else { former.move_refusals(next.managed()?).await? })
+            };
+            let obstacles = refusals.await.map_or_else(|unread| vec![unread.to_string()], |refusals| refusals.iter().map(ToString::to_string).collect());
+            (!obstacles.is_empty()).then(|| Note::ZoneObstacles { zone: zone.id().into(), obstacles })
+        });
+        join_all(reviewing).await.into_iter().flatten().collect()
+    }
+
     async fn mover(&self, ZoneMove { former, next }: &ZoneMove, parent: Option<ZoneClient>) -> Result<MoveClient, DeploymentError> {
         let supplier = async |zone: &DnsZone| self.accounts.zone_provider(zone).await?.ok_or_else(|| refused(&zone.id().into(), "is served outside the selected providers"));
         Ok(MoveClient::new(Copies { source: supplier(former).await?, destination: supplier(next).await? }, parent)?)
@@ -67,12 +81,8 @@ impl Operator<'_> {
 
     fn enclosing(&self, zone: &ZoneId) -> Option<&DnsZone> {
         let domain: &str = zone.domain().as_ref();
-        let labels = |parent: &DnsZone| {
-            let outer: &str = parent.id().domain().as_ref();
-            domain.strip_suffix(outer).filter(|labels| labels.ends_with('.')).map(str::len)
-        };
-        let enclosing = self.environment.zones().map(|(_, parent)| parent).filter(|parent| parent.managed().is_some());
-        enclosing.filter_map(|parent| Some((labels(parent)?, parent))).min_by_key(|(labels, _)| *labels).map(|(_, parent)| parent)
+        let mut above = iter::successors(domain.split_once('.'), |(_, above)| above.split_once('.')).map(|(_, above)| above);
+        above.find_map(|above| self.environment.zones().map(|(_, parent)| parent).find(|parent| parent.managed().is_some() && AsRef::<str>::as_ref(parent.id().domain()) == above))
     }
 }
 
@@ -84,7 +94,7 @@ impl Snapshot {
 
     pub(super) fn is_moving(&self, declared: &DnsZone) -> bool { self.zone_move(declared.id()).is_some() || self.at_former_supplier(declared).is_some() }
 
-    fn named_in(&self, zone: &ZoneId) -> impl Iterator<Item = (&Hostname, &HostnameRecords)> { self.names().filter(move |(_, known)| known.declared.id() == zone) }
+    pub(super) fn named_in(&self, zone: &ZoneId) -> impl Iterator<Item = (&Hostname, &HostnameRecords)> { self.names().filter(move |(_, known)| known.declared.id() == zone) }
     fn at_former_supplier(&self, declared: &DnsZone) -> Option<&HostnameRecords> { self.named_in(declared.id()).map(|(_, known)| known).find(|known| is_elsewhere(&known.declared, declared)) }
     fn move_scope(&self, zone: &ZoneId) -> BTreeSet<Address> { iter::chain([Address::from(zone).operation()], self.named_in(zone).map(|(host, _)| address(host).operation())).collect() }
 }
@@ -102,7 +112,7 @@ fn gone(zone: &ZoneId, Observation { observed: home, .. }: &Observation<Zone>) -
 // --- [TRANSITIONS]
 
 impl Entrances<'_> {
-    pub(super) async fn move_zone(&self, host: &Hostname, declared: &DnsZone, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+    pub(super) async fn move_zone(&self, host: &Hostname, declared: &DnsZone, step: &Step<'_, Infrastructure>) -> Result<(), DeploymentError> {
         let beside = self.routed().filter(|routed| routed.is_published() && routed.zone.id() == declared.id());
         let is_first = beside.map(|routed| &routed.hostname).min() == Some(host);
         let is_due = |state: &Snapshot| state.zone_move(declared.id()).map_or_else(|| state.at_former_supplier(declared).is_some(), |_| is_first);
@@ -136,7 +146,7 @@ impl Claimed<'_> {
 
     async fn begin_move(&self, state: &Snapshot, declared: &DnsZone) -> Result<Option<(ZoneMove, ZoneMoveStage)>, DeploymentError> {
         if let Some((work, stage)) = state.zone_move(declared.id()) {
-            return Ok(Some((work.clone(), stage)));
+            return Ok(Some((work.clone(), stage.clone())));
         }
         let Some(known) = state.at_former_supplier(declared) else { return Ok(None) };
         let next = self.accounts.zone_client(declared).await?;
@@ -168,16 +178,16 @@ impl ZoneMove {
 // --- [DUTIES]
 
 impl Operator<'_> {
-    pub(super) async fn advance_zone_moves(&self) -> Result<(), DeploymentError> {
+    pub(crate) async fn advance_zone_moves(&self) -> Result<(), DeploymentError> {
         let state = self.state().await?;
         if state.is_stopped() {
             return Ok(());
         }
-        let led = stream::iter(state.zone_moves()).then(async |(work, stage)| {
+        let leading = state.zone_moves().map(async |(work, stage)| {
             let (zone, _) = stage.led(work);
             let leading = self.claimed(Scope::write(state.move_scope(zone.id())), format!("lead the move of {}", zone.id()), async |claimed| Box::pin(claimed.lead_zone(zone, Duration::ZERO)).await);
-            Box::pin(leading).await.err().map(|error| error.at(Address::from(zone.id())))
+            Box::pin(leading).await.map(drop).map_err(|error| error.at(Address::from(zone.id())))
         });
-        DeploymentError::all(led.collect::<Vec<_>>().await.into_iter().flatten())
+        DeploymentError::in_turn(leading).await
     }
 }

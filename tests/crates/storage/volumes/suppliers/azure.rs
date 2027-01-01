@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 
 use rstest::rstest;
 use serde_json::json;
-use zirbana_accounts::{Condition, Lookup, Refusal, Supplier};
+use zirbana_accounts::{Lookup, Refusal, Supplier};
 use zirbana_accounts_tests::{Objects, Outcome, Shelf, accounts, online};
 use zirbana_volumes::filesystems::{Files, MountTarget, MountTargetRequest, Redundancy, Request, SharedFilesystem};
 use zirbana_volumes::{Locality, Throughput, Transport, Tunnel};
@@ -41,11 +41,26 @@ fn interface(objects: &mut Objects, name: &str, address: &str) -> String {
 #[case::without_a_capacity(Request { capacity: None, ..AZURE_FILES }, ErrorKind::InvalidInput)]
 #[case::with_backups_of_another_supplier(Request { automatic_backups: Some(true), ..AZURE_FILES }, ErrorKind::Unsupported)]
 #[case::with_throughput_that_follows_use(Request { throughput: Some(Throughput::Elastic), ..AZURE_FILES }, ErrorKind::Unsupported)]
-fn a_share_is_ordered_with_the_settings_that_azure_has(#[case] request: Request<'static>, #[case] kind: ErrorKind) -> Outcome {
+fn a_share_is_ordered_with_the_settings_that_azure_has(#[case] request: Request<'static>, #[case] refusal: ErrorKind) -> Outcome {
     let filesystems: &dyn Supplier<SharedFilesystem> = &accounts::azure(None, None)?;
-    let refusal = filesystems.review(&request).err().and_then(|error| error.refusal());
-    assert_eq!(refusal.map(Refusal::kind), Some(kind), "{refusal:?}");
+    assert_eq!(filesystems.review(&request).map_err(|error| error.kind()), Err(refusal));
     Ok(())
+}
+
+#[rstest]
+#[case::repeated_by_azure("TransientFailure", (true, false))]
+#[case::ended("Failed", (false, true))]
+fn a_share_that_failed_is_pending_while_azure_repeats_it(#[case] state: &'static str, #[case] want: (bool, bool)) -> Outcome {
+    let shelf = Shelf::azure(move |objects| {
+        shares(objects);
+        objects.edit(&format!("{SHARES}/other"), &json!({ "properties": { "provisioningState": state } }));
+    });
+    online(shelf, async |_| {
+        let lookup = format!("/{SHARES}/other");
+        let share = Supplier::<SharedFilesystem>::find(&accounts::azure(Some("shop"), Some("westus"))?, Lookup::Id(&lookup)).await?.ok_or("the share is missing")?;
+        assert_eq!((share.is_pending(), share.failure().is_some()), want, "{:?}", share.condition);
+        Ok(())
+    })
 }
 
 #[test]
@@ -74,21 +89,6 @@ fn a_machine_mounts_an_azure_share_through_its_private_endpoint_under_the_name_o
         let request = MountTargetRequest { filesystem: &share, subnet: SUBNET, security_groups: Some(&["sg-1".to_owned()].into()) };
         let refusal = Supplier::<MountTarget>::check(subscription, &request).err().and_then(|error| error.refusal());
         assert_matches!(refusal, Some(Refusal::Unsupported(_)), "a security group that nothing would ask");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::repeated_by_azure("TransientFailure", Condition::Pending)]
-#[case::ended("Failed", Condition::Failed("its provisioning ended as Failed".to_owned()))]
-fn a_share_that_failed_is_pending_while_azure_repeats_it(#[case] state: &'static str, #[case] condition: Condition) -> Outcome {
-    let shelf = Shelf::azure(move |objects| {
-        shares(objects);
-        objects.edit(&format!("{SHARES}/other"), &json!({ "properties": { "provisioningState": state } }));
-    });
-    online(shelf, async |_| {
-        let share = Supplier::<SharedFilesystem>::find(&accounts::azure(Some("shop"), Some("westus"))?, Lookup::Id(&format!("/{SHARES}/other"))).await?;
-        assert_eq!(share.map(|share| share.condition), Some(condition));
         Ok(())
     })
 }

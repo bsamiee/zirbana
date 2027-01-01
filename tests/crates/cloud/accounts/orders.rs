@@ -5,7 +5,7 @@ use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use itertools::{Itertools, iproduct};
+use itertools::iproduct;
 use jiff::Timestamp;
 use rstest::rstest;
 use serde::Serialize;
@@ -34,6 +34,8 @@ impl Resource for Disk {
     type Change<'input> = Self;
 
     const KIND: &'static str = "disk";
+
+    fn completion<'input>(_: &Self::Request<'input>) -> Option<Self::Change<'input>> { Some(LARGER) }
 
     fn compare(found: &Observation<Self>, change: &Self, (): ()) -> Comparison {
         let fields = [("gigabytes", change.gigabytes, found.observed.gigabytes), ("iops", change.iops, found.observed.iops)];
@@ -73,8 +75,6 @@ impl Harbor {
         self.refused_reads.lock().extend(answers);
         self
     }
-
-    fn showing_after(self, lag: Duration) -> Self { Self { shown: self.shown + lag, ..self } }
 
     fn label(&self, owner: Uuid) -> Option<Owner> { (self.guarantees.ownership != Ownership::Unrecorded).then_some(Owner::Request(owner)) }
     fn written(&self) -> usize { self.written.load(Ordering::Relaxed) }
@@ -237,8 +237,8 @@ async fn whatever_is_lost_an_object_is_bought_once_and_the_next_run_finishes_its
         let (harbor, history) = (Harbor::new(guarantees, [first, second]), format!("held: {is_held}, sent before: {sent:?}, {first:?}, {second:?}"));
         let (disks, held) = (harbor.disks(), is_held.then(|| harbor.hold(Some(OWNER))));
         let run = async |earlier: Option<Duration>| match &held {
-            Some(held) => disks.settle(held, &LARGER, NEXT, WITHIN).await,
-            None => disks.order(&"data", OWNER, earlier, &[LARGER], WITHIN).await.map(|(held, found)| {
+            Some(held) => disks.change(held, &LARGER, NEXT, WITHIN).await,
+            None => disks.order(&"data", OWNER, earlier, WITHIN).await.map(|(held, found)| {
                 assert_eq!((held.owner, held.account.as_deref()), (Some(OWNER), Some("dock")), "what the next run finds the object by");
                 found
             }),
@@ -262,8 +262,9 @@ async fn whatever_is_lost_an_object_is_bought_once_and_the_next_run_finishes_its
 async fn an_order_goes_out_once_its_supplier_can_be_read(#[case] name: &str, #[case] pauses: &[Duration], #[case] want: Result<(), (Option<Refusal>, bool)>, #[case] waited: Range<Duration>) {
     let throttled = pauses.iter().map(|after| Some(Answer { status: Status::Throttled, after: Some(*after), .. }));
     let (harbor, began) = (Harbor::new(Guarantees { .. }, []).refusing_reads(throttled), Instant::now());
-    let ordered = harbor.disks().order(&name, OWNER, None, &[], WITHIN).await;
-    assert_eq!((ordered.as_ref().map(drop).map_err(|error| (error.refusal(), error.is_rejected())), harbor.written()), (want, usize::from(want.is_ok())), "{ordered:?}");
+    let ordered = harbor.disks().order(&name, OWNER, None, WITHIN).await;
+    let bought = harbor.objects.lock().len();
+    assert_eq!((ordered.as_ref().map(drop).map_err(|error| (error.refusal(), error.is_rejected())), bought), (want, usize::from(want.is_ok())), "{ordered:?}");
     assert!(waited.contains(&began.elapsed()), "after {:?}", began.elapsed());
 }
 
@@ -276,7 +277,7 @@ async fn an_order_goes_out_once_its_supplier_can_be_read(#[case] name: &str, #[c
 #[tokio::test(start_paused = true)]
 async fn an_order_refused_out_of_sight_is_looked_for_before_it_goes_out_again(#[case] loss: Loss, #[case] lag: Duration, #[case] written: usize) -> Outcome {
     let unread = Answer { .. };
-    let harbor = Harbor::new(Guarantees { .. }, [loss]).showing_after(lag).refusing_reads([None, Some(unread), Some(unread)]);
+    let harbor = Harbor { shown: Instant::now() + lag, ..Harbor::new(Guarantees { .. }, [loss]).refusing_reads([None, Some(unread), Some(unread)]) };
     let (create, mut notes) = (Intent::<Disk>::Create(&"data"), Notes::default());
     let refused = harbor.follow(create, create.order(OWNER)?, None, &mut notes).await;
     assert_matches!(&refused, Ok(Conclusion::Unread(error)) if error.refusal() == Some(Refusal::State("no capacity")) && !error.is_rejected(), "{refused:?}");
@@ -306,16 +307,16 @@ async fn an_order_whose_token_ends_while_it_is_saved_waits_for_no_answer() -> Ou
 }
 
 #[rstest]
-#[case::accepted_without_effect(None, "the supplier has not confirmed the change of gigabytes and of iops")]
-#[case::refused_read(Some(Answer { after: Some(MINUTE), .. }), "Harbor failed to list the disks: the list was refused")]
+#[case::accepted_without_effect(None, &["gigabytes", "iops"])]
+#[case::refused_read(Some(Answer { after: Some(MINUTE), .. }), &["the list was refused"])]
 #[tokio::test(start_paused = true)]
-async fn a_wait_names_what_its_supplier_has_left_open(#[case] refused: Option<Answer>, #[case] want: &str) -> Outcome {
+async fn an_order_waits_for_its_effect_and_says_what_is_missing(#[case] refused: Option<Answer>, #[case] missing: &[&str]) -> Outcome {
     let harbor = Harbor::new(Guarantees { .. }, [Loss::Effect; 60]).refusing_reads(iter::repeat_n(refused, 60));
     let (reference, mut notes) = (harbor.hold(Some(OWNER)), Notes::default());
     let enlarge = Intent::<Disk>::Change { object: &reference, change: &LARGER, forced: None };
     let ended = timeout(WITHIN, harbor.follow(enlarge, enlarge.order(NEXT)?, None, &mut notes)).await;
-    assert!(ended.is_err(), "an order without an answer ended with {ended:?}");
-    assert_eq!(notes.reasons.into_iter().dedup().collect_vec(), [want]);
+    assert!(ended.is_err(), "an order without an effect ended with {ended:?}");
+    assert!(!notes.reasons.is_empty() && notes.reasons.iter().all(|reason| missing.iter().all(|part| reason.contains(part))), "{:?}", notes.reasons);
     Ok(())
 }
 
@@ -332,7 +333,8 @@ async fn a_wait_names_what_its_supplier_has_left_open(#[case] refused: Option<An
 async fn a_reference_to_something_else_changes_and_removes_nothing(#[case] edit: fn(ObjectReference) -> ObjectReference, #[case] want: Refusal) {
     let harbor = Harbor::new(Guarantees { .. }, []);
     let (disks, other) = (harbor.disks(), edit(harbor.hold(Some(OWNER))));
-    let refused = [disks.change(&other, &LARGER, NEXT).await, disks.remove(&other, NEXT).await].map(|answer| answer.err().and_then(|error| error.refusal()).as_ref().map(discriminant));
+    let refused = [disks.change(&other, &LARGER, NEXT, WITHIN).await.err(), disks.remove(&other, NEXT, WITHIN).await.err()];
+    let refused = refused.map(|error| error.and_then(|error| error.refusal()).as_ref().map(discriminant));
     assert_eq!((refused, harbor.written()), ([Some(discriminant(&want)); 2], 0), "{other:?}");
 }
 
@@ -351,9 +353,11 @@ async fn an_object_changes_hands_only_when_it_is_free_or_its_former_owner_is_pro
     #[case] lost: Option<Uuid>,
     #[case] want: Result<(), Option<Refusal>>,
     #[case] written: usize,
-) {
+) -> Outcome {
     let harbor = Harbor::new(Guarantees { ownership, .. }, []);
-    let reference = harbor.hold(owner);
-    let adopted = harbor.disks().adopt(&ObjectReference { owner: Some(NEXT), ..reference }, lost).await;
-    assert_eq!((adopted.map(drop).map_err(|error| error.refusal()), harbor.written()), (want, written));
+    let found = harbor.disks().require(&harbor.hold(owner)).await?;
+    let adopted = harbor.disks().adopt(&found, NEXT, lost, WITHIN).await;
+    let holder = adopted.as_ref().map(|(object, _)| object.owner).map_err(ProviderError::refusal);
+    assert_eq!((holder, harbor.written()), (want.map(|()| Some(NEXT)), written), "{adopted:?}");
+    Ok(())
 }

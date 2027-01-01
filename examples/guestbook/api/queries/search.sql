@@ -1,5 +1,5 @@
-SELECT id, message
-FROM entries
-WHERE message ILIKE '%' || $1::text || '%'
-ORDER BY CASE WHEN $1 <> '' THEN similarity(message, $1) END DESC, id DESC
-LIMIT 50
+select id, message
+from entries
+where message ilike '%' || $1::text || '%'
+order by similarity(message, $1) desc, id desc
+limit 50

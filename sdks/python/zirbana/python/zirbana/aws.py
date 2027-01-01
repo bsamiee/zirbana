@@ -2,23 +2,15 @@
 
 from zirbana import _values
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = [
-    "Ec2",
-    "Efs",
     "Launch",
-    "ObjectStorage",
-    "Rds",
-    "Route53",
-    "S3",
-    "SecretsManager",
     "Throughput",
     "ThroughputProvisioned",
-    "Vpc",
     "ec2",
     "efs",
     "object_storage",
@@ -28,7 +20,6 @@ __all__ = [
     "secrets_manager",
     "vpc",
 ]
-
 
 
 class Launch(TypedDict, closed=True):
@@ -50,17 +41,10 @@ type Throughput = Literal["elastic", "bursting"] | ThroughputProvisioned
 """Throughput mode of a shared filesystem."""
 
 
-
 class ThroughputProvisioned(TypedDict, closed=True):
     """Hold a fixed throughput in MiB per second."""
 
     provisioned: int
-
-
-class Ec2(_values.Declaration):
-    """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing."""
-
-    __slots__ = ()
 
 
 
@@ -71,7 +55,7 @@ def ec2(
     credential: str | None = None,
     launch: Launch | None = None,
     zone: str | None = None,
-) -> Ec2:
+) -> zirbana.Capacity:
     """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
@@ -82,16 +66,10 @@ def ec2(
         zone: An Availability Zone in that region. Omit it to discover all zone offerings.
     """
     return _values.build(
-        Ec2,
+        zirbana.Capacity,
         {"instanceType": instance_type, "region": region, "credential": credential, "launch": launch, "zone": zone},
         tag="aws.ec2",
     )
-
-
-class Efs(_values.Declaration):
-    """Amazon EFS filesystem in an AWS region. It grows and shrinks with its files."""
-
-    __slots__ = ()
 
 
 
@@ -107,7 +85,7 @@ def efs(
     subnets: ListOf[str] | None = None,
     throughput: Throughput | None = None,
     zone: str | None = None,
-) -> Efs:
+) -> zirbana.FilesystemSource:
     """Amazon EFS filesystem in an AWS region. It grows and shrinks with its files.
 
     Args:
@@ -123,7 +101,7 @@ def efs(
         zone: An Availability Zone in that region that alone keeps the files. Omit to keep them in several zones.
     """
     return _values.build(
-        Efs,
+        zirbana.FilesystemSource,
         {
             "region": region,
             "adopt": adopt,
@@ -140,14 +118,14 @@ def efs(
     )
 
 
-class Rds(_values.Declaration):
-    """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files."""
 
-    __slots__ = ()
-
-
-
-def rds(*, region: str, class_: str, credential: str | None = None, security_groups: ListOf[str] | None = None) -> Rds:
+def rds(
+    *,
+    region: str,
+    class_: str,
+    credential: str | None = None,
+    security_groups: ListOf[str] | None = None,
+) -> zirbana.HostedService:
     """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files.
 
     Args:
@@ -156,45 +134,27 @@ def rds(*, region: str, class_: str, credential: str | None = None, security_gro
         security_groups: IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. Omit to use the default group of the VPC, which admits its own members alone.
     """
     return _values.build(
-        Rds,
+        zirbana.HostedService,
         {"region": region, "class": class_, "credential": credential, "securityGroups": security_groups},
         tag="aws.rds",
     )
 
 
-class ObjectStorage(_values.Declaration):
-    """Amazon S3 for app object storage. Provisioning is unavailable."""
 
-    __slots__ = ()
-
-
-
-def object_storage(*, region: str, credential: str | None = None) -> ObjectStorage:
+def object_storage(*, region: str, credential: str | None = None) -> zirbana.HostedService:
     """Amazon S3 for app object storage. Provisioning is unavailable.
 
     Args:
         region: Provider region for the bucket.
         credential: Credential variable prefix for the provider account.
     """
-    return _values.build(ObjectStorage, {"region": region, "credential": credential}, tag="aws.objectStorage")
+    return _values.build(zirbana.HostedService, {"region": region, "credential": credential}, tag="aws.objectStorage")
 
 
-class Vpc(_values.Declaration):
+
+def vpc(region: str, /, *, credential: str | None = None) -> zirbana.NetworkProvider:
     """Amazon VPC in one region."""
-
-    __slots__ = ()
-
-
-
-def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
-    """Amazon VPC in one region."""
-    return _values.build(Vpc, {"region": region, "credential": credential}, tag="aws.vpc")
-
-
-class SecretsManager(_values.Declaration):
-    """An AWS Secrets Manager secret holding a JSON object of string values."""
-
-    __slots__ = ()
+    return _values.build(zirbana.NetworkProvider, {"region": region, "credential": credential}, tag="aws.vpc")
 
 
 
@@ -205,7 +165,7 @@ def secrets_manager(
     credential: str | None = None,
     region: str | None = None,
     stage: str | None = None,
-) -> SecretsManager:
+) -> zirbana.SecretSource:
     """An AWS Secrets Manager secret holding a JSON object of string values.
 
     Args:
@@ -215,33 +175,21 @@ def secrets_manager(
         stage: Version stage. Omit to read AWSCURRENT.
     """
     return _values.build(
-        SecretsManager,
+        zirbana.SecretSource,
         {"secret": secret, "credential": credential, "region": region, "stage": stage},
         tag="aws.secretsManager",
     )
 
 
-class S3(_values.Declaration):
-    """An existing Amazon S3 bucket."""
 
-    __slots__ = ()
-
-
-
-def s3(bucket: str, /, *, credential: str | None = None, region: str | None = None) -> S3:
+def s3(bucket: str, /, *, credential: str | None = None, region: str | None = None) -> zirbana.Store:
     """An existing Amazon S3 bucket.
 
     Args:
         credential: Prefix for this bucket's AWS credentials.
         region: AWS region. When omitted the AWS SDK resolves the region.
     """
-    return _values.build(S3, {"bucket": bucket, "credential": credential, "region": region}, tag="aws.s3")
-
-
-class Route53(_values.Declaration):
-    """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain."""
-
-    __slots__ = ()
+    return _values.build(zirbana.Store, {"bucket": bucket, "credential": credential, "region": region}, tag="aws.s3")
 
 
 
@@ -256,7 +204,7 @@ def route53(
     mark: str | None = None,
     protect: bool | None = None,
     region: str | None = None,
-) -> Route53:
+) -> zirbana.Zone:
     """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.
 
     Args:
@@ -269,7 +217,7 @@ def route53(
         region: The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.
     """
     return _values.build(
-        Route53,
+        zirbana.Zone,
         {
             "id": f"zone:{domain}",
             "adopt": adopt,

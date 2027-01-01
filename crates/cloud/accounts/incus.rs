@@ -28,28 +28,6 @@ pub const PROVIDER: Provider = Provider::Incus;
 
 // --- [ANSWERS]
 
-#[derive(Deserialize)]
-struct Background {
-    id: String,
-    #[serde(rename = "status_code")]
-    status: Status,
-    err: String,
-}
-
-impl From<Background> for Operation {
-    fn from(Background { id, .. }: Background) -> Self { Self::new(format!("operations/{id}")) }
-}
-
-impl From<Background> for Progress {
-    fn from(Background { id, status, err }: Background) -> Self {
-        match status {
-            Status::Success => Self::Finished,
-            status if status.is_final() || status == Status::Error => Self::Failed { reason: format!("operation {id} ended with {status}: {err}") },
-            _ => Self::Pending { after: None },
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -58,6 +36,21 @@ pub struct Task {
     class: Class,
     #[serde(rename = "status_code")]
     status: Status,
+    err: String,
+}
+
+impl From<Task> for Operation {
+    fn from(Task { id, .. }: Task) -> Self { Self::new(format!("operations/{id}")) }
+}
+
+impl From<Task> for Progress {
+    fn from(Task { id, status, err, .. }: Task) -> Self {
+        match status {
+            Status::Success => Self::Finished,
+            status if status.is_final() || status == Status::Error => Self::Failed { reason: format!("operation {id} ended with {status}: {err}") },
+            _ => Self::Pending { after: None },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -221,11 +214,12 @@ impl Project {
     pub async fn order<T: Kind<Self>>(&self, request: &T::Request<'_>, owner: Uuid, body: impl Future<Output = Result<Value, ProviderError>>) -> Result<Submission, ProviderError>
     where Self: Natives<T::Native, Endpoint = Endpoint> {
         let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
-        let (unfinished, body) = join(self.unfinished::<T>(&id), body).await;
+        let path = T::ENDPOINT.at(&id)?;
+        let (unfinished, body) = join(self.unfinished(&path), body).await;
         if let Some(operation) = unfinished? {
             return Ok(Submission::new(id, operation));
         }
-        let creation = self.client.request(Method::POST, T::ENDPOINT.at(&id)?.into_iter().dropping_back(1))?.query(&[("target", &self.member)]);
+        let creation = self.client.request(Method::POST, path.into_iter().dropping_back(1))?.query(&[("target", &self.member)]);
         self.client.change(creation, Some(&body?)).await.map(|answer| Submission::new(id, answer.operation))
     }
 
@@ -233,22 +227,20 @@ impl Project {
     where Self: Natives<T::Native, Endpoint = Endpoint> {
         let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
         let Some(current) = Supplier::<T>::find_by_id(self, &id).await? else { return Ok(None) };
-        let condition = self.unfinished::<T>(&id).await?.map_or(current.condition, |_| Condition::Pending);
+        let condition = self.unfinished(&T::ENDPOINT.at(&id)?).await?.map_or(current.condition, |_| Condition::Pending);
         Ok(Some(Observation { condition, ..current }))
     }
 
-    pub async fn unfinished<T: Kind<Self>>(&self, id: &str) -> Result<Option<Operation>, ProviderError>
-    where Self: Natives<T::Native, Endpoint = Endpoint> {
-        let path = Some(format!("/1.0/{}", T::ENDPOINT.at(id)?.join("/")));
+    pub async fn unfinished(&self, path: &[&str]) -> Result<Option<Operation>, ProviderError> {
+        let path = Some(format!("/1.0/{}", path.join("/")));
         let is_worked_on = |task: &Task| task.resources.iter().flat_map(BTreeMap::values).flatten().any(|address| self.local_path(address) == path);
         let tasks = self.tasks().await?.into_iter().filter(is_worked_on);
-        Ok(tasks.min_by_key(|task| task.created_at).map(|task| Operation::new(format!("operations/{}", task.id))))
+        Ok(tasks.min_by_key(|task| task.created_at).map(Operation::from))
     }
 
-    pub async fn update<T: Kind<Self>>(&self, method: Method, id: &str, etag: Option<HeaderValue>, body: &Value) -> Result<Operation, ProviderError>
-    where Self: Natives<T::Native, Endpoint = Endpoint> {
-        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
-        let request = self.client.request(method, T::ENDPOINT.at(id)?)?.header(IF_MATCH, etag);
+    pub async fn update(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: &Value) -> Result<Operation, ProviderError> {
+        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, path.join("/")))?;
+        let request = self.client.request(method, path.iter().copied())?.header(IF_MATCH, etag);
         self.client.change(request, Some(body)).await.map(|answer| answer.operation)
     }
 
@@ -260,7 +252,7 @@ impl Project {
         let send = async || {
             let Row { id, etag, native } = T::current(self, found).await?;
             match change(native)? {
-                Some(body) => self.update::<T>(method.clone(), &id, etag, &body).await,
+                Some(body) => self.update(method.clone(), &T::ENDPOINT.at(&id)?, etag, &body).await,
                 None => Ok(Operation::default()),
             }
         };
@@ -273,7 +265,7 @@ impl Scope for Project {
     fn provider(&self) -> Provider { PROVIDER }
     fn native_scope(&self, _: Option<&Location>) -> NativeScope { NativeScope { provider: PROVIDER.name(), location: Location::default() } }
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", self.client.host, self.name()))) }
-    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> { self.client.progress::<Background>(receipt).await }
+    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> { self.client.progress::<Task>(receipt).await }
 }
 
 impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<Row<N>> for Project {
@@ -309,7 +301,7 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
     let answer = answer.accepted()?;
     let Envelope { metadata } = answer.decode()?;
     let opened = Response { body: answer.body.slice_ref(metadata.get().as_bytes()), ..answer };
-    let started = (opened.status == StatusCode::ACCEPTED).then(|| opened.decode::<Background>()).transpose()?;
+    let started = (opened.status == StatusCode::ACCEPTED).then(|| opened.decode::<Task>()).transpose()?;
     Ok(Response { operation: started.map_or_default(Operation::from), ..opened })
 }
 

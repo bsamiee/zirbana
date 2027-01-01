@@ -63,20 +63,16 @@ impl Client {
     }
 
     #[cfg(feature = "azure-key-vault")]
-    pub async fn secret(&self, vault: &Url, name: &str, version: Option<&str>) -> Result<Option<crate::SecretVersion<SecretString>>, ProviderError> {
+    pub async fn secret(&self, vault: &Url, name: &str, version: Option<&str>) -> Result<crate::SecretVersion<SecretString>, ProviderError> {
         let vault = vault.as_str();
         let client = self
             .cache
             .get(vault, async || azure_security_keyvault_secrets::SecretClient::new(vault, self.credential(), None).map(Arc::new).map_err(ProviderError::sdk(PROVIDER, "open Key Vault")))
             .await?;
         let options = azure_security_keyvault_secrets::models::SecretClientGetSecretOptions { secret_version: version.map(str::to_owned), ..Default::default() };
-        let answer = client.get_secret(name, Some(options)).await.map_err(ProviderError::sdk(PROVIDER, "read a Key Vault secret"));
-        present(answer)?
-            .map(|response| {
-                let secret = response.into_model().map_err(ProviderError::sdk(PROVIDER, "decode the Key Vault secret"))?;
-                crate::SecretVersion::of(PROVIDER, name, secret.value.map(SecretString::from), secret.id)
-            })
-            .transpose()
+        let answer = client.get_secret(name, Some(options)).await.map_err(ProviderError::sdk(PROVIDER, "read a Key Vault secret"))?;
+        let secret = answer.into_model().map_err(ProviderError::sdk(PROVIDER, "decode the Key Vault secret"))?;
+        crate::SecretVersion::of(PROVIDER, name, secret.value.map(SecretString::from), secret.id)
     }
 
     pub async fn find<T: DeserializeOwned>(&self, url: &Url) -> Result<Option<T>, ProviderError> { present(self.read(url.as_str()).await.and_then(|answer| answer.decode())) }
@@ -167,7 +163,7 @@ fn started(response: &Response) -> Result<Operation, ProviderError> {
 
 fn progress(response: &Response) -> Result<Progress, ProviderError> {
     let report = if response.body.is_empty() { Value::Null } else { response.decode()? };
-    let state = report.get("status").and_then(Value::as_str).map(PollerStatus::from).or_else(|| provisioning(&report));
+    let state = ["/status", "/properties/provisioningState"].into_iter().find_map(|state| report.pointer(state)?.as_str()).map(PollerStatus::from);
     Ok(match state {
         Some(ended @ (PollerStatus::Failed | PollerStatus::Canceled)) => Progress::Failed { reason: format!("it ended as {ended:?}: {}", report.get("error").unwrap_or(&Value::Null)) },
         Some(PollerStatus::InProgress | PollerStatus::UnknownValue(_)) => Progress::Pending { after: response.retry_after() },
@@ -175,8 +171,6 @@ fn progress(response: &Response) -> Result<Progress, ProviderError> {
         Some(PollerStatus::Succeeded) | None => Progress::Finished,
     })
 }
-
-fn provisioning(resource: &Value) -> Option<PollerStatus> { resource.pointer("/properties/provisioningState")?.as_str().map(PollerStatus::from) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

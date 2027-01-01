@@ -1,96 +1,31 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a request that takes no option")]
 
-use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::ValueHint;
 use futures::FutureExt;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
-use zirbana::literal;
-use zirbana::machine::Ssh;
-use zirbana::names::{self, Domain, Folder, Name, UserName};
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Id};
+use zirbana::reference::Address;
 use zirbana_configuration::Written;
 use zirbana_placement::selection;
 
-use super::{Project, describe, operations};
+use super::{Project, operations};
 use crate::DeploymentError;
-use crate::definition::disclosure::Printable;
-use crate::definition::starter::{Choices, Installation, Remote};
+use crate::definition::Definition;
+use crate::definition::starter::{Choices, Installation};
 use crate::definition::target::Target;
-use crate::definition::{Definition, Language};
 use crate::development::copies::{Copied, CopyFrom, CopyRequest};
 use crate::development::environment::Scope;
 use crate::development::{self, Update, checkouts, cleanup};
 use crate::host::paths::EngineHome;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(transform = describe::<Self>)]
-pub struct DeploymentServer {
-    #[arg(long, required = false, help = "SSH hostname or IP address of the deployment machine")]
-    pub host: names::Host,
-    #[arg(long, requires = "host", help = "SSH login user of the deployment machine")]
-    pub user: Option<UserName>,
-    #[arg(long, requires = "host", help = "SSH port of the deployment machine")]
-    pub ssh_port: Option<NonZero<u16>>,
-    #[arg(long, requires = "host", help = "Environment name, using production when omitted")]
-    pub environment: Option<Name>,
-    #[arg(long, requires = "host", help = "Public HTTP hostname whose DNS record you manage")]
-    pub domain: Option<Domain>,
-}
-
-impl TryFrom<DeploymentServer> for Remote {
-    type Error = DeploymentError;
-
-    fn try_from(DeploymentServer { host, user, ssh_port, environment, domain }: DeploymentServer) -> Result<Self, DeploymentError> {
-        let environment = environment.map_or_else(|| Ok(literal!(Id<Environment>, "production")), |name| Id::parse_name(name.as_ref()))?;
-        Ok(Self { ssh: Ssh { host, user, port: ssh_port }, environment, domain })
-    }
-}
-
-#[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
-#[serde(untagged)]
-#[schemars(with = "Document")]
-pub enum Evaluated {
-    #[display("{}", String::from_utf8_lossy(_0.bytes()))]
-    Document(#[serde(serialize_with = "document")] Box<Definition>),
-    #[display("{_0}\n")]
-    Schema(Value),
-}
-
-impl Printable for Evaluated {}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn document<S: Serializer>(definition: &Definition, serializer: S) -> Result<S::Ok, S::Error> { definition.document().serialize(serializer) }
+use crate::releases::reviews::Rendered;
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 operations! {
-    init: Create Init(Project::Directory) {
-        #[arg(long, help = "Backend name, using the directory name when omitted")]
-        name: Option<Name>,
-        #[arg(long, value_enum, help = "Definition language, using the one that all discovered projects share when omitted")]
-        language: Option<Language>,
-        #[arg(long, help = "Select an app by its project folder or manifest path within the directory")]
-        app: Option<Folder>,
-        #[arg(long, help = "Listening port of the only selected app")]
-        port: Option<NonZero<u16>>,
-        #[command(flatten)]
-        #[schemars(description = "The machine to deploy to")]
-        remote: Option<DeploymentServer>,
-    } = |place| async {
-        let remote = remote.map(Remote::try_from).transpose()?;
-        place.host.initialize(place.run, Choices { name, language, app: app.as_deref(), port, remote }).await
-    } => Installation, "Discover apps and write a backend definition";
+    init: Create Init(Project::Directory)[choices: Choices] = |place| place.host.initialize(place.run, choices) => Installation, "Discover apps and write a backend definition";
 
     up: Change Up(Project::Required) {
         #[arg(value_name = "ADDRESS", help = "What to start, with everything it needs, such as app:shop, app:shop/process:web, container:search or app:shop/database:db. Everything by default")]
@@ -101,13 +36,13 @@ operations! {
         schedules: bool,
     } = |place, reply| async {
         if schedules {
-            Definition::load(place.run, place.host).await?.open(place.run, place.host, &Target::Local, async |context| context.start_schedules().await).await?;
+            place.run.open(place.host, &Target::Local, async |context| context.start_schedules().await).await?;
         }
         let targets = names.into_iter().map(selection::Target::Component).collect::<BTreeSet<_>>();
         let mut report = |update: &Update<'_>| {
             reply.send(update)?;
             if update.session.settled {
-                reply.settled();
+                reply.settle();
             }
             Ok::<_, DeploymentError>(())
         };
@@ -137,8 +72,13 @@ operations! {
         #[serde(skip)]
         schema: bool,
     } = |place| async {
-        if schema { Ok(Evaluated::Schema(Document::schema().to_value())) } else { Definition::load(place.run, place.host).await.map(Box::new).map(Evaluated::Document) }
-    } => Evaluated, "Print the evaluated definition as JSON";
+        if schema {
+            let schema = Document::schema().to_value();
+            return Ok(Rendered::<Document>::recorded(schema.clone(), format!("{schema}\n")));
+        }
+        let definition = Definition::load(place.run, place.host).await?;
+        Ok::<_, DeploymentError>(Rendered::recorded(serde_json::to_value(definition.document())?, String::from_utf8_lossy(definition.bytes()).into_owned()))
+    } => Rendered<Document>, "Print the evaluated definition as JSON";
 
     generate: Change Generate(Target::Local) = |context| context.generate(&context.document.apps) => Written, "Write each app's typed interface and list the files";
 

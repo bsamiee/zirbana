@@ -1,50 +1,33 @@
-use std::collections::{BTreeSet, HashMap};
+use core::future::ready;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use google_cloud_billing_v1::client::CloudCatalog;
-use google_cloud_billing_v1::model::{Sku, geo_taxonomy, pricing_expression::TierRate};
-use itertools::Itertools;
+use google_cloud_billing_v1::model::{Sku, geo_taxonomy};
 use jiff::{Timestamp, civil::Date};
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 use zirbana_accounts::google::{Client, items};
 use zirbana_accounts::{Cache, ProviderError};
 
-use super::{Charge, Measure, Price, PriceList, Product, Quantity, Query, Tier, UnitPrice, lists::day};
-use crate::Partial;
+use super::{Measure, Meters, PriceList, Product, Query, Tier, UnitPrice, lists::day};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const COMPUTE_ENGINE: &str = "6F81-5844-456A";
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub struct Meters(HashMap<String, Vec<Product>>);
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Meters {
-    pub async fn read(client: &Client, service: &str, region: &str, at: Timestamp) -> Result<Arc<Self>, ProviderError> {
-        let read = async || {
+    pub async fn google(client: &Client, service: &str, region: &str, at: Timestamp) -> Result<Arc<Self>, ProviderError> {
+        let index = async || {
             let products = client.products(Query { service, terms: &[("usageType", "OnDemand")], .. }, at).await?;
-            let sold = products.iter().filter(|product| product.is_sold_in(region));
-            Ok::<_, ProviderError>(Arc::new(Self(sold.filter_map(|product| Some((subject(product.attribute("description")?), product.clone()))).into_group_map())))
+            Ok(Arc::new(Self::by(products, |product| product.attribute("description").filter(|_| product.is_sold_in(region)), subject)))
         };
-        client.cache.get(&format!("{service}/{region} on {}", day(at)), read).await
-    }
-
-    pub fn subjects(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
-
-    pub fn estimate(&self, meter: &str, quantity: Quantity) -> Partial<Price> { Partial::of(meter, self.0.get(&subject(meter)).into_iter().flatten(), quantity) }
-
-    pub fn total(&self, name: &str, parts: &[(String, Quantity)]) -> Partial<Price> {
-        let prices = parts.iter().map(|(meter, quantity)| self.estimate(meter, *quantity)).collect::<Partial<Price>>();
-        let total = |cost| Price { product: format!("{name} ({})", parts.iter().map(|(meter, _)| meter).format(", ")), charge: Charge::Usage { cost } };
-        prices.cost().map(total).map_or(prices, Partial::from)
+        client.cache.get(&format!("{service}/{region} on {}", day(at)), index).await
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl PriceList for Client {
@@ -52,8 +35,8 @@ impl PriceList for Client {
 
     async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
         let catalog = self.open(CloudCatalog::builder()).await?;
-        let skus = items(catalog.list_skus().set_parent(format!("services/{}", query.service)).by_item()).try_collect::<Vec<_>>().await?;
-        Ok(skus.iter().map(Product::from).filter(|product| query.selects(product)).collect())
+        let skus = items(catalog.list_skus().set_parent(format!("services/{}", query.service)).by_item());
+        skus.map_ok(|sku| Product::from(&sku)).try_filter(|product| ready(query.selects(product))).try_collect().await
     }
 }
 
@@ -65,20 +48,16 @@ impl From<&Sku> for Product {
         let category = sku.category.iter().flat_map(|category| [("resourceFamily", &category.resource_family), ("resourceGroup", &category.resource_group), ("usageType", &category.usage_type)]);
         let attributes = category.chain([("description", &sku.description)]).map(|(name, value)| (name.to_owned(), value.clone()));
         let pricing = sku.pricing_info.last().and_then(|info| info.pricing_expression.as_ref());
-        let rows = pricing.and_then(|pricing| pricing.tiered_rates.iter().map(|rate| row(rate, &pricing.usage_unit)).collect::<Option<Vec<_>>>());
-        Self {
-            name: format!("{} ({})", sku.description, sku.sku_id),
-            attributes: attributes.collect(),
-            regions: (!is_global).then_some(regions),
-            unit_price: rows.and_then(|rows| UnitPrice::listed(Measure::Gigabyte, rows)),
-        }
+        let unit_price = pricing.and_then(|pricing| {
+            let rows = pricing.tiered_rates.iter().map(|rate| {
+                let money = rate.unit_price.as_ref()?;
+                let tier = Tier { from: Decimal::from_f64(rate.start_usage_amount)?, amount: Decimal::from(money.units) + Decimal::new(money.nanos.into(), 9), .. };
+                Some((tier, money.currency_code.as_str(), pricing.usage_unit.as_str()))
+            });
+            UnitPrice::listed(Measure::Gigabyte, rows.collect::<Option<Vec<_>>>()?)
+        });
+        Self { name: format!("{} ({})", sku.description, sku.sku_id), attributes: attributes.collect(), regions: (!is_global).then_some(regions), unit_price }
     }
-}
-
-fn row<'sku>(rate: &'sku TierRate, unit: &'sku str) -> Option<(Tier, &'sku str, &'sku str)> {
-    let money = rate.unit_price.as_ref()?;
-    let tier = Tier { from: Decimal::from_f64(rate.start_usage_amount)?, amount: Decimal::from(money.units) + Decimal::new(money.nanos.into(), 9), .. };
-    Some((tier, money.currency_code.as_str(), unit))
 }
 
 fn subject(description: &str) -> String {

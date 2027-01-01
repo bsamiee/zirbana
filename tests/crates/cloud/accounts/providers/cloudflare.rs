@@ -20,8 +20,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
             let (config, current) = (at(&call.body, "/config"), configuration());
             let version = at(current, "/version").as_u64().map(|version| version + u64::from(at(current, "/config") != config));
             let written = json!({ "config": config, "source": "cloudflare", "version": version });
-            objects.insert(&place, written.clone());
-            Ok(done(&written))
+            Ok(done(objects.insert(&place, written)))
         }
         ("GET", ["accounts", account, "cfd_tunnel", tunnel, "token"]) => {
             let secret = &objects.get(&format!("accounts/{account}/cfd_tunnel/{tunnel}")).ok_or(StatusCode::NOT_FOUND)?["tunnel_secret"];
@@ -60,16 +59,12 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
         ("GET" | "PUT", ["accounts", account, "r2", "buckets", bucket, setting @ ..]) if !setting.is_empty() => {
             objects.get(&format!("accounts/{account}/r2/buckets/{bucket}")).ok_or(StatusCode::NOT_FOUND)?;
             let held = objects.get(&place).or_else(|| objects.template(&setting.join("/"))).cloned().unwrap_or_default();
-            let settings = if method == "PUT" { merged(held, &call.body) } else { held };
-            objects.insert(&place, settings.clone());
-            Ok(done(&settings))
+            Ok(done(objects.insert(&place, if method == "PUT" { merged(held, &call.body) } else { held })))
         }
         ("GET", ["zones", _, setting @ ("dns_settings" | "dnssec")]) => Ok(done(objects.get(&place).or_else(|| objects.template(setting)).unwrap_or(&Value::Null))),
         ("PATCH", ["zones", _, "dns_settings"]) => {
             let held = objects.get(&place).or_else(|| objects.template("dns_settings")).cloned().unwrap_or_default();
-            let settings = merged(held, &call.body);
-            objects.insert(&place, settings.clone());
-            Ok(done(&settings))
+            Ok(done(objects.insert(&place, merged(held, &call.body))))
         }
         ("POST", ["zones", zone, "dns_records", "batch"]) => {
             let records = format!("zones/{zone}/dns_records");

@@ -1,11 +1,11 @@
-use core::{future::ready, iter, num::NonZero};
+use core::{iter, num::NonZero};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::GIB;
 use futures::{
-    TryFutureExt, TryStreamExt,
+    TryStreamExt,
     future::{self, OptionFuture},
 };
 use google_cloud_compute_v1::client::{Images, MachineTypes, Projects, Regions, Reservations, Zones};
@@ -23,8 +23,7 @@ use zirbana_accounts::google::compute_engine::resource_path;
 use zirbana_accounts::google::{PROVIDER, Project, applicable_limit, items};
 use zirbana_accounts::quotas::{Quota, QuotaScope, Reservation, ServiceLimit, ServiceLimits};
 use zirbana_accounts::{Location, ProviderError, Refusal, Scope};
-use zirbana_costs::prices::google::{COMPUTE_ENGINE, Meters};
-use zirbana_costs::prices::{Price, Quantity};
+use zirbana_costs::prices::{Meters, Price, Quantity, google::COMPUTE_ENGINE};
 use zirbana_costs::{Gap, Partial, quotes::Quote};
 
 use super::{Availability, Catalog, DiskOrder, Offer, Order, Place, Storage, boot_disk};
@@ -37,15 +36,6 @@ use crate::machines::{MachineOrder, google::Launch};
 
 const METRICS: &str = "compute.googleapis.com/";
 const SERVICE: &str = "compute.googleapis.com";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-enum Pool {
-    Everywhere(&'static str),
-    Region(&'static str),
-    Titled(&'static str),
-    Family { regional: Option<String>, metric: &'static str, name: String },
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -64,9 +54,10 @@ impl Catalog for Project {
             zone.map(|zone| zone.status).map_err(ProviderError::sdk(PROVIDER, "read the Compute Engine zone"))
         };
         let image = machine.map(|machine| machine.launch::<Launch>(PROVIDER)).transpose()?.flatten().map(|launch| boot_image(self, &launch.image));
-        let (machines, status, meters, image) = Box::pin(future::join4(machines, status, meters(self, at), OptionFuture::from(image))).await;
+        let (machines, status, meters, image) = Box::pin(future::join4(machines, status, Meters::google(&self.client, COMPUTE_ENGINE, region, at), OptionFuture::from(image))).await;
         let licenses = image.iter().flatten().flat_map(|image| &image.licenses).filter_map(|license| license.rsplit('/').next()).join(", ");
         let fee = (!licenses.is_empty()).then(|| format!("the fee of its image's licenses ({licenses}), if Google Cloud bills one, comes on top"));
+        let gaps = [status.as_ref().err(), image.as_ref().and_then(|image| image.as_ref().err())].into_iter().flatten().map(Gap::from).collect_vec();
         let machines: Vec<MachineType> = machines?;
         let offers = machines.into_iter().map(|machine| {
             let availability = match (machine.deprecated.as_ref().and_then(|deprecation| deprecation.state.as_ref()), status.as_ref()) {
@@ -86,7 +77,7 @@ impl Catalog for Project {
                 locations: [Place { location: Location { region: Some(region.to_owned()), zone: Some(zone.to_owned()) }, availability, .. }].into(),
                 estimate,
                 notes: shared.into_iter().chain(fee.clone()).collect(),
-                gaps: [status.as_ref().err(), image.as_ref().and_then(|image| image.as_ref().err())].into_iter().flatten().map(Gap::from).collect(),
+                gaps: gaps.clone(),
                 ..
             }
         });
@@ -106,23 +97,85 @@ impl Catalog for Project {
         iter::once(disk.await).chain(address).collect()
     }
 
-    async fn quotas(&self, machine: &MachineOrder, at: Timestamp) -> Result<Partial<Quota>, ProviderError> { server_limits(self, machine.size.name(PROVIDER)?, at).await }
+    async fn quotas(&self, machine: &MachineOrder, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
+        let (zone, region) = (self.zone()?, self.region()?);
+        let machine = machine_type(self, zone, machine.size.name(PROVIDER)?).await?;
+        let size = machine.name.as_deref().unwrap_or_default();
+        let series = series(size);
+        let regional = usage(self, Some(region), at).await;
+        let places = [region, zone];
+        let instances = regional.as_ref().map(|usage| usage.find(&Metric::Instances.to_string(), Some(1)));
+        let disk = async {
+            let units = bundled_gibibytes(&machine);
+            if !machine.accelerators.is_empty() || units == Some(0) {
+                return Ok(Partial::default());
+            }
+            family_limits(self, places, ("local_ssd_total_storage_per_vm_family", &series), units, at).await
+        };
+        let processors = async {
+            let gpu = machine.accelerators.iter().filter_map(|unit| unit.guest_accelerator_type.as_deref()).find(|kind| kind.starts_with("nvidia-"));
+            let (global, local, metric, family, units) = match (chips(size), gpu) {
+                (Some(chips), _) => {
+                    let units = Some(chips.into());
+                    let metric = match series.as_str() {
+                        "CT4P" => Metric::TpuPodsliceV4,
+                        "CT5L" => Metric::TpuLiteDeviceV5,
+                        "CT5LP" => Metric::TpuLitePodsliceV5,
+                        "CT5P" => Metric::from(titled_metric(self, "TPU v5p chips").await?.as_str()),
+                        _ => return family_limits(self, places, ("tpus_per_tpu_family", &series), units, at).await,
+                    };
+                    return Ok(regional.iter().map(|usage| usage.quota(&metric.to_string(), units)).collect());
+                }
+                (None, Some(card)) => {
+                    let local = match card {
+                        "nvidia-tesla-a100" => Some(Metric::NvidiaA100Gpus),
+                        "nvidia-a100-80gb" => Some(Metric::NvidiaA10080GbGpus),
+                        _ => None,
+                    };
+                    let family = card.split('-').filter(|word| !word.ends_with("gb")).join("_").to_ascii_uppercase();
+                    (Metric::GpusAllRegions, local, "gpus_per_gpu_family", family, hardware(&machine).gpus.map(u64::from))
+                }
+                (None, None) => {
+                    let local = match series.as_str() {
+                        "N1" if ["-megamem-", "-ultramem-"].iter().any(|shape| size.contains(shape)) => Metric::M1Cpus,
+                        "CUSTOM" | "E2" | "F1" | "G1" | "N1" => Metric::Cpus,
+                        _ => Metric::from(format!("{series}_CPUS").as_str()),
+                    };
+                    let family = if series == "M4N" { "M4" } else { series.as_str() };
+                    (Metric::CpusAllRegions, Some(local), "cpus_per_vm_family", family.to_owned(), machine.guest_cpus.and_then(|count| count.try_into().ok()))
+                }
+            };
+            let local = async {
+                match local.as_ref().and_then(Metric::name).and_then(|name| regional.as_ref().ok()?.find(name, units)) {
+                    Some(quota) => quota.map(Partial::from),
+                    None => family_limits(self, places, (metric, &family), units, at).await,
+                }
+            };
+            let (global_usage, local) = future::join(usage(self, None, at), local).await;
+            let all = global_usage.map(|usage| usage.find(&global.to_string(), units));
+            Ok([Partial::<Quota>::from(all), local.into()].into_iter().collect())
+        };
+        let (processors, disk, reservations) = future::join3(processors, disk, reservations(self, zone, &machine, at)).await;
+        let pooled = [processors, disk].into_iter().collect::<Partial<Quota>>().reserved(reservations);
+        Ok([instances.into(), pooled].into_iter().collect())
+    }
 
     async fn quote<'order>(&'order self, order: &'order Order<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
         const PLACED: &str = "Google Cloud keeps it in the multi-region nearest to the disk, which costs more, unless the snapshot settings of the project name a region";
-        let region = Some(self.region()?);
-        Ok(match order {
-            Order::Disk(disk) => {
-                let (rates, metrics) = provisioned(disk).unzip();
-                let metrics = metrics.ok_or_else(|| PROVIDER.refuse(disk.kind_or(STANDARD_DISK), Refusal::Unsupported("no quota is known for this kind of disk")));
-                Quote::new(disk_price(self, disk, rates, at), async move { counted(self, region, metrics?, at).await })
-            }
-            Order::Snapshot => Quote::new(meter(self, "Storage PD Snapshot", Quantity::Metered, at).map_ok(|price| price.omit([PLACED.to_owned()])), counted(self, None, [("SNAPSHOTS", Some(1))], at)),
-            Order::Image => Quote::new(meter(self, "Storage Image", Quantity::Metered, at), counted(self, None, [("IMAGES", Some(1))], at)),
-            Order::PublicAddress => Quote::new(meter(self, "External IP Charge on a Standard VM", Quantity::ONE, at), counted(self, region, [("IN_USE_ADDRESSES", Some(1))], at)),
-            Order::Address(AddressFamily::Ipv4) => Quote::new(meter(self, "Static Ip Charge", Quantity::ONE, at), counted(self, region, [("STATIC_ADDRESSES", Some(1))], at)),
-            Order::Address(AddressFamily::Ipv6(_)) => Quote::new(ready(Price::free(order)), counted(self, region, [("STATIC_EXTERNAL_IPV6_ADDRESS_RANGES", Some(1))], at)),
-        })
+        let region = self.region()?;
+        let (meter, scope, metric) = match order {
+            Order::Disk(disk) => return Ok(disk_quote(self, disk, region, at)),
+            Order::Snapshot => (Some(("Storage PD Snapshot", Quantity::Metered, Some(PLACED))), None, Metric::Snapshots),
+            Order::Image => (Some(("Storage Image", Quantity::Metered, None)), None, Metric::Images),
+            Order::PublicAddress => (Some(("External IP Charge on a Standard VM", Quantity::ONE, None)), Some(region), Metric::InUseAddresses),
+            Order::Address(AddressFamily::Ipv4) => (Some(("Static Ip Charge", Quantity::ONE, None)), Some(region), Metric::StaticAddresses),
+            Order::Address(AddressFamily::Ipv6(_)) => (None, Some(region), Metric::StaticExternalIpv6AddressRanges),
+        };
+        let estimate = async move {
+            let Some((name, quantity, note)) = meter else { return Ok::<_, ProviderError>(Price::free(order).into()) };
+            Ok(Meters::google(&self.client, COMPUTE_ENGINE, region, at).await?.estimate(name, quantity).omit(note.map(str::to_owned)))
+        };
+        Ok(Quote::new(estimate, async move { usage(self, scope, at).await?.quota(&metric.to_string(), Some(1)) }))
     }
 }
 
@@ -143,52 +196,52 @@ async fn boot_image(project: &Project, image: &str) -> Result<Image, ProviderErr
 
 // --- [PRICES]
 
-async fn meters(project: &Project, at: Timestamp) -> Result<Arc<Meters>, ProviderError> { Meters::read(&project.client, COMPUTE_ENGINE, project.region()?, at).await }
-async fn meter(project: &Project, meter: &str, quantity: Quantity, at: Timestamp) -> Result<Partial<Price>, ProviderError> { Ok(meters(project, at).await?.estimate(meter, quantity)) }
-
-async fn disk_price(project: &Project, disk: &DiskOrder<'_>, rates: Option<Vec<(&'static str, Option<u64>)>>, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
-    let (kind, meters) = (disk.kind_or(STANDARD_DISK), meters(project, at).await?);
-    let family = match kind.strip_prefix("pd-") {
-        Some("standard") => "Storage PD".to_owned(),
-        Some("ssd") => "SSD backed PD".to_owned(),
-        Some(family) => format!("{family} PD"),
-        None => kind.to_owned(),
-    };
-    let family = if is_regional(disk) { format!("Regional {family}") } else { family };
-    let capacity = meters.estimate(&format!("{family} Capacity"), Quantity::capacity(disk.bytes));
-    let rate = |(name, units): (&'static str, Option<u64>)| Some(meters.estimate(&format!("{family} {name}"), Quantity::Pieces(units?.into())));
-    Ok(match rates.and_then(|rates| rates.into_iter().map(rate).collect::<Option<Vec<_>>>()) {
-        None => capacity.omit([format!("{kind} is billed for its performance too, and the order states none that is known")]),
-        Some(rates) => iter::once(capacity).chain(rates).collect(),
-    })
-}
-
-fn provisioned(disk: &DiskOrder<'_>) -> Option<(Vec<(&'static str, Option<u64>)>, Vec<(&'static str, Option<u64>)>)> {
+fn disk_quote<'order>(project: &'order Project, disk: &'order DiskOrder<'_>, region: &'order str, at: Timestamp) -> Quote<'order> {
     let (kind, gibibytes, [iops, throughput]) = (disk.kind_or(STANDARD_DISK), disk.bytes.get().div_ceil(GIB), disk.rates());
     let balanced = |most: u64| {
         let [default_iops, default_throughput] = if gibibytes > 6 { [(6 * gibibytes + 3_000).min(most), (3 * gibibytes / 2 + 140).min(2_400)] } else { [500 * gibibytes, 140] };
-        let beyond_free = ("IOPS", Some("HDB_TOTAL_IOPS"), Some(iops.unwrap_or(default_iops).saturating_sub(3_000)));
-        vec![beyond_free, ("Throughput", Some("HDB_TOTAL_THROUGHPUT"), Some(throughput.unwrap_or(default_throughput).saturating_sub(140)))]
+        let beyond_free = ("IOPS", Some(Metric::HdbTotalIops), Some(iops.unwrap_or(default_iops).saturating_sub(3_000)));
+        vec![beyond_free, ("Throughput", Some(Metric::HdbTotalThroughput), Some(throughput.unwrap_or(default_throughput).saturating_sub(140)))]
     };
     let (capacity, rates) = match kind {
-        "pd-standard" => (vec!["DISKS_TOTAL_GB"], Vec::new()),
-        "pd-balanced" | "pd-ssd" => (vec!["SSD_TOTAL_GB"], Vec::new()),
-        "pd-extreme" => (vec!["SSD_TOTAL_GB"], vec![("IOPS", Some("PD_EXTREME_TOTAL_PROVISIONED_IOPS"), iops)]),
-        "hyperdisk-balanced" => (vec!["HDB_TOTAL_GB"], balanced(160_000)),
-        "hyperdisk-balanced-high-availability" => (vec!["HDB_TOTAL_GB"], balanced(100_000)),
-        "hyperdisk-extreme" => (vec!["HDX_TOTAL_GB", "SSD_TOTAL_GB"], vec![("IOPS", None, iops.or(Some((100 * gibibytes).min(350_000))))]),
-        "hyperdisk-ml" => (vec!["HDML_TOTAL_GB"], vec![("Throughput", Some("HDML_TOTAL_THROUGHPUT"), throughput.or(Some((24 * gibibytes).max(400))))]),
-        "hyperdisk-throughput" => (vec!["HDT_TOTAL_GB", "DISKS_TOTAL_GB"], vec![("Throughput", None, throughput.or(Some((90 * gibibytes / 1_024).min(2_400))))]),
-        _ => return None,
+        "pd-standard" => (vec![Metric::DisksTotalGb], Vec::new()),
+        "pd-balanced" | "pd-ssd" => (vec![Metric::SsdTotalGb], Vec::new()),
+        "pd-extreme" => (vec![Metric::SsdTotalGb], vec![("IOPS", Some(Metric::PdExtremeTotalProvisionedIops), iops)]),
+        "hyperdisk-balanced" => (vec![Metric::HdbTotalGb], balanced(160_000)),
+        "hyperdisk-balanced-high-availability" => (vec![Metric::HdbTotalGb], balanced(100_000)),
+        "hyperdisk-extreme" => (vec![Metric::from("HDX_TOTAL_GB"), Metric::SsdTotalGb], vec![("IOPS", None, iops.or(Some((100 * gibibytes).min(350_000))))]),
+        "hyperdisk-ml" => (vec![Metric::from("HDML_TOTAL_GB")], vec![("Throughput", Some(Metric::from("HDML_TOTAL_THROUGHPUT")), throughput.or(Some((24 * gibibytes).max(400))))]),
+        "hyperdisk-throughput" => (vec![Metric::from("HDT_TOTAL_GB"), Metric::DisksTotalGb], vec![("Throughput", None, throughput.or(Some((90 * gibibytes / 1_024).min(2_400))))]),
+        _ => (Vec::new(), Vec::new()),
     };
-    let rates = rates.into_iter().filter(|(.., units)| *units != Some(0)).collect::<Vec<_>>();
-    let added = disk.added_gibibytes().checked_mul(if kind == "hyperdisk-balanced-high-availability" || is_regional(disk) { 2 } else { 1 });
-    let counted = rates.iter().filter(|_| disk.current.is_none()).filter_map(|&(_, metric, units)| Some((metric?, units)));
-    let metrics = capacity.into_iter().map(|metric| (metric, added)).chain(counted).collect();
-    Some((rates.iter().map(|&(name, _, units)| (name, units)).collect(), metrics))
+    let regional = disk.current.is_some_and(|current| current.id.contains("/regions/"));
+    let copies = if regional || kind == "hyperdisk-balanced-high-availability" { 2 } else { 1 };
+    let added = disk.added_gibibytes().checked_mul(copies);
+    let unsupported = capacity.is_empty();
+    let rates = rates.into_iter().filter(|(.., units)| *units != Some(0));
+    let counts = rates.clone().filter_map(move |(_, metric, units)| disk.current.is_none().then_some((metric?, units)));
+    let limits = async move {
+        (!unsupported).ok_or_else(|| PROVIDER.refuse(kind, Refusal::Unsupported("no quota is known for this kind of disk")))?;
+        let limits = usage(project, Some(region), at).await?;
+        let metrics = capacity.into_iter().map(|metric| (metric, added)).chain(counts);
+        Ok::<Partial<Quota>, ProviderError>(metrics.map(|(metric, units)| limits.quota(&metric.to_string(), units)).collect())
+    };
+    let estimate = async move {
+        let meters = Meters::google(&project.client, COMPUTE_ENGINE, region, at).await?;
+        let family = match kind.strip_prefix("pd-") {
+            Some("standard") => "Storage PD".to_owned(),
+            Some("ssd") => "SSD backed PD".to_owned(),
+            Some(family) => format!("{family} PD"),
+            None => kind.to_owned(),
+        };
+        let family = if regional { format!("Regional {family}") } else { family };
+        let stored = meters.estimate(&format!("{family} Capacity"), Quantity::capacity(disk.bytes));
+        let unstated = unsupported.then(|| format!("{kind} is billed for its performance too, and the order states none that is known"));
+        let prices = rates.map(|(name, _, units)| meters.estimate(&format!("{family} {name}"), units.map(|units| Quantity::Pieces(units.into()))));
+        Ok::<Partial<Price>, ProviderError>(iter::once(stored.omit(unstated)).chain(prices).collect())
+    };
+    Quote::new(estimate, limits)
 }
-
-fn is_regional(disk: &DiskOrder<'_>) -> bool { disk.current.is_some_and(|current| current.id.contains("/regions/")) }
 
 fn price(meters: &Meters, machine: &MachineType, hardware: &Hardware) -> Partial<Price> {
     let name = machine.name.as_deref().unwrap_or_default();
@@ -255,18 +308,13 @@ fn family<'meters>(meters: &'meters Meters, words: &[&str]) -> Option<&'meters s
         ["a3", kind, ..] if *kind != "highgpu" => None,
         [series, shape @ ..] => {
             let is_spelled = |family: &str| family.strip_prefix(*series).is_some_and(|rest| shape.iter().fold(rest, |left, word| left.strip_prefix(*word).unwrap_or(left)).is_empty());
-            meters.subjects().filter_map(|subject| subject.strip_suffix("core")).filter(|family| is_spelled(family)).max_by_key(|family| family.len())
+            meters.subjects().filter_map(|subject| subject.strip_suffix("core")).filter(|family| is_spelled(family)).max_by_key(|family| (family.len(), *family))
         }
         [] => None,
     }
 }
 
 // --- [LIMITS]
-
-async fn counted(project: &Project, region: Option<&str>, metrics: impl IntoIterator<Item = (&'static str, Option<u64>)>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
-    let usage = usage(project, region, at).await?;
-    Ok(metrics.into_iter().map(|(metric, units)| usage.quota(metric, units)).collect())
-}
 
 async fn usage(project: &Project, region: Option<&str>, observed: Timestamp) -> Result<ServiceLimits, ProviderError> {
     let rows = match region {
@@ -281,79 +329,15 @@ async fn usage(project: &Project, region: Option<&str>, observed: Timestamp) -> 
     Ok(ServiceLimits { scope, limits: Arc::new(limits.collect()), observed })
 }
 
-async fn server_limits(project: &Project, name: &str, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
-    let (zone, region) = (project.zone()?, project.region()?);
-    let machine = machine_type(project, zone, name).await?;
-    let (regional, unread) = usage(project, Some(region), at).await.map_or_else(|error| (None, Some(Gap::from(&error))), |usage| (Some(usage), None));
-    let within = |metric: &str, units| regional.iter().map(|usage| usage.quota(metric, units)).collect::<Partial<Quota>>();
-    let pooled = demands(&machine).into_iter().map(async |(pool, units)| {
-        let limits = match pool {
-            Pool::Everywhere(metric) => usage(project, None, at).await.map(|usage| usage.find(metric, units).into()),
-            Pool::Region(metric) => Ok(within(metric, units)),
-            Pool::Titled(title) => titled_metric(project, title).await.map(|metric| within(&metric, units)),
-            Pool::Family { regional: own, metric, name } => match own.zip(regional.as_ref()).and_then(|(own, usage)| usage.find(&own, units)) {
-                Some(quota) => quota.map(Partial::from),
-                None => family_limits(project, [region, zone], (metric, &name), units, at).await,
-            },
-        };
-        Partial::<Quota>::from(limits)
-    });
-    let (pooled, reservations) = future::join(future::join_all(pooled), reservations(project, zone, &machine, at)).await;
-    let instances = Partial::<Quota>::from(regional.as_ref().and_then(|usage| usage.find("INSTANCES", Some(1))));
-    Ok([instances, pooled.into_iter().collect::<Partial<Quota>>().reserved(reservations), unread.into()].into_iter().collect())
-}
-
-fn demands(machine: &MachineType) -> Vec<(Pool, Option<u64>)> {
-    let size = machine.name.as_deref().unwrap_or_default();
-    let series = series(size);
-    let card = machine.accelerators.iter().filter_map(|unit| unit.guest_accelerator_type.as_deref()).find(|kind| kind.starts_with("nvidia-"));
-    let family = |regional, metric, name| Pool::Family { regional, metric, name };
-    let disks =
-        machine.accelerators.is_empty().then(|| (family(None, "local_ssd_total_storage_per_vm_family", series.clone()), bundled_gibibytes(machine))).filter(|(_, gibibytes)| *gibibytes != Some(0));
-    let used = match (chips(size), card) {
-        (Some(chips), _) => {
-            let pool = match series.as_str() {
-                "CT4P" => Pool::Region("TPU_PODSLICE_V4"),
-                "CT5L" => Pool::Region("TPU_LITE_DEVICE_V5"),
-                "CT5LP" => Pool::Region("TPU_LITE_PODSLICE_V5"),
-                "CT5P" => Pool::Titled("TPU v5p chips"),
-                _ => family(None, "tpus_per_tpu_family", series),
-            };
-            vec![(pool, Some(chips.into()))]
-        }
-        (None, Some(card)) => {
-            let regional = match card {
-                "nvidia-tesla-a100" => Some("NVIDIA_A100_GPUS".to_owned()),
-                "nvidia-a100-80gb" => Some("NVIDIA_A100_80GB_GPUS".to_owned()),
-                _ => None,
-            };
-            let name = card.split('-').filter(|word| !word.ends_with("gb")).join("_").to_ascii_uppercase();
-            let units = hardware(machine).gpus.map(u64::from);
-            vec![(Pool::Everywhere("GPUS_ALL_REGIONS"), units), (family(regional, "gpus_per_gpu_family", name), units)]
-        }
-        (None, None) => {
-            let regional = match series.as_str() {
-                "N1" if ["-megamem-", "-ultramem-"].iter().any(|shape| size.contains(shape)) => "M1_CPUS".to_owned(),
-                "CUSTOM" | "E2" | "F1" | "G1" | "N1" => "CPUS".to_owned(),
-                _ => format!("{series}_CPUS"),
-            };
-            let name = if series == "M4N" { "M4".to_owned() } else { series };
-            let units = machine.guest_cpus.and_then(|count| count.try_into().ok());
-            vec![(Pool::Everywhere("CPUS_ALL_REGIONS"), units), (family(Some(regional), "cpus_per_vm_family", name), units)]
-        }
-    };
-    used.into_iter().chain(disks).collect()
-}
-
 async fn family_limits(project: &Project, places: [&str; 2], (metric, name): (&str, &str), units: Option<u64>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let (limits, usage) = future::join(project.service_quotas(SERVICE), family_usage(project, places, metric, name, at)).await;
     let (limits, usage) = (limits?, usage?);
-    let limits = limits.iter().filter(|quota| quota.metric.strip_prefix(METRICS) == Some(metric));
-    let limits = limits.filter_map(|quota| Some((&quota.quota_id, applicable_limit(quota, &places, |family| family.eq_ignore_ascii_case(name))?))).collect::<Vec<_>>();
+    let matching = limits.iter().filter(|quota| quota.metric.strip_prefix(METRICS) == Some(metric));
+    let mut limits = matching.filter_map(|quota| Some((&quota.quota_id, applicable_limit(quota, &places, |family| family.eq_ignore_ascii_case(name))?))).peekable();
     let [region, _] = places;
-    (!limits.is_empty()).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the limit of a machine family")(format!("Cloud Quotas lists no {metric} of {name} in {region}")))?;
+    limits.peek().ok_or_else(|| ProviderError::sdk(PROVIDER, "read the limit of a machine family")(format!("Cloud Quotas lists no {metric} of {name} in {region}")))?;
     let scope = QuotaScope { provider: PROVIDER, account: project.id.clone(), region: Some(region.to_owned()) };
-    let limited = limits.into_iter().filter_map(|(id, limit)| Some((id, u64::try_from(limit).ok()?)));
+    let limited = limits.filter_map(|(id, limit)| Some((id, u64::try_from(limit).ok()?)));
     let quotas = limited.map(|(id, limit)| {
         let (seconds, used) = usage.get(id).copied().unwrap_or((at.as_second(), 0));
         scope.quota(&format!("{metric}/{name}"), ServiceLimit { value: Some(limit), used: used.try_into().ok() }, units, Timestamp::from_second(seconds).unwrap_or(at))

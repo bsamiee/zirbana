@@ -12,7 +12,7 @@ use sqlx::types::Json;
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_jobs::postgres::ConflictResolution::{self, Discard, Requeue};
 use zirbana_jobs::postgres::OutboxRelay;
-use zirbana_jobs::postgres::restoration::{Conflict, Participant, SentMessage, conflicts};
+use zirbana_jobs::postgres::restoration::{Conflict, Replacement, SentMessage, conflicts};
 use zirbana_jobs::postgres::schema::{History, Schema};
 use zirbana_jobs::{CancellationReason, ErrorCode, JobsError, NewJob, PositiveDuration, SignalResult, WorkerConfig};
 use zirbana_jobs_tests::postgres::{Jobs, local, relayed_to, remote, trusted};
@@ -58,8 +58,7 @@ struct Exchange {
 
 impl Exchange {
     async fn undergo(&mut self, event: Event) -> Result<(), Box<dyn Error>> {
-        const CHANGE: &str = r#"UPDATE jobs.outbox SET acknowledged_at = NULL, accepted_position = NULL, message = '"changed"',
-            digest = jobs.digest(queue, id, signal, key, delay, '"changed"', headers) WHERE signal IS NULL"#;
+        const CHANGE: &str = r#"UPDATE jobs.outbox SET settled_at = NULL, accepted_position = NULL, message = '"changed"' WHERE signal IS NULL"#;
         let Self { sender, receiver, copy, handled } = self;
         match event {
             Sent(text) => _ = sender.send(MAIL, text).await?,
@@ -104,7 +103,7 @@ impl Exchange {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn delivered(source: &Jobs) -> Result<(), Box<dyn Error>> { until(source.pool(), "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL AND conflicted_at IS NULL)").await }
+async fn delivered(source: &Jobs) -> Result<(), Box<dyn Error>> { until(source.pool(), "NOT EXISTS (SELECT FROM jobs.outbox WHERE settled_at IS NULL)").await }
 
 async fn replace_destination(source: &Jobs, app: &str) -> Result<(), Box<dyn Error>> {
     let (mut replacing, mail) = (source.pool().begin().await?, source.queue(MAIL));
@@ -129,6 +128,8 @@ fn relaying(source: &Jobs, target: &Jobs, port: u16) -> OutboxRelay {
 #[rstest]
 #[tokio::test]
 async fn a_committed_send_arrives_once_whichever_answer_its_relay_loses(#[values(Fault::LostReply, Fault::CrashAfter)] fault: Fault) -> Result<(), Box<dyn Error>> {
+    const TIMED: &str = "SELECT (SELECT count(*) FROM jobs.job WHERE visible_at - jobs.now() BETWEEN '55 minutes' AND '1 hour' AND deadline - visible_at BETWEEN '59 minutes' AND '61 minutes'),
+        (SELECT count(*) FROM jobs.signal WHERE sent_at < jobs.now() - interval '1 hour')";
     let swept = sweep(fault, 8, async |point| {
         let ((source, target), schema) = (pair().await?, Schema::default());
         let mail = schema.queue(MAIL);
@@ -136,9 +137,10 @@ async fn a_committed_send_arrives_once_whichever_answer_its_relay_loses(#[values
         mail.typed().send(&mut *undone, &NewJob::new(&"rolled back")?).await?;
         undone.rollback().await?;
         source.send(MAIL, "now").await?;
-        let later = NewJob::new(&"later")?.with_key("order-7".to_owned()).with_delay(seconds(3_600)).with_deadline(seconds(7_200));
+        let later = NewJob::new(&"later")?.with_key("order-7".to_owned()).with_delay(seconds(7_200)).with_deadline(seconds(10_800));
         let id = mail.typed().send(source.pool(), &later).await?;
         mail.signal(source.pool(), "paid", &1).await?;
+        source.age(Duration::from_hours(1)).await?;
         let (port, proxy) = wire::postgres(format!("127.0.0.1:{}", source.login().get_port()), point).await?;
         let relaying = relaying(&source, &target, port);
         let ended = point.run(delivered(&source)).await.transpose()?;
@@ -147,12 +149,11 @@ async fn a_committed_send_arrives_once_whichever_answer_its_relay_loses(#[values
             source.relay([(MAIL, &target)]).await?;
         }
         assert_eq!(target.payloads(MAIL).await?, ["now", "later"], "{point}");
-        let delayed = target.value::<i64>("SELECT count(*) FROM jobs.job WHERE least(visible_at - enqueued_at, deadline - visible_at) > interval '59 minutes'").await?;
-        let signals = target.value::<i64>("SELECT count(*) FROM jobs.signal").await?;
-        assert_eq!((delayed, signals, mail.typed().send(target.pool(), &later).await?), (1, 1, id), "jobs with their delay and deadline, signals and the holder of the key, {point}");
+        let timed = sqlx::query_as::<_, (i64, i64)>(TIMED).fetch_one(target.pool()).await?;
+        assert_eq!((timed, mail.typed().send(target.pool(), &later).await?), ((1, 1), id), "jobs and signals with the times of an hour ago, and the holder of the key, {point}");
         Ok::<_, Box<dyn Error>>(())
     });
-    Ok(swept.await.map_err(|broken| broken.to_string())?)
+    Ok(swept.await?)
 }
 
 #[tokio::test]
@@ -176,7 +177,7 @@ async fn a_queue_that_met_its_destination_takes_another_once_it_forgets_the_firs
         assert_eq!([target.payloads(MAIL).await?, next.payloads(MAIL).await?], [["receipt"], ["waiting"]], "the former and the next destination, {point}");
         Ok::<_, Box<dyn Error>>(())
     });
-    Ok(swept.await.map_err(|broken| broken.to_string())?)
+    Ok(swept.await?)
 }
 
 #[tokio::test]
@@ -188,7 +189,7 @@ async fn a_reply_from_a_forgotten_destination_cannot_settle_or_take_a_send_to_it
     source.send(MAIL, "expires at the former destination").await?;
     source.relay([(MAIL, &target)]).await?;
     open.commit().await?;
-    source.execute("UPDATE jobs.outbox SET acknowledged_at = '-infinity' WHERE acknowledged_at IS NOT NULL; SELECT jobs.delete_expired('{mail}', 1000)").await?;
+    source.execute("UPDATE jobs.outbox SET settled_at = '-infinity' WHERE settled_at IS NOT NULL; SELECT jobs.delete_expired('{mail}', 1000)").await?;
     let late = source.exchange(&target, MAIL, met).await?;
     assert_eq!(target.payloads(MAIL).await?.len(), 2, "the former destination has the first message too, and nobody read its reply");
     replace_destination(&source, MAIL).await?;
@@ -295,7 +296,7 @@ async fn a_sender_that_met_no_receiver_stores_its_queue_itself_with_the_sends_th
     let mut changing = source.pool().begin().await?;
     source.schema().define(&mut *changing, &local(MAIL)).await?;
     source.blocked_by(&mut changing, "COMMIT", source.send(MAIL, "during")).await??;
-    let left = source.value::<i64>("SELECT count(*) FROM jobs.outbox WHERE acknowledged_at IS NULL").await?;
+    let left = source.value::<i64>("SELECT count(*) FROM jobs.outbox WHERE settled_at IS NULL").await?;
     assert_eq!((source.payloads(MAIL).await?, left), (vec!["before".to_owned(), "during".to_owned()], 0), "jobs, and messages that still wait for a relay");
     Ok(())
 }
@@ -334,7 +335,7 @@ async fn a_standby_takes_no_message_and_has_none_sent_again() -> Result<(), Box<
     let relaying = OutboxRelay::spawn(source.login().into(), [(MAIL.to_owned(), follower.into())]);
     source.send(MAIL, "waiting").await?;
     let refused = relaying.failures().wait_for(|held| !held.is_empty()).await?.values().map(JobsError::code).collect::<Vec<_>>();
-    let open = sqlx::query_scalar::<_, String>("SELECT message #>> '{}' FROM jobs.outbox WHERE acknowledged_at IS NULL").fetch_all(source.pool()).await?;
+    let open = sqlx::query_scalar::<_, String>("SELECT message #>> '{}' FROM jobs.outbox WHERE settled_at IS NULL").fetch_all(source.pool()).await?;
     assert_eq!((refused, open), (vec![Some(ErrorCode::Unavailable)], vec!["waiting".to_owned()]), "failures, and messages without an acceptance");
     relaying.connect(MAIL.to_owned(), target.login().into());
     delivered(&source).await?;
@@ -372,7 +373,7 @@ async fn messages_after_a_restore_or_a_conflict(#[case] events: &[Event], #[case
 #[tokio::test]
 async fn a_failover_that_lacks_a_late_commit_tells_apart_who_knows_its_messages() -> Result<(), Box<dyn Error>> {
     let ((source, target), schema) = (pair().await?, Schema::default());
-    let progress = async |jobs: &Jobs| Ok::<_, Box<dyn Error>>(schema.relay_progress(&mut *jobs.pool().acquire().await?, None).await?.ok_or("a job schema")?);
+    let progress = async |jobs: &Jobs| Ok::<_, Box<dyn Error>>(schema.relay_progress(&mut *jobs.pool().acquire().await?).await?.ok_or("a job schema")?);
     source.send(MAIL, "before").await?;
     source.relay([(MAIL, &target)]).await?;
     let mut open = source.pool().begin().await?;
@@ -383,18 +384,17 @@ async fn a_failover_that_lacks_a_late_commit_tells_apart_who_knows_its_messages(
     let copy = progress(&source).await?;
     open.commit().await?;
     source.relay([(MAIL, &target)]).await?;
-    let (former, receiver) = (progress(&source).await?, progress(&target).await?);
-    let homes = BTreeMap::from([(MAIL.to_owned(), "target")]);
-    let replacing = |copy| BTreeMap::from([("source", Participant::Restored { former: Some(former.clone()), copy: Some(copy) }), ("target", Participant::Serving(receiver.clone()))]);
-    let (behind, current) = (replacing(&copy), replacing(&former));
-    assert_eq!(conflicts(&behind, &homes), [(&"source", Conflict::Unsent { queue: MAIL, receiver: &"target", positions: iter::once(2..=2).collect() })]);
-    assert_eq!(conflicts(&current, &homes), [], "replacing the primary by one that has the message");
+    let (former, serving) = (progress(&source).await?, BTreeMap::from([("target", progress(&target).await?)]));
+    let homes = BTreeMap::from([(MAIL, "target")]);
+    let [behind, current] = [&copy, &former].map(|after| BTreeMap::from([("source", Replacement { before: Some(former.clone()), after: Some(after.clone()) })]));
+    assert_eq!(conflicts(&behind, &serving, &homes), [(&"source", Conflict::Unsent { queue: MAIL, receiver: &"target", positions: iter::once(2..=2).collect() })]);
+    assert_eq!(conflicts(&current, &serving, &homes), [], "replacing the primary by one that has the message");
 
     let waiting = source.send(MAIL, "waiting").await?;
     let sent = sqlx::query_scalar::<_, Json<SentMessage>>(AssertSqlSafe(schema.sent_since_statement(&[transaction.try_into()?]))).fetch_all(source.pool()).await?;
     let sent = sent.into_iter().map(|Json(message)| message.id).collect::<Vec<_>>();
     assert_eq!(sent, [late, early, waiting], "messages that changed since that transaction began");
-    let known = async |jobs: &Jobs| schema.known_messages(&mut *jobs.pool().acquire().await?, None, copy.origin, &sent).await;
+    let known = async |jobs: &Jobs| schema.known_messages(&mut *jobs.pool().acquire().await?, copy.origin, &sent).await;
     assert_eq!([known(&target).await?, known(&source).await?], [BTreeSet::from([late, early]), BTreeSet::from([late, early, waiting])].map(Some), "what the receiver and the sender know");
     Ok(())
 }
@@ -405,7 +405,7 @@ async fn a_failover_that_lacks_a_late_commit_tells_apart_who_knows_its_messages(
 async fn a_conflict_stays_in_sight_after_its_queue_moved_into_the_database_of_its_sender() -> Result<(), Box<dyn Error>> {
     let source = Jobs::of(&[remote(MAIL)]).await?;
     let id = source.send(MAIL, "refused").await?;
-    source.execute("UPDATE jobs.outbox SET conflicted_at = now(), refusal = 'refused'").await?;
+    source.execute("UPDATE jobs.outbox SET settled_at = now(), refusal = 'refused'").await?;
     source.schema().define(source.pool(), &local(MAIL)).await?;
     let conflicts = async || Ok::<_, JobsError>(source.schema().statistics(source.pool()).await?.outboxes.into_iter().map(|outbox| (outbox.queue, outbox.conflicts)).collect::<Vec<_>>());
     assert_eq!((conflicts().await?, source.payloads(MAIL).await?), (vec![(MAIL.to_owned(), 1)], Vec::new()), "conflicts in the statistics, and jobs");

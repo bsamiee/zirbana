@@ -69,7 +69,10 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self::from) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> {
+        let client = Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token)?;
+        Ok(Self { client: client.with_protocol(Protocol { open, .. }), id: None })
+    }
 
     pub async fn id(&self) -> Result<String, ProviderError> {
         match &self.id {
@@ -81,10 +84,6 @@ impl Account {
     pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path) }
 
     async fn accounts(&self) -> Result<Vec<AccountSummary>, ProviderError> { self.client.cache.get("accounts", async || self.client.list(["accounts"], []).await).await }
-}
-
-impl From<Client> for Account {
-    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, .. }), id: None } }
 }
 
 #[async_trait]

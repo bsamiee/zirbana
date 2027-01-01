@@ -109,7 +109,7 @@ impl ZoneProvider for Project {
             let request = client.list().set_project(&self.id).set_managed_zone(&zone.identity.immutable).set_or_clear_name(name.map(|name| PresentationFormat::ZONE.name(name)));
             items(request.by_item())
         };
-        let rows = list_record_sets(self.limits(), names, 100, rows(None), async |name| rows(Some(name)).try_collect::<Vec<_>>().await).await?;
+        let rows = list_record_sets(self.limits(), names, 100, rows).await?;
         let observe = |row: ResourceRecordSet| {
             let (name, kind) = row.name.as_deref().zip(row.r#type.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &zone.observed.domain))?;
             let is_alias = kind == "ALIAS";
@@ -130,9 +130,9 @@ impl ZoneProvider for Project {
         let additions = writes.iter().filter_map(|write| write.desired.as_ref()).map(|set| {
             let RecordKey { name, kind } = set.key();
             let addition = ResourceRecordSet::new().set_name(PresentationFormat::ZONE.name(name)).set_type(kind.to_string());
-            Ok(addition.set_ttl(set.seconds()?.cast_signed()).set_rrdatas(set.zone_values()))
+            addition.set_or_clear_ttl(set.ttl().seconds().map(u32::cast_signed)).set_rrdatas(set.zone_values())
         });
-        let change = Change::new().set_deletions(deletions).set_additions(additions.collect::<Result<Vec<_>, DnsError>>()?);
+        let change = Change::new().set_deletions(deletions).set_additions(additions);
         Ok(submit(self, &zone.identity.immutable, change).await?)
     }
 

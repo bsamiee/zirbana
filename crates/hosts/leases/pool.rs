@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::sleep;
 
-use crate::server::{Resource, Unreleased};
+use crate::server::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -65,11 +65,7 @@ impl<S: Shared> Pool<S> {
     pub const fn shared(&self) -> &S { &self.shared }
 
     pub fn status(&self) -> BTreeMap<S::Key, Occupancy> {
-        let state = |place: &Place<S::Value>| match place.slot.try_lock().as_deref() {
-            Err(_) | Ok(Slot::Closed) => State::Changing,
-            Ok(Slot::Open(_)) => State::Open,
-            Ok(Slot::Unclosed(_, reason)) => State::Unclosed(reason.clone()),
-        };
+        let state = |place: &Place<S::Value>| place.slot.try_lock().map_or(State::Changing, |slot| slot.state.clone());
         self.places.lock().iter().map(|(key, place)| (key.clone(), Occupancy { members: place.members.strong_count(), state: state(place) })).collect()
     }
 
@@ -77,24 +73,24 @@ impl<S: Shared> Pool<S> {
         let (membership, slot) = self.enter(key);
         let mut slot = slot.lock().await;
         let recycled = match &*slot {
-            Slot::Open(value) => self.shared.recycle(value).await?,
-            Slot::Closed | Slot::Unclosed(..) => None,
+            Slot { value: Some(value), state: State::Open } => self.shared.recycle(value).await?,
+            Slot { .. } => None,
         };
         let value = match recycled {
             Some(value) => value,
             None => {
                 self.close(&membership.key, &mut slot).await?;
-                *slot = Slot::Unclosed(None, None);
+                slot.state = State::Unclosed(None);
                 open().await?
             }
         };
-        *slot = Slot::Open(value.clone());
+        *slot = Slot { value: Some(value.clone()), state: State::Open };
         Ok(Member { membership, value })
     }
 
     fn enter(&self, key: S::Key) -> (Membership<'_, S>, Arc<tokio::sync::Mutex<Slot<S::Value>>>) {
         let mut places = self.places.lock();
-        let place = places.entry(key.clone()).or_insert_with(|| Place { members: Weak::new(), slot: Arc::new(tokio::sync::Mutex::new(Slot::Closed)) });
+        let place = places.entry(key.clone()).or_insert_with(|| Place { members: Weak::new(), slot: Arc::new(tokio::sync::Mutex::new(Slot { value: None, state: State::Changing })) });
         let members = place.members.upgrade().unwrap_or_default();
         place.members = Arc::downgrade(&members);
         (Membership { pool: self, key, members }, Arc::clone(&place.slot))
@@ -107,16 +103,10 @@ impl<S: Shared> Pool<S> {
     }
 
     async fn close(&self, key: &S::Key, slot: &mut Slot<S::Value>) -> Result<(), S::Error> {
-        let left = match mem::replace(slot, Slot::Closed) {
-            Slot::Closed => None,
-            Slot::Open(value) => Some(Some(value)),
-            Slot::Unclosed(value, _) => Some(value),
-        };
-        if let Some(value) = left {
-            *slot = Slot::Unclosed(value.clone(), None);
-            let closed = self.shared.close(key, value.as_ref()).await;
-            closed.inspect_err(|error| *slot = Slot::Unclosed(value, Some(Report::new(error).to_string())))?;
-            *slot = Slot::Closed;
+        if slot.state != State::Changing {
+            slot.state = State::Unclosed(None);
+            self.shared.close(key, slot.value.as_ref()).await.inspect_err(|error| slot.state = State::Unclosed(Some(Report::new(error).to_string())))?;
+            *slot = Slot { value: None, state: State::Changing };
         }
         self.places.lock().extract_if(key..=key, |_, place| place.members.strong_count() == 0).for_each(drop);
         Ok(())
@@ -156,10 +146,8 @@ impl<S: Shared> Member<'_, S> {
         let (pool, key) = (self.membership.pool, self.membership.key.clone());
         drop(self);
         let vacated = pool.places.lock().get(&key).filter(|place| place.members.strong_count() == 0).cloned();
-        match vacated {
-            Some(place) => pool.close_vacant(&key, &place).await,
-            None => Ok(()),
-        }
+        let Some(place) = vacated else { return Ok(()) };
+        pool.close_vacant(&key, &place).await
     }
 }
 
@@ -174,14 +162,13 @@ impl<S: Shared> Resource for Member<'_, S> {
     type Error = S::Error;
 
     async fn perform(&mut self, action: !) -> Result<(), S::Error> { match action {} }
-    async fn release(self) -> Result<(), Unreleased<Self, S::Error>> { Ok(()) }
+    async fn release(&mut self) -> Result<(), S::Error> { Ok(()) }
 }
 
 #[derive(Debug)]
-enum Slot<V> {
-    Closed,
-    Open(V),
-    Unclosed(Option<V>, Option<String>),
+struct Slot<V> {
+    value: Option<V>,
+    state: State,
 }
 
 #[derive(Debug, Clone)]

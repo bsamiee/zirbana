@@ -29,7 +29,7 @@ impl Rules {
 
     pub(super) fn keeps_below(&self, folder: &Path) -> bool {
         let folder = folder.join("");
-        self.decide(|rule| rule.matches(&folder) || rule.is_exception && rule.matches_below(&folder))
+        self.decide(|rule| rule.matches(&folder) || rule.is_exception && rule.state_after(&folder).is_some())
     }
 
     fn decide(&self, applies: impl Fn(&Rule) -> bool) -> bool { self.0.iter().rev().find(|rule| applies(rule)).is_none_or(|rule| rule.is_exception) }
@@ -59,8 +59,6 @@ impl Rule {
         let end = self.state_after(path).and_then(|state| self.paths.next_eoi_state(&mut self.states.borrow_mut(), state).ok());
         end.is_some_and(|state| state.is_match())
     }
-
-    fn matches_below(&self, folder: &Path) -> bool { self.state_after(folder).is_some() }
 
     fn state_after(&self, path: &Path) -> Option<LazyStateID> {
         let (path, mut states) = (path.as_os_str().as_bytes(), self.states.borrow_mut());

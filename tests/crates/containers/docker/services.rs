@@ -29,6 +29,7 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn azurite() -> io::Result<Self> { Self::start("azurite", 10_000, &[], &["azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--inMemoryPersistence"], "/") }
     pub fn moto() -> io::Result<Self> { Self::start("moto", 5000, &[], &[], "/") }
     pub fn zot() -> io::Result<Self> { Self::start("zot", 5000, &[], &[], "/") }
 
@@ -65,6 +66,16 @@ impl Service {
 
     pub fn url(&self) -> String { format!("http://{}", self.address) }
 
+    pub async fn blobs(&self, container: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+        let endpoint = format!("{}/{AZURITE_ACCOUNT}", self.url());
+        let mut creation = Request::put(format!("{endpoint}/{container}?restype=container")).header("content-length", "0").body(HttpRequestBody::empty())?;
+        AzureAuthorizer::new(&AzureCredential::AccessKey(AzureAccessKey::try_new(AZURITE_KEY)?), AZURITE_ACCOUNT).try_authorize(&mut creation)?;
+        let status = ReqwestConnector::default().connect(&ClientOptions::new().with_allow_http(true))?.execute(creation).await?.status();
+        status.is_success().ok_or_else(|| format!("Azurite answered {status} to a new container"))?;
+        let store = MicrosoftAzureBuilder::new().with_account(AZURITE_ACCOUNT).with_access_key(AZURITE_KEY).with_container_name(container);
+        Ok(Arc::new(store.with_endpoint(endpoint).with_allow_http(true).build()?))
+    }
+
     fn wait_ready(self, path: &str) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_mins(1);
         loop {
@@ -99,14 +110,4 @@ pub fn buildkit(options: &[&str], command: &[&str]) -> io::Result<String> {
     Ok(name)
 }
 
-pub async fn azurite(container: &str) -> Result<(Service, Arc<dyn ObjectStore>), Box<dyn Error>> {
-    let command = ["azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--inMemoryPersistence"];
-    let service = Service::start("azurite", 10_000, &[], &command, "/")?;
-    let endpoint = format!("{}/{AZURITE_ACCOUNT}", service.url());
-    let mut creation = Request::put(format!("{endpoint}/{container}?restype=container")).header("content-length", "0").body(HttpRequestBody::empty())?;
-    AzureAuthorizer::new(&AzureCredential::AccessKey(AzureAccessKey::try_new(AZURITE_KEY)?), AZURITE_ACCOUNT).try_authorize(&mut creation)?;
-    let status = ReqwestConnector::default().connect(&ClientOptions::new().with_allow_http(true))?.execute(creation).await?.status();
-    status.is_success().ok_or_else(|| format!("Azurite answered {status} to a new container"))?;
-    let store = MicrosoftAzureBuilder::new().with_account(AZURITE_ACCOUNT).with_access_key(AZURITE_KEY).with_container_name(container);
-    Ok((service, Arc::new(store.with_endpoint(endpoint).with_allow_http(true).build()?)))
-}
+pub async fn azurite(container: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> { Service::azurite()?.blobs(container).await }

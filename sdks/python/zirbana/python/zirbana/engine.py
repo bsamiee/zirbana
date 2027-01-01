@@ -25,21 +25,22 @@ class _Streams(TypedDict, total=False):
     stderr: int | IO[bytes] | None
 
 
-class OperationError(RuntimeError):
-    """The engine stopped before it returned an operation result."""
+@dataclass(eq=False)
+class EngineError(RuntimeError):
+    """The engine ended before it had done what it was started for: an operation, the work of a queue or the lease of a fixture."""
 
-    def __init__(self, operation: str, status: int, diagnostics: str, follow: _Follow) -> None:
-        """Keep the exit status, diagnostic output and any position from which to follow the run."""
-        super().__init__(operation, status, diagnostics, follow)
-        self.operation = operation
-        self.status = status
-        self.diagnostics = diagnostics
-        self.follow = follow
+    subject: str
+    status: int
+    """Exit status, or the negative number of the signal that ended the engine. Status 75 says that trying again can help."""
+    diagnostics: str = ""
+    """What an operation wrote beside its result. Workers and fixtures write to the standard error of this program."""
+    follow: _Follow = None
+    """Position from which to follow the run that an operation began or named."""
 
     @override
     def __str__(self) -> str:
-        """Name the operation and its exit status, with the diagnostics below."""
-        return f"Operation {self.operation} ended with {self.status} before returning a result" + (f"\n{self.diagnostics}" if self.diagnostics else "")
+        """Name what the engine was started for, how it ended and why."""
+        return f"{self.subject} ended with status {self.status}. {self.diagnostics or self.__cause__ or 'It wrote the cause to standard error'}"
 
 
 @dataclass(slots=True)
@@ -61,9 +62,9 @@ class _ErrorStream:
                     await processing
                 self.follow = _advance(self.follow, event)
 
-    def lost(self, operation: str, status: int, /) -> OperationError:
+    def lost(self, operation: str, status: int, /) -> EngineError:
         """Return the failure of an operation that ended without a result."""
-        return OperationError(operation, status, self.diagnostics.decode(errors="replace").rstrip(), self.follow)
+        return EngineError(f"Operation {operation}", status, self.diagnostics.decode(errors="replace").rstrip(), self.follow)
 
 
 def _executable() -> Path:
@@ -139,10 +140,10 @@ class Engine:
         `definition`, as `CONFIG` returns it, takes the place of the one in `directory`. Cancelling the await ends this invocation.
 
         Returns:
-            What the operation completed with, or its failure. An engine that ends without either raises an `OperationError`.
+            What the operation completed with, or its failure. An engine that ends without either raises an `EngineError`.
         """
         operation, arguments = (call, arguments) if isinstance(call, Operation) else (Operation(call["name"]), call["arguments"])
-        request = "\n".join(dumps(value, allow_nan=False) for value in (arguments, definition) if value is not None).encode()
+        request = dumps(arguments if definition is None else {**arguments, "in": {**(arguments.get("in") or {}), "definition": definition}}, allow_nan=False).encode()
         told = _ErrorStream(cast("RunFollowInput", arguments).copy() if operation.name in {RUN_FOLLOW.name, RUN_CANCEL.name, RUN_RESUME.name} else None)
         child = await self.start_async("--progress", "none" if on_progress is None else "json", "internal", "operation", operation.name, stdin=PIPE, stdout=PIPE, stderr=PIPE, limit=sys.maxsize)
         writer, output, errors = _pipes(child)
@@ -213,4 +214,4 @@ def _advance(follow: _Follow, event: object) -> _Follow:
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Engine", "OperationError"]
+__all__ = ["Engine", "EngineError"]

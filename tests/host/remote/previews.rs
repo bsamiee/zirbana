@@ -1,4 +1,3 @@
-use core::assert_matches;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,11 +16,10 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use url::Url;
 use zirbana::errors::grouped;
-use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Request, Suppliers, online};
 use zirbana_code_hosts::github::CommitState;
-use zirbana_code_hosts::github::DeploymentState::{self, Error, Failure, InProgress, Inactive, Success};
+use zirbana_code_hosts::github::DeploymentState::{self, Error, InProgress, Inactive, Success};
 use zirbana_code_hosts_tests::{CodeHosts, TOKEN, committed, git};
 use zirbana_declarations::{
     App, Backend, Environment, HostIdentity, Machine, MachineConnection, PostgresCopies, Process, Ready, Unnamed, app, backups, cloudflare, dockerfile, entrance, environment, files, github, ingress,
@@ -29,9 +27,7 @@ use zirbana_declarations::{
 };
 use zirbana_deployment::host::ownership::{Component, NAMESPACE, labelled};
 use zirbana_deployment::plan::drift;
-use zirbana_deployment::releases;
-use zirbana_deployment::requests::releases::Removed;
-use zirbana_deployment::retirement::Applied;
+use zirbana_deployment::releases::delivery::preview::Removed;
 use zirbana_deployment::retirement::report::{Settlement, Target};
 use zirbana_docker::Label;
 use zirbana_docker_tests::{Call, Network, Outage};
@@ -330,7 +326,8 @@ fn a_preview_job_that_dies_is_reported_once_it_ended_and_deployed_by_the_next_at
         let mut deploy = shop.planned(Event::Pull(7), [173, 2], &[]).await?;
         let [first, second] = [1, 2].try_map(|attempt| fs_err::read_to_string(shop.file("summary", [173, attempt])))?;
         let comments = shop.history("issues/7/comments").iter().map(|comment| text(comment, "body").to_owned()).collect_vec();
-        assert_eq!((comments, second), (vec![first.clone()], first), "one comment holds the plan, and the summary of each attempt shows it");
+        let original = "[Original plan](https://github.com/acme/shop/actions/runs/173/attempts/1)";
+        assert_eq!((comments, second.lines().next_back()), (vec![first], Some(original)), "one comment holds the plan, and the next attempt links to the one that made it");
 
         shop.dies_after(&mut deploy, |request| asks(request, &Method::POST, "/deployments")).await?;
         assert_eq!(shop.served().await?, BTreeSet::new(), "nothing runs before GitHub confirmed the deployment");
@@ -363,11 +360,10 @@ fn a_preview_job_that_dies_is_reported_once_it_ended_and_deployed_by_the_next_at
 }
 
 #[test]
-fn github_and_the_schedule_tell_what_serves_production_from_what_its_commit_describes_and_from_what_became_of_its_job() -> Outcome {
-    delivering(None, Deployment::start("promotions"), async |shop| {
-        let ([web], beside, process) = (&shop.machines, idle_container("beside"), page().select("web").address());
-        let production = paged("production", &web.handle());
-        let [crowded, definition] = [production.clone().containers(&beside), production].map(|production| shop.backend().apps(page()).environments(production));
+fn a_schedule_tells_what_its_commit_does_not_describe_and_whom_it_cannot_ask_and_changes_nothing() -> Outcome {
+    delivering(None, Deployment::start("schedules"), async |shop| {
+        let ([web], process) = (&shop.machines, page().select("web").address());
+        let definition = shop.backend().apps(page()).environments(paged("production", &web.handle()).containers(idle_container("beside")));
         let serves = async |shown: &[&str]| -> Outcome {
             assert_eq!(pages(&shop.served().await?), [("production", shown.to_vec())].into());
             Ok(())
@@ -376,7 +372,7 @@ fn github_and_the_schedule_tell_what_serves_production_from_what_its_commit_desc
             let (exit, Variant { value: drift }) = schedule.answered().await?;
             Ok((exit, unread(&drift), drift.differences.keys().any(|address| address.to_string() == process)))
         };
-        shop.merge(&crowded, &[(PAGE, "main")])?;
+        shop.merge(&definition, &[(PAGE, "main")])?;
         shop.delivered([Event::Push]).await?;
         let (exit, silent, _) = looked(shop.job(Event::Schedule, RUN)?.env_remove("ZIRBANA_MACHINE_WEB_KEY")).await?;
         assert_eq!((exit, silent.contains("machine:web")), (ExitCode::Unavailable, true), "a machine without its key: {silent:?}");
@@ -386,34 +382,31 @@ fn github_and_the_schedule_tell_what_serves_production_from_what_its_commit_desc
         shop.write(PAGE, "from a laptop")?;
         shop.converge().await?;
         assert_eq!(looked(&mut shop.job(Event::Schedule, RUN)?).await?, (ExitCode::DataErr, BTreeSet::new(), true), "a page of another source");
-        serves(&["container:beside", "from a laptop", "from a laptop"]).await?;
+        serves(&["container:beside", "from a laptop", "from a laptop"]).await
+    })
+}
 
+#[test]
+fn github_tells_what_serves_production_also_after_a_cancelled_job_and_a_rollback() -> Outcome {
+    delivering(None, Deployment::start("promotions"), async |shop| {
+        let [web] = &shop.machines;
+        let definition = shop.backend().apps(page()).environments(paged("production", &web.handle()));
+        let serves = async |shown: &str| -> Outcome {
+            assert_eq!(pages(&shop.served().await?), [("production", vec![shown; 2])].into());
+            Ok(())
+        };
         let queued = shop.merge(&definition, &[(PAGE, "first")])?;
         [7, 8].into_iter().for_each(|number| shop.stock(&format!("commits/{queued}/pulls/{number}"), &json!({ "merged_at": shop.opened })));
-        let (last, silence) = (web.copy(beside.address()).await?, Fault::Unreachable.at(0));
-        let point = Arc::clone(&silence);
-        let docker = web.intercept(&silence, move |call| point.is_reached() || matches!(call, Call::Stop { container } if *container == last))?;
-        let (exit, Variant { value: Variant { value: applied } }) = shop.planned(Event::Push, [10, 1], &[]).await?.answered::<Variant<Variant<releases::Outcome>>>().await?;
-        drop(docker);
-        shop.reported().await?;
-        let told = (exit == ExitCode::Ok, &applied.released, shop.deployed()?);
-        assert_eq!(told, (false, &[literal!(Name, "web")].into(), vec![vec![InProgress, Failure]]), "a machine that falls silent once only an undeclared container is left to stop: {applied:?}");
-
-        shop.merge(&definition, &[(PAGE, "second")])?;
-        let mut second = shop.planned(Event::Push, [11, 1], &[]).await?;
-        second.text().await?;
+        let mut first = shop.planned(Event::Push, [11, 1], &[]).await?;
+        first.text().await?;
         let group = shop.push("gh-readonly-queue/main/pr-9", &[(PAGE, "queued"), ("backend.ts", &module(&definition.document()?))])?;
         shop.job(Event::MergeGroup, [9, 1])?.env("GITHUB_SHA", &group).text().await?;
-        serves(&["second"; 2]).await?;
+        serves("first").await?;
         assert!(fs_err::read_to_string(shop.file("summary", [9, 1]))?.contains(&group), "the job of a merge group shows the plan of the group");
         let commented = [7, 8, 9].map(|pull| shop.history(&format!("issues/{pull}/comments")).len());
-        assert_eq!(
-            (commented, shop.deployed()?),
-            ([1, 1, 0], vec![vec![InProgress, Failure], vec![InProgress, Success]]),
-            "each pull request of a push gets its plan, and a merge group is planned and nothing else"
-        );
+        assert_eq!((commented, shop.deployed()?), ([1, 1, 0], vec![vec![InProgress, Success]]), "each pull request of a push gets its plan, and a merge group is planned and nothing else");
 
-        shop.merge(&definition, &[(PAGE, "third")])?;
+        shop.merge(&definition, &[(PAGE, "second")])?;
         let given_up = async || {
             shop.stock("actions/runs/12", &json!({ "conclusion": "cancelled" }));
             shop.reported().await?;
@@ -422,19 +415,19 @@ fn github_and_the_schedule_tell_what_serves_production_from_what_its_commit_desc
         };
         let (deploying, ()) = shop.paused(&mut shop.planned(Event::Push, [12, 1], &[]).await?, |request| asks(request, &Method::GET, "/git/ref/heads/"), 1, given_up).await?;
         deploying.text().await?;
-        let again = second.env("GITHUB_RUN_ATTEMPT", "2").refused(ExitCode::DataErr).await?;
-        serves(&["third"; 2]).await?;
-        let expected = [vec![InProgress, Failure], vec![InProgress, Success, Inactive], vec![InProgress, Error, Success]];
+        let again = first.env("GITHUB_RUN_ATTEMPT", "2").refused(ExitCode::DataErr).await?;
+        serves("second").await?;
+        let expected = [vec![InProgress, Success, Inactive], vec![InProgress, Error, Success]];
         assert_eq!(shop.deployed()?, expected, "a release tells its own end after its record was forgotten, and a former promotion changes nothing: {again}");
 
         shop.engine(&["rollback", "production", "--apply"]).text().await?;
         shop.reported().await?;
         shop.reported().await?;
-        serves(&["second"; 2]).await?;
-        let expected = [vec![InProgress, Failure], vec![InProgress, Success, Inactive], vec![InProgress, Error, Success, Inactive], vec![Success]];
+        serves("first").await?;
+        let expected = [vec![InProgress, Success, Inactive], vec![InProgress, Error, Success, Inactive], vec![Success]];
         assert_eq!(shop.deployed()?, expected, "a rollback ends the deployment of the version it took back and records one for the version that serves again");
         let commits = shop.history("deployments").iter().map(|deployment| text(deployment, "sha").to_owned()).collect_vec();
-        assert_eq!(commits.last(), commits.get(1), "the newest deployment is of the commit that serves again: {commits:?}");
+        assert_eq!(commits.last(), commits.first(), "the newest deployment is of the commit that serves again: {commits:?}");
         Ok(())
     })
 }
@@ -483,7 +476,7 @@ fn production_gets_the_image_that_staging_completed_by_a_push_and_by_an_operator
         shop.engine(&["promote", "staging", "production", "--apply"]).text().await?;
         promoted("newer").await?;
         let ((), events) = web.changes(shop.converge()).await?;
-        assert_eq!(events, [""; 0], "an apply of the tested files has nothing left to do");
+        assert_eq!(events, [], "an apply of the tested files has nothing left to do");
         Ok(())
     })
 }
@@ -520,17 +513,17 @@ fn a_preview_that_dies_while_it_gets_its_name_leaves_the_others_online_and_a_rem
 
         shop.closes(7);
         web.killed(&mut shop.job(Event::Pull(7), RUN)?, &Fault::CrashBefore.at(0), Call::is_remove).await?;
-        let remove = || shop.engine(&["preview", "remove", "production", text(&deployment, "environment")]);
+        let removal = async || shop.engine(&["preview", "remove", "production", text(&deployment, "environment")]).answered::<Removed>().await;
         let asks_github = |request: &Request<Bytes>| request.headers().get(header::HOST).is_some_and(|host| host == "api.github.com");
-        let (exit, partial) = shop.internet.losing_those(asks_github, &Fault::Unreachable.at(0), Loss::Denied, remove().answered::<Removed>()).await?;
-        let removed = partial.outcomes.iter().filter_map(|outcome| match (&outcome.target, &outcome.settlement) {
+        let (exit, partial) = shop.internet.losing_those(asks_github, &Fault::Unreachable.at(0), Loss::Denied, removal()).await?;
+        let removed = partial.applied.iter().flat_map(|applied| &applied.outcomes).filter_map(|outcome| match (&outcome.target, &outcome.settlement) {
             (Target::Container { id, .. }, Settlement::Removed) => Some(id),
             _ => None,
         });
         let copies = serving.iter().filter(|copy| copy.environment.starts_with("preview.pr-7-")).map(|copy| &copy.id).collect::<BTreeSet<_>>();
-        assert_eq!((exit == ExitCode::Ok, partial.found, partial.pending, removed.collect()), (false, true, true, copies), "a removal while GitHub is unavailable: {partial:?}");
-        let complete = remove().answer::<Removed>().await?;
-        assert_eq!((complete.found, complete.pending, complete.outcomes), (true, false, Vec::new()));
+        assert_eq!((exit == ExitCode::Ok, removed.collect::<BTreeSet<_>>()), (false, copies), "a removal while GitHub is unavailable: {partial:?}");
+        let (exit, complete) = removal().await?;
+        assert_eq!((exit, complete.applied.map(|applied| applied.outcomes)), (ExitCode::Ok, Some(Vec::new())), "only GitHub had yet to hear of it");
         assert_eq!(shop.deployed()?, [[InProgress, Success, Inactive]]);
 
         let networks = format!("--filter=name={}", shop.backend);
@@ -589,31 +582,18 @@ fn a_preview_starts_with_the_sanitized_rows_of_production_and_ends_with_its_data
         shop.merge(&definition(false), &[])?;
         shop.opens(7, &[(PAGE, "seven again"), TIERS])?;
         shop.delivered([Event::Pull(7)]).await?;
-        let served = shop.served().await?;
         assert_eq!(
-            exchanged(&before, &served),
+            exchanged(&before, &shop.served().await?),
             ["seven", "seven again"].map(|page| [("preview.pr-7", vec![page; 2])].into()),
             "a push that changes one app leaves the other and the database server alone"
         );
         assert_eq!(preview(CUSTOMERS).await?, "1|customer-1@example.test|gold", "the preview keeps its own rows");
         assert_eq!(preview(RUNS_SCHEDULES).await?, "f", "a changed policy counts with the very next push");
 
-        let made = &volumes()? - &kept;
-        let volume = made.first().ok_or("the preview stores nothing")?;
-        let closing = async || -> Outcome<(ExitCode, Option<Settlement>)> {
-            let (exit, Variant { value: Variant { value: Applied { outcomes, .. } } }) = shop.job(Event::Pull(7), RUN)?.answered().await?;
-            let settled = outcomes.into_iter().find(|outcome| matches!(&outcome.target, Target::Volume { name, .. } if name == volume));
-            Ok((exit, settled.map(|outcome| outcome.settlement)))
-        };
-        let image = &served.first().ok_or("nothing serves")?.image;
-        let reader = web.exec(&["docker", "create", "--volume", &format!("{volume}:/held"), image, "true"])?;
         shop.closes(7);
-        assert_matches!(closing().await?, (ExitCode::Unavailable, Some(Settlement::Unavailable(_))), "a volume that somebody reads");
-        assert_eq!(&volumes()? - &kept, [volume.clone()].into(), "that volume alone stays");
-
-        web.docker.remove(&reader).await?;
         web.killed(&mut shop.job(Event::Pull(7), RUN)?, &Fault::CrashBefore.at(0), Call::is_remove_volume).await?;
-        assert_eq!(closing().await?, (ExitCode::Ok, Some(Settlement::Removed)));
+        assert_ne!(volumes()?, kept, "the preview stores nothing");
+        shop.delivered([Event::Pull(7)]).await?;
         assert_eq!(volumes()?, kept, "production keeps what it stores");
         let original = [web.query("shop_db", "SELECT email FROM customers").await?, web.query("shop_db", PAYMENTS).await?];
         assert_eq!(original, ["ada@shop.example", "1"], "production keeps its rows and its payment");

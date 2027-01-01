@@ -1,7 +1,7 @@
 use core::iter;
 use std::collections::HashSet;
 
-use russh::keys::{PublicKey, PublicKeyBase64, parse_public_key_base64};
+use russh::keys::{PublicKey, PublicKeyBase64};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,39 +34,18 @@ pub struct Grant<'line> {
 
 impl<'line> Grant<'line> {
     fn matching(line: &'line [u8], key: &PublicKey) -> Option<Self> {
-        let entry = line.trim_ascii();
-        let read = |options: &'line [u8], fields: &'line [u8]| {
-            let (algorithm, fields) = split_field(fields, u8::is_ascii_whitespace);
-            let (encoded, comment) = split_field(fields, u8::is_ascii_whitespace);
-            let public = parse_public_key_base64(str::from_utf8(encoded).ok()?).ok()?;
-            (algorithm == key.algorithm().as_str().as_bytes() && public.key_data() == key.key_data()).then_some(Self { options, comment })
+        let (algorithm, encoded) = (key.algorithm(), key.public_key_base64());
+        let (head, rest) = line.split_at(line.windows(encoded.len()).position(|field| field == encoded.as_bytes())?);
+        let options = head.trim_ascii().strip_suffix(algorithm.as_str().as_bytes())?.trim_ascii_end();
+        let comment = rest.strip_prefix(encoded.as_bytes())?.trim_ascii();
+        let (mut is_quoted, mut previous) = (false, 0);
+        let is_unquoted = |&byte: &u8| {
+            is_quoted ^= byte == b'"' && previous != b'\\';
+            previous = byte;
+            !is_quoted
         };
-        let restricted = || {
-            let mut is_unquoted = outside_quotes();
-            let (options, fields) = split_field(entry, |byte| is_unquoted(byte) && byte.is_ascii_whitespace());
-            read(options, fields).filter(|_| !certifies(options))
-        };
-        (!entry.starts_with(b"#")).then(|| read(&[], entry).or_else(restricted)).flatten()
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn certifies(options: &[u8]) -> bool {
-    let mut is_unquoted = outside_quotes();
-    options.split(|byte| is_unquoted(byte) && *byte == b',').any(|option| option.eq_ignore_ascii_case(b"cert-authority"))
-}
-
-fn split_field(line: &[u8], ends: impl FnMut(&u8) -> bool) -> (&[u8], &[u8]) {
-    let (field, rest) = line.split_at(line.iter().position(ends).unwrap_or(line.len()));
-    (field, rest.trim_ascii_start())
-}
-
-fn outside_quotes() -> impl FnMut(&u8) -> bool {
-    let (mut is_quoted, mut previous) = (false, 0);
-    move |&byte| {
-        is_quoted ^= byte == b'"' && previous != b'\\';
-        previous = byte;
-        !is_quoted
+        let names = options.iter().copied().filter(is_unquoted).collect::<Vec<_>>();
+        let certifies = names.split(|&byte| byte == b',').any(|name| name.eq_ignore_ascii_case(b"cert-authority"));
+        (!certifies && !names.starts_with(b"#") && !names.iter().any(u8::is_ascii_whitespace)).then_some(Self { options, comment })
     }
 }

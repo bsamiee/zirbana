@@ -1,4 +1,4 @@
-use core::{iter, net::Ipv4Addr, num::NonZero, ops::RangeInclusive, time::Duration};
+use core::{iter, net::Ipv4Addr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -22,9 +22,7 @@ use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
 use super::instances::{capacity, expiry, marks};
 use super::{DatabaseService, nonempty};
 use crate::offers::{Offer, Restriction, Terms};
-use crate::servers::{
-    AdministratorLogin, AdministratorSource, Backup, Billing, Capacity, CopyMethod, Copying, Endpoint, Engine, Login, Network, Origin, Point, Request, Role, Server, Setting, Source,
-};
+use crate::servers::{AdministratorLogin, AdministratorSource, Backup, Billing, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Login, Network, Origin, Point, Request, Role, Server, Source};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -92,7 +90,7 @@ impl ServerNetwork {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Retention {
-    earliest_restore_date: Option<Timestamp>,
+    backup_retention_days: Option<u16>,
 }
 
 // --- [CHILDREN]
@@ -201,6 +199,7 @@ impl Kind<Subscription> for Server {
             administrator: server.administrator_login.map(|user| AdministratorLogin { user, database: "postgres".to_owned(), password: AdministratorSource::Caller }),
             created_at: created.and_then(|at| at.parse().ok()),
             expires_at,
+            retention: server.backup.and_then(|backup| backup.backup_retention_days).map(|days| SignedDuration::from_hours(i64::from(days) * 24)),
             ..
         };
         Ok(Observation { condition, ..envelope.observe(immutable, observed)? })
@@ -252,16 +251,16 @@ impl Kind<Subscription> for Server {
 
     async fn apply(subscription: &Subscription, server: &Observation<Self>, change: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
         let id = &server.identity.id;
-        match change.lacking(Some(&server.observed)).first() {
-            Some(Setting::ExpiresAt(at)) => subscription.merge_tags(SERVERS, id, &marks(PROVIDER.owner(server)?, Some(*at)).collect::<BTreeMap<_, _>>(), request).await,
-            Some(Setting::Sources(_)) if server.observed.sources.is_none() => Err(PROVIDER.refuse(id, Refusal::Unsupported("a private server has no firewall"))),
-            Some(Setting::Sources(sources)) => change_firewall(subscription, id, sources, request).await,
-            Some(Setting::Capacity(capacity)) => {
+        match change.lacking(Some(&server.observed)) {
+            Change { expires_at: Some(at), .. } => subscription.merge_tags(SERVERS, id, &marks(PROVIDER.owner(server)?, Some(at)).collect::<BTreeMap<_, _>>(), request).await,
+            Change { sources: Some(_), .. } if server.observed.sources.is_none() => Err(PROVIDER.refuse(id, Refusal::Unsupported("a private server has no firewall"))),
+            Change { sources: Some(sources), .. } => change_firewall(subscription, id, &sources, request).await,
+            Change { capacity: Some(capacity), .. } => {
                 let region = server.location.region.as_deref().unwrap_or_default();
-                let (sku, availability, storage) = capacity_settings(subscription, region, capacity).await?;
+                let (sku, availability, storage) = capacity_settings(subscription, region, &capacity).await?;
                 subscription.patch(server, request, json!({ "sku": sku, "properties": { "highAvailability": availability, "storage": storage } })).await
             }
-            Some(Setting::Administrator(_)) | None => Ok(Operation::default()),
+            Change { .. } => Ok(Operation::default()),
         }
     }
 }
@@ -291,12 +290,6 @@ impl DatabaseService for Subscription {
         Ok((Point::Time(now), now - SignedDuration::from_mins(5)))
     }
 
-    async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
-        let native = <Server as Kind<Self>>::current(self, server).await?;
-        let earliest = native.properties.backup.and_then(|backup| backup.earliest_restore_date);
-        Ok(earliest.ok_or_else(|| ProviderError::incomplete(PROVIDER, &server.identity.id))?..=Timestamp::now())
-    }
-
     async fn parameters(&self, server: &Observation<Server>) -> Result<BTreeMap<String, String>, ProviderError> {
         let changed = parameters(self, &server.identity.id).await?.into_iter().filter(|(_, parameter)| !parameter.is_read_only && parameter.source.as_deref() == Some(OVERRIDDEN));
         Ok(changed.filter_map(|(name, parameter)| Some((name, parameter.value?))).collect())
@@ -313,14 +306,14 @@ impl DatabaseService for Subscription {
         });
         changing.await?;
         let is_awaited = parameters(self, id).await?.values().any(|parameter| parameter.is_config_pending_restart);
-        let operation = Mutations::new().then(is_awaited.then(|| self.act::<Server>(id, "restart", &[], request, None))).await?;
+        let operation = Mutations::new().then(is_awaited.then(|| self.act(SERVERS, id, "restart", &[], request, None))).await?;
         self.finish(&operation, "restart the PostgreSQL server", deadline.left()).await
     }
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size) = (self.region()?, terms.size);
         let (locations, products) = join(capabilities(self, region), self.client.products(Query { service: "Azure Database for PostgreSQL", region: Some(region), .. }, terms.at)).await;
-        Ok(offering(&locations?, size, terms.tier).map(|(location, edition, sku)| {
+        Ok(offering(&locations?, size).map(|(location, edition, sku)| {
             let is_restricted = location.supported_features.iter().any(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted") && feature.status.as_deref() == Some("Enabled"));
             let restriction = is_restricted.then(|| location.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}")));
             Offer {
@@ -357,7 +350,7 @@ async fn capacity_settings(
     Capacity { size, nodes, storage_bytes, .. }: &Capacity,
 ) -> Result<(Sku, Option<HighAvailability>, Option<Storage>), ProviderError> {
     let (locations, refuse) = (capabilities(subscription, region).await?, |reason| PROVIDER.refuse(size, Refusal::Unsupported(reason)));
-    let (_, edition, sku) = offering(&locations, size, None).ok_or_else(|| refuse("the region lists no such server size"))?;
+    let (_, edition, sku) = offering(&locations, size).ok_or_else(|| refuse("the region lists no such server size"))?;
     let standby = || [HighAvailabilityMode::ZoneRedundant, HighAvailabilityMode::SameZone].into_iter().find(|mode| sku.supported_ha_mode.iter().flatten().contains(mode));
     let mode = nodes.map(|nodes| if nodes.get() > 1 { standby().ok_or_else(|| refuse("the size lists no standby mode")) } else { Ok(HighAvailabilityMode::Disabled) }).transpose()?;
     let gibibytes = storage_bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
@@ -377,9 +370,9 @@ async fn capabilities(subscription: &Subscription, region: &str) -> Result<Arc<[
 
 fn available(capabilities: &[Capability]) -> impl Iterator<Item = &Capability> { capabilities.iter().filter(|capability| matches!(capability.status.as_deref(), None | Some("Available" | "Default"))) }
 
-fn offering<'locations>(locations: &'locations [Capability], size: &str, tier: Option<&str>) -> Option<(&'locations Capability, &'locations Capability, &'locations Capability)> {
-    let editions = available(locations).flat_map(|location| available(&location.supported_server_editions).map(move |edition| (location, edition)));
-    editions.filter(|(_, edition)| tier.is_none_or(|tier| edition.name.eq_ignore_ascii_case(tier))).find_map(|(location, edition)| {
+fn offering<'locations>(locations: &'locations [Capability], size: &str) -> Option<(&'locations Capability, &'locations Capability, &'locations Capability)> {
+    let mut editions = available(locations).flat_map(|location| available(&location.supported_server_editions).map(move |edition| (location, edition)));
+    editions.find_map(|(location, edition)| {
         let sku = available(&edition.supported_server_skus).find(|sku| sku.name.eq_ignore_ascii_case(size))?;
         Some((location, edition, sku))
     })

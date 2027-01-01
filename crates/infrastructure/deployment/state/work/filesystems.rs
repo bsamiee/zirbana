@@ -8,11 +8,14 @@ use uuid::Uuid;
 use zirbana::filesystem::{Server, Source};
 use zirbana::provider::ProviderName;
 use zirbana::reference::{Address, Id, Kind};
+use zirbana_provisioning::procedure::{Cause, Stage, Undo, Withdrawal};
+use zirbana_provisioning::record::Request;
 use zirbana_volumes::Export;
 use zirbana_volumes::mounts::Mount;
 
 use super::continuity::PausedWriters;
 use super::{Infrastructure, stored};
+use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -100,6 +103,15 @@ pub enum MountStage {
     Starting { mounted: Box<MountedFilesystem>, paused: PausedWriters },
 }
 
+impl Stage<Infrastructure> for MountStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+        match cause {
+            Cause::Withdrawn(Withdrawal::Superseded) => Undo::Nothing,
+            Cause::Withdrawn(Withdrawal::Requested(_)) | Cause::Failed(_) => Undo::Irreversible,
+        }
+    }
+}
+
 #[stored]
 pub struct Unmount {
     pub on: Id<{ Kind::Machine }>,
@@ -109,6 +121,8 @@ pub struct Unmount {
 pub enum UnmountStage {
     Stopping(PausedWriters),
 }
+
+impl Stage<Infrastructure> for UnmountStage {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

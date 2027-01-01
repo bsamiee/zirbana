@@ -10,14 +10,14 @@ use proptest::sample::select;
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::{bool::weighted, test_runner::TestRunner};
 use zirbana_machine::commands::shell;
-use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Stop};
+use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
 use zirbana_service_manager::units::{DropIn, KillMode, Limit, MountUnit, NotifyAccess, ServiceType, ServiceUnit, SliceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
-use zirbana_service_manager::{Activation, Readiness, Service, ServiceError, ServiceId, ServiceStatus, Trigger};
+use zirbana_service_manager::{Readiness, Service, ServiceError, ServiceId, ServiceStatus, Trigger};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
 use super::fixtures::{Host, manager, pending, settles, sleeper};
-use crate::fixtures::{HOURLY, PREFIX, first};
+use crate::fixtures::{HOURLY, PREFIX};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,7 +27,7 @@ fn stated() -> impl Strategy<Value = Service> {
     let texts = ("[a-z]{12}", [r#"[ahé🦀 \\'"$%;#}{-]{0,8}"#, "[ahé🦀 $%;#}{-]{0,8}"], vec(TEXT, 0..5), variables);
     let settings = (
         select(Scope::ALL.to_vec()),
-        select(vec![Activation::Automatic, Activation::Automatic, Activation::OnRequest]),
+        select(vec![Some(Start::Automatic), Some(Start::Automatic), Some(Start::Manual)]),
         select(vec![Restart::Never, Restart::OnFailure, Restart::Always]),
         select(vec![None, Some("example.web"), Some("elsewhere.absent")]),
         weighted(0.2),
@@ -42,7 +42,7 @@ fn stated() -> impl Strategy<Value = Service> {
             Scope::System => (Some("trial".to_owned()), Attempts::Count(const { NonZero::new(5).unwrap() })),
         };
         let trigger = match (is_scheduled, is_over) {
-            (true, _) => Trigger::Schedule { schedule: HOURLY, .. },
+            (true, _) => HOURLY,
             (false, true) => Trigger::Continuous { restart, .. },
             (false, false) => Trigger::Continuous { restart, attempts, readiness: Some(readiness), .. },
         };
@@ -89,8 +89,8 @@ KillSignal=1\nTimeoutStartUSec=1min 50s\nTimeoutStopUSec=1us\nRestartUSec=1s\nRe
     settles(&<[Vec<String>; 2]>::default(), async || Ok(pending(host.group(), &wanted).await?)).await?;
 
     let [user, system] = [host.services.installed(PREFIX, Scope::User).await, host.services.installed(PREFIX, Scope::System).await];
-    let installed = iter::chain(user.map_err(first)?, system.map_err(first)?).filter_map(|unit| Some((unit.service, unit.command?))).collect::<BTreeMap<_, _>>();
-    let is_running = |service: &&Service| service.start == Activation::Automatic && matches!(service.trigger, Trigger::Continuous { readiness: Some(_), .. });
+    let installed = iter::chain(user?, system?).filter_map(|unit| Some((unit.service, unit.command?))).collect::<BTreeMap<_, _>>();
+    let is_running = |service: &&Service| service.start == Some(Start::Automatic) && matches!(service.trigger, Trigger::Continuous { readiness: Some(_), .. });
     for Service { id, program, arguments, environment, working_directory, .. } in wanted.iter().filter(is_running) {
         let (manager, own) = match id.scope {
             Scope::User => ("--user", "StartLimitIntervalUSec=0"),

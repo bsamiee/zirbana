@@ -6,12 +6,11 @@ use itertools::Itertools;
 use tokio::runtime::Runtime;
 use zirbana_accounts_tests::Outcome;
 use zirbana_code_hosts_tests::committed;
-use zirbana_declarations::{Builder, Buildkit, Builds, MachineConnection, MachineReference, Visibility, app, digitalocean, dockerfile, external_zone, ingress, machine_pool, place, route};
-use zirbana_deployment::plan::notes::Note;
+use zirbana_declarations::{Builder, Buildkit, Builds, Exposure, MachineReference, app, dockerfile, external_zone, ingress, place, route};
+use zirbana_deployment::notes::Note;
 use zirbana_docker_tests::{Call, buildkit, docker};
 
 use super::builds::listening;
-use super::scaling::{REGION, SIZE, price_list};
 use crate::support::deployment::{Deployment, HOST};
 use crate::support::fixtures::undisturbed;
 use crate::support::suppliers::DigitalOcean;
@@ -38,7 +37,7 @@ async fn a_clean_runner_releases_through_a_new_builder_that_runs_only_the_change
     let empty_builder = || buildkit(&placement.each_ref().map(String::as_str), &[&format!("--addr=tcp://0.0.0.0:{PORT}")]);
     let builds = Builds::new().builders(Builder::buildkit(Buildkit::new(format!("tcp://{address}:{PORT}")))).cache(registry.repository("cache"));
     let site = app("web", dockerfile("Dockerfile").context("public")).processes("web", listening());
-    shop.declare(&shop.backend().apps(&site).environments(shop.serving(&site, web).registry(registry.repository("apps")).builds(builds)))?;
+    shop.declare(&shop.backend().apps(&site).environments(shop.serving(&site.select("web"), web).registry(registry.repository("apps")).builds(builds)))?;
     let recipe = format!(
         "FROM {BUSYBOX}
 RUN head -c 16 /dev/urandom | base64 > /installed
@@ -72,33 +71,28 @@ CMD mkdir -p /www && cat /page /installed > /www/index.html && exec httpd -f -p 
 #[test]
 fn a_deployment_rents_the_server_that_builds_and_gives_it_back_whether_or_not_its_build_succeeds() -> Outcome {
     let systems = Runtime::new()?;
-    let (shop, registry) = systems.block_on(Deployment::start("built-on-order"))?.with_registry()?;
-    let key = shop.credentials.get("ZIRBANA_MACHINE_WEB_KEY").cloned().ok_or("the machine has no login")?;
-    let shop = &shop.with_credentials([("ZIRBANA_MACHINE_BUILDER_1_KEY", key.as_str())]);
-    let supplier = &DigitalOcean::new(shop, 1, price_list);
+    let (shop, registry) = &systems.block_on(Deployment::start("built-on-order"))?.with_registry()?;
+    let supplier = &DigitalOcean::new(shop, 1);
     shop.supplied(supplier.clone(), "DIGITALOCEAN_TOKEN", async |_| {
-        let ([web], page) = (&shop.machines, unique("page"));
-        let droplet = digitalocean::droplet(SIZE).region(REGION).launch(digitalocean::Launch::new("debian-13-x64"));
-        let pool = machine_pool("builder", droplet, 1).connection(MachineConnection::new().user("deploy"));
+        let ([web], page, pool) = (&shop.machines, unique("page"), DigitalOcean::pool("builder", 1));
         let site = app("web", dockerfile("Dockerfile")).processes("web", listening());
         let production = shop.production().networks(shop.office_of([MachineReference::from(web), (&pool).into()])).zone(external_zone(HOST)).ingress(ingress(web));
-        let production = production.routes(route(&site).visibility(Visibility::Private)).place(place(&site).on(web).replicas(2));
+        let production = production.routes(route(&site).exposure(Exposure::private())).place(place(&site).on(web).replicas(2));
         shop.declare(&shop.backend().apps(&site).environments(production.registry(registry.repository("apps")).builds(Builds::new().builders(Builder::machine(&pool))).machine_pools(&pool)))?;
         let write = |step: &str| committed(shop.root.path(), &[("Dockerfile", &format!("FROM {BUSYBOX}\nRUN {step}\nCMD exec httpd -f -p 8080 -h /www\n"))], &[]);
-        let applied = async || shop.apply().await.map_err(|error| format!("{error}\nThe supplier has {:?}", supplier.droplets()));
 
         write(&format!("mkdir /www && echo {page} > /www/index.html"))?;
         let plan = shop.review().await?;
         let ordered = Note::OrderedBuilder { pool: pool.address().parse()?, apps: [site.address().parse()?].into() };
         assert!(plan.notes.contains(&ordered), "the plan names the server that comes: {:?}", plan.notes);
         let (_docker, calls) = web.record(Call::is_other)?;
-        applied().await?.whole()?;
+        shop.converge().await?;
         assert_eq!((web.served(HOST).await?.trim(), supply(&calls)), (page.as_str(), BTreeSet::from([PULL.to_owned()])), "the machine serves what the rented server built");
         assert!(supplier.droplets().is_empty(), "the server went back after the build");
 
         write("exit 3")?;
-        let failed = applied().await?;
-        assert!(failed.failures().iter().any(|failure| failure.contains("exited with status 3")), "{failed:?}");
+        let failed = shop.apply().await?;
+        assert!(failed.failures().iter().any(|failure| failure.contains("exit code: 3")), "{failed:?}");
         assert!(supplier.droplets().is_empty(), "the server went back after the build that failed");
         assert_eq!(web.served(HOST).await?.trim(), page, "the former page is served on");
         Ok(())

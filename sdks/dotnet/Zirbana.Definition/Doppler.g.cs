@@ -7,17 +7,11 @@ using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
-/// <summary>Secret values of an existing Doppler project and config.</summary>
-public sealed partial class DopplerProject : Declaration
-{
-    internal DopplerProject(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Doppler
 {
     /// <summary>Secret values of an existing Doppler project and config.</summary>
     /// <param name="token">Variable holding the Doppler token. Omit to read <c>DOPPLER_TOKEN</c>.</param>
-    public static DopplerProject Project(string project, string config, string? token = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SecretSource Project(string project, string config, string? token = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Doppler.Project", new(sourceFilePath, sourceLineNumber)) { Tag = "doppler.project", Fields = [("project", project), ("config", config), ("token", token)] });
 }

@@ -25,8 +25,6 @@ use crate::provider::Provider;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const REPEATS: usize = 3;
-
 task_local! {
     static REACHABILITY: RefCell<BTreeMap<String, Option<ProviderError>>>;
 }
@@ -37,13 +35,9 @@ task_local! {
 pub struct Cache(Arc<nonpoison::Mutex<BTreeMap<(TypeId, String), Arc<dyn Any + Send + Sync>>>>);
 
 impl Cache {
-    pub async fn get<T, E>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
-    where T: Clone + Send + Sync + 'static {
-        self.renewed(key, |_| true, load).await
-    }
+    pub async fn get<T: Clone + Send + Sync + 'static, E>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E> { self.renewed(key, |_| true, load).await }
 
-    pub async fn renewed<T, E>(&self, key: &str, lasts: impl Fn(&T) -> bool, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
-    where T: Clone + Send + Sync + 'static {
+    pub async fn renewed<T: Clone + Send + Sync + 'static, E>(&self, key: &str, lasts: impl Fn(&T) -> bool, load: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E> {
         let slot = Arc::clone(self.0.lock().entry((TypeId::of::<T>(), key.to_owned())).or_insert_with(|| Arc::<Mutex<Option<T>>>::default()));
         let slot = slot.downcast::<Mutex<Option<T>>>().unwrap_or_default();
         let mut held = slot.lock().await;
@@ -127,16 +121,12 @@ impl Client {
         Ok(Self { cache: Cache::default(), ..self }.with_headers(HeaderMap::from_iter([(AUTHORIZATION, authorization)])))
     }
 
-    pub fn issued<F>(self, issue: impl Fn() -> F + Send + Sync + 'static, first: Option<Grant>) -> Self
-    where F: Future<Output = Result<Grant, ProviderError>> + Send + 'static {
+    pub fn issued<F: Future<Output = Result<Grant, ProviderError>> + Send + 'static>(self, issue: impl Fn() -> F + Send + Sync + 'static, first: Option<Grant>) -> Self {
         let login = Login { key: Uuid::new_v4().to_string(), issue: Box::new(move || issue().boxed()), grant: Mutex::new(first) };
         Self { login: Some(Arc::new(login)), cache: Cache::default(), ..self }
     }
 
-    pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
-    where F: Future<Output = io::Result<()>> + Send + 'static {
-        Self { fence: Some(Arc::new(move || fence().boxed())), ..self }
-    }
+    pub fn fenced<F: Future<Output = io::Result<()>> + Send + 'static>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self { Self { fence: Some(Arc::new(move || fence().boxed())), ..self } }
 
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.headers.extend(headers);
@@ -144,6 +134,7 @@ impl Client {
     }
 
     pub fn with_protocol(self, protocol: Protocol) -> Self { Self { protocol, ..self } }
+    pub fn with_transport(self, http: reqwest::Client) -> Self { Self { http, ..self } }
 
     pub const fn limits(&self) -> Limits { self.protocol.limits }
 
@@ -226,7 +217,7 @@ impl Client {
         let is_repeatable = |error: &ProviderError| matches!(error.status(), Status::Unsent | Status::Throttled) || is_read && matches!(error.status(), Status::TimedOut | Status::Unknown);
         let is_due = |error: &ProviderError| is_repeatable(error) && !matches!(reachability(&self.host), Some(Err(_)));
         let wait = |error: &ProviderError, planned: Option<Duration>| planned.map(|planned| error.retry_after().unwrap_or(planned)).filter(|pause| *pause <= self.protocol.limits.throttling);
-        match attempt.retry(ExponentialBuilder::default().with_max_times(REPEATS).with_jitter()).when(is_due).adjust(wait).await {
+        match attempt.retry(ExponentialBuilder::default().with_max_times(self.protocol.limits.repeats).with_jitter()).when(is_due).adjust(wait).await {
             Err(error) if error.transport().is_some_and(reqwest::Error::is_request) && is_repeatable(&error) => Err(record_unreachable(self.provider, &self.host, error)),
             answer => answer,
         }
@@ -234,23 +225,17 @@ impl Client {
 
     // --- [READS]
 
-    pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
+    pub async fn get<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError> {
         self.send(self.request(Method::GET, path)?.query(query)).await?.decode()
     }
 
-    pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
-    where T: DeserializeOwned {
-        present(self.get(path, &[]).await)
-    }
+    pub async fn find<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError> { present(self.get(path, &[]).await) }
 
-    pub async fn ask<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
+    pub async fn ask<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError> {
         self.query(self.request(Method::POST, path)?.json(body)).await?.decode()
     }
 
-    pub async fn progress<State>(&self, receipt: &Value) -> Result<Progress, ProviderError>
-    where State: DeserializeOwned + Into<Progress> {
+    pub async fn progress<State: DeserializeOwned + Into<Progress>>(&self, receipt: &Value) -> Result<Progress, ProviderError> {
         let path = self.provider.decode::<String>(receipt)?;
         Ok(self.find::<State>(path.split('/')).await?.map_or(Progress::Expired, Into::into))
     }
@@ -281,10 +266,7 @@ impl Client {
         read.map_ok(|rows| stream::iter(rows.into_iter().map(Ok))).try_flatten().boxed()
     }
 
-    pub fn follow<Row>(&self, first: Url) -> BoxStream<'_, Result<Row, ProviderError>>
-    where Row: DeserializeOwned + Send + 'static {
-        self.decoded(self.within(first))
-    }
+    pub fn follow<Row: DeserializeOwned + Send + 'static>(&self, first: Url) -> BoxStream<'_, Result<Row, ProviderError>> { self.decoded(self.within(first)) }
 
     fn listing<'path, 'query>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Url, ProviderError> {
         let mut first = self.url(path)?;
@@ -292,8 +274,7 @@ impl Client {
         Ok(first)
     }
 
-    fn decoded<Row>(&self, first: Result<Url, ProviderError>) -> BoxStream<'_, Result<Row, ProviderError>>
-    where Row: DeserializeOwned + Send + 'static {
+    fn decoded<Row: DeserializeOwned + Send + 'static>(&self, first: Result<Url, ProviderError>) -> BoxStream<'_, Result<Row, ProviderError>> {
         let provider = self.provider;
         let read = self.answers(first).map(|answer| answer?.decode::<Option<Vec<Value>>>());
         read.map_ok(move |rows| stream::iter(rows.into_iter().flatten().map(move |row| provider.decode(row)))).try_flatten().boxed()
@@ -313,13 +294,11 @@ impl Client {
 
     // --- [CHANGES]
 
-    pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
-    where T: DeserializeOwned {
+    pub async fn write<'path, T: DeserializeOwned>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError> {
         self.start(method, path, body).await.map(|(content, _)| content)
     }
 
-    pub async fn start<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<(T, Operation), ProviderError>
-    where T: DeserializeOwned {
+    pub async fn start<'path, T: DeserializeOwned>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<(T, Operation), ProviderError> {
         let answer = self.change(self.request(method, path)?, Some(body)).await?;
         Ok((answer.decode().map_err(ProviderError::mutation)?, answer.operation))
     }
@@ -355,10 +334,7 @@ impl Response {
         Err(self.refused(answer))
     }
 
-    pub fn decode<'body, T>(&'body self) -> Result<T, ProviderError>
-    where T: Deserialize<'body> {
-        parse(&self.body).map_err(|source| self.call.failed("decode the answer", source))
-    }
+    pub fn decode<'body, T: Deserialize<'body>>(&'body self) -> Result<T, ProviderError> { parse(&self.body).map_err(|source| self.call.failed("decode the answer", source)) }
 
     pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
 
@@ -381,8 +357,7 @@ pub fn client() -> Result<reqwest::Client, ProviderError> {
     CLIENT.get_or_try_init(|| builder().https_only(true).build().map_err(|failure| ProviderError::NotSent(io::Error::other(failure)))).cloned()
 }
 
-pub fn parse<'body, T>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: Deserialize<'body> {
+pub fn parse<'body, T: Deserialize<'body>>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(body);
     let value = serde_path_to_error::deserialize(&mut json)?;
     json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;

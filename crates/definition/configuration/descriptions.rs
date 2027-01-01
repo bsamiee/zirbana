@@ -6,18 +6,15 @@ use futures::future::join_all;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde_json::Value;
-use zirbana::app::App;
-use zirbana::app::api::Api;
+use zirbana::app::{App, api::Api};
 use zirbana::decoding::read;
-use zirbana::names::VariableName;
 use zirbana::reference::ProcessReference;
 use zirbana_filesystem::{existing, replace};
 
-use crate::discovery::{SourceTree, Workspace, build_secrets, relative};
+use crate::discovery::{SourceTree, Workspace, relative};
 use crate::errors::{ProjectError, blocking, inaccessible};
 use crate::openapi::{Description, Documents, Omission};
 use crate::protobuf::Protos;
-use crate::reader::Reader;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,8 +56,8 @@ pub struct Variables {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl SourceTree<'_> {
-    pub async fn interfaces<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Vec<(ProcessReference, Result<Interface, ProjectError>)> {
-        let reading = described(apps).map(async |(process, folder, api)| {
+    pub async fn interfaces(&self, is_read: impl Fn(&ProcessReference) -> bool) -> Vec<(ProcessReference, Result<Interface, ProjectError>)> {
+        let reading = self.described().filter(|(process, ..)| is_read(process)).map(async |(process, folder, api)| {
             let folder = self.root.join(folder);
             let interface = blocking(self.root, move || Interface::read(&folder, &api)).await;
             (process, interface.map_err(|error| error.within(self.root)))
@@ -68,15 +65,13 @@ impl SourceTree<'_> {
         join_all(reading).await
     }
 
-    pub async fn refresh_interfaces<'app>(
-        &self,
-        apps: impl IntoIterator<Item = &'app App>,
-        variables: impl Fn(&ProcessReference) -> Variables,
-    ) -> Vec<(ProcessReference, Result<Option<PathBuf>, ProjectError>)> {
+    pub async fn refresh_interfaces(&self, variables: impl Fn(&ProcessReference) -> Option<Variables>) -> Vec<(ProcessReference, Result<Option<PathBuf>, ProjectError>)> {
         let workspace = &self.workspace(self.root.to_owned());
-        let printed = described(apps).filter_map(|(process, folder, api)| if let Api::Openapi { document, print: Some(command) } = api { Some((process, folder, document, command)) } else { None });
-        let printing = printed.map(async |(process, folder, document, command)| {
-            let (folder, Variables { supplied, missing }) = (workspace.root.join(folder), variables(&process));
+        let printed = self.described().filter_map(|(process, folder, api)| {
+            let Api::Openapi { document, print: Some(command) } = api else { return None };
+            Some((variables(&process)?, process, workspace.root.join(folder), document, command))
+        });
+        let printing = printed.map(async |(Variables { supplied, missing }, process, folder, document, command)| {
             let printed = workspace.printed(&folder, &folder.join(&*document), &command, &supplied).await;
             let absent = missing.iter().format_with(", ", |name, out| out(&format_args!("`{name}`"))).to_string();
             let advice = match absent.as_str() {
@@ -89,23 +84,11 @@ impl SourceTree<'_> {
         join_all(printing).await
     }
 
-    pub async fn stubs<'app, 'secret>(
-        &self,
-        readers: &[(&'app App, &Reader)],
-        interfaces: &[(ProcessReference, Interface)],
-        secret: impl Fn(&App, &VariableName) -> Option<&'secret str>,
-    ) -> Vec<(&'app App, ProcessReference, Result<Vec<(PathBuf, String)>, ProjectError>)> {
-        let workspace = &self.workspace(self.root.to_owned());
-        let called = readers.iter().flat_map(|&(app, reader)| {
-            let protos = interfaces.iter().filter_map(|(process, interface)| if let Calls::Grpc(protos) = &interface.calls { Some((process, protos)) } else { None });
-            protos.filter(move |(process, _)| app.calls(process)).map(move |(process, protos)| (app, reader, process, protos))
-        });
-        let generating = called.map(async |(app, reader, process, protos)| {
-            let project = &workspace.root.join(app.source.base().map_or_else(|| folder(app), |base| base.package().path.to_path_buf()));
-            let stubs = async { workspace.stubs(project, reader, protos, &build_secrets(app, project, &secret)?).await };
-            (app, process.clone(), stubs.await.map_err(|error| error.within(&workspace.root).of(app.id.name())))
-        });
-        join_all(generating).await
+    pub(crate) fn described(&self) -> impl Iterator<Item = (ProcessReference, PathBuf, Api)> {
+        self.document.apps.iter().flat_map(App::processes).filter_map(|process| {
+            let folder = process.app.source.folder().map_or_else(PathBuf::new, |folder| folder.to_path_buf());
+            Some((process.reference(), folder, process.api.clone()?))
+        })
     }
 }
 
@@ -125,9 +108,3 @@ impl Workspace<'_> {
         blocking(document, replacing).await
     }
 }
-
-pub(crate) fn described<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<Item = (ProcessReference, PathBuf, Api)> {
-    apps.into_iter().flat_map(|app| app.processes().filter_map(move |(name, process)| Some((ProcessReference { app: app.id.clone(), process: name.clone() }, folder(app), process.api.clone()?))))
-}
-
-fn folder(app: &App) -> PathBuf { app.source.folder().map_or_else(PathBuf::new, |folder| folder.to_path_buf()) }

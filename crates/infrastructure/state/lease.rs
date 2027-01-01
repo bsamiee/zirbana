@@ -1,33 +1,31 @@
-use core::future::{poll_fn, ready};
+use core::future::poll_fn;
 use core::{any::Any, pin::pin, task::Poll, time::Duration};
 
-use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use nix::{libc, sys::time::TimeValLike, time::ClockId};
 use object_store::UpdateVersion;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use crate::errors::StateFailure;
 use crate::head::Head;
-use crate::object::{Object, Written};
-use crate::partition::{MAX_CONCURRENT_REQUESTS, Partition};
-use crate::scope::Scope;
+use crate::object::Written;
+use crate::partition::Partition;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [TERMS]
 
 #[derive(Debug, Clone, Copy)]
-struct Moment {
+pub(crate) struct Moment {
     awake: Instant,
     asleep: Duration,
 }
 
 impl Moment {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         const CLOCKS: [ClockId; 2] = cfg_select! {
             target_os = "macos" => [ClockId::from_raw(libc::CLOCK_MONOTONIC_RAW), ClockId::from_raw(libc::CLOCK_UPTIME_RAW)],
             _ => [ClockId::from_raw(libc::CLOCK_BOOTTIME), ClockId::from_raw(libc::CLOCK_MONOTONIC)],
@@ -36,7 +34,7 @@ impl Moment {
         Self { awake: Instant::now(), asleep }
     }
 
-    fn elapsed(self) -> Duration {
+    pub(crate) fn elapsed(self) -> Duration {
         let now = Self::now();
         now.awake.duration_since(self.awake) + now.asleep.saturating_sub(self.asleep)
     }
@@ -175,29 +173,6 @@ impl Drop for LeaseGuard {
     fn drop(&mut self) { self.fence.end(); }
 }
 
-// --- [CLOCKS]
-
-#[derive(Debug)]
-pub(crate) struct Clock {
-    pub partition: Partition,
-    shown: OnceCell<(Timestamp, Moment)>,
-}
-
-impl Clock {
-    pub(crate) async fn is_abandoned(&self, lease: &Object<Duration>) -> Result<bool, StateFailure> {
-        if let Some(locks) = self.partition.store.locks() {
-            return Ok(!locks.is_locked(lease.path()).await?);
-        }
-        let now = self.now().await?;
-        Ok(lease.read().await?.is_none_or(|(stored, lasts)| left(lasts, since(stored.modified, now)).is_none()))
-    }
-
-    async fn now(&self) -> Result<Timestamp, StateFailure> {
-        let (shown, at) = self.shown.get_or_try_init(async || Ok::<_, StateFailure>((self.partition.time().await?, Moment::now()))).await?;
-        Ok(*shown + at.elapsed())
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn left(lasts: Duration, elapsed: Duration) -> Option<Duration> { lasts.checked_sub(elapsed).filter(|left| !left.is_zero()) }
@@ -215,24 +190,10 @@ impl Partition {
         Ok(removed.map(|()| now)?)
     }
 
-    pub async fn abandoned(&self, scope: &Scope) -> Result<(), StateFailure> {
-        let (scope, clock) = (scope.clone().unwritten(), self.clock());
-        loop {
-            let head = self.read_head().await?;
-            let judging = stream::iter(head.iter().flat_map(|head| head.rivals(&scope))).map(async |(writer, _)| clock.is_abandoned(&self.lease_of(writer.id)).await);
-            if judging.buffer_unordered(MAX_CONCURRENT_REQUESTS).try_all(ready).await? {
-                break Ok(());
-            }
-            sleep(self.lease / 30).await;
-        }
-    }
-
-    pub(crate) fn clock(&self) -> Clock { Clock { partition: self.clone(), shown: OnceCell::new() } }
-
     pub(crate) async fn acquire_lease(&self, claim: Uuid) -> Result<LeaseGuard, StateFailure> {
         let (lease, held) = (self.lease_of(claim), Term::new(self.lease));
-        let (term, lock, version) = match self.store.locks() {
-            Some(locks) => (Term { lasts: Duration::MAX, ..held }, Some(locks.lock(lease.path()).await?), None),
+        let (term, lock, version) = match self.store.lock(lease.path()).await? {
+            Some(lock) => (Term { lasts: Duration::MAX, ..held }, Some(lock), None),
             None => (held, None, Some(lease.write(None, &Written::new(&self.lease)).await?.ok_or_else(|| self.ended())?)),
         };
         let fence = Fence { partition: self.clone(), claim, validity: watch::Sender::new(Some(Validity { term, is_open: false })) };

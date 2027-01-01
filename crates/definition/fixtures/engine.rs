@@ -13,7 +13,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
-use crate::protocol::{Action, Answer, Detail, Isolation, Message, Operation, Part, Request, Subject, Values};
+use crate::protocol::{Action, Answer, Detail, Message, Operation, Part, Request, Subject, Values};
 use crate::{FailureClass, FixtureError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -26,7 +26,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub(crate) async fn acquire(&self, subject: Subject, instance: Isolation) -> Result<Lease, FixtureError> {
+    pub(crate) async fn acquire(&self, subject: Subject, instance: &'static str) -> Result<Lease, FixtureError> {
         let unstarted = |source: io::Error| FixtureError::new(FailureClass::Refused, format_args!("could not start `{}`: {source}", self.executable.display()));
         let app = if let Subject::App(name) = subject { Some(name) } else { None };
         let calls = self.start().map_err(unstarted)?;
@@ -59,7 +59,7 @@ impl Default for Engine {
 }
 
 #[derive(Clone)]
-#[expect(unnameable_types, reason = "closes `Selection`, as restricting a trait needs nightly Rust")]
+#[expect(unnameable_types, reason = "closes `Isolation` and `Selection`, as restricting a trait needs nightly Rust")]
 pub struct Lease {
     calls: mpsc::Sender<Call>,
     handle: u64,

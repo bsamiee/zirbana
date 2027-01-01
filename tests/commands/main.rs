@@ -9,7 +9,6 @@ use std::io::{self, PipeWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use jiff::Timestamp;
 use rustix::fs::{CWD, Mode, mkfifoat};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -28,7 +27,8 @@ use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::requests::OperationResult;
 use zirbana_deployment::state::{Claim, ClaimStore, Snapshot};
 use zirbana_monitoring::probes::ProbeIdentity;
-use zirbana_state::{Files, Holder, Scope};
+use zirbana_state::{Files, Scope};
+use zirbana_state_tests::holder;
 
 use self::commands::{Invocation, Running, Variant};
 
@@ -142,10 +142,7 @@ impl Project {
         })
     }
 
-    async fn claim(&self, environment: &str) -> Outcome<Claim> {
-        let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana".to_owned(), command: "up".to_owned(), started: Timestamp::now() };
-        Ok(self.store(environment)?.open(&environment.parse()?, Scope::everything(), &holder).await?)
-    }
+    async fn claim(&self, environment: &str) -> Outcome<Claim> { Ok(self.store(environment)?.open(&environment.parse()?, Scope::everything(), &holder("ann")).await?) }
 
     async fn update_state(&self, environment: &str, change: impl FnOnce(&mut Snapshot)) -> Outcome {
         let claim = self.claim(environment).await?;

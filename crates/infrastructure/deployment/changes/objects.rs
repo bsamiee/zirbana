@@ -2,9 +2,11 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use zirbana::reference::Origin;
-use zirbana_accounts::{Lookup, ObjectReference, Observation, ProviderError, Resource, Supplier};
+use zirbana_accounts::{Act, Lookup, ObjectReference, Observation, ProviderError, Refusal, Resource, Supplier};
 use zirbana_provisioning::execution::Step;
+use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::record::Request;
 use zirbana_provisioning::{resources, supplier};
 
 use crate::DeploymentError;
@@ -31,6 +33,14 @@ pub(crate) async fn find_supplied<T: Resource>(supplier: &dyn Supplier<T>, recor
     }
 }
 
+pub(crate) fn surviving<T>(found: Result<Option<T>, DeploymentError>, request: Option<&Request<Infrastructure>>) -> Result<Option<T>, DeploymentError> {
+    let is_removed = request.is_some_and(|request| request.action == Action::Remove && request.is_open() && request.orders.iter().any(|order| order.act != Act::Change));
+    match found {
+        Err(error) if is_removed && matches!(error.only().and_then(ProviderError::refusal), Some(Refusal::Replaced | Refusal::Foreign)) => Ok(None),
+        found => found,
+    }
+}
+
 pub(crate) fn review<T>(origin: &Origin, recorded: Option<&ObjectReference>, found: &Observation<T>, differing: impl IntoIterator<Item = String>) -> Result<BTreeSet<String>, String> {
     let differing = differing.into_iter().collect::<BTreeSet<_>>();
     let refusal = match origin {
@@ -50,12 +60,15 @@ impl Snapshot {
         &self,
         supplier: &dyn Supplier<T>,
         declared: &Origin,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
-        create: impl AsyncFnOnce(&mut Step<'_, Infrastructure, DeploymentError>) -> Result<(ObjectReference, Observation<T>), DeploymentError>,
+        step: &mut Step<'_, Infrastructure>,
+        create: impl AsyncFnOnce(&mut Step<'_, Infrastructure>) -> Result<(ObjectReference, Observation<T>), DeploymentError>,
         change: impl FnOnce(&Observation<T>) -> Result<Option<T::Change<'input>>, DeploymentError>,
     ) -> Result<(ObjectReference, Observation<T>), DeploymentError> {
         let current = self.acquired(&step.change.address, declared, Some(supplier.provider()))?;
-        let (object, found) = step.obtain(supplier, &native_origin(declared), current, create).await?;
+        let (object, found) = match step.obtain(supplier, &native_origin(declared), current).await? {
+            Some(taken) => taken,
+            None => create(step).await?,
+        };
         let found = match change(&found)?.filter(|_| object.owner.is_some()) {
             Some(change) => step.change(supplier, &object, change, None).await?,
             None => found,
@@ -65,7 +78,7 @@ impl Snapshot {
 }
 
 pub(crate) fn acquired<K: resources::Resource<Infrastructure, Outputs = Supplied<Details>>, Details>(
-    step: &Step<'_, Infrastructure, DeploymentError>,
+    step: &Step<'_, Infrastructure>,
     object: ObjectReference,
     origin: &Origin,
     details: Details,
@@ -73,7 +86,6 @@ pub(crate) fn acquired<K: resources::Resource<Infrastructure, Outputs = Supplied
     Outputs::of::<K>(Supplied::new(step.record.outputs_of::<K>(), object, origin, details))
 }
 
-pub(crate) async fn withdraw<T: Resource>(step: &mut Step<'_, Infrastructure, DeploymentError>, supplier: &dyn Supplier<T>, object: &ObjectReference, is_adopted: bool) -> Result<(), DeploymentError> {
-    let withdrawn = if is_adopted { step.release(supplier, object).await } else { step.remove(supplier, object).await };
-    Ok(withdrawn?)
+pub(crate) async fn withdraw<T: Resource>(step: &mut Step<'_, Infrastructure>, supplier: &dyn Supplier<T>, object: &ObjectReference, is_adopted: bool) -> Result<(), DeploymentError> {
+    if is_adopted { step.release(supplier, object).await } else { step.remove(supplier, object).await }
 }

@@ -7,31 +7,25 @@ internal static class Leases
     public static async Task<object> UseAsync(string folder)
     {
         Resource<RelationalDatabaseConnection> database = new("shop", "resource", "ZIRBANA_DB", RelationalDatabaseConnection.Read, """{"postgres":{"extensions":["pg_trgm"]}}""");
-        Engine engine = new() { Directory = folder, Executable = "node" };
-        return new[] { await LeaseAsync(crashes: true), await LeaseAsync(crashes: false) };
-
-        async Task<object> LeaseAsync(bool crashes)
+        try
         {
-            try
-            {
-                await using OwnFixture fixture = await engine.OwnFixtureAsync([database]);
-                RelationalDatabaseConnection leased = fixture[database];
-                if (crashes) await fixture.CrashAsync();
-                await fixture.ReleaseAsync();
-                return new { database = leased.Database, port = leased.Port, variables = fixture.Variables };
-            }
-            catch (FixtureException error)
-            {
-                return new { code = error.Code, data = error.Class is { } asked ? new { @class = asked.Word } : (object?)error.Field };
-            }
-            catch (ResourceException)
-            {
-                return "unreadable";
-            }
-            catch (EngineException)
-            {
-                return "ended";
-            }
+            await using OwnFixture fixture = await new Engine { Directory = folder, Executable = "node" }.OwnFixtureAsync([database]);
+            RelationalDatabaseConnection leased = fixture[database];
+            await fixture.CrashAsync();
+            await fixture.ReleaseAsync();
+            return new { database = leased.Database, port = leased.Port, variables = fixture.Variables };
+        }
+        catch (FixtureException error)
+        {
+            return new { code = error.Code, data = error.Class is { } asked ? new { @class = asked.Word } : (object?)error.Field };
+        }
+        catch (Exception error) when (error is ResourceException or EngineException { ExitStatus: null })
+        {
+            return "unreadable";
+        }
+        catch (EngineException error) when (error.ExitStatus is { ExitCode: not 0 })
+        {
+            return "ended";
         }
     }
 

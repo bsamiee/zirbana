@@ -112,12 +112,10 @@ impl Client {
         Ok(Routing(networks.chain(routes?.into_iter().map(|record| RouteSet { routers: vec![record.router.clone()], records: vec![record], network: None })).collect()))
     }
 
-    pub(super) async fn change_routes(&self, observation: &Observation<Peer>, change: &BTreeMap<IpNet, bool>) -> Result<Operation, ProviderError> {
+    pub(super) async fn change_routes(&self, observation: &Observation<Peer>, desired: &BTreeSet<IpNet>) -> Result<Operation, ProviderError> {
         let (peer, groups) = (observation.identity.id.as_str(), &observation.observed.groups);
         let routing = self.routing().await?;
-        let current = routing.through(peer, groups);
-        let desired = current.after(change).map_err(|reason| PROVIDER.refuse(peer, reason))?;
-        let missing = &desired - &current.enabled;
+        let missing = desired - &routing.through(peer, groups).enabled;
         let (withdrawn, others): (Vec<_>, Vec<_>) =
             routing.routes().partition(|(range, set, record)| !desired.contains(range) && record.router.enabled && set.is_enabled_for(peer, groups) == Some(true));
         let shared = withdrawn.iter().find(|(_, set, _)| !set.is_exclusive_to(peer));

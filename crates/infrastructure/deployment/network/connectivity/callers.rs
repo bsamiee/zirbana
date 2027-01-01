@@ -1,10 +1,7 @@
-use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use zirbana::errors::grouped;
 use zirbana::machine::Machine;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Segment};
@@ -15,14 +12,14 @@ use zirbana_reachability::paths::{Encryption, Path, Server, Trust};
 
 use super::Connectivity;
 use super::filesystems::MountPath;
+use crate::errors::failure::report;
 use crate::state::replicas::Member;
 use crate::state::work::servers::HostedServer;
 use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CallerPath<H = Address> {
     pub caller: Address,
     pub server: Address,
@@ -62,10 +59,9 @@ impl Connectivity<'_> {
         let is_misled = |(server, path): (&Address, &Path<Address>)| {
             let answering = self.answering_for(server, &is_reported).unwrap_or_default();
             let current = answering.iter().filter_map(|answering| self.hosts.common_paths(&callers, answering).ok()).flatten().flatten().flat_map(|path| path.endpoints);
-            let current = grouped::<_, _, BTreeSet<_>>(current.map(|(name, endpoint)| (name, endpoint.socket)));
-            let sockets = path.endpoints.iter().filter_map(|(name, endpoint)| Some((name, endpoint.socket.as_ref()?)));
-            let mut dialed = sockets.filter(|(_, socket)| !current.is_empty() && socket.address().is_some_and(|address| !address.ip().is_loopback()));
-            dialed.any(|(name, given)| current.get(name).is_none_or(|current| !current.is_empty() && !current.contains(given)))
+            let current = grouped::<_, _, BTreeSet<_>>(current.map(|(name, endpoint)| (name, endpoint.host.zip(endpoint.port))));
+            let mut dialed = path.endpoints.iter().filter(|(_, given)| !current.is_empty() && given.address().is_some_and(|address| !address.ip().is_loopback()));
+            dialed.any(|(name, given)| current.get(name).is_none_or(|current| !current.is_empty() && !current.iter().any(|(host, port)| given.socket() == Some((host, *port)))))
         };
         match bound {
             Some((bound, on)) if !self.addresses(on).is_subset(bound) => Some(Relocation::Own),
@@ -99,10 +95,7 @@ impl Connectivity<'_> {
         let instance = self.placement.resources.instances.iter().find(|instance| self.services().address(instance.name()) == *server)?;
         let members = if self.state.replication(instance.name()).is_some() { instance.hosting.machines().collect_vec() } else { self.state.writer_of(instance).into_iter().collect() };
         let located = members.iter().all(|member| is_reported(member)).then_some(members)?;
-        let answering = located.into_iter().flat_map(|member| {
-            let [loaded, _] = self.trusts(instance, member);
-            [None, loaded].map(|trust| self.service(instance, member, trust.as_ref()))
-        });
+        let answering = located.into_iter().flat_map(|member| [None, self.loaded(instance, member)].map(|trust| self.service(instance, member, trust.as_ref())));
         Some(answering.collect())
     }
 
@@ -126,7 +119,7 @@ impl Connectivity<'_> {
     }
 
     fn copies(&self, process: &Address) -> Vec<(ComputeTarget, Server<Address, EnvironmentAddress>)> {
-        let listening = |on: ComputeTarget| self.machines(&on).into_iter().map(|machine| (on.clone(), self.listening(machine, "copy", NonZero::<u16>::MIN, None))).collect_vec();
+        let listening = |on: ComputeTarget| self.machines(&on).into_iter().map(|machine| (on.clone(), self.listening(machine, None, None))).collect_vec();
         self.declared_targets(process).into_iter().flat_map(listening).collect()
     }
 

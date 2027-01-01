@@ -57,10 +57,6 @@ impl HttpConnector for Peer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn asked<'request>(request: &'request Request<Bytes>, name: &str) -> Option<&'request str> {
-    request.uri().query().unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix(name)).map(|value| value.trim_start_matches('='))
-}
-
 fn client(answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'static) -> SharedHttpClient {
     let peer = SharedHttpConnector::new(Peer(Arc::new(answer)));
     http_client_fn(move |_, _| peer.clone())

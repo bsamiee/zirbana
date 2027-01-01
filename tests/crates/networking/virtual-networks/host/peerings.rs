@@ -28,7 +28,7 @@ fn pair() -> Outcome<[(&'static str, NetworkSpec); 2]> {
 fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Outcome {
     on_aws(moto()?, async |_, _, networks| {
         let [(_, shop), warehouse] = pair()?;
-        let peered = topology(networks, [("shop", shop.clone()), warehouse.clone()])?;
+        let peered = topology(networks, [("shop", shop.clone()), warehouse.clone()]);
         let observed = peered.reconcile(None, WITHIN).await?;
         let of = |part, network: &str| ResourceKey { part, network: network.to_owned() };
         let [opened, accepted] = [("shop", "warehouse"), ("warehouse", "shop")].map(|(network, peer)| observed.get(&of(Part::Peering(peer.to_owned()), network)));
@@ -41,9 +41,9 @@ fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Outcome
             assert_eq!(peered.changes(network, &observed)?, [], "a settled {network} needs no change");
         }
 
-        let public = topology(networks, [("shop", opening(&shop, &[])), warehouse.clone()])?;
+        let public = topology(networks, [("shop", opening(&shop, &[])), warehouse.clone()]);
         public.reconcile(Some(&peered), WITHIN).await?;
-        let apart = topology(networks, [("shop", NetworkSpec { peers: BTreeSet::new(), ..opening(&shop, &[]) }), warehouse])?;
+        let apart = topology(networks, [("shop", NetworkSpec { peers: BTreeSet::new(), ..opening(&shop, &[]) }), warehouse]);
         let settled = apart.reconcile(Some(&public), WITHIN).await?;
         assert_eq!(apart.changes("shop", &settled)?, [], "its own table still reaches the internet after the peering leaves");
         let left = networks.discover().try_filter(|found| ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
@@ -62,7 +62,7 @@ fn a_peering_that_fails_tells_its_reason_and_stands_in_no_removal() -> Outcome {
         Some(answered.boxed())
     });
     on_aws(failing, async |_, client, networks| {
-        let peered = topology(networks, pair()?)?;
+        let peered = topology(networks, pair()?);
         let refused = Report::new(peered.reconcile(None, WITHIN).await.err().ok_or("a failed peering settles")?).to_string();
         let native = client.describe_vpc_peering_connections().send().await?;
         let reason = native.vpc_peering_connections().first().and_then(|peering| peering.status()).and_then(|status| status.message()).ok_or("the cloud gives no reason")?;

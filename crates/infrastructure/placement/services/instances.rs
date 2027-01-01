@@ -4,9 +4,11 @@ use std::collections::BTreeSet;
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::errors::{Refusal, Site, Subject, grouped};
+use zirbana::declaration::Lookup;
+use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::hosting::{self, Place, SelfHostedService, ServiceHost, ServiceKind};
-use zirbana::{names::Name, values::View};
+use zirbana::reference::Address;
+use zirbana::{View, names::Name};
 
 use super::requests::{RequestedShare, requested};
 use super::{Hosting, Instance, NativeNames};
@@ -22,39 +24,31 @@ enum Precedence {
     Category(usize),
 }
 
-#[derive(Clone, Copy)]
-struct Service<'definition> {
-    category: ServiceKind,
-    declaration: Option<&'definition hosting::Instance> = None,
-}
-
-impl Service<'_> {
-    fn major(self) -> Option<NonZero<u16>> { self.declaration.and_then(|declaration| declaration.major) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn instances<Members>(
     view: &View<'_>,
     native: &NativeNames,
     copies: impl Fn(&Name, &Name) -> usize,
-    members: impl Fn(&Subject, Option<&Place>, Copies) -> Result<Members, Refusal>,
+    members: impl Fn(&Address, Option<&Place>, Copies) -> Result<Members, Refusal>,
 ) -> (Vec<Instance<Hosting<Members>>>, Vec<Refusal>) {
     let (environment, root) = (view.environment, view.site());
     let (selected, refused) = Instance::requested(requested(view, native, copies), &environment.instances, native);
+    let declared = |instance: &Instance<ServiceKind>| instance.declared.as_ref().and_then(|id| environment.instances.find(id));
     let replaced = environment.self_hosted.iter().filter_map(|&service| {
         let served = selected.iter().filter(|instance| ServiceEngine::from(service).serves(instance.category));
-        let offerings = served.map(|Instance { hosting, .. }| view.service_host(hosting.category, hosting.declaration).try_as_provider()).collect::<Option<Vec<_>>>()?;
+        let offerings = served.map(|instance| view.service_host(instance.hosting, declared(instance)).try_as_provider()).collect::<Option<Vec<_>>>()?;
         Some(root.key("selfHosted").refuse(format!("{} serves in place of `{service}`", offerings.first()?)))
     });
     let refused = refused.into_iter().chain(replaced).collect_vec();
     let hosted = selected.into_iter().map(|instance| {
-        let (at, Service { category, declaration }) = (instance.site(&root.subject), instance.hosting);
-        let hosting = match view.service_host(category, declaration) {
-            ServiceHost::Provider(offering) => Hosting::Provider { offering: offering.clone(), major: instance.hosting.major() },
+        let (at, declaration) = (instance.site(&root.subject), declared(&instance));
+        let major = declaration.and_then(|declaration| declaration.major);
+        let hosting = match view.service_host(instance.hosting, declaration) {
+            ServiceHost::Provider(offering) => Hosting::Provider { offering: offering.clone(), major },
             ServiceHost::Machines(rule) => {
-                let engine = Validated::from(instance.engine(&environment.self_hosted, &at));
-                let copies = declaration.and_then(|declaration| declaration.standbys).map_or(Copies::ONE, |standbys| Copies::Apart(standbys.servers()));
+                let engine = Validated::from(instance.engine(&environment.self_hosted, major, &at));
+                let copies = declaration.and_then(|declaration| declaration.standbys).map_or(Copies::ONE, |standbys| Copies::exactly(standbys.servers(), true));
                 engine.map2(members(&at.subject, rule, copies).into(), Hosting::self_hosted).ok()?
             }
         };
@@ -94,12 +88,12 @@ impl RequestedShare {
     }
 }
 
-impl<'definition> Instance<Service<'definition>> {
-    fn requested(requests: Vec<RequestedShare>, declarations: &'definition [hosting::Instance], native: &NativeNames) -> (Vec<Self>, Vec<Refusal>) {
+impl Instance<ServiceKind> {
+    fn requested(requests: Vec<RequestedShare>, declarations: &[hosting::Instance], native: &NativeNames) -> (Vec<Self>, Vec<Refusal>) {
         let chosen = requests.into_iter().map(|request| request.declared_instance(declarations).map(|instance| (instance, request)));
         let (chosen, refused): (Vec<_>, Vec<_>) = chosen.partition_result();
         let (undeclared, served): (Vec<_>, Vec<_>) = chosen.into_iter().partition_map(|(instance, RequestedShare { category, share, .. })| match instance {
-            None => Either::Left(Self { name: native.server(&share.owner, category.server()), category: category.server(), shares: vec![share], hosting: Service { category, .. }, .. }),
+            None => Either::Left(Self { name: native.server(&share.owner, category.server()), category: category.server(), shares: vec![share], hosting: category, .. }),
             Some(instance) => Either::Right((&instance.id, [share])),
         });
         let mut served = grouped::<_, _, Vec<_>>(served);
@@ -110,7 +104,7 @@ impl<'definition> Instance<Service<'definition>> {
                 declared: Some(declaration.id.clone()),
                 category: category.server(),
                 shares: served.remove(&declaration.id).unwrap_or_default(),
-                hosting: Service { category, declaration: Some(declaration) },
+                hosting: category,
                 memory: declaration.memory,
                 cpus: declaration.cpus,
                 volume: declaration.volume.clone(),
@@ -120,15 +114,15 @@ impl<'definition> Instance<Service<'definition>> {
         let instances = undeclared.into_iter().chain(declared).collect_vec();
         let names = instances.iter().map(|instance| &instance.name).collect::<BTreeSet<_>>();
         let retained = native.retained.iter().filter(|(name, _)| !names.contains(name));
-        let retained = retained.map(|(name, &category)| Self { name: name.clone(), category: category.server(), hosting: Service { category, .. }, .. }).collect_vec();
+        let retained = retained.map(|(name, &category)| Self { name: name.clone(), category: category.server(), hosting: category, .. }).collect_vec();
         let instances = instances.into_iter().chain(retained).sorted_by(|left, right| (left.category, &left.declared).cmp(&(right.category, &right.declared)));
         (instances.collect(), refused)
     }
 
-    fn engine(&self, selected: &BTreeSet<SelfHostedService>, at: &Site) -> Result<ServiceEngine, Refusal> {
+    fn engine(&self, selected: &BTreeSet<SelfHostedService>, major: Option<NonZero<u16>>, at: &Site) -> Result<ServiceEngine, Refusal> {
         let selected = selected.iter().copied().map(ServiceEngine::from).find(|engine| engine.serves(self.category));
         let engine = selected.or_else(|| interface(self.category).engine).ok_or_else(|| at.clone().refuse(format!("no server supplies {}", self.category)))?;
-        let unavailable = self.hosting.major().filter(|major| *major != engine.major());
+        let unavailable = major.filter(|major| *major != engine.major());
         unavailable.map_or(Ok(engine), |major| Err(at.key("major").refuse(format!("{engine} {major} is unavailable. The catalog uses {}", engine.major()))))
     }
 }

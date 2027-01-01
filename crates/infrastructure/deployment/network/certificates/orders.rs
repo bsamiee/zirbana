@@ -14,67 +14,68 @@ use zirbana_dns::challenges::ChallengeLocation;
 use zirbana_dns::name_servers::resolver;
 use zirbana_dns::{Progress, ZoneClient};
 use zirbana_provisioning::execution::Step;
-use zirbana_provisioning::procedure::{Cause, Next, Obstacle, Undo, Until};
+use zirbana_provisioning::procedure::{Next, Obstacle, Until};
 use zirbana_provisioning::resources::Resource;
 
-use super::{Alias, Enrollment};
+use super::Enrollment;
 use crate::errors::refused;
 use crate::host::ownership;
+use crate::notes::Alias;
 use crate::state::work::Infrastructure;
-use crate::state::work::certificates::{CertificateRequest, Issuer, KeyMaterial, OrderOutcome, OrderProgress, Proof};
+use crate::state::work::certificates::{CertificateRequest, Issuer, KeyMaterial, OrderOutcome, OrderProgress, OrderStage, Proof};
 use crate::{DeploymentError, FailureClass};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Enrollment<'_> {
-    pub(super) async fn order(&self, names: Option<&NEBTreeSet<SubjectName>>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Certificate, DeploymentError> {
+    pub(super) async fn order(&self, names: Option<&NEBTreeSet<SubjectName>>, step: &mut Step<'_, Infrastructure>) -> Result<Certificate, DeploymentError> {
         let request = names.map(|names| self.request(names, step)).transpose()?;
-        let first = OrderProgress { order: request.clone(), outcome: request.is_none().then_some(OrderOutcome::Obsolete), .. };
+        let first = OrderProgress { stage: request.clone().map_or(OrderStage::Ending(OrderOutcome::Obsolete), OrderStage::Ordering), .. };
         if step.request.secrets().is_none() {
             let key = PrivateKey::generate()?;
             step.keep_secrets(CertificateRequest::into_secrets(KeyMaterial::Ordered(key))).await?;
         }
-        step.proceed(first, async |step, progress| self.advance(step, progress, request.as_ref()).await, undone).await
+        step.proceed(first, async |step, progress| self.advance(step, progress, request.as_ref()).await).await
     }
 
-    fn request(&self, names: &NEBTreeSet<SubjectName>, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Order, DeploymentError> {
+    fn request(&self, names: &NEBTreeSet<SubjectName>, step: &Step<'_, Infrastructure>) -> Result<Order, DeploymentError> {
         let address = &step.change.address;
         let Some(CertificateRequest { issuer: Issuer::Public { profile, .. } }) = step.change.work_of::<CertificateRequest>() else { return Err(refused(address, "asks no public authority")) };
         let names = names.clone().into_nonempty_iter().map(|name| match name {
             SubjectName::Dns(domain) => Ok(domain),
             SubjectName::Ip(ip) => Err(refused(address, format!("names {ip}, and a record in DNS proves no address"))),
         });
-        Ok(Order { names: names.collect::<Result<_, _>>()?, profile: profile.as_ref().map(ToString::to_string), replaces: self.replaced(step), .. })
+        let is_replacing = self.claimed.state().work_of::<CertificateRequest>(address).is_some_and(|former| former.issuer.is_public());
+        let former = step.record.secrets_of::<CertificateRequest>().filter(|_| is_replacing).and_then(KeyMaterial::try_as_issued_ref);
+        let replaces = former.and_then(|certificate| CertificateId::try_from(certificate).ok());
+        Ok(Order { names: names.collect::<Result<_, _>>()?, profile: profile.as_ref().map(ToString::to_string), replaces, .. })
     }
 
-    fn replaced(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Option<CertificateId> {
-        let state = self.claimed.state();
-        let CertificateRequest { issuer: Issuer::Public { .. } } = state.work_of::<CertificateRequest>(&step.change.address)? else { return None };
-        CertificateId::try_from(step.record.secrets_of::<CertificateRequest>()?.try_as_issued_ref()?).ok()
-    }
-
-    async fn advance(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, progress: OrderProgress, request: Option<&Order>) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
+    async fn advance(&self, step: &mut Step<'_, Infrastructure>, progress: OrderProgress, request: Option<&Order>) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
         if let Some(until) = progress.not_before.filter(|until| *until > Timestamp::now()) {
             return Ok(waiting(step, progress, Some(until), "it goes on once the pause its last answer asked for is over"));
         }
         let material = step.request.secrets_of::<CertificateRequest>().cloned();
-        let order = progress.order.clone().filter(|order| request.is_some_and(|request| request.names == order.names));
-        match (progress.outcome.clone(), material, order) {
-            (None, Some(KeyMaterial::Issued(_)), _) => Ok(Next::Stage(progress.ended(OrderOutcome::Issued))),
-            (None, _, None) => Ok(Next::Stage(progress.ended(OrderOutcome::Obsolete))),
+        let is_requested = |order: &Order| request.is_some_and(|request| request.names == order.names);
+        match (progress.stage.clone(), material) {
+            (OrderStage::Ordering(_), Some(KeyMaterial::Issued(_))) => Ok(Next::Stage(progress.ended(OrderOutcome::Issued))),
+            (OrderStage::Ordering(order), _) if !is_requested(&order) => Ok(Next::Stage(progress.ended(OrderOutcome::Obsolete))),
             _ if !progress.is_published() => self.publish(step, progress).await,
-            (None, Some(KeyMaterial::Ordered(key)), Some(order)) => self.ask(step, progress, &order, &key).await,
-            (Some(OrderOutcome::Issued), Some(KeyMaterial::Issued(certificate)), _) => Ok(Next::Complete(certificate)),
-            (None, None, Some(_)) | (Some(OrderOutcome::Issued), ..) => Err(refused(&step.change.address, "records an order without its key, or an issued certificate that it does not hold")),
-            (Some(OrderOutcome::Obsolete), ..) if let Some(request) = request => Ok(Next::Stage(OrderProgress { order: Some(request.clone()), .. })),
-            (Some(OrderOutcome::Obsolete), ..) => Ok(Next::Undone { reason: "nothing in the definition answers with this certificate any more".to_owned() }),
-            (Some(OrderOutcome::Refused(reason)), ..) => Ok(Next::Undone { reason }),
+            (OrderStage::Ordering(order), Some(KeyMaterial::Ordered(key))) => self.ask(step, progress, &order, &key).await,
+            (OrderStage::Ending(OrderOutcome::Issued), Some(KeyMaterial::Issued(certificate))) => Ok(Next::Complete(certificate)),
+            (OrderStage::Ordering(_), None) | (OrderStage::Ending(OrderOutcome::Issued), _) =>
+                Err(refused(&step.change.address, "records an order without its key, or an issued certificate that it does not hold")),
+            (OrderStage::Ending(OrderOutcome::Obsolete), _) => Ok(match request {
+                Some(request) => Next::Stage(OrderProgress { stage: OrderStage::Ordering(request.clone()), .. }),
+                None => Next::Undone { reason: "nothing in the definition answers with this certificate any more".to_owned() },
+            }),
+            (OrderStage::Ending(OrderOutcome::Refused(reason)), _) => Ok(Next::Undone { reason }),
         }
     }
 
     // --- [AUTHORITY]
 
-    async fn ask(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, progress: OrderProgress, order: &Order, key: &PrivateKey) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
+    async fn ask(&self, step: &mut Step<'_, Infrastructure>, progress: OrderProgress, order: &Order, key: &PrivateKey) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
         const PAUSE: SignedDuration = SignedDuration::from_mins(1);
         let unplaced = order.names.iter().filter(|_| order.url.is_none());
         let located = join_all(unplaced.map(async |domain| self.located(domain, step).await.err())).await;
@@ -84,7 +85,7 @@ impl Enrollment<'_> {
         let account = self.account().await?;
         Ok(match step.perform(account.advance(order, key, Duration::ZERO)).await? {
             Ok(acme::Progress::Next(order)) => match self.proofs(&order, step).await {
-                Ok(proofs) => Next::Stage(OrderProgress { order: Some(order), proofs, .. }),
+                Ok(proofs) => Next::Stage(OrderProgress { stage: OrderStage::Ordering(order), proofs, .. }),
                 Err(obstacle) => return obstacle.at(progress),
             },
             Ok(acme::Progress::Wait { until }) => waiting(step, progress, until, "the authority is still working on it"),
@@ -100,7 +101,7 @@ impl Enrollment<'_> {
 
     // --- [PROOFS]
 
-    async fn located(&self, domain: &Domain, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(&DnsZone, ZoneClient, ChallengeLocation), Obstacle<DeploymentError>> {
+    async fn located(&self, domain: &Domain, step: &Step<'_, Infrastructure>) -> Result<(&DnsZone, ZoneClient, ChallengeLocation), Obstacle<DeploymentError>> {
         let record = domain.validation_name();
         let mut proven = self.claimed.issuances().filter_map(|(hostname, issuance)| match issuance {
             Issuance::Dns(_, zone) => hostname.as_ref().parse::<Domain>().is_ok_and(|own| own.validation_name() == record).then_some(zone),
@@ -120,7 +121,7 @@ impl Enrollment<'_> {
         }
     }
 
-    async fn proofs(&self, order: &Order, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Vec<Proof>, Obstacle<DeploymentError>> {
+    async fn proofs(&self, order: &Order, step: &Step<'_, Infrastructure>) -> Result<Vec<Proof>, Obstacle<DeploymentError>> {
         let owner = ownership::owner(&self.claimed.project);
         let publishing = order.proofs.iter().map(async |(domain, values)| {
             let (declared, zone, location) = self.located(domain, step).await?;
@@ -129,7 +130,7 @@ impl Enrollment<'_> {
         join_all(publishing).await.into_iter().collect()
     }
 
-    async fn publish(&self, step: &Step<'_, Infrastructure, DeploymentError>, progress: OrderProgress) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
+    async fn publish(&self, step: &Step<'_, Infrastructure>, progress: OrderProgress) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
         step.admit().await?;
         let state = self.claimed.claim.current().await?;
         let advancing = progress.proofs.iter().map(async |Proof { declared, publication }| {
@@ -143,12 +144,13 @@ impl Enrollment<'_> {
         let progress = OrderProgress { proofs, ..progress };
         Ok(match advanced.into_iter().collect::<Progress>() {
             Progress::Wait { after, reason, .. } if !progress.is_published() => waiting(step, progress, after.and_then(|after| Timestamp::now().checked_add(after).ok()), Report::new(reason)),
+            Progress::Rejected(reason) => return Err(reason.into()),
             Progress::Wait { .. } | Progress::Stage | Progress::Done => Next::Stage(progress),
         })
     }
 }
 
-fn patience(step: &Step<'_, Infrastructure, DeploymentError>, until: Option<Timestamp>) -> Until {
+fn patience(step: &Step<'_, Infrastructure>, until: Option<Timestamp>) -> Until {
     const INTERVAL: SignedDuration = SignedDuration::from_secs(5);
     const PATIENCE: SignedDuration = SignedDuration::from_mins(10);
     let now = Timestamp::now();
@@ -157,7 +159,7 @@ fn patience(step: &Step<'_, Infrastructure, DeploymentError>, until: Option<Time
     if now.duration_since(since) + left <= PATIENCE { Until::After(left.unsigned_abs()) } else { Until::NextRun }
 }
 
-fn waiting(step: &Step<'_, Infrastructure, DeploymentError>, progress: OrderProgress, until: Option<Timestamp>, reason: impl Display) -> Next<OrderProgress, Certificate> {
+fn waiting(step: &Step<'_, Infrastructure>, progress: OrderProgress, until: Option<Timestamp>, reason: impl Display) -> Next<OrderProgress, Certificate> {
     Next::Wait { stage: OrderProgress { not_before: until, ..progress }, until: patience(step, until), reason: reason.to_string() }
 }
 
@@ -165,14 +167,5 @@ fn joined(one: Obstacle<DeploymentError>, other: Obstacle<DeploymentError>) -> O
     match (one, other) {
         (Obstacle::Wait { until, reason }, Obstacle::Wait { until: next, reason: more }) => Obstacle::wait(if until == Until::Action { until } else { next }, format_args!("{reason}\n{more}")),
         (failure @ Obstacle::Failure(_), _) | (_, failure @ Obstacle::Failure(_)) => failure,
-    }
-}
-
-fn undone(progress: OrderProgress, cause: Cause<'_, DeploymentError>) -> Undo<OrderProgress> {
-    match cause {
-        Cause::Failed(error) if !matches!(error.class(), FailureClass::Refused | FailureClass::Defect) => Undo::Irreversible,
-        _ if progress.outcome.is_some() => Undo::Stage(progress),
-        _ if progress.proofs.is_empty() => Undo::Nothing,
-        _ => Undo::Stage(progress.ended(OrderOutcome::Refused(cause.to_string()))),
     }
 }

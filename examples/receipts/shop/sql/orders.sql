@@ -1,5 +1,7 @@
-CREATE TABLE public.orders (
-    id text PRIMARY KEY,
-    cents bigint NOT NULL,
+-- --- [TYPES] ---------------------------------------------------------------------------
+
+create table public.orders (
+    id text primary key,
+    cents bigint not null,
     receipt uuid
 );

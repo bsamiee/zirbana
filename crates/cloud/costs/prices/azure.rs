@@ -42,8 +42,8 @@ impl PriceList for RetailPrices {
         });
         let meters = meters.try_collect::<Vec<_>>().await?;
         let effective = meters.into_iter().filter(|meter| meter.effective_start_date.is_none_or(|start| day(start) <= on));
-        let effective = effective.sorted_unstable_by(|left, right| (left.identity(), left.effective_start_date).cmp(&(right.identity(), right.effective_start_date))).collect_vec();
-        let versions = effective.chunk_by(|left, right| left.identity() == right.identity());
+        let effective = effective.sorted_unstable_by(|left, right| (left.identity(), left.effective_start_date).cmp(&(right.identity(), right.effective_start_date)));
+        let versions = effective.as_slice().chunk_by(|left, right| left.identity() == right.identity());
         let current = versions.filter_map(|versions| versions.chunk_by(|left, right| left.effective_start_date == right.effective_start_date).next_back());
         Ok(current.filter_map(product).collect())
     }

@@ -1,5 +1,5 @@
 use core::error::Error;
-use core::fmt;
+use core::{fmt, iter};
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,18 +7,17 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use globset::{GlobBuilder, GlobSet};
+use globset::{GlobBuilder, GlobMatcher};
 use itertools::Itertools;
 use nodejs_semver::{Range, Version};
 use nonempty_collections::NEVec;
 use oci_spec::image::{Digest, Platform};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_with::{As, DisplayFromStr};
 use zirbana_registry::{PinnedImage, sha256};
 
-use self::recipe::{Inputs, Purpose, Reaction, Recipe};
-use crate::dockerfile::{Command, FileCopy, Instruction, Selection, identity};
+use self::recipe::{Inputs, PUBLIC, Purpose, Reaction, Recipe, from_build};
+use crate::dockerfile::{Instruction, identity};
 use crate::variables::{Variable, VariableError, VariableName};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -37,27 +36,21 @@ mod rust;
 pub enum Ecosystem {
     Node { folder: PathBuf, include_workspace_root: bool = false },
     Python { folder: PathBuf },
-    Rust { folder: PathBuf, binary: Option<String> },
+    Rust { folder: PathBuf, binary: Option<String> = None },
     Dotnet { project: PathBuf },
 }
 
 impl Ecosystem {
-    pub(crate) fn path(&self) -> &Path {
-        match self {
-            Self::Node { folder: path, .. } | Self::Python { folder: path } | Self::Rust { folder: path, .. } | Self::Dotnet { project: path } => path,
-        }
-    }
+    pub(crate) fn folder(&self) -> &Path { if let Self::Dotnet { project } = self { project.parent().unwrap_or(project) } else { self.project().1 } }
+    pub(crate) fn subject(&self, purpose: Purpose) -> (String, Purpose) { (self.project().1.display().to_string(), purpose) }
+    pub(crate) fn role(&self, path: &Path) -> Option<FileRole> { self.project().0.role(path) }
 
-    pub(crate) fn folder(&self) -> &Path { if let Self::Dotnet { project } = self { project.parent().unwrap_or(project) } else { self.path() } }
-    pub(crate) fn subject(&self, purpose: Purpose) -> (String, Purpose) { (self.path().display().to_string(), purpose) }
-    pub(crate) fn role(&self, path: &Path) -> Option<FileRole> { self.language().role(path) }
-
-    fn language(&self) -> &'static Language {
+    fn project(&self) -> (&'static Language, &Path) {
         match self {
-            Self::Node { .. } => &node::LANGUAGE,
-            Self::Python { .. } => &python::LANGUAGE,
-            Self::Rust { .. } => &rust::LANGUAGE,
-            Self::Dotnet { .. } => &dotnet::LANGUAGE,
+            Self::Node { folder, .. } => (&node::LANGUAGE, folder),
+            Self::Python { folder } => (&python::LANGUAGE, folder),
+            Self::Rust { folder, .. } => (&rust::LANGUAGE, folder),
+            Self::Dotnet { project } => (&dotnet::LANGUAGE, project),
         }
     }
 }
@@ -84,8 +77,8 @@ pub struct Application {
     pub inputs: Option<BTreeSet<PathBuf>> = None,
     pub cache: Vec<PathBuf> = Vec::new(),
     pub variables: BTreeMap<VariableName, Variable> = BTreeMap::new(),
-    pub images: Option<Box<BaseImages>> = None,
-    pub packages: SystemPackages = SystemPackages { .. },
+    pub images: Option<Box<Stages<PinnedImage>>> = None,
+    pub packages: Stages<BTreeSet<String>> = Stages { builder: BTreeSet::new(), runtime: BTreeSet::new() },
 }
 
 impl Application {
@@ -96,29 +89,26 @@ impl Application {
         };
         let folder = in_repository(&join_within("", self.ecosystem.folder())?);
         Ok(match &self.static_files {
-            Some(served) => recipe.serving(self, &folder, served)?,
-            None => Recipe { folder: Some(folder), ..recipe },
+            Some(served) => {
+                let served = from_build(&join(recipe.output.unwrap_or(&folder), &join_within("", served)?), PUBLIC);
+                let packaging = if recipe.build.instructions.is_empty() { recipe.packaging } else { Vec::new() };
+                Recipe { packaging, environment: Vec::new(), files: Some(vec![served]), ..recipe }
+            }
+            None => Recipe { environment: iter::chain(recipe.environment, [Instruction::folder(&folder)]).collect(), ..recipe },
         })
     }
 
     fn read<'files>(&'files self, purpose: Purpose, files: &'files BTreeMap<String, Vec<u8>>) -> Result<Reading<'files>, EcosystemError> {
-        (self.ecosystem.language().read)(Project::new(self, purpose, files)?)
+        (self.ecosystem.project().0.read)(Project::new(self, purpose, files)?)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaseImages {
-    pub builder: PinnedImage,
-    pub runtime: PinnedImage,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SystemPackages {
-    pub builder: BTreeSet<String> = BTreeSet::new(),
-    pub runtime: BTreeSet<String> = BTreeSet::new(),
+pub struct Stages<T> {
+    pub builder: T,
+    pub runtime: T,
 }
 
-#[serde_with::apply(PinnedImage => #[serde(with = "As::<DisplayFromStr>")], Vec<PinnedImage> => #[serde(with = "As::<Vec<DisplayFromStr>>")])]
 #[derive(Deserialize)]
 struct Images {
     certificates: PinnedImage,
@@ -142,7 +132,7 @@ pub struct Evaluation<'files> {
     pub command: Vec<String>,
     pub secrets: BTreeSet<&'files VariableName> = BTreeSet::new(),
     pub packages: &'files BTreeSet<String> = &BTreeSet::new(),
-    pub subject: Option<(String, Purpose)> = None,
+    pub subject: (String, Purpose) = (String::new(), Purpose::Release),
 }
 
 impl Evaluation<'_> {
@@ -154,7 +144,7 @@ impl Evaluation<'_> {
 
 pub(crate) struct Language {
     projects: &'static [&'static str],
-    roles: LazyLock<(GlobSet, Vec<FileRole>)>,
+    roles: LazyLock<Vec<(FileRole, GlobMatcher)>>,
     runnable: fn(&str, &BTreeMap<String, Vec<u8>>) -> Result<Option<(Application, Option<NEVec<String>>)>, EcosystemError>,
     read: for<'files> fn(Project<'files>) -> Result<Reading<'files>, EcosystemError>,
 }
@@ -169,36 +159,15 @@ impl Language {
     }
 
     pub(crate) fn discover(&self, path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Option<(Application, Option<NEVec<String>>)>, EcosystemError> {
-        let found = (self.runnable)(path, files)?;
-        found.as_ref().map_or(Ok(()), |(application, _)| application.read(Purpose::Release, files).map(drop))?;
-        Ok(found)
+        (self.runnable)(path, files)?.map(|found| found.0.read(Purpose::Release, files).map(drop).map(|()| found)).transpose()
     }
 
-    fn role(&self, path: &Path) -> Option<FileRole> {
-        let (patterns, roles) = &*self.roles;
-        roles.get(*patterns.matches(path).first()?).copied()
-    }
+    fn role(&self, path: &Path) -> Option<FileRole> { self.roles.iter().find(|(_, names)| names.is_match(path)).map(|(role, _)| *role) }
 }
 
 enum Reading<'files> {
     Recipe(Box<Recipe>),
     Evaluation(Evaluation<'files>, Box<dyn FnOnce(&[u8]) -> Result<Recipe, EcosystemError> + Send + 'files>),
-}
-
-impl From<Recipe> for Reading<'_> {
-    fn from(recipe: Recipe) -> Self { Self::Recipe(Box::new(recipe)) }
-}
-
-struct Marker<'files, T> {
-    tool: T,
-    path: &'files str,
-    text: &'files str,
-}
-
-impl<'files, T> Marker<'files, T> {
-    fn read<V, F: Into<Box<dyn Error + Send + Sync>>>(&self, parse: impl FnOnce(&'files str) -> Result<V, F>) -> Result<V, EcosystemError> {
-        parse(self.text).map_err(EcosystemError::malformed(self.path))
-    }
 }
 
 struct Project<'files> {
@@ -207,6 +176,7 @@ struct Project<'files> {
     files: &'files BTreeMap<String, Vec<u8>>,
     path: String,
     root: String = String::new(),
+    lockfile: &'files str = "",
 }
 
 impl<'files> Project<'files> {
@@ -215,10 +185,10 @@ impl<'files> Project<'files> {
             Purpose::Development(Reaction::Reload) if application.static_files.is_some() => Purpose::Development(Reaction::Restart),
             purpose => purpose,
         };
-        Ok(Self { application, purpose, files, path: join_within("", application.ecosystem.path())?, .. })
+        Ok(Self { application, purpose, files, path: join_within("", application.ecosystem.project().1)?, .. })
     }
 
-    fn locked<T: Copy>(self, ranks: &[&[(&'static str, T)]]) -> Result<(Self, Marker<'files, T>), EcosystemError> {
+    fn locked<T: Copy>(self, ranks: &[&[(&'static str, T)]]) -> Result<(Self, T), EcosystemError> {
         let files = self.files;
         let marked = |at: &Path| {
             let present = |&(name, tool): &(&'static str, T)| Some((name, (tool, files.get_key_value(at.join(name).to_str()?)?.0)));
@@ -226,8 +196,8 @@ impl<'files> Project<'files> {
         };
         let nearest = Path::new(&self.path).ancestors().find_map(marked).transpose()?;
         let lockfiles = ranks.iter().flat_map(|rank| rank.iter().map(|&(lockfile, _)| lockfile));
-        let (tool, path) = nearest.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.path), lockfiles: lockfiles.collect() })?;
-        Ok((Self { root: folder(path).to_owned(), ..self }, Marker { tool, path, text: text(path, files)? }))
+        let (tool, lockfile) = nearest.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.path), lockfiles: lockfiles.collect() })?;
+        Ok((Self { root: folder(lockfile).to_owned(), lockfile, ..self }, tool))
     }
 
     fn member(&self) -> Option<&str> { Path::new(&self.path).strip_prefix(&self.root).ok()?.to_str().filter(|member| !member.is_empty()) }
@@ -240,17 +210,22 @@ impl<'files> Project<'files> {
     }
 
     fn images(&self, select: impl FnOnce() -> Result<[&'files PinnedImage; 2], EcosystemError>) -> Result<[&'files PinnedImage; 2], EcosystemError> {
-        self.application.images.as_deref().map_or_else(select, |BaseImages { builder, runtime }| Ok([builder, runtime]))
+        let Application { images, static_files, packages, .. } = self.application;
+        match (images.as_deref(), static_files) {
+            (Some(Stages { builder, runtime }), _) => Ok([builder, runtime]),
+            (None, None) => select(),
+            (None, Some(_)) if packages.runtime.is_empty() => select().map(|[builder, _]| [builder, &IMAGES.static_web_server]),
+            (None, Some(_)) => Err(EcosystemError::StaticPackages),
+        }
     }
 
     fn authorities(&self, bundle: &str) -> Option<Instruction> {
-        let certificates = || FileCopy { from: Some(IMAGES.certificates.reference.whole()), files: Selection::Whole("/etc/ssl/certs/ca-certificates.crt".to_owned()), to: bundle.to_owned() };
-        self.application.images.is_none().then(certificates).map(Instruction::Copy)
+        self.application.images.is_none().then(|| Instruction::copy(Some(&IMAGES.certificates.reference.whole()), "/etc/ssl/certs/ca-certificates.crt", bundle))
     }
 
-    fn command(&self) -> Option<Command> {
+    fn command(&self) -> Option<Vec<String>> {
         let command = self.application.command.as_ref().filter(|_| self.purpose != Purpose::Development(Reaction::Reload))?;
-        Some(Command::Words(command.iter().cloned().collect()))
+        Some(command.iter().cloned().collect())
     }
 
     fn sources<'member>(&self, reached: &BTreeSet<String>, members: impl IntoIterator<Item = &'member str>) -> Result<Inputs, EcosystemError> {
@@ -348,23 +323,22 @@ fn release<K: Ord>(pinned: &'static [PinnedImage], tool: &'static str, stated: O
 
 // --- [MANIFESTS]
 
-pub(crate) fn closure<N: Ord, V, E, Next: IntoIterator<Item = N>>(start: impl IntoIterator<Item = N>, read: impl Fn(&N) -> Result<V, E>, next: impl Fn(&V) -> Next) -> Result<BTreeMap<N, V>, E> {
+pub(crate) fn closure<N: Ord, V, Next: IntoIterator<Item = N>>(start: impl IntoIterator<Item = N>, read: impl Fn(&N) -> V, next: impl Fn(&V) -> Next) -> BTreeMap<N, V> {
     let mut pending = start.into_iter().collect::<Vec<_>>();
     let mut reached = BTreeMap::new();
     while let Some(node) = pending.pop() {
         if let Entry::Vacant(place) = reached.entry(node) {
-            let value = read(place.key())?;
+            let value = read(place.key());
             pending.extend(next(place.insert(value)));
         }
     }
-    Ok(reached)
+    reached
 }
 
 #[expect(clippy::expect_used, reason = "Each language states fixed patterns")]
-fn patterns<const ROLES: usize>(named: [(FileRole, Vec<&'static str>); ROLES]) -> (GlobSet, Vec<FileRole>) {
-    let glob = |(_, names): &(FileRole, Vec<_>)| GlobBuilder::new(&format!("**/{{{}}}", names.iter().format(","))).case_insensitive(true).literal_separator(true).build();
-    let patterns = named.iter().map(glob).collect::<Result<Vec<_>, _>>().and_then(GlobSet::new);
-    (patterns.expect("patterns of file names"), named.into_iter().map(|(role, _)| role).collect())
+fn patterns<const ROLES: usize>(named: [(FileRole, Vec<&'static str>); ROLES]) -> Vec<(FileRole, GlobMatcher)> {
+    let glob = |names: Vec<&str>| GlobBuilder::new(&format!("**/{{{}}}", names.iter().format(","))).case_insensitive(true).literal_separator(true).build();
+    named.map(|(role, names)| (role, glob(names).expect("pattern of file names").compile_matcher())).into()
 }
 
 fn uncontested<T>(folder: &Path, found: impl IntoIterator<Item = (&'static str, T)>) -> Result<Option<T>, EcosystemError> {
@@ -378,13 +352,18 @@ fn text<'files>(path: &str, files: &'files BTreeMap<String, Vec<u8>>) -> Result<
     str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).map_err(EcosystemError::malformed(path))
 }
 
-fn decode<'de, T: Deserialize<'de>>(input: &str, bytes: &'de [u8]) -> Result<T, EcosystemError> {
-    let mut json = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut json).map_err(EcosystemError::malformed(input))?;
-    json.end().map(|()| value).map_err(EcosystemError::malformed(input))
+fn parse<'files, T, E: Into<Box<dyn Error + Send + Sync>>>(path: &str, files: &'files BTreeMap<String, Vec<u8>>, read: impl FnOnce(&'files str) -> Result<T, E>) -> Result<T, EcosystemError> {
+    read(text(path, files)?).map_err(EcosystemError::malformed(path))
 }
 
-fn table<T: DeserializeOwned>(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<T, EcosystemError> { toml::from_str(text(path, files)?).map_err(EcosystemError::malformed(path)) }
+fn table<T: DeserializeOwned>(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<T, EcosystemError> { parse(path, files, toml::from_str) }
+
+fn json<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Box<dyn Error + Send + Sync>> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut json)?;
+    json.end()?;
+    Ok(value)
+}
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

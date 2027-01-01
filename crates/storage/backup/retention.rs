@@ -27,9 +27,10 @@ pub struct Policy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RetainedArchive {
+#[schemars(rename = "RetainedCopy")]
+pub struct RetainedArchive<Stored = Archive> {
     #[serde(flatten)]
-    pub archive: Archive,
+    pub archive: Stored,
     pub need: Need,
 }
 
@@ -144,7 +145,7 @@ impl Repository {
     pub(crate) async fn discard_unfinished(&self, journal: &Journal, idle: Duration) -> Result<Vec<ProviderError>, ProviderError> {
         let before = Timestamp::now().checked_sub(idle).unwrap_or(Timestamp::MIN);
         let is_abandoned = |key: &str, received| received < before && matches!(self.keys.parse(key), Some((_, Item::Archive(uuid))) if journal.reservation(&uuid.into()).is_none());
-        self.store.discard(&self.keys.address(&journal.subject, &""), &is_abandoned, self.concurrency).await
+        self.store.discard(&self.keys.address(&journal.subject, &""), &is_abandoned).await
     }
 
     async fn review<Answer: Future<Output = bool>>(&self, subject: &Subject, keep: Duration, has_ended: impl Fn(Uuid) -> Answer) -> Result<Review, RepositoryError> {

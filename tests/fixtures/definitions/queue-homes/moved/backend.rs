@@ -14,7 +14,7 @@ use crate::parts::{Parts, shared};
 
 fn main() -> Backend {
     let Parts { accounts, store, post, desk, letters, host, index, bound, grants } = Parts::new();
-    let hosted = azure::flexible_server("data-team", "westus2", "accounts", "GeneralPurpose", "Standard_D2s_v3");
+    let hosted = azure::flexible_server("data-team", "westus2", "accounts", "Standard_D2s_v3");
     let server = instance(ResourceKind::Postgres, "accounts").hosted(hosted).serves((&accounts, &letters));
 
     let live = environment("production")

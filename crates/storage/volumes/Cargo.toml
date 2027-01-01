@@ -90,7 +90,6 @@ zirbana-service-manager = { workspace = true, features = ["manager"], optional =
 zirbana-terminal = { workspace = true, optional = true }
 
 [dev-dependencies]
-reqwest.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync"] }

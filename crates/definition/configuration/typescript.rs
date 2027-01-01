@@ -1,14 +1,13 @@
 use core::iter;
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use heck::{AsLowerCamelCase, AsUpperCamelCase};
 use itertools::Itertools;
 use strum::VariantArray;
-use zirbana::resource::connection::{Attributes, Capability, Encoding, Interface};
+use zirbana::resource::connection::{Attributes, Audience, Capability, Encoding, Interface};
 use zirbana_bindings::typescript::{Spelling, documentation, literal, text};
 
-use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Lease, Library, WHOLE, request_words, unions};
+use crate::access::{Access, Entry, Fixtures, Form, LIBRARY, Library, MessageType, WHOLE, request_words, unions};
 use crate::reader::{Files, Language, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -32,14 +31,11 @@ const SPELLING: Spelling = Spelling { json: "object | string | number | bigint |
 
 // --- [FILES]
 
-fn render(file: &Path, access: &Access<'_>) -> Files {
-    let beside = |name: &str, title: &str, source: &str| (file.with_file_name(name), titled(access, title, source));
-    let messages = access.messages.declared().map(|types| beside("messages.ts", "Messages", &SPELLING.declarations(types)));
-    let queries = access.queries.map(queries::render).transpose()?.map(|source| beside("queries.ts", "Queries", &source));
-    let clients = access.clients.as_ref().map(|clients| clients::render(&file.with_file_name("clients.ts"), access, clients)).transpose()?;
-    let is_script = access.language == Language::JavaScript && access.audience == Audience::Browser;
-    let script = is_script.then(|| (file.with_extension("js"), titled(access, "Resources", &script(access))));
-    Ok(iter::once((file.to_owned(), titled(access, "Resources", &reader(access)))).chain(messages).chain(queries).chain(clients.into_iter().flatten()).chain(script).collect())
+fn render(access: &Access<'_>) -> Vec<Files> {
+    let messages = access.messages.declared().map(|types| access.beside("messages.ts", titled(access, "Messages", &SPELLING.declarations(types))));
+    let is_script = access.reader.language == Language::JavaScript && access.audience == Audience::Browser;
+    let script = is_script.then(|| (access.reader.path.with_extension("js"), titled(access, "Resources", &script(access))));
+    access.files(titled(access, "Resources", &reader(access)), [messages, script], queries::render, clients::render)
 }
 
 fn library() -> String {
@@ -59,7 +55,7 @@ fn library() -> String {
 pub(crate) fn extension(features: &BTreeSet<String>) -> &'static str { if features.contains(SOURCE_IMPORTS) { "ts" } else { "js" } }
 
 fn titled(access: &Access<'_>, title: &str, source: &str) -> String {
-    let checks = if access.language == Language::JavaScript { "\n// @ts-nocheck" } else { "" };
+    let checks = if access.reader.language == Language::JavaScript { "\n// @ts-nocheck" } else { "" };
     format!("// {}\n/* eslint-disable */{checks}\n\n{source}", access.heading(title))
 }
 
@@ -141,7 +137,7 @@ fn reader(access: &Access<'_>) -> String {
             format!("import {{ {values} }} from \"{CONNECTIONS}\";\nimport type {{ {types} }} from \"{CONNECTIONS}\";")
         }
     };
-    let messages = access.entries.iter().filter_map(|entry| Some(&entry.connection()?.message.as_ref()?.name)).unique().join(", ");
+    let messages = access.message_types().map(|(_, message)| &message.name).unique().join(", ");
     let messages = if messages.is_empty() { messages } else { format!("import type {{ {messages} }} from \"./messages.js\";") };
     let (values, loading) = match access.audience {
         Audience::Server => ("values?: Values", None),
@@ -172,12 +168,11 @@ fn script(access: &Access<'_>) -> String {
 
 fn fixtures(access: &Access<'_>, Fixtures { local, processes }: &Fixtures<'_>) -> String {
     let app = &text(access.app.as_ref());
-    let leases = access.leases().map(|(entry, _, lease)| format!("readonly {}: Fixture<{}>;", entry.key, annotation(entry, lease.interface)));
+    let leases = access.leases().map(|(entry, interface, message, _)| format!("readonly {}: Fixture<{}>;", entry.key, annotation(interface, message)));
     let connected = |interface: Option<Interface>| interface.map_or_else(|| "object".to_owned(), |interface| interface.to_string());
     let running = processes.iter().map(|(name, interface)| format!(r#"readonly {}: Pick<Fixture<{}>, "key" | "read">;"#, text(name.as_ref()), connected(*interface)));
-    let members = access.leases().map(|(entry, connection, Lease { interface, request })| {
-        let own = format!("entries.{}[1]", entry.key);
-        let form = if *interface == connection.interface { own } else { format!("{{ ...{own}, ...{} }}", fields_name(*interface)) };
+    let members = access.leases().map(|(entry, interface, message, request)| {
+        let form = message.map_or_else(|| fields_name(interface), |_| format!("{{ ...entries.{}[1], ...{} }}", entry.key, fields_name(interface)));
         format!("{}: {{ ...lease({}, {form}), request: {}, local: {local} }},", entry.key, text(entry.key.as_ref()), request.replace('\n', "\n    "))
     });
     let members = members.collect_vec();
@@ -220,21 +215,16 @@ fn table(access: &Access<'_>) -> String { object(access.entries.iter().map(|entr
 fn entry_type(entry: &Entry<'_>) -> String {
     match &entry.form {
         Form::Setting(encoding) => scalar(*encoding).to_owned(),
-        Form::Connection(connection) => annotation(entry, connection.interface),
+        Form::Connection { interface, message, .. } => annotation(*interface, message.as_ref()),
     }
 }
 
 fn entry_form(entry: &Entry<'_>) -> String {
     match &entry.form {
         Form::Setting(encoding) => text(encoding.into_str()),
-        Form::Connection(Connection { interface, message: None, .. }) => fields_name(*interface),
-        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("{{ ...{}, message: {} }}", fields_name(*interface), literal(&message.schema)),
+        Form::Connection { interface, message: None, .. } => fields_name(*interface),
+        Form::Connection { interface, message: Some(message), .. } => format!("{{ ...{}, message: {} }}", fields_name(*interface), literal(&message.schema)),
     }
 }
 
-fn annotation(entry: &Entry<'_>, interface: Interface) -> String {
-    match entry.connection().and_then(|connection| connection.message.as_ref()) {
-        Some(message) => format!("{interface}<{}>", message.name),
-        None => interface.to_string(),
-    }
-}
+fn annotation(interface: Interface, message: Option<&MessageType>) -> String { format!("{interface}{}", message.map_or_default(|message| format!("<{}>", message.name))) }

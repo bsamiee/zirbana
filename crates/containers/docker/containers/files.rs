@@ -7,11 +7,11 @@ use bollard::container::PathStatResponse;
 use bollard::errors::Error;
 use bollard::models::{ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
-use futures::{FutureExt, StreamExt, TryStreamExt, future, stream};
+use futures::{FutureExt, TryStreamExt, future};
 use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretSlice};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{As, base64::Base64};
 use tar::{Archive, Builder, Header};
 use tokio::fs::File;
@@ -36,7 +36,6 @@ const LARGEST_FILE: u64 = 16 << 20;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(remote = "Self")]
 pub struct Upload {
     pub path: String,
     pub mode: u32 = FILE_MODE,
@@ -72,15 +71,6 @@ pub enum UploadChange {
     Keep,
 }
 
-impl UploadChange {
-    const fn is_in_place(self) -> bool {
-        match self {
-            Self::Reload | Self::Replace => true,
-            Self::Recreate | Self::Keep => false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FileUpdate {
     pub uploads: Vec<Upload> = Vec::new(),
@@ -89,8 +79,6 @@ pub struct FileUpdate {
 }
 
 impl FileUpdate {
-    fn reloads(&self) -> bool { self.uploads.iter().any(|upload| upload.on_change == UploadChange::Reload) }
-
     fn nests(&self) -> bool {
         let lies_within = |inner: &str, outer: &str| inner != outer && Path::new(inner).starts_with(outer);
         self.removed.iter().any(|removed| self.uploads.iter().any(|upload| lies_within(&upload.path, removed) || lies_within(removed, &upload.path)))
@@ -100,32 +88,12 @@ impl FileUpdate {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn absolute(path: &str) -> String { format!("/{}", path.trim_matches('/')) }
-
-// --- [ENCODING]
-
-pub(super) fn serialize<S: Serializer>(uploads: &[Upload], serializer: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Exposed<'upload>(#[serde(serialize_with = "Upload::serialize")] &'upload Upload);
-
-    serializer.collect_seq(uploads.iter().map(Exposed))
-}
-
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Upload>, D::Error> {
-    #[derive(Deserialize)]
-    struct Stored(#[serde(deserialize_with = "Upload::deserialize")] Upload);
-
-    Vec::<Stored>::deserialize(deserializer).map(|uploads| uploads.into_iter().map(|Stored(upload)| upload).collect())
-}
-
 fn expose<S: Serializer>(bytes: &SecretSlice<u8>, serializer: S) -> Result<S::Ok, S::Error> { As::<Base64>::serialize(&bytes.expose_secret(), serializer) }
 
 // --- [WRITING]
 
 impl Docker {
-    pub async fn upload(&self, container: &str, uploads: &[Upload]) -> Result<(), DockerError> {
-        let archives = self.archives(container, uploads.iter().map(|upload| (upload.path.clone(), upload))).await?;
-        self.extract_each(container, archives).await
-    }
+    pub async fn upload(&self, container: &str, uploads: &[Upload]) -> Result<(), DockerError> { self.upload_at(container, uploads.iter().map(|upload| (upload.path.clone(), upload))).await }
 
     pub async fn restart_with(&self, container: &str, uploads: Vec<Upload>) -> Result<(), DockerError> {
         let (docker, id) = (self.clone(), container.to_owned());
@@ -173,7 +141,7 @@ impl Docker {
         self.api().upload_to_container(container, Some(options), body).await.map_err(DockerError::operation("upload files to container", container))
     }
 
-    async fn archives<'upload>(&self, container: &str, uploads: impl IntoIterator<Item = (String, &'upload Upload)>) -> Result<Vec<(UploadToContainerOptions, Vec<u8>)>, DockerError> {
+    async fn upload_at<'upload>(&self, container: &str, uploads: impl IntoIterator<Item = (String, &'upload Upload)>) -> Result<(), DockerError> {
         let owned = uploads.into_iter().map(|(path, upload)| (&upload.owner, (path, upload))).into_group_map();
         let now = Timestamp::now();
         let modified = format!("{}.{:09}", now.as_second(), now.subsec_nanosecond());
@@ -194,7 +162,10 @@ impl Docker {
             let options = UploadToContainerOptions { path: "/".to_owned(), copy_uidgid: ids.is_none().then(|| "true".to_owned()), ..UploadToContainerOptions::default() };
             Ok::<_, DockerError>((options, archive.into_inner()?))
         });
-        future::join_all(packing).await.into_iter().collect()
+        for (options, archive) in future::join_all(packing).await.into_iter().collect::<Result<Vec<_>, _>>()? {
+            self.extract(container, options, io::Cursor::new(archive)).await?;
+        }
+        Ok(())
     }
 
     async fn owner_ids(&self, container: &str, owner: &FileOwner) -> Result<Option<(u32, u32)>, DockerError> {
@@ -218,10 +189,6 @@ impl Docker {
         let (uid, primary) = account(&users, user).unwrap_or((user, "0"));
         let gid = group.map_or(primary, |name| account(&groups, name).map_or(name, |(id, _)| id));
         Ok(Some((known(user, uid)?, known(group.unwrap_or(user), gid)?)))
-    }
-
-    async fn extract_each(&self, container: &str, archives: Vec<(UploadToContainerOptions, Vec<u8>)>) -> Result<(), DockerError> {
-        stream::iter(archives).map(Ok).try_for_each(async |(options, archive)| self.extract(container, options, io::Cursor::new(archive)).await).await
     }
 }
 
@@ -275,7 +242,7 @@ impl ProjectClient {
         let paths = &[path];
         let Some(file) = self.file_status(container, path).await? else { return Ok(None) };
         let is_readable = file.file_mode & GO_FILE_TYPE == 0 && u64::try_from(file.size).is_ok_and(|size| size <= LARGEST_FILE);
-        let is_answer = |read: &Result<_, DockerError>| !read.as_ref().is_err_and(|unread| unread.status() == Some(409) || matches!(unread, DockerError::Exited { .. }));
+        let is_answer = |read: &Result<_, DockerError>| !read.as_ref().is_err_and(|unread| matches!(unread.status(), Some(409 | 500)) || matches!(unread, DockerError::Exited { .. }));
         let printed = future::OptionFuture::from(is_readable.then(|| self.run_within(container, &["cat", "--"], paths))).await.filter(is_answer);
         match printed {
             Some(read) => read.map(Some),

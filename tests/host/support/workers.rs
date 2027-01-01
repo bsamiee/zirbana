@@ -69,18 +69,18 @@ impl Running {
     pub(crate) fn signal_worker(&self, signal: Signal) -> io::Result<()> { signal_worker(self.client.id(), signal) }
 }
 
-pub(crate) async fn interrupt_worker(point: &Failpoint, command: &mut Command, signal: Signal) -> Outcome<bool> {
+pub(crate) async fn interrupt_worker(point: &Failpoint, command: &mut Command) -> Outcome<bool> {
     let running = command.start()?;
     let client = running.client.id();
     let mut ending = pin!(running.ended(2 * WITHIN));
-    let (output, is_sent) = match point.interrupt(&mut ending, || signal_worker(client, signal)).await?.transpose()? {
+    let (output, is_sent) = match point.interrupt(&mut ending, || signal_worker(client, Signal::KILL)).await?.transpose()? {
         Some(output) => (output, false),
         None => (ending.await?, true),
     };
     match (is_sent, ExitCode::try_from(output.status)) {
         (false, Ok(ExitCode::Ok)) if !point.is_reached() => Ok(false),
         (true, Ok(ExitCode::TempFail)) => Ok(true),
-        _ => Err(format!("{point}, intercepted {}, {signal:?} sent {is_sent}, {output:?}", point.is_reached()).into()),
+        _ => Err(format!("{point}, intercepted {}, killed {is_sent}, {output:?}", point.is_reached()).into()),
     }
 }
 

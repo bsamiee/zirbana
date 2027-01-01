@@ -126,7 +126,7 @@ async fn a_wait_that_is_stopped_at_any_moment_leaves_no_claim() -> Result<(), Sw
             Ok::<_, StateFailure>(())
         };
         let waiting = over(memory.behind(point));
-        let (waited, released) = point.preempt(waiting.claim::<String, u8>(Scope::everything(), &bob).until(sleep(patience)).into_future(), releasing).await;
+        let (waited, released) = point.preempt(waiting.claim_until::<String, u8>(Scope::everything(), &bob, sleep(patience)), releasing).await;
         released?;
         if let Some(claim) = waited.map(unless_displaced).transpose()?.flatten() {
             claim.release().await?;
@@ -176,7 +176,7 @@ async fn a_holder_that_repeats_its_interrupted_calls_loses_and_takes_back_nothin
         drop(point.run(write(&deployment, ["app/api", "app/web", "machine"], 1)).await);
         repeated(point, async || deployment.narrow(Scope::everything().except(["machine"])).await).await?;
         let replacement = environment.claim::<String, u8>(Scope::write(["machine"]), &holder("bob")).await?;
-        assert_eq!(values(&replacement.state()), BTreeMap::from([("machine", 1)]), "{point} the value given up");
+        assert_eq!(values(&replacement.state().within(&replacement.scope())), BTreeMap::from([("machine", 1)]), "{point} the value given up");
         write(&replacement, ["machine"], 2).await?;
         replacement.release().await?;
         drop(point.run(write(&deployment, ["app/api", "app/web"], 3)).await);
@@ -189,21 +189,6 @@ async fn a_holder_that_repeats_its_interrupted_calls_loses_and_takes_back_nothin
         keeps_head_and_checkpoint(&environment).await
     })
     .await
-}
-
-#[tokio::test]
-async fn a_reset_partition_begins_anew_for_any_key() -> Result<(), StateFailure> {
-    let memory = Memory::default();
-    let [sealed, plain] = [Some(key()?), None].map(|key| Partition { key, ..over(memory.clone()) });
-    let claim = claimed(&sealed, "ann").await?;
-    write(&claim, ["web"], 1).await?;
-    let (blob, former) = (claim.attach(&String::new(), b"archive".to_vec()).await?, sealed.location().await?);
-    claim.reset().await?;
-    let begun = plain.inspect::<String, u8>().await?;
-    assert_eq!((values(&begun.state), begun.claims, begun.readers, object_count(&plain).await?), (BTreeMap::new(), Vec::new(), None, 1), "a head alone");
-    assert_ne!(plain.location().await?, former, "plans made before do not fit");
-    assert_matches!(sealed.open(&blob).await, Err(StateFailure::Altered { .. }));
-    keeps_head_and_checkpoint(&plain).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -222,6 +207,21 @@ async fn a_watcher_of_some_addresses_sleeps_through_changes_elsewhere() -> Resul
     loss.release().await?;
     assert_eq!(told().await?, [true, false], "the value moved into the checkpoint");
     deployment.release().await
+}
+
+#[tokio::test]
+async fn a_reset_partition_begins_anew_for_any_key() -> Result<(), StateFailure> {
+    let memory = Memory::default();
+    let [sealed, plain] = [Some(key()?), None].map(|key| Partition { key, ..over(memory.clone()) });
+    let claim = claimed(&sealed, "ann").await?;
+    write(&claim, ["web"], 1).await?;
+    let (blob, former) = (claim.attach(&String::new(), b"archive".to_vec()).await?, sealed.location().await?);
+    claim.reset().await?;
+    let begun = plain.inspect::<String, u8>().await?;
+    assert_eq!((values(&begun.state), begun.claims, begun.readers, object_count(&plain).await?), (BTreeMap::new(), Vec::new(), None, 1), "a head alone");
+    assert_ne!(plain.location().await?, former, "plans made before do not fit");
+    assert_matches!(sealed.open(&blob).await, Err(StateFailure::Altered { .. }));
+    keeps_head_and_checkpoint(&plain).await
 }
 
 // --- [LEASES]
@@ -265,7 +265,7 @@ async fn a_holder_and_an_observer_learn_soon_that_a_claim_is_over() -> Result<()
         let (observed, held) = tokio::join!(abandoned("web/port", lease * 4), timeout(lease * 4, displaced.ended()));
         assert_matches!((observed?, held), (None, Err(_)), "a live writer renews its lease in {store}");
         environment.take_over(&Scope::everything()).await?;
-        assert_matches!(timeout(lease / 2, displaced.ended()).await, Ok(StateFailure::Ended { .. }), "{store}");
+        assert_matches!(timeout(lease / 2, displaced.while_held(pending::<Result<(), StateFailure>>())).await, Ok(Err(StateFailure::Ended { .. })), "work goes on without its claim in {store}");
         drop(claiming().await?);
         assert_eq!(abandoned("web/port", lease * leases + moment).await?, Some(()), "{store}");
     }
@@ -312,7 +312,7 @@ fn a_dropped_claim_closes_its_fences_also_for_a_request_under_way() -> Result<()
     let runtime = Builder::new_current_thread().enable_all().start_paused(true).max_blocking_threads(1).build()?;
     runtime.block_on(async {
         let folder = TempDir::new()?;
-        for environment in [over(Memory::default()), over(Files::new(folder.path().to_owned()))] {
+        for (environment, has_locks) in [(over(Memory::default()), false), (over(Files::new(folder.path().to_owned())), true)] {
             let (store, claim) = (&environment.store, claimed(&environment, "ann").await?);
             let (fence, (disk, waiting)) = (claim.fence::<StateFailure>(), mpsc::channel::<()>());
             let busy = spawn_blocking(move || waiting.into_iter().for_each(drop));
@@ -322,8 +322,8 @@ fn a_dropped_claim_closes_its_fences_also_for_a_request_under_way() -> Result<()
             assert_matches!([asking.await, fence().await], [Err(StateFailure::Ended { .. }), Err(StateFailure::Ended { .. })], "{store}");
             busy.await?;
             let started = Instant::now();
-            environment.claim::<String, u8>(Scope::everything(), &holder("bob")).until(pending::<()>()).await?.release().await?;
-            assert_eq!(started.elapsed() < environment.lease, store.locks().is_some(), "a file lock ends with its claim, whoever still has a fence, and a lease later");
+            environment.claim_until::<String, u8>(Scope::everything(), &holder("bob"), pending::<()>()).await?.release().await?;
+            assert_eq!(started.elapsed() < environment.lease, has_locks, "a file lock ends with its claim, whoever still has a fence, and a lease later");
         }
         Ok::<_, Box<dyn Error>>(())
     })
@@ -333,17 +333,18 @@ fn a_dropped_claim_closes_its_fences_also_for_a_request_under_way() -> Result<()
 async fn work_during_a_claim_releases_it_and_tells_what_failed() -> Result<(), Box<dyn Error>> {
     const FAILURE: &str = "the script failed";
     let (environment, ann) = (over(Memory::default()), holder("ann"));
-    let working = async |displaced: Scope, answer: Result<(), &'static str>| {
-        let working = environment.claim::<String, u8>(Scope::write(["web"]), &ann).during(async |claim| {
+    let claiming = async || environment.claim::<String, u8>(Scope::write(["web"]), &ann).await;
+    let working = async |claim: Claim<String, u8>, displaced: Scope, answer: Result<(), &'static str>| {
+        let working = claim.during(async |claim| {
             write(claim, ["web"], 1).await?;
             environment.take_over(&displaced).await?;
             answer.map_err(Box::<dyn Error>::from)
         });
         working.await.map_err(<dyn Error>::downcast::<Unreleased<Box<dyn Error>>>)
     };
-    assert_matches!([working(Scope::default(), Ok(())).await, working(Scope::everything(), Ok(())).await], [Ok(()), Ok(())], "work that is done");
-    assert_matches!(working(Scope::default(), Err(FAILURE)).await, Err(Err(failure)) if failure.to_string() == FAILURE);
-    assert_matches!(working(Scope::everything(), Err(FAILURE)).await, Err(Ok(both)) if matches!(both.release, StateFailure::Ended { .. }) && both.failure.to_string() == FAILURE);
+    assert_matches!([working(claiming().await?, Scope::default(), Ok(())).await, working(claiming().await?, Scope::everything(), Ok(())).await], [Ok(()), Ok(())], "work that is done");
+    assert_matches!(working(claiming().await?, Scope::default(), Err(FAILURE)).await, Err(Err(failure)) if failure.to_string() == FAILURE);
+    assert_matches!(working(claiming().await?, Scope::everything(), Err(FAILURE)).await, Err(Ok(both)) if matches!(both.release, StateFailure::Ended { .. }) && both.failure.to_string() == FAILURE);
     let next = claimed(&environment, "bob").await?;
     assert_eq!(values(&next.state()), BTreeMap::from([("web", 1)]));
     Ok(next.release().await?)

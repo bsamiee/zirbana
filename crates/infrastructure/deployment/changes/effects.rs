@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use zirbana::container;
+use zirbana::hosting::ServiceKind;
 use zirbana::reference::{Origin, Segment};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{self, BucketPolicy, DatabaseShare, Delivery, ShareKind};
@@ -15,6 +16,7 @@ use crate::state::work::filesystems::HostedFilesystem;
 use crate::state::work::machines::{Daemon, Engine, HostKey};
 use crate::state::work::networks::NetworkPart;
 use crate::state::work::observed::{Observed, permitted_loss};
+use crate::state::work::servers::Server;
 use crate::state::work::storage::Detachment;
 use crate::state::work::workloads::{Container, Process};
 use crate::state::work::{Infrastructure, Work};
@@ -26,7 +28,7 @@ impl Work {
         match (self, reviewed) {
             (Self::Daemon(current), Self::Daemon(prior)) if prior.platform.is_none() => *current == Daemon { platform: current.platform.clone(), ..prior.clone() },
             (Self::Duty(current), Self::Duty(prior)) if prior.platform.is_none() => *current == Duty { platform: current.platform.clone(), ..prior.clone() },
-            (Self::Endpoint(current), Self::Endpoint(prior)) if prior.connection.is_none() => *current == Endpoint { connection: current.connection.clone(), ..prior.clone() },
+            (Self::Endpoint(current), Self::Endpoint(prior)) if prior.address.is_none() => *current == Endpoint { address: current.address.clone(), login: current.login.clone(), ..prior.clone() },
             (Self::Login(_), Self::Login(HostKey { key: None })) => true,
             (Self::Runtime(current), Self::Runtime(prior)) if prior.engine.id().is_none_or(|id| current.engine.id() == Some(id)) => current.upkeep == prior.upkeep,
             _ => self == reviewed,
@@ -57,6 +59,8 @@ impl Work {
             (Self::Daemon(daemon), _) if daemon.declared.schedule.is_some() => (Interruption::None, DataEffect::Retained),
             (Self::Network(NetworkPart { spec: PartSpec::NatGateway { .. }, .. }), _) => (Interruption::None, DataEffect::None),
             (Self::Share(Share { declared: services::Share { kind: ShareKind::Database(DatabaseShare { structure, .. }), .. }, .. }), _) => (Interruption::Unknown, permitted_loss(structure.as_ref())),
+            (Self::Server(Server { category: ServiceKind::ReverseProxy, holds_ports: false, .. }), Action::Update) if matches!(former, Some(Self::Server(Server { holds_ports: false, .. }))) =>
+                (Interruption::Connections, DataEffect::Retained),
             _ => subject.usual_effects(),
         };
         let observed = observation.and_then(|observation| observation.effects);
@@ -105,8 +109,7 @@ impl Work {
             (Self::Duty(Duty { assignment: next, .. }), Some(Self::Duty(Duty { assignment: prior, .. }))) => match (next, prior) {
                 (Assignment::Prune(next), Assignment::Prune(prior)) => next.tightens(prior),
                 (Assignment::Archive(next), Assignment::Archive(prior)) => next.lock < prior.lock,
-                (Assignment::Monitor(next), Assignment::Monitor(prior)) =>
-                    next.collecting.as_ref().zip(prior.collecting.as_ref()).is_some_and(|(next, prior)| next.collection.keep.deletes_beyond(&prior.collection.keep)),
+                (Assignment::Monitor(next), Assignment::Monitor(prior)) => next.collection.as_ref().zip(prior.collection.as_ref()).is_some_and(|(next, prior)| next.keep.deletes_beyond(&prior.keep)),
                 _ => false,
             },
             _ => false,

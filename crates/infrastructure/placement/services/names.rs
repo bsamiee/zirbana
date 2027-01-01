@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use zirbana::errors::{Refusal, Site, Subject, repeated};
+use zirbana::errors::{Refusal, Site, repeated};
 use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::{names::Name, provider::aws};
@@ -69,19 +69,19 @@ fn pooler(category: ServiceKind) -> Option<&'static str> { (category == ServiceK
 
 // --- [REFUSALS]
 
-pub(crate) fn collisions<H: ServicePlacement>(instances: &[Instance<H>], within: &Subject) -> Vec<Refusal> {
+pub(crate) fn collisions<H: ServicePlacement>(instances: &[Instance<H>], within: &Address) -> Vec<Refusal> {
     let shares = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
     let (servers, invalid): (Vec<_>, Vec<_>) = instances.iter().sorted_by_key(|instance| instance.declared.is_some()).flat_map(|instance| instance.servers(within)).partition_result();
     let claims = servers.into_iter().chain(shares.clone().flat_map(|(instance, share)| instance.objects(share)));
     let clashes = repeated(claims, |claim| format!("{claim} also belongs to")).into_iter().unique_by(|Refusal { at, related, .. }| iter::chain([at], related).join(" "));
-    let clashes = clashes.map(|refusal| Refusal { reason: format!("{} {}", refusal.reason, refusal.related.iter().format(", ")).into(), ..refusal });
+    let clashes = clashes.map(|refusal| Refusal { reason: format!("{} {}", refusal.reason, refusal.related.iter().format(", ")), ..refusal });
     invalid.into_iter().chain(shares.flat_map(|(instance, share)| instance.invalid_names(share))).chain(clashes).collect()
 }
 
 impl<H: ServicePlacement> Instance<H> {
-    fn servers(&self, within: &Subject) -> impl Iterator<Item = Result<(Claim<'_>, Site), Refusal>> {
+    fn servers(&self, within: &Address) -> impl Iterator<Item = Result<(Claim<'_>, Site), Refusal>> {
         let at = self.site(within);
-        let beside = pooler(self.category).filter(|_| self.hosting.engine().is_some()).map(|suffix| Name::try_new(format!("{}-{suffix}", self.name)));
+        let beside = pooler(self.category).filter(|_| self.hosting.engine().is_some()).map(|suffix| format!("{}-{suffix}", self.name).parse());
         let names = iter::chain([Ok(self.name.clone())], beside).map(|name| name.map(Claim::Service)).chain([Ok(Claim::Address(self.address()))]);
         names.map(move |claim| claim.map(|claim| (claim, at.clone())).map_err(|invalid| at.clone().refuse(invalid.to_string())))
     }

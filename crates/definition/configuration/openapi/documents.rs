@@ -73,7 +73,6 @@ pub(super) struct Node<'doc> {
 
 impl<'doc> Node<'doc> {
     pub(super) fn is(&self, other: &Self) -> bool { ptr::eq(self.value, other.value) }
-    pub(super) fn any(&self) -> Self { Self { value: &Value::Bool(true), ..self.clone() } }
     pub(super) fn place(&self) -> Place { Place { file: self.file.to_owned(), pointer: self.pointer.clone() } }
     pub(super) fn omit(&self, reason: impl fmt::Display) -> Omission { Omission { at: self.place(), operation: None, reason: reason.to_string() } }
     pub(super) fn read<T: Deserialize<'doc>>(&self) -> Result<T, Omission> { T::deserialize(self.value).map_err(|error| self.omit(format_args!("is malformed: {error}"))) }
@@ -99,7 +98,7 @@ impl<'doc> Node<'doc> {
     pub(super) fn get<T: Deserialize<'doc>>(&self, key: &str) -> Result<Option<T>, Omission> { self.child(key).map(|node| node.read()).transpose() }
     pub(super) fn require<T: Deserialize<'doc>>(&self, key: &'static str) -> Result<T, Omission> { self.get(key)?.ok_or_else(|| self.omit(format_args!("lacks `{key}`"))) }
     pub(super) fn line(&self, key: &str) -> Result<Option<String>, Omission> { Ok(self.get::<&str>(key)?.and_then(line)) }
-    pub(super) fn schema(&self, key: &str) -> Self { self.child(key).unwrap_or_else(|| self.any()) }
+    pub(super) fn schema(&self, key: &str) -> Self { self.child(key).unwrap_or_else(|| Self { value: &Value::Bool(true), ..self.clone() }) }
     pub(super) fn members(&self, key: &str) -> Result<Vec<Self>, Omission> { self.parts(key, Value::is_object, "expected an object") }
     pub(super) fn items(&self, key: &str) -> Result<Vec<Self>, Omission> { self.parts(key, Value::is_array, "expected a list") }
 

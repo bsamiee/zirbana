@@ -1,15 +1,13 @@
 use core::{fmt, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::base64::Base64;
-use serde_with::{As, DeserializeAs, DisplayFromStr, Same, SerializeAs};
+use serde::{Deserialize, Serialize};
+use serde_with::{As, DisplayFromStr, base64::Base64};
 use zirbana_machine::Privilege;
 use zirbana_machine::files::{Content, Owner, Source};
 
-use crate::schedule::Schedule;
+use crate::schedule::Timing;
 use crate::status::ServiceStatus;
 use crate::supervision::{Attempts, Check, Limits, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Signal, Start, Stop};
 
@@ -36,7 +34,6 @@ pub struct Service {
     pub upload: Option<PathBuf> = None,
     pub environment: BTreeMap<String, String> = BTreeMap::new(),
     pub environment_file: Option<PathBuf> = None,
-    #[serde(with = "As::<BTreeMap<Same, File>>")]
     pub files: BTreeMap<PathBuf, File> = BTreeMap::new(),
     pub working_directory: Option<PathBuf> = None,
     pub while_exists: Option<PathBuf> = None,
@@ -44,19 +41,17 @@ pub struct Service {
     pub limits: Limits = Limits { .. },
     pub logs: Option<Logs> = None,
     pub after: BTreeSet<String> = BTreeSet::new(),
-    pub start: Activation = Activation::Automatic,
+    pub start: Option<Start> = Some(Start::Automatic),
     pub trigger: Trigger = Trigger::Continuous { .. },
-    pub runtime_limit: Option<Duration> = None,
     pub background: bool = false,
     pub stop: Stop = Stop { signal: None, within: <Stop>::GRACE },
 }
 
 impl Service {
-    pub(crate) fn is_loaded(&self, status: &ServiceStatus) -> bool { status.is_active() || status.finished && self.start == Activation::Automatic && self.trigger.schedule().is_none() }
+    pub(crate) fn is_loaded(&self, status: &ServiceStatus) -> bool { status.is_active() || status.finished && self.start == Some(Start::Automatic) && !self.trigger.is_scheduled() }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(remote = "Self")]
 pub struct File {
     #[serde(with = "As::<Base64>")]
     pub bytes: Vec<u8>,
@@ -77,14 +72,6 @@ impl From<File> for Content {
     fn from(File { bytes, mode, owner, .. }: File) -> Self { Self::File { source: Source::Bytes(bytes.into()), mode, owner } }
 }
 
-impl SerializeAs<Self> for File {
-    fn serialize_as<S: Serializer>(file: &Self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(file, serializer) }
-}
-
-impl<'de> DeserializeAs<'de, Self> for File {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { Self::deserialize(deserializer) }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Trigger {
     Continuous {
@@ -93,37 +80,18 @@ pub enum Trigger {
         readiness: Option<Readiness> = None,
         watchdog: Option<Duration> = None,
         reload: ServiceReload = ServiceReload::Program(Reload::Signal(Signal::Hup)),
+        runtime_limit: Option<Duration> = None,
         retain_exit: bool = false,
     },
     Schedule {
-        schedule: Schedule,
+        timing: Timing,
+        within: Duration,
         retries: bool = false,
     },
 }
 
 impl Trigger {
-    pub const fn schedule(&self) -> Option<&Schedule> {
-        match self {
-            Self::Continuous { .. } => None,
-            Self::Schedule { schedule, .. } => Some(schedule),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum Activation {
-    Automatic,
-    OnRequest,
-    Stopped,
-}
-
-impl From<Start> for Activation {
-    fn from(start: Start) -> Self {
-        match start {
-            Start::Automatic => Self::Automatic,
-            Start::Manual => Self::OnRequest,
-        }
-    }
+    pub const fn is_scheduled(&self) -> bool { matches!(self, Self::Schedule { .. }) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -142,8 +110,7 @@ impl Readiness {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString)]
-#[strum(serialize_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Plist,
     Service,
@@ -154,10 +121,6 @@ pub enum FileKind {
     Journal,
     Link,
     Programs,
-}
-
-impl FileKind {
-    pub fn of(path: &Path) -> Option<Self> { path.extension().and_then(OsStr::to_str).and_then(|extension| extension.parse().ok()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

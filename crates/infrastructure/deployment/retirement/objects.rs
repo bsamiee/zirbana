@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
@@ -7,8 +6,9 @@ use uuid::Uuid;
 use zirbana::machine::{Capacity, Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts::{ObjectReference, Observation, Resource, Supplier};
+use zirbana_accounts::{Identity, ObjectReference, Observation, Resource, Supplier};
 use zirbana_compute::attachments::Attachment;
+use zirbana_compute::disks::Disk;
 use zirbana_compute::machines::{Machine, MachineDisk, PowerState};
 use zirbana_dns::zones::Zone;
 use zirbana_edge::Tunnel;
@@ -20,15 +20,16 @@ use zirbana_provisioning::record::Request;
 use zirbana_volumes::filesystems::MountTarget;
 
 use super::hosts::running;
-use super::report::{Allocation, Effect, Reason, ServerRemoval};
+use super::report::{Effect, Reason, ServerRemoval};
 use super::selection::Survey;
 use super::{Removing, in_use, refusal};
 use crate::DeploymentError;
-use crate::accounts::compute::{AssetDetails, provider, retention};
+use crate::accounts::compute::{AssetDetails, retention};
+use crate::changes::objects::surviving;
 use crate::errors::refused;
+use crate::filesystems::hosted;
 use crate::host::each;
 use crate::machines::aliases::Aliases;
-use crate::machines::filesystems::hosted;
 use crate::machines::servers;
 use crate::machines::storage::AssetWork;
 use crate::network::ingress::{Entrances, dns};
@@ -48,11 +49,11 @@ impl Survey<'_> {
     pub(super) async fn look(&self, target: &Address) -> Result<Effect, DeploymentError> {
         let request = self.state.current(target).ok_or_else(|| refused(target, "has no recorded request"))?;
         let found = match self.state.object(target) {
-            _ if matches!(target.root(), Segment::Network(_)) => self.as_recorded().topology(self.state).find(target).await?,
-            None => self.state.outputs::<AuthorityAccount>(target).map(|account| format!("account {account}")),
-            Some(object) => self.find(target, &request.work, object).await?,
+            _ if matches!(target.root(), Segment::Network(_)) => self.as_recorded().topology(self.state).find(target).await,
+            None => Ok(self.state.outputs::<AuthorityAccount>(target).map(|account| format!("account {account}"))),
+            Some(object) => self.find(target, &request.work, object).await,
         };
-        Ok(Effect::Object(found))
+        Ok(Effect::Object(surviving(found, self.state.open(target))?))
     }
 
     pub(super) async fn unnamed(&self, target: &Address) -> Result<Option<String>, DeploymentError> {
@@ -60,8 +61,8 @@ impl Survey<'_> {
         let others = match StepKind::of(target) {
             Some(StepKind::ServerRuntime(_)) => {
                 let server = target.parent().and_then(|address| state.services.server(&address));
-                let shares = server.and_then(|(_, held)| held.ownership.as_deref()).into_iter().flat_map(|held| &held.shares);
-                let known = shares.filter(|(_, owner)| self.is_chosen(owner)).map(|(name, _)| name.as_str()).collect();
+                let shares = server.into_iter().flat_map(|(_, held)| held.shares());
+                let known = shares.filter(|(_, owner)| self.is_chosen(owner)).map(|(name, _)| name).collect();
                 self.operator.administer_former(state, target, state.object(target), async |server| Ok(server.other_databases(&known).await?)).await?.unwrap_or_default()
             }
             Some(StepKind::SharedFilesystem(_)) => recorded.other_mount_targets(target, state).await?,
@@ -77,7 +78,7 @@ impl Survey<'_> {
         match self.as_recorded().held(owner, work, self.state).await? {
             Held::Asset(asset) => self.find_asset(&asset, object).await,
             Held::Network(operator) => component(&operator, self.state, owner, object).await,
-            Held::Server(account) => shown(&*account as &dyn Supplier<Server>, object, |server| server.identity.id).await,
+            Held::Server(account) => shown::<Server>(&*account, object, |server| server.identity.id).await,
             Held::Filesystem(account) => hosted::describe(&*account, object).await,
             Held::MountTarget(account) => shown::<MountTarget>(&*account, object, |target| target.identity.id).await,
             Held::Zone(zones) => shown::<Zone>(&*zones, object, |zone| zone.observed.to_string()).await,
@@ -87,17 +88,16 @@ impl Survey<'_> {
 
     async fn find_asset(&self, work: &AssetWork<'_>, object: &ObjectReference) -> Result<Option<String>, DeploymentError> {
         let Some(found) = work.recorded(object).await? else { return Ok(None) };
-        let requests = self.operator.environment.retire_machines.iter().filter(|request| provider(&request.capacity) == Some(work.provider()));
-        let retiring = requests.filter_map(|request| self.state.object(&(&request.machine).into())).collect::<Vec<_>>();
+        let is_here = |retired: &&ObjectReference| retired.scope.as_ref().is_none_or(|scope| scope.provider == work.provider().name());
+        let retiring = self.operator.environment.retire_machines.iter().filter_map(|request| self.state.object(&(&request.machine).into()).filter(is_here)).collect::<Vec<_>>();
         let is_retiring =
             |held: &Attachment| retiring.iter().any(|&retired| held.is_at(&retired.into()) && object.account.as_ref().zip(retired.account.as_ref()).is_none_or(|(account, owner)| account == owner));
+        let Identity { id, immutable } = &found.identity;
         match (&found.observed, found.observed.attachments().iter().find(|attached| !is_retiring(attached))) {
-            (AssetDetails::Address(_), _) if found.owner.is_none() && found.identity.id == found.identity.immutable =>
-                Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned()).into()),
+            (AssetDetails::Address(_), _) if found.owner.is_none() && id == immutable => Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned()).into()),
             (_, Some(attached)) => Err(Reason::Stated(format!("it is attached to machine {}", attached.machine)).into()),
-            (AssetDetails::Address(address), None) => Ok(Some(address.ip.map_or_else(|| found.identity.id.clone(), |ip| ip.to_string()))),
-            (AssetDetails::Disk(disk), None) => Ok(Some(disk.bytes.map_or_else(|| found.identity.id.clone(), |bytes| format!("{} of {}", found.identity.id, bytesize::ByteSize(bytes))))),
-            (AssetDetails::Snapshot(_) | AssetDetails::Image(_), None) => Ok(Some(found.identity.id.clone())),
+            (AssetDetails::Disk(Disk { bytes: Some(bytes), .. }), None) => Ok(Some(format!("{id} of {}", bytesize::ByteSize(*bytes)))),
+            (asset, None) => Ok(Some(asset.ip().map_or_else(|| id.clone(), |ip| ip.to_string()))),
         }
     }
 }
@@ -123,25 +123,9 @@ pub(super) fn failed<'state>(state: &'state Snapshot, owner: &Address, order: Uu
     state.record(owner)?.abandoned.iter().find(|request| request.id == order)
 }
 
-pub(super) fn order_at(state: &Snapshot, owner: &Address) -> Option<Address> {
-    let mut removed = state.records.iter().filter(|(held, record)| record.removed().is_some() && held.order().is_some_and(|(parent, _)| parent == *owner)).map(|(held, _)| held.clone());
-    match (state.lone_order(owner), state.record(owner)) {
-        (Some(order), _) => Some(owner.child(Segment::Order(order.id))),
-        (None, None) => removed.next(),
-        (None, Some(_)) => None,
-    }
-}
-
 pub(super) fn was_removed(state: &Snapshot, target: &Address) -> bool {
     let is_removed = |address: &Address| state.record(address).is_some_and(|record| record.removed().is_some());
     target.order().map_or_else(|| is_removed(target), |(owner, order)| failed(state, &owner, order).is_none() && (is_removed(target) || is_removed(&owner)))
-}
-
-pub(super) fn without<'state, 'found>(state: &'state Snapshot, removed: impl IntoIterator<Item = &'found Address>) -> Cow<'state, Snapshot> {
-    removed.into_iter().filter_map(Address::order).fold(Cow::Borrowed(state), |mut state, (owner, order)| {
-        state.to_mut().forget_order(&owner, order);
-        state
-    })
 }
 
 impl<'run> Survey<'run> {
@@ -185,12 +169,12 @@ impl<'run> Survey<'run> {
         let is_active = active.any(|current| current.owner == object.owner || object.same_resource(current));
         (!is_active).ok_or_else(|| refused(target, "the object is still recorded by an active resource"))?;
         if let (Some(StepKind::Machine(name)), Work::Machine(order)) = (StepKind::of(&owner), &request.work) {
-            let removal = self.server_removal(name, &order.capacity, StorageDisposition::Delete, object).await?;
-            let is_separate = removal.allocation.is_none() || state.object(&owner).is_some() || state.volumes.stored_on(name).next().is_none();
+            let removal = surviving(self.server_removal(name, &order.capacity, StorageDisposition::Delete, object).await, state.open(target))?;
+            let is_separate = removal.is_none() || state.object(&owner).is_some() || state.volumes.stored_on(name).next().is_none();
             is_separate.ok_or_else(|| refused(target, "durable storage still belongs to this machine address"))?;
-            return Ok(if removal.allocation.is_some() { Effect::Server(removal) } else { Effect::Object(None) });
+            return Ok(removal.map_or(Effect::Object(None), Effect::Server));
         }
-        let found = self.find(&owner, &request.work, object).await.map_err(|error| error.at(target.clone()))?;
+        let found = surviving(self.find(&owner, &request.work, object).await, state.open(target)).map_err(|error| error.at(target.clone()))?;
         let occupants = match &request.work {
             Work::Network(_) if found.is_some() => self.as_recorded().topology(state).others(&owner, &[], Some(object)).await?,
             Work::Zone(zone) if found.is_some() => {
@@ -216,28 +200,28 @@ fn located(found: &str, object: &ObjectReference) -> String {
 
 impl Survey<'_> {
     pub(super) async fn retired(&self) -> Vec<(Address, Result<Effect, DeploymentError>)> {
-        let is_retired = |request: &&Retirement| self.state.record(&(&request.machine).into()).is_some_and(|record| record.removed().is_some());
-        let requests = self.retiring.values().copied().filter(|request| !is_retired(request));
-        each(requests, self.operator.run.parallel, async |request| (Address::from(&request.machine), self.retirable(request).await)).await
+        let requests = self.retiring.iter().filter(|(machine, _)| !was_removed(self.state, machine));
+        each(requests, self.operator.run.parallel, async |(machine, request)| (machine.clone(), self.retirable(request).await)).await
     }
 
     async fn retirable(&self, request: &Retirement) -> Result<Effect, DeploymentError> {
-        let (state, Retirement { machine, capacity, storage, .. }) = (self.state, request);
+        let (state, Retirement { machine, storage }) = (self.state, request);
         let volumes = state.volumes.stored_on(machine.name()).map(VolumeEntry::owner).collect::<BTreeSet<_>>();
         let protected_data = || volumes.iter().filter(|owner| matches!(owner.kind(), Kind::Container | Kind::Process)).find_map(|owner| self.protection(owner));
-        let stranding = || self.stranding(&machine.into(), |name| self.departing.contains_key(name));
-        self.protection(&machine.into()).or_else(protected_data).or_else(stranding).map_or(Ok(()), |reason| Err(refusal(reason.to_string())))?;
-        let (address, object) = (Address::from(machine), owned(request, state)?);
+        let address = Address::from(machine);
+        self.protection(&address).or_else(protected_data).map_or(Ok(()), |reason| Err(refusal(reason.to_string())))?;
+        let owned = state.removable(&address).filter(|object| object.owner.is_some()).zip(state.recorded_capacity(&address));
+        let (object, capacity) = owned.ok_or_else(|| refusal("this environment has no record of a server that it ordered or adopted for the machine"))?;
         if state.lone_order(&address).is_some_and(|order| order.action == Action::Adopt) {
             return self.failed_order(&address).await;
         }
-        let removal = self.server_removal(machine.name(), capacity, *storage, object).await?;
-        if let Some(Allocation { disks, .. }) = removal.allocation.as_ref().filter(|allocation| allocation.power != PowerState::Deleting) {
+        let removal = surviving(self.server_removal(machine.name(), capacity, *storage, object).await, state.open(&address))?;
+        let Some(removal) = removal else { return Ok(Effect::Object(None)) };
+        if removal.power != PowerState::Deleting {
             (!state.is_occupied(machine) && running(state).all(|(on, _)| on != machine)).ok_or_else(in_use)?;
-            let leaving = self.leaving();
-            state.mounted_elsewhere(machine.name(), |client| leaving.contains(client)).map_or(Ok(()), |served| Err(refusal(served)))?;
+            state.mounted_elsewhere(machine.name(), |client| self.leaving.contains(client)).map_or(Ok(()), |served| Err(refusal(served)))?;
             match storage {
-                StorageDisposition::Retain if disks.iter().any(|disk| disk.id.is_none()) =>
+                StorageDisposition::Retain if removal.disks.iter().any(|disk| disk.id.is_none()) =>
                     Err(refusal("its provider cannot keep the disk it boots from. State `delete` as its `storage` to lose that disk with the server")),
                 StorageDisposition::Delete if !volumes.is_empty() => Err(refusal(format!("retirement would erase durable storage for {}", volumes.iter().join(", ")))),
                 StorageDisposition::Retain | StorageDisposition::Delete => Ok(()),
@@ -246,32 +230,19 @@ impl Survey<'_> {
         Ok(Effect::Server(ServerRemoval { volumes, ..removal }))
     }
 
-    async fn server_removal(&self, name: &Name, capacity: &Capacity, storage: StorageDisposition, object: &ObjectReference) -> Result<ServerRemoval, DeploymentError> {
+    async fn server_removal(&self, name: &Name, capacity: &Capacity, storage: StorageDisposition, object: &ObjectReference) -> Result<Option<ServerRemoval>, DeploymentError> {
         let account = self.operator.accounts.compute(capacity, Some(&object.identity.id)).await?;
         let (machines, disposition) = (account.machines(), retention(storage));
-        let found = servers::current(machines, object).await?;
-        if let Some(server) = found.as_ref().filter(|found| found.observed.power != PowerState::Deleting) {
+        let Some(server) = servers::current(machines, object).await? else { return Ok(None) };
+        if server.observed.power != PowerState::Deleting {
             Aliases::read(self.operator, self.state).await?.exclusive(name, capacity, object)?;
-            account.compute().check_disks(server, disposition).await?;
+            account.check_disks(&server, disposition).await?;
         }
-        let allocation = found.map(|Observation { observed: Machine { power, lifecycle, disks, .. }, .. }| Allocation {
-            power,
-            lifecycle,
-            disks: disks.into_iter().map(|disk| MachineDisk { retention: disposition.for_disk(&disk), ..disk }).collect(),
-        });
+        let Machine { power, lifecycle, disks, .. } = server.observed;
+        let disks = disks.into_iter().map(|disk| MachineDisk { retention: disposition.for_disk(&disk), ..disk }).collect();
         let (id, immutable_id) = (object.identity.id.clone(), object.identity.immutable.clone());
-        Ok(ServerRemoval { provider: machines.provider(), id, immutable_id, storage, volumes: BTreeSet::new(), allocation })
+        Ok(Some(ServerRemoval { provider: machines.provider(), id, immutable_id, storage, volumes: BTreeSet::new(), power, lifecycle, disks }))
     }
-}
-
-fn owned<'state>(Retirement { machine, capacity, provider_id, .. }: &Retirement, state: &'state Snapshot) -> Result<&'state ObjectReference, DeploymentError> {
-    let unmatched = || refusal("the machine has no matching native allocation or adoption record for this account and location");
-    provider(capacity).is_some().ok_or_else(|| refusal("the provider does not expose retirement of this machine"))?;
-    let address = Address::from(machine);
-    let object = state.removable(&address).filter(|object| object.owner.is_some() && object.identity.id.eq_ignore_ascii_case(provider_id.as_ref())).ok_or_else(unmatched)?;
-    let work = state.work(&address).or_else(|| Some(&state.lone_order(&address)?.work));
-    let is_here = matches!(work, Some(Work::Machine(order)) if order.capacity.shares_location(capacity));
-    is_here.then_some(object).ok_or_else(unmatched)
 }
 
 // --- [NAMES]
@@ -302,23 +273,22 @@ impl Survey<'_> {
 // --- [REMOVAL]
 
 impl Removing<'_> {
-    pub(super) async fn supply(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, effect: &Effect) -> Result<Outputs<Infrastructure>, DeploymentError> {
+    pub(super) async fn supply(&self, step: &mut Step<'_, Infrastructure>, effect: &Effect) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (claimed, state) = (&self.claimed, self.claimed.state());
         let (address, survey) = (&step.change.address, self.survey(&state));
-        let is_allocated = matches!(effect, Effect::Server(ServerRemoval { allocation: Some(_), .. }));
-        (!(self.is_blocked && is_allocated)).ok_or_else(in_use)?;
+        let (kind, is_server) = (StepKind::of(address), matches!(effect, Effect::Server(_)));
+        (!(self.is_blocked && is_server)).ok_or_else(in_use)?;
         if matches!(address.kind(), Kind::Tunnel | Kind::Zone) && dns::routed_resources(&state, |_| true).contains(address) {
             return Err(refusal("a route still awaits DNS withdrawal"));
         }
-        let unnamed = OptionFuture::from(self.plan.selection.data().map(|_| survey.unnamed(address))).await.transpose()?.flatten();
+        let unnamed = OptionFuture::from(self.plan.selection.data().filter(|_| *effect != Effect::Object(None)).map(|_| survey.unnamed(address))).await.transpose()?.flatten();
         unnamed.map_or(Ok(()), |reason| Err(refusal(reason)))?;
-        if is_allocated {
+        if is_server {
             dns::await_expiry(step, &state, |_| true).await?;
         }
-        let kind = StepKind::of(address);
-        let current = match (effect, kind) {
-            (Effect::Server(_), _) => Some(survey.retirable(self.inputs.retiring.get(address).ok_or_else(|| self.plan.changed(address))?).await?),
-            (_, Some(StepKind::Asset(_) | StepKind::SharedFilesystem(_))) => Some(survey.look(address).await?),
+        let current = match kind {
+            Some(StepKind::Machine(_)) => Some(survey.retirable(self.inputs.retiring.get(address).ok_or_else(|| self.plan.changed(address))?).await?),
+            Some(StepKind::Asset(_) | StepKind::SharedFilesystem(_)) => Some(survey.look(address).await?),
             _ => None,
         };
         current.is_none_or(|current| effect.is_confirmed(&current)).ok_or_else(|| self.plan.changed(address))?;
@@ -330,13 +300,13 @@ impl Removing<'_> {
             (Some(StepKind::Cluster(_)), _) => Box::pin(claimed.remove_cluster(step)).await,
             _ => {
                 let dockers = self.machines.iter().map(|(machine, runtime)| (machine.clone(), runtime.docker.clone())).collect();
-                let suppliers = Suppliers { claimed: *claimed, state: &state, dockers: &dockers, leaving: self.inputs.leaving(), .. };
+                let suppliers = Suppliers { claimed: *claimed, state: &state, dockers: &dockers, leaving: self.inputs.leaving.clone(), .. };
                 Box::pin(suppliers.perform(step, None)).await
             }
         }
     }
 
-    pub(super) async fn order(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, effect: &Effect) -> Result<(), DeploymentError> {
+    pub(super) async fn order(&self, step: &mut Step<'_, Infrastructure>, effect: &Effect) -> Result<(), DeploymentError> {
         let (target, state, accounts) = (&step.change.address, self.claimed.state(), &self.claimed.accounts);
         let survey = self.survey(&state);
         effect.is_confirmed(&survey.failed_order(target).await?).ok_or_else(|| refused(target, "its observed object changed after review"))?;
@@ -345,7 +315,7 @@ impl Removing<'_> {
         match &request.work {
             Work::Machine(order) if is_adopted => {
                 let account = accounts.compute(&order.capacity, Some(&object.identity.id)).await?;
-                Ok(step.release(account.machines(), object).await?)
+                step.release(account.machines(), object).await
             }
             Work::Machine(order) => Box::pin(servers::retire(accounts, &order.capacity, StorageDisposition::Delete, object, step)).await.map(drop),
             work => self.claimed.held(&owner, work, &state).await?.remove(&owner, object, is_adopted, &state, step).await,

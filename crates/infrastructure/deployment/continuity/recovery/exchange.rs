@@ -3,11 +3,9 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{EitherOrBoth, Itertools};
+use itertools::Itertools;
 use jiff::Timestamp;
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana::daemon::HostDuty;
 use zirbana::errors::grouped;
@@ -21,15 +19,15 @@ use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::procedure::{Next, Until};
 use zirbana_service_manager::ServiceId;
 
-use super::data::{Selected, is_restored_since, select};
+use super::data::{Selected, select};
 use super::queues::partners;
 use super::server::recovered;
-use super::{Cutover, FormerContents, Machines, Open, address, completed};
+use super::{Cutover, FormerContents, Open, address};
 use crate::DeploymentError;
-use crate::continuity::data::{Contents, Opened};
+use crate::continuity::data::{Captured, Opened};
 use crate::continuity::loading::Destination;
-use crate::continuity::writers::{CONTENT_DUTIES, writers_for};
-use crate::continuity::{lock_end, lost_machine};
+use crate::continuity::lock_end;
+use crate::continuity::writers::{self, CONTENT_DUTIES, writers_for};
 use crate::host::progress::{Phase, Progress};
 use crate::machines::daemons::UnitName;
 use crate::operator::{Claimed, Context};
@@ -38,7 +36,7 @@ use crate::services::credentials::Change;
 use crate::state::availability::Condition;
 use crate::state::generations::login_roles;
 use crate::state::work::Infrastructure;
-use crate::state::work::continuity::{CompletedRestore, Data, DataChange, Database, Pause, Proof, Restoration, RestoreOutcome, RestoreScope, RestoreStage, RestoredData, Write};
+use crate::state::work::continuity::{CompletedRestore, Data, DataChange, Database, FormerData, Pause, Proof, Restoration, RestoreOutcome, RestoreScope, RestoreStage, RestoredData, Write};
 use crate::state::work::workloads::Generation;
 use crate::state::{Claim, Snapshot};
 
@@ -90,8 +88,6 @@ impl Restoration {
         is_same && self.entries().zip(&open.work.entries).all(|((index, next), former)| next == former || is_unwritten(index) && next.revises(former))
     }
 
-    pub(super) fn reads(&self, state: &Snapshot) -> BTreeSet<Address> { self.entries.iter().filter_map(|entry| entry.data.server(state).or_else(|| entry.data.owner().cloned())).collect() }
-
     pub(super) fn operates(&self, stage: &RestoreStage, state: &Snapshot) -> BTreeSet<Address> {
         let (RestoreStage::Resuming { .. } | RestoreStage::Activating { .. }) = stage else { return BTreeSet::new() };
         let writes = stage.writes(self, state);
@@ -134,23 +130,27 @@ impl Restoration {
     }
 
     pub(super) fn former(&self, completed: &CompletedRestore) -> FormerContents {
-        let Self { id, backend, environment, keep_until, .. } = self.clone();
-        FormerContents { id, backend: backend.0, environment: environment.0, keep_until, retained: self.replaced(completed).map(|(_, former)| former).collect() }
+        let retained = self.replaced(completed).filter_map(|entry| Some(FormerData { data: entry.data.clone(), location: entry.change.former_location()? }));
+        FormerContents { id: self.id, environment: self.environment.0.clone(), keep_until: self.keep_until, retained: retained.collect() }
+    }
+
+    pub(super) fn replaced(&self, completed: &CompletedRestore) -> impl Iterator<Item = &RestoredData> {
+        self.with(&completed.writes, RestoreOutcome::Restored).map(|(_, entry)| entry).filter(|entry| entry.change.former_location().is_some())
     }
 
     pub(super) async fn forget(&self, claimed: &Claimed<'_>, state: &Snapshot, completed: &CompletedRestore) -> Result<(), DeploymentError> {
-        self.replaced(completed).try_for_each(|(entry, _)| {
+        self.replaced(completed).try_for_each(|entry| {
             let (now, was) = (entry.data.machine(state)?, entry.machine().map(Id::name));
             let system = entry.data.instance().and_then(|instance| state.replication(instance)).map(|replication| replication.system);
             let is_replicated = entry.change.restoration().is_some_and(|restoration| Some(restoration.system) == system);
             (is_replicated || was == Some(now)).ok_or_else(|| DeploymentError::refused(&entry.data, format_args!("its former data is on {}, and it is on {now} now", was.into_iter().format(", "))))
         })?;
-        let machines = Machines::new(*claimed, state);
-        let forgetting = stream::iter(self.replaced(completed)).then(async |(entry, _)| {
+        let forgetting = self.replaced(completed).map(async |entry| {
             claimed.claim.admit().await?;
-            machines.open(entry).await?.destination(self.id, &entry.change)?.forget().await
+            let docker = claimed.docker_on(entry.data.machine(state)?, state).await?;
+            entry.data.open(&docker, claimed.home(), state, None).await?.destination(self.id, entry)?.forget().await
         });
-        DeploymentError::collected(forgetting.collect::<Vec<_>>().await)
+        DeploymentError::in_turn(forgetting).await
     }
 
     fn reached(&self, written: &BTreeMap<usize, Write>, state: &Snapshot) -> BTreeMap<usize, Write> {
@@ -166,41 +166,38 @@ impl Restoration {
 
 impl Cutover<'_> {
     pub(super) async fn review(&self) -> Result<(), DeploymentError> {
-        let state = self.machines.state;
-        let (awaited, is_begun) = (lost_machine::Awaited::of(state), Open::<Restoration>::of(state).is_some());
+        let state = self.state;
+        let is_begun = Open::<Restoration>::of(state).is_some();
         if !is_begun {
             (self.work.keep_until > Timestamp::now()).ok_or_else(|| DeploymentError::refused(&self.work.environment, "the restore plan expired. Plan the restore again"))?;
-            self.archives().require_awaited(state)?;
+            self.archives.require_awaited(state)?;
         }
-        self.machines.claimed.require_unpaused(&self.writers).await?;
-        let selected = select(self.placement, state, &awaited, &self.work.scope)?;
-        let planned = self.work.entries.iter().map(|entry| (&entry.data, entry)).collect::<BTreeMap<_, _>>();
-        let changes = planned.into_iter().merge_join_by(&selected, |(planned, _), (data, _)| planned.cmp(data)).filter_map(|pair| match pair {
-            EitherOrBoth::Left((data, _)) => Some(DeploymentError::refused(data, "is in the plan and no longer part of this restore. Plan the restore again")),
-            EitherOrBoth::Right((data, _)) => Some(DeploymentError::refused(data, "is part of this restore and not in the plan. Plan the restore again")),
-            EitherOrBoth::Both((data, entry), (_, selected)) => {
-                let planned = Selected { owners: entry.owners.clone(), on: entry.on.clone(), reservation: entry.reservation };
-                (planned != *selected).then(|| DeploymentError::refused(data, format_args!("was {planned} in the plan, and is {selected} now. Plan the restore again")))
-            }
-        });
-        DeploymentError::all(changes)?;
+        self.claimed.require_unpaused(&self.writers).await?;
+        let selected = select(self.placement, state, &self.work.scope)?;
+        let planned = self.work.entries.iter().map(|entry| (&entry.data, Selected { owners: entry.owners.clone(), on: entry.on.clone(), reservation: entry.reservation }));
+        let planned = planned.collect::<BTreeMap<_, _>>();
+        let part = |selected: Option<&Selected>| selected.map_or_else(|| "no part of this restore".to_owned(), ToString::to_string);
+        let changes = planned.keys().copied().merge(selected.keys()).dedup().map(|data| (data, planned.get(data), selected.get(data))).filter(|(_, planned, current)| planned != current);
+        DeploymentError::all(
+            changes.map(|(data, planned, current)| DeploymentError::refused(data, format_args!("was {} in the plan, and is {} now. Plan the restore again", part(planned), part(current)))),
+        )?;
         let reviewing = stream::iter(&self.work.entries).map(async |entry| {
-            let pinned = awaited.archive(&entry.data).and_then(|awaited| awaited.source.archive()).filter(|_| self.work.scope == RestoreScope::MachineRecovery);
+            let pinned = state.awaited_archive(&entry.data).and_then(|awaited| awaited.source.try_as_archive_ref()).filter(|_| self.work.scope == RestoreScope::MachineRecovery);
             self.require_archives(entry, pinned).await?;
             let destination = self.destination(entry).await?;
             destination.admit().await?;
             if is_begun { destination.require_copy().await } else { self.require_unsaved(entry).await }?;
             self.require_bucket(entry).await
         });
-        reviewing.buffered(self.machines.claimed.run.parallel.get()).try_collect().await
+        reviewing.buffered(self.claimed.run.parallel.get()).try_collect().await
     }
 
-    pub(super) async fn perform(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, stage: RestoreStage) -> Result<Next<RestoreStage, CompletedRestore>, DeploymentError> {
+    pub(super) async fn perform(&self, step: &mut Step<'_, Infrastructure>, stage: RestoreStage) -> Result<Next<RestoreStage, CompletedRestore>, DeploymentError> {
         const RECHECK: Duration = Duration::from_secs(2);
-        let claimed = &self.machines.claimed;
+        let claimed = &self.claimed;
         match stage {
             RestoreStage::Reserving => {
-                let (sources, repository) = (self.work.entries.iter().filter_map(|entry| entry.archive.as_ref()), self.archives().repository().await?);
+                let (sources, repository) = (self.work.entries.iter().filter_map(|entry| entry.archive.as_ref()), self.archives.repository().await?);
                 step.bounded(claimed.reserve(sources, repository, step.request.id)).await??;
                 Ok(Next::Stage(RestoreStage::Loading { loaded: BTreeSet::new() }))
             }
@@ -212,7 +209,7 @@ impl Cutover<'_> {
                 Some((index, entry)) => {
                     let left = self.work.entries().filter(|(other, _)| *other != index && !loaded.contains(other));
                     let (others, beside): (Vec<_>, Vec<_>) = left.filter_map(|(other, next)| Some((other, next.replayed_with(entry)?))).unzip();
-                    let staging = async || self.destination(entry).await?.stage(claimed, &beside, async || self.read(entry).await).await;
+                    let staging = async || self.destination(entry).await?.stage(claimed, &beside, async || Ok(self.read(entry).await?.file)).await;
                     step.perform(staging()).await??;
                     Ok(Next::Stage(RestoreStage::Loading { loaded: iter::chain(loaded, [index]).chain(others).collect() }))
                 }
@@ -258,9 +255,9 @@ impl Cutover<'_> {
             }
             RestoreStage::Resuming { pause, writes, withdrawn } => {
                 let writes = step.bounded(self.decided(&writes)).await??;
-                let disagreements = withdrawn.is_some().then(|| self.disagreements(self.work.with(&writes, RestoreOutcome::Restored), RestoreOutcome::Restored));
-                let disagreements = step.bounded(OptionFuture::from(disagreements)).await?.transpose()?;
-                let completed = CompletedRestore { writes, unrelayed: disagreements.into_iter().flatten().map(|(database, _)| database).collect(), withdrawn };
+                let kept = self.work.with(&writes, RestoreOutcome::Restored).filter(|_| withdrawn.is_some());
+                let disagreements = step.bounded(self.disagreements(kept, RestoreOutcome::Restored)).await??;
+                let completed = CompletedRestore { writes, unrelayed: disagreements.into_iter().map(|(database, _)| database).collect(), withdrawn };
                 step.bounded(self.settle(step.request.id, &pause, &completed)).await??;
                 Ok(self.work.conclusion(pause.deploys, completed))
             }
@@ -289,7 +286,7 @@ impl Cutover<'_> {
     }
 
     async fn require_archives(&self, entry: &RestoredData, pinned: Option<&Archive>) -> Result<(), DeploymentError> {
-        let (data, archives, subject) = (&entry.data, self.archives(), entry.data.subject(self.machines.state));
+        let (data, archives, subject) = (&entry.data, &self.archives, entry.data.subject(self.state));
         if let Some(archive) = &entry.archive {
             (archive.subject == subject).ok_or_else(|| DeploymentError::refused(data, format_args!("the plan names an archive of {}, and its archives are those of {subject}", archive.subject)))?;
             let other = pinned.filter(|pinned| !pinned.is_same_copy(archive));
@@ -300,10 +297,10 @@ impl Cutover<'_> {
     }
 
     async fn require_unsaved(&self, entry: &RestoredData) -> Result<(), DeploymentError> {
-        let (data, archives) = (&entry.data, self.archives());
+        let (data, archives) = (&entry.data, &self.archives);
         let Some(former) = entry.former_archives.last() else { return Ok(()) };
         archives.require_lock().await?;
-        let taken = archives.repository().await?.find(&data.subject(self.machines.state), &former.id.into()).await?;
+        let taken = archives.repository().await?.find(&data.subject(self.state), &former.id.into()).await?;
         taken.map_or(Ok(()), |taken| {
             Err(DeploymentError::refused(data, format_args!("archive {} exists already, and the plan saves the former contents under that ID. Plan the restore again", taken.id)))
         })
@@ -311,32 +308,30 @@ impl Cutover<'_> {
 
     async fn require_bucket(&self, entry: &RestoredData) -> Result<(), DeploymentError> {
         let DataChange::Bucket { .. } = &entry.change else { return Ok(()) };
-        let (contents, file) = self.read(entry).await?;
-        let current = self.machines.open(entry).await?.compare(&contents, &file).await?;
+        let (current, _) = self.open(entry).await?.compare(&self.read(entry).await?).await?;
         (current == entry.change).ok_or_else(|| DeploymentError::refused(&entry.data, "the bucket changed after review. Preview the restore again"))
     }
 
     async fn require_room(&self) -> Result<(), DeploymentError> {
         let mut free = BTreeMap::<(Option<Name>, PathBuf), u64>::new();
         for entry in self.work.entries.iter().filter(|entry| !self.has_lost(entry)) {
-            let (DataChange::Volume { .. }, Some(archive)) = (&entry.change, &entry.archive) else { continue };
-            let Some(room) = self.machines.open(entry).await?.replacing(&archive.read_description::<Contents>()?).await? else { continue };
-            let place = (entry.holder(self.machines.state).cloned(), room.filesystem.mount.clone());
+            let (DataChange::Volume { .. }, Some(space)) = (&entry.change, entry.space) else { continue };
+            let Some(room) = self.open(entry).await?.replacing(space.bytes).await? else { continue };
+            let place = (entry.holder(self.state).cloned(), room.filesystem.mount.clone());
             let left = free.get(&place).copied().unwrap_or_else(|| room.filesystem.writable_bytes());
             free.insert(place, room.left(&entry.data, left)?);
         }
         Ok(())
     }
 
-    async fn read(&self, entry: &RestoredData) -> Result<(Contents, NamedTempFile), DeploymentError> {
-        let archives = self.archives();
+    async fn read(&self, entry: &RestoredData) -> Result<Captured, DeploymentError> {
         let archive = entry.archive.as_ref().ok_or_else(|| DeploymentError::refused(&entry.data, "comes from a continuous archive, which holds no file of this data alone"))?;
-        archives.read(&entry.data, &archives.repository().await?.refresh(archive).await?).await
+        self.archives.read(&entry.data, &self.archives.repository().await?.refresh(archive).await?).await
     }
 
-    async fn preserve(&self, step: &Step<'_, Infrastructure, DeploymentError>, entry: &RestoredData) -> Result<(), DeploymentError> {
+    async fn preserve(&self, step: &Step<'_, Infrastructure>, entry: &RestoredData) -> Result<(), DeploymentError> {
         let Some(former) = entry.former_archives.last().filter(|_| !self.has_lost(entry)) else { return Ok(()) };
-        let (archives, claim, subject) = (self.archives(), self.machines.claimed.claim, entry.data.subject(self.machines.state));
+        let (archives, claim, subject) = (&self.archives, self.claimed.claim, entry.data.subject(self.state));
         let repository = archives.repository().await?;
         let saving = async || {
             let archive = match repository.find(&subject, &former.id.into()).await? {
@@ -344,7 +339,7 @@ impl Cutover<'_> {
                 None => {
                     self.destination(entry).await?.admit().await?;
                     self.require_bucket(entry).await?;
-                    let captured = self.machines.open(entry).await?.capture(|_| false, drop).await?;
+                    let captured = self.open(entry).await?.capture(|_| false, drop).await?;
                     claim.admit().await?;
                     let retain_until = archives.policy.lock.map(|period| lock_end(period).max(former.keep_until));
                     let (expiry, description, file) = (Expiry::At(former.keep_until), &captured.contents, captured.file.path());
@@ -363,25 +358,25 @@ impl Cutover<'_> {
         work: impl AsyncFn(usize, Destination<'_>) -> Result<T, DeploymentError>,
     ) -> Result<Vec<(usize, T)>, DeploymentError> {
         let staged = entries.into_iter().filter(|(_, entry)| entry.change.is_staged() && !self.has_lost(entry));
-        let working = stream::iter(staged).then(async |(index, entry)| {
-            self.machines.claimed.claim.admit().await?;
+        let working = staged.map(async |(index, entry)| {
+            self.claimed.claim.admit().await?;
             Ok((index, work(index, self.destination(entry).await?).await?))
         });
-        DeploymentError::collected(working.collect::<Vec<_>>().await)
+        DeploymentError::in_turn(working).await
     }
 
-    async fn exchange(&self, step: &Step<'_, Infrastructure, DeploymentError>, entry: &RestoredData) -> Result<Option<Proof>, DeploymentError> {
-        let run = self.machines.claimed.run;
-        let address = entry.owners.first().cloned().or_else(|| entry.data.server(self.machines.state)).unwrap_or_else(|| Segment::Backup.into());
+    async fn exchange(&self, step: &Step<'_, Infrastructure>, entry: &RestoredData) -> Result<Option<Proof>, DeploymentError> {
+        let run = self.claimed.run;
+        let address = entry.owners.first().cloned().or_else(|| entry.data.server(self.state)).unwrap_or_else(|| Segment::Backup.into());
         run.progressed(Progress::Change { address: address.clone(), phase: Phase::Started { request: self.work.id, resumed: false } });
-        let installing = async || self.destination(entry).await?.install(async || self.read(entry).await).await;
+        let installing = async || self.destination(entry).await?.install(async || Ok(self.read(entry).await?.file)).await;
         let installed = step.perform(installing()).await??;
         run.progressed(Progress::Change { address, phase: Phase::Completed });
         Ok(installed)
     }
 
     async fn decided(&self, written: &BTreeMap<usize, Write>) -> Result<BTreeMap<usize, Write>, DeploymentError> {
-        let reached = self.work.reached(written, &self.machines.claimed.state());
+        let reached = self.work.reached(written, &self.claimed.state());
         let undecided = self.work.with(&reached, RestoreOutcome::Undecided);
         let decided = self.each(undecided, async |index, destination| destination.decide(written.get(&index).and_then(Write::proof)).await).await?;
         let decided = decided.into_iter().collect::<BTreeMap<_, _>>();
@@ -389,7 +384,7 @@ impl Cutover<'_> {
     }
 
     async fn disagreements<'entry>(&self, copies: impl Iterator<Item = (usize, &'entry RestoredData)>, outcome: RestoreOutcome) -> Result<Vec<(Database, String)>, DeploymentError> {
-        let claimed = &self.machines.claimed;
+        let claimed = &self.claimed;
         let copies = copies.filter(|(_, entry)| entry.data.is_postgres() && !self.has_lost(entry)).collect::<Vec<_>>();
         let restored = self.each(copies.iter().copied(), async |_, destination| destination.relays(claimed, outcome).await).await?;
         let (state, restored) = (claimed.state(), restored.into_iter().flat_map(|(_, relays)| relays).collect());
@@ -403,7 +398,7 @@ impl Cutover<'_> {
     }
 
     async fn settle(&self, request: Uuid, pause: &Pause, completed: &CompletedRestore) -> Result<(), DeploymentError> {
-        let (Machines { state, claimed, .. }, writes) = (&self.machines, &completed.writes);
+        let (Self { state, claimed, .. }, writes) = (self, &completed.writes);
         let restored = self.work.with(writes, RestoreOutcome::Restored).map(|(_, entry)| entry).collect::<Vec<_>>();
         if let (Some(server), Some(recovered)) = (self.work.server(), recovered(writes)) {
             self.direct(&server, recovered).await?;
@@ -413,14 +408,15 @@ impl Cutover<'_> {
         returned.unwrap_or_else(|error| tracing::warn!(%error, "could not open every database again before its programs start"));
         self.renew_logins(request, &restored, pause).await?;
         let lost = self.work.with(writes, RestoreOutcome::Lost).flat_map(|(_, entry)| &entry.owners).cloned().collect::<BTreeSet<_>>();
-        let stays = writers_for(state, &self.placement.dependencies, &lost).into_keys().chain(self.waiting()).chain(pause.deploys.iter().cloned()).collect::<BTreeSet<_>>();
+        let waiting = writers::waiting(&claimed.state(), &self.placement.dependencies).into_keys();
+        let stays = writers_for(state, &self.placement.dependencies, &lost).into_keys().chain(waiting).chain(pause.deploys.iter().cloned()).collect::<BTreeSet<_>>();
         let unrelayed = completed.unrelayed.iter().flat_map(|database| state.writing_machine(&database.instance).into_iter().chain(state.relays_to(&database.instance)).map(Id::name));
         let (unrelayed, relay) = (unrelayed.collect::<BTreeSet<_>>(), UnitName::from(HostDuty::OutboxRelay).service_name(&claimed.project));
         let is_relay = |machine: &Name, service: Option<&ServiceId>| service.is_some_and(|service| service.name == relay) && unrelayed.contains(machine);
         claimed.resume_writers(&pause.writers, |machine, service, owner| stays.contains(owner) || is_relay(machine, service)).await?;
         let releasing = async || {
             self.release(writes, request).await?;
-            claimed.settle_archives(self.archives().repository().await?, &restored.iter().map(|entry| &entry.data).collect()).await
+            claimed.settle_archives(self.archives.repository().await?, &restored.iter().map(|entry| &entry.data).collect()).await
         };
         match (releasing().await, &completed.withdrawn) {
             (released, None) => released,
@@ -434,12 +430,12 @@ impl Cutover<'_> {
 
     async fn release(&self, writes: &BTreeMap<usize, Write>, request: Uuid) -> Result<(), DeploymentError> {
         let reserved = self.work.entries().filter(|(index, entry)| entry.outcome(writes.get(index)) != RestoreOutcome::Lost).filter_map(|(_, entry)| entry.archive.as_ref());
-        self.machines.claimed.release(reserved, self.archives().repository().await?, request).await
+        self.claimed.release(reserved, self.archives.repository().await?, request).await
     }
 
     async fn serve(&self, writes: &BTreeMap<usize, Write>, outcome: RestoreOutcome) -> Result<(), DeploymentError> {
         let servers = self.work.with(writes, outcome).filter(|(_, entry)| entry.data.is_postgres());
-        self.each(servers, async |_, destination| destination.serve(&self.machines.claimed, outcome).await).await.map(drop)
+        self.each(servers, async |_, destination| destination.serve(&self.claimed, outcome).await).await.map(drop)
     }
 }
 
@@ -449,54 +445,49 @@ fn unreleased(error: &DeploymentError) {
 
 // --- [MACHINES]
 
-impl Machines<'_> {
-    async fn open<'opened>(&'opened self, entry: &'opened RestoredData) -> Result<Opened<'opened>, DeploymentError> {
-        match entry.data.in_cluster(&self.claimed, self.state, Some(self.claimed.claim)).await? {
-            Some(opened) => Ok(opened),
-            None => {
-                let machine = entry.holder(self.state).ok_or_else(|| DeploymentError::refused(&entry.data, "has no recorded machine. Apply its current placement first"))?;
-                entry.data.open(self.docker(machine).await?, self.claimed.home(), self.state).await
-            }
-        }
-    }
-}
-
 impl Cutover<'_> {
-    fn has_lost(&self, entry: &RestoredData) -> bool { entry.is_gone(&self.machines.claimed.state()) }
+    async fn open<'opened>(&'opened self, entry: &'opened RestoredData) -> Result<Opened<'opened>, DeploymentError> {
+        let docker = async || {
+            let machine = entry.holder(self.state).ok_or_else(|| DeploymentError::refused(&entry.data, "has no recorded machine. Apply its current placement first"))?;
+            self.docker(machine).await
+        };
+        entry.data.open_placed(&self.claimed, self.state, Some(self.claimed.claim), docker).await
+    }
+
+    fn has_lost(&self, entry: &RestoredData) -> bool { entry.is_gone(&self.claimed.state()) }
 
     async fn destination<'entry>(&'entry self, entry: &'entry RestoredData) -> Result<Destination<'entry>, DeploymentError> {
         (!self.has_lost(entry)).ok_or_else(|| DeploymentError::refused(&entry.data, format_args!("was on {}, which was lost since the plan", entry.on)))?;
-        self.machines.open(entry).await?.destination(self.work.id, &entry.change)
+        self.open(entry).await?.destination(self.work.id, entry)
     }
 
     fn misses_machine(&self) -> bool {
-        let state = self.machines.claimed.state();
-        self.machines.state.hosts.keys().any(|machine| !state.target(machine.name()).retains_work())
+        let state = self.claimed.state();
+        self.state.hosts.keys().any(|machine| !state.target(machine.name()).retains_work())
     }
 
     fn shares<'entry>(&'entry self, entries: impl IntoIterator<Item = &'entry RestoredData>) -> BTreeMap<&'entry Name, Vec<&'entry Share>> {
-        let instances = &self.placement.resources.instances;
-        let served = entries.into_iter().filter_map(|entry| match &entry.data {
-            Data::Database(Database { instance, name }) => Some((instance, Some(name.as_str()))),
-            Data::KeyValue(instance) | Data::Server(instance) => Some((instance, None)),
-            Data::Keys { .. } | Data::Bucket { .. } | Data::Volume(_) => None,
-        });
-        let shares = served.flat_map(|(instance, object)| {
-            let placed = instances.iter().filter(move |placed| *placed.name() == **instance);
-            placed.flat_map(move |placed| placed.shares.iter().filter(move |share| object.is_none_or(|object| share.object() == object)).map(move |share| (placed.name(), [share])))
-        });
-        grouped(shares)
+        let restored = entries.into_iter().map(|entry| &entry.data).collect::<Vec<_>>();
+        let is_restored = |server: &Name, share: &Share| {
+            restored.iter().any(|data| match data {
+                Data::Database(Database { instance, name }) => **instance == *server && name == share.object(),
+                Data::KeyValue(instance) | Data::Server(instance) => **instance == *server,
+                Data::Keys { .. } | Data::Bucket { .. } | Data::Volume(_) => false,
+            })
+        };
+        let placed = self.placement.resources.instances.iter().flat_map(|placed| placed.shares.iter().map(move |share| (placed.name(), share)));
+        grouped(placed.filter(|(server, share)| is_restored(server, share)).map(|(server, share)| (server, [share])))
     }
 
     fn holders(&self) -> BTreeSet<Address> {
-        let (shares, state) = (self.shares(&self.work.entries), self.machines.claimed.state());
+        let (shares, state) = (self.shares(&self.work.entries), self.claimed.state());
         let is_renewed = |login: &Generation| shares.get(&*login.instance).into_iter().flatten().any(|share| login_roles(&share.native_name, true).any(|role| role == login.role));
         let holds = |owner: &&Address| owner.kind() != Kind::App && state.work(owner).into_iter().flat_map(|work| work.requirements().credentials).any(is_renewed);
         self.writers.owners.iter().filter(holds).cloned().collect()
     }
 
     async fn renew_logins(&self, restore: Uuid, restored: &[&RestoredData], pause: &Pause) -> Result<(), DeploymentError> {
-        let claimed = &self.machines.claimed;
+        let claimed = &self.claimed;
         if !self.misses_machine() || !self.holders().is_subset(&pause.deploys) {
             return Ok(());
         }
@@ -509,10 +500,10 @@ impl Cutover<'_> {
     }
 
     async fn end_former_logins(&self, instance: &Name, shares: &[&Share]) -> Result<(), DeploymentError> {
-        let (claimed, state) = (&self.machines.claimed, self.machines.claimed.state());
+        let (claimed, state) = (&self.claimed, self.claimed.state());
         let stored = state.writer(instance)?;
         let machine = stored.machine.ok_or_else(|| DeploymentError::refused(instance, "runs on no machine, so its logins cannot be replaced"))?;
-        let target = ServiceTarget { docker: self.machines.docker(machine.name()).await?, stored };
+        let target = ServiceTarget { docker: self.docker(machine.name()).await?, stored };
         let is_renewing = |role: &String| stored.instance.logins.get(role).is_some_and(|login| login.next.is_some());
         let renewing = shares.iter().flat_map(|share| login_roles(&share.native_name, true)).filter(is_renewing).unique().collect::<Vec<_>>();
         for change in [Change::Issue, Change::End] {
@@ -525,9 +516,9 @@ impl Cutover<'_> {
 // --- [RETURNING_MACHINES]
 
 pub(super) fn unsettled<'state>(recorded: &'state Snapshot, state: &'state Snapshot, machine: &'state Name) -> impl Iterator<Item = (&'state Restoration, BTreeMap<usize, Write>)> {
-    completed(recorded).filter_map(move |(ended, work, result)| {
+    recorded.completed_restores().filter_map(move |(ended, work, result)| {
         let is_here = |entry: &RestoredData| entry.machine().map(Id::name).into_iter().chain(entry.holder(state)).any(|on| on == machine) && !entry.is_gone(state);
-        let is_superseded = |entry: &RestoredData| entry.is_replaced(state, ended) || is_restored_since(recorded, ended, |data| *data == entry.data);
+        let is_superseded = |entry: &RestoredData| entry.is_replaced(state, ended) || recorded.is_restored_since(ended, |data| *data == entry.data);
         let missed = work.left_beside(&result.writes).filter(|_| state.target(machine).has_missed(ended));
         let left = work.with(&result.writes, RestoreOutcome::Unreached).chain(missed).filter(|(_, entry)| is_here(entry) && !is_superseded(entry));
         let left = left.filter_map(|(index, _)| Some((index, result.writes.get(&index)?.clone()))).collect::<BTreeMap<_, _>>();
@@ -572,7 +563,7 @@ impl Restoration {
             let is_awaited = |data: &Data| state.conditions.iter().any(|(machine, condition)| condition.awaiting.contains_key(data) && claimed.claim.writes(&Address::from(machine).operation()));
             let awaited = self.with(&decided, RestoreOutcome::Restored).map(|(_, entry)| &entry.data).filter(|data| is_awaited(data)).collect::<BTreeSet<_>>();
             if !awaited.is_empty() {
-                claimed.settle_archives(cutover.archives().repository().await?, &awaited).await?;
+                claimed.settle_archives(cutover.archives.repository().await?, &awaited).await?;
             }
             let settled = |CompletedRestore { writes, unrelayed: known, withdrawn }| CompletedRestore {
                 writes: writes.into_iter().filter(|(index, _)| !left.contains_key(index)).chain(decided.clone()).collect(),

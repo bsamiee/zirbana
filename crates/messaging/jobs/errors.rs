@@ -2,47 +2,36 @@ use core::error::Error;
 use std::io::ErrorKind;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::Deserialize;
 use tokio::task::JoinError;
 use uuid::Uuid;
 
-use crate::job::{CancellationReason, Lease, Outcome};
+use crate::job::{CancellationReason, Lease};
 use crate::message::{MessageSchemaError, Mismatch};
 use crate::operation::{Failure, Operation};
 use crate::schedule::Schedule;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
 #[display(rename_all = "kebab-case")]
 pub enum ErrorCode {
+    #[serde(rename = "JB001")]
     LeaseExpired,
+    #[serde(rename = "JB002")]
     UnknownQueue,
+    #[serde(rename = "JB003")]
     InvalidArgument,
+    #[serde(rename = "JB004")]
     NonDeterministic,
+    #[serde(rename = "JB005")]
     WrongQueueKind,
+    #[serde(rename = "JB006")]
     QueueRetired,
+    #[serde(skip)]
     Unavailable,
+    #[serde(skip)]
     Refused,
-}
-
-impl ErrorCode {
-    pub(crate) fn from_state(state: &str) -> Option<Self> {
-        match state {
-            "JB001" => Some(Self::LeaseExpired),
-            "JB002" => Some(Self::UnknownQueue),
-            "JB003" => Some(Self::InvalidArgument),
-            "JB004" => Some(Self::NonDeterministic),
-            "JB005" => Some(Self::WrongQueueKind),
-            "JB006" => Some(Self::QueueRetired),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn deserialize_state<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
-        Option::<String>::deserialize(deserializer).map(|state| state.as_deref().and_then(Self::from_state))
-    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -136,40 +125,6 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
 
 impl From<&JobsError> for Failure {
     fn from(error: &JobsError) -> Self { Self { reason: Some(error.to_string()), code: error.code() } }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum StepError<E> {
-    #[error(transparent)]
-    Worker(#[from] JobsError),
-    #[error("the step callback failed")]
-    Handler(#[source] E),
-}
-
-impl From<StepError<Self>> for JobsError {
-    fn from(error: StepError<Self>) -> Self {
-        let (StepError::Worker(error) | StepError::Handler(error)) = error;
-        error
-    }
-}
-
-impl<E> From<&StepError<E>> for Failure {
-    fn from(error: &StepError<E>) -> Self {
-        match error {
-            StepError::Worker(error) => Self::from(error),
-            StepError::Handler(_) => Self::default(),
-        }
-    }
-}
-
-impl From<StepError<Self>> for Outcome {
-    fn from(error: StepError<Self>) -> Self {
-        match error {
-            StepError::Worker(error) => error.into(),
-            StepError::Handler(outcome) => outcome,
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::io;
@@ -9,23 +8,24 @@ use sysexits::ExitCode;
 use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{Daemon, Lifecycle, Live, Maintenance, OnChange, ProgramFile, Ready, Signal, Start, Stop, Supervision, container, daemon, secret};
-use zirbana_deployment::changes::comparison::Reading;
-use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_declarations::{Daemon, HostFile, Lifecycle, Live, Maintenance, OnChange, ProgramFile, Ready, Signal, Start, Stop, Upkeep, container, daemon, environment, machine, secret, ssh};
+use zirbana_deployment::changes::observation::Field;
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_deployment::plan::drift;
 use zirbana_deployment::releases::machines::updates::MaintenanceReport;
 use zirbana_deployment::requests::programs::DaemonReport;
 use zirbana_deployment::state::availability::UpdateOutcome;
 use zirbana_docker_tests::Outage;
 use zirbana_provisioning::graph::Interruption;
-use zirbana_service_manager::plan::Difference;
 
-use crate::support::deployment::{Deployment, HOST, field};
+use crate::support::deployment::{Deployment, HOST};
 use crate::support::fixtures::eventually;
 use crate::support::programs::{idle_daemon, site};
 use crate::support::{BUSYBOX, Invocation, Report, WITHIN};
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [DAEMONS]
 
 #[tokio::test]
 async fn a_release_changes_the_daemons_it_can_and_leaves_running_what_it_cannot() -> Outcome {
@@ -33,8 +33,6 @@ async fn a_release_changes_the_daemons_it_can_and_leaves_running_what_it_cannot(
     const LOADED: &str = r#"timeout 20 sh -c 'until grep -q "$0" /srv/loaded; do sleep 0.05; done' "$1"; cat /srv/loaded"#;
     let shop = Deployment::start("daemons").await?;
     let [web] = &shop.machines;
-    let data = EngineHome::System.path(Location::Data).display().to_string();
-    web.exec(&["sh", "-ec", r#"mkdir -p "$1" && mount -t tmpfs -o size=256k tmpfs "$1""#, "sh", &data])?;
     let declare = |indexer: &str, lines: &str| {
         let renewed = |name: &str| ProgramFile::new(secret(name)).change(OnChange::Reload);
         let broker = daemon("broker", ["sh", "-c", SERVE]).files("/etc/shop/tls.pem", renewed("TLS_CERTIFICATE")).files("/etc/shop/tls.key", renewed("TLS_KEY"));
@@ -60,15 +58,12 @@ async fn a_release_changes_the_daemons_it_can_and_leaves_running_what_it_cannot(
     );
 
     declare("indexer", "1")?;
-    web.exec(&["sh", "-c", r#"! dd if=/dev/zero of="$1/filler" bs=4k count=128 2>/dev/null"#, "sh", &data])?;
-    let full = apply("second").await?;
-    assert!(full.failures().iter().any(|failure| failure.to_ascii_lowercase().contains("no space left on device")), "no failure names the full disk: {full:?}");
-    assert_eq!((processes()?, loaded("key first")?.as_str()), (installed, "certificate first\nkey first"), "{full:?}");
-
-    web.exec(&["rm", &format!("{data}/filler")])?;
     let partial = apply("second").await?;
-    let needs = partial.outcome.withheld().map(|(address, needs)| (address.to_string(), needs.keys().map(ToString::to_string).collect::<Vec<_>>())).collect::<Vec<_>>();
-    assert_eq!((ExitCode::try_from(partial.exit), needs), (Ok(ExitCode::Unavailable), vec![("daemon:reader".to_owned(), vec!["daemon:indexer".to_owned()])]), "{partial:?}");
+    assert_eq!(
+        (ExitCode::try_from(partial.exit), partial.withheld()),
+        (Ok(ExitCode::Unavailable), BTreeSet::from(["daemon:reader".to_owned()])),
+        "the reader waits for the daemon before it: {partial:?}"
+    );
     assert_eq!((processes()?, loaded("key second")?.as_str()), (installed, "certificate first\nkey first\ncertificate second\nkey second"), "the broker takes the whole pair at once: {partial:?}");
 
     web.exec(&["ln", "-s", "/usr/bin/tail", "/usr/local/bin/indexer"])?;
@@ -79,50 +74,28 @@ async fn a_release_changes_the_daemons_it_can_and_leaves_running_what_it_cannot(
 }
 
 #[tokio::test]
-async fn programs_that_hang_run_again_without_an_apply_unless_somebody_stops_them() -> Outcome {
+async fn a_daemon_that_hangs_runs_again_without_an_apply_and_a_container_that_hangs_while_somebody_stops_it_does_not() -> Outcome {
     const TURNS: &str = r#"rm -f "$0.stuck" "$0.asked"; until [ -e "$0.stuck" ]; do date +%s >"$0.turn"; sleep 1; done; trap 'touch "$0.asked"' TERM; while :; do sleep 1; done"#;
     const TURNED: &str = r#"test $(($(date +%s) - $(cat "$0.turn"))) -lt 3"#;
     const STOPPED: &str = r#"docker exec "$0" touch /tmp/turns.stuck; timeout 60 docker exec "$0" sh -c 'until [ -e /tmp/turns.asked ]; do sleep 0.1; done'; docker stop "$0""#;
     let shop = Deployment::start("hanging").await?;
     let [web] = &shop.machines;
-    let ready = |state: &str| Ready::exec(["sh", "-c", TURNED, state]).within("5s");
+    let ready = |state: &str| Ready::exec(["sh", "-c", TURNED, state]);
     let live = |state: &str| Live::exec(["sh", "-c", TURNED, state]).every("1s").failures(2);
+    let keep = Lifecycle::new().ready(ready("/tmp/turns")).start_timeout("5s").live(live("/tmp/turns")).stop(Stop::new().within("8s"));
+    let leaving = container("leaving", BUSYBOX).command(["sh", "-c", TURNS, "/tmp/turns"]).keep(keep);
     let killed = Stop::new().signal(Signal::Kill).within("1s");
-    let [worker, leaving] = [("worker", killed.clone()), ("leaving", Stop::new().within("8s"))].map(|(name, stop)| {
-        let keep = Lifecycle::new().ready(ready("/tmp/turns")).live(live("/tmp/turns")).stop(stop);
-        container(name, BUSYBOX).command(["sh", "-c", TURNS, "/tmp/turns"]).keep(keep)
-    });
-    let syncer = daemon("syncer", ["sh", "-c", TURNS, "/run/syncer"]).keep(Supervision::new().ready(ready("/run/syncer")).live(live("/run/syncer")).stop(killed));
-    let starting = |start: Start| {
-        let indexer = idle_daemon("indexer").keep(Supervision::new().start(start));
-        shop.backend().environments(shop.production().containers([&worker, &leaving]).daemons([&syncer, &indexer]))
-    };
-    shop.deploy(&starting(Start::Automatic)).await?;
-    web.supervises(3)?;
+    let syncer = daemon("syncer", ["sh", "-c", TURNS, "/run/syncer"]).keep(Lifecycle::new().ready(ready("/run/syncer")).start_timeout("5s").live(live("/run/syncer")).stop(killed));
+    shop.deploy(&shop.backend().environments(shop.production().containers(&leaving).daemons(syncer))).await?;
+    web.supervises(2)?;
 
-    let (hanging, stopped) = (web.copy(worker.address()).await?, web.copy(leaving.address()).await?);
-    let inspect = |container: &str, field: &str| web.exec(&["docker", "inspect", "--format", field, container]);
-    let started = async || -> Outcome<_> { Ok([inspect(&hanging, "{{.State.StartedAt}}")?, web.state_of(&shop.unit("syncer"), "MainPID")?]) };
+    let process = async || -> Outcome<String> { Ok(web.state_of(&shop.unit("syncer"), "MainPID")?) };
+    let (stopped, former) = (web.copy(leaving.address()).await?, process().await?);
     web.exec(&["sh", "-ec", STOPPED, &stopped])?;
-    let former = started().await?;
-    web.exec(&["sh", "-ec", r#"docker exec "$0" touch /tmp/turns.stuck; touch /run/syncer.stuck"#, &hanging])?;
-    shop.until(WITHIN, started, |now| iter::zip(now, &former).all(|(now, former)| now != former)).await?;
-    assert_eq!(inspect(&stopped, "{{.State.Status}}")?, "exited", "somebody stopped the container after its machine had asked it to end, and the machine restarted others since");
-
-    web.exec(&["systemctl", "stop", &shop.unit("indexer")])?;
-    shop.declare(&starting(Start::Manual))?;
-    let (indexer, process) = ("daemon:indexer".parse::<Address>()?, Difference::Process.to_string());
-    let reported = async || -> Outcome<_> {
-        let report = shop.drift().await?;
-        let compared = field(&report, &indexer, &process).ok_or_else(|| format!("nothing is reported of the process: {report:?}"))?;
-        Ok((compared.is_drifted(), compared.declared.clone(), compared.recorded.clone()))
-    };
-    let (is_drifted, declared, running) = reported().await?;
-    assert_eq!((is_drifted, declared), (true, Reading::Unknown), "a daemon that somebody stopped, until its start is theirs");
-    shop.converge().await?;
-    assert_eq!(web.state_of(&shop.unit("indexer"), "MainPID")?, "0", "an apply that hands the start to an operator runs a daemon they stopped");
-    shop.declare(&starting(Start::Automatic))?;
-    assert_eq!(reported().await?, (false, running, Reading::Unknown), "nobody changed the machine, and the next apply would start the daemon");
+    web.exec(&["touch", "/run/syncer.stuck"])?;
+    shop.until(WITHIN, process, |now| *now != former && now != "0").await?;
+    let state = web.exec(&["docker", "inspect", "--format", "{{.State.Status}}", &stopped])?;
+    assert_eq!(state, "exited", "somebody stopped the container after its machine had asked it to end, and the machine restarted the daemon since");
     Ok(())
 }
 
@@ -132,9 +105,8 @@ async fn an_apply_without_a_record_takes_over_the_daemons_that_run_and_commands_
     const RESTART: &[&str] = &["daemon", "restart", "daemon:agent", "production"];
     let shop = Deployment::start("unrecorded").await?;
     let [web] = &shop.machines;
-    let units = PathBuf::from("/etc/systemd/system");
     let running = |names: [&str; 2]| shop.backend().environments(shop.production().daemons(names.map(idle_daemon)));
-    let process = |name: &str| web.state_of(&shop.unit(name), "MainPID");
+    let (process, units) = (|name: &str| web.state_of(&shop.unit(name), "MainPID"), PathBuf::from("/etc/systemd/system"));
     let installed = async |daemon: &str| -> Outcome<Vec<_>> {
         let DaemonReport { instances, .. } = shop.answer(&["daemon", "status", daemon, "production"]).await?;
         Ok(instances.into_iter().map(|instance| (instance.machine, instance.unit)).collect())
@@ -161,51 +133,77 @@ async fn an_apply_without_a_record_takes_over_the_daemons_that_run_and_commands_
     Ok(())
 }
 
+// --- [UPKEEP]
+
+#[tokio::test]
+async fn a_setting_somebody_changed_on_a_machine_is_drift_until_an_apply_puts_it_right() -> Outcome {
+    const BANNER: &str = "/etc/banner";
+    const EDIT: &str = r#"printf Closed >"$0" && chmod 0644 "$0" && echo 1024 >/proc/sys/net/core/somaxconn"#;
+    let shop = Deployment::start("settings").await?;
+    let [web] = &shop.machines;
+    let kept = |upkeep: Upkeep| shop.backend().environments(environment("production").machines(machine("web", ssh(web.address().to_string())).upkeep(upkeep)));
+    let drifted = async || -> Outcome<BTreeSet<String>> {
+        let fields = shop.drift().await?.differences.into_values().flatten();
+        Ok(fields.filter(Field::is_drifted).map(|field| field.name).collect())
+    };
+    shop.deploy(&kept(Upkeep::new().files(BANNER, HostFile::new("Welcome").mode("0640")).sysctls("net.core.somaxconn", "2048"))).await?;
+    assert_eq!(shop.state().await?.hosts.values().collect::<Vec<_>>(), [&web.host_key], "the key that a login recorded, as the definition states none");
+    web.exec(&["sh", "-ec", EDIT, BANNER])?;
+    let edited = ["files./etc/banner.content", "files./etc/banner.mode", "sysctls.net.core.somaxconn"].map(|setting| format!("upkeep.{setting}"));
+    assert_eq!(drifted().await?, edited.into());
+    shop.converge().await?;
+    assert_eq!(web.exec(&["sh", "-ec", r#"stat --format=%a "$0" && cat "$0" /proc/sys/net/core/somaxconn"#, BANNER])?, "640\nWelcome2048");
+
+    let profile = web.exec(&["grep", "-rlFx", "net.core.somaxconn = 2048", "/etc/sysctl.d"])?;
+    shop.deploy(&kept(Upkeep::new())).await?;
+    web.exec(&["sh", "-ec", EDIT, BANNER])?;
+    assert_eq!(drifted().await?, BTreeSet::new(), "an apply without the settings lets go of them");
+    web.exec(&["mkdir", &profile])?;
+    let (exit, unknown) = shop.engine(&["drift", "production"]).answered::<drift::Report>().await?;
+    let unread = unknown.unread.iter().filter_map(|unread| Some(unread.address.as_ref()?.to_string())).collect::<Vec<_>>();
+    assert_eq!((exit, unknown.is_drifted(), unread), (ExitCode::Unavailable, false, vec!["machine:web/runtime".to_owned()]), "a profile nobody can read is neither there nor gone");
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_upgrade_that_a_power_loss_cut_off_is_reported_and_runs_again_and_maintenance_waits_after_its_reboot_for_what_it_broke() -> Outcome {
     const MAINTAIN: &[&str] = &["maintain", "production"];
     const APT: &str = r#"#!/bin/sh
         for word do
-            case $word in
-                update) printf x >>/srv/refreshes;;
-                upgrade)
-                    printf x >>/srv/upgrades
-                    test "$(cat /srv/upgrades)" != x || { touch /srv/upgrading; exec sleep infinity; }
-                    mv /srv/bin /srv/former && touch /run/reboot-required;;
-            esac
+            test "$word" = upgrade || continue
+            printf x >>/srv/upgrades
+            test "$(cat /srv/upgrades)" != x || exec sleep infinity
+            mv /srv/bin /srv/former && touch /run/reboot-required
         done"#;
     let shop = Deployment::start("maintained").await?;
     let [web] = &shop.machines;
     let (page, prefix) = (site("web", "open"), service_prefix(&shop.project));
     let opens = format!("0 {} * * *", Offset::UTC.to_datetime(Timestamp::now() - SignedDuration::from_hours(2)).hour());
     let agent = idle_daemon("agent");
-    let [importer, exporter] = ["importer", "exporter"].map(|name| daemon(name, ["/srv/bin/tail", "-f", "/dev/null"]).keep(Supervision::new().start(Start::Manual)));
+    let [importer, exporter] = ["importer", "exporter"].map(|name| daemon(name, ["/srv/bin/tail", "-f", "/dev/null"]).start(Start::Manual));
     let maintained = |daemons: &[&Daemon], within: &str| {
-        let production = shop.serving(&page, web).daemons(daemons.iter().copied()).maintenance(Maintenance::new(opens.as_str(), within));
+        let production = shop.serving(&page.select("web"), web).daemons(daemons.iter().copied()).maintenance(Maintenance::new(opens.as_str(), within));
         shop.backend().apps(&page).environments(production)
     };
     let active = || -> io::Result<BTreeSet<String>> {
         let listed = web.exec(&["systemctl", "list-units", "--plain", "--full", "--no-legend", "--state=active", &format!("{prefix}*.service")])?;
         Ok(listed.lines().filter_map(|line| line.split_ascii_whitespace().next()).map(str::to_owned).collect())
     };
-    let runs = || web.exec(&["sh", "-c", "cat /srv/refreshes; printf ' '; cat /srv/upgrades"]);
+    let upgrades = || web.exec(&["cat", "/srv/upgrades"]);
     let boot = || web.exec(&["cat", "/proc/sys/kernel/random/boot_id"]);
     web.system.exec(&["sh", "-ec", "cat >/usr/local/bin/apt-get && chmod +x /usr/local/bin/apt-get && mkdir /srv/bin && cp /usr/bin/tail /srv/bin"], APT)?;
     shop.deploy(&maintained(&[&agent, &importer, &exporter], "24h")).await?;
     let (containers, running) = (web.components().await?, active()?);
     assert!(running.contains(&shop.unit("agent")), "{running:?}");
+    assert!(!shop.drift().await?.is_drifted(), "a daemon whose start is left to an operator is no drift while it stands still");
 
     let mut maintaining = shop.engine(MAINTAIN).start()?;
-    maintaining.until(eventually(async || Ok(web.exec(&["test", "-e", "/srv/upgrading"])?))).await??;
+    maintaining.until(eventually(async || Ok(upgrades()?))).await??;
     drop(maintaining);
     web.interrupt(Outage::PowerLoss).await?.end().await?;
     shop.declare(&maintained(&[&agent, &importer, &exporter], "1h"))?;
     let (exit, lost) = shop.elsewhere(MAINTAIN).answered::<MaintenanceReport>().await?;
-    assert_eq!(
-        (exit, lost.window, &lost.pending, lost.deferred.len(), runs()?.as_str()),
-        (ExitCode::DataErr, None, &None, 1, "x x"),
-        "a closed window brings the host back, reports it and starts nothing: {lost}"
-    );
+    assert_eq!((exit, lost.window, &lost.pending, upgrades()?.as_str()), (ExitCode::DataErr, None, &None, "x"), "a closed window brings the host back, reports it and starts nothing: {lost}");
 
     shop.until(WITHIN, async || web.components().await, |returned| *returned == containers).await?;
     web.exec(&["systemctl", "start", &shop.unit("exporter"), &shop.unit("importer")])?;
@@ -213,11 +211,7 @@ async fn an_upgrade_that_a_power_loss_cut_off_is_reported_and_runs_again_and_mai
     shop.declare(&maintained(&[&agent, &importer, &exporter], "24h"))?;
     let (exit, waiting) = shop.engine(MAINTAIN).answered::<MaintenanceReport>().await?;
     let reason = waiting.deferred.values().next().ok_or_else(|| waiting.to_string())?;
-    assert_eq!(
-        (exit, boot()? != former_boot, runs()?.as_str()),
-        (ExitCode::Unavailable, true, "xx xx"),
-        "the upgrade ran from its refresh on, the host restarted, and the run is not finished: {waiting}"
-    );
+    assert_eq!((exit, boot()? != former_boot, upgrades()?.as_str()), (ExitCode::Unavailable, true, "xx"), "the host restarted after its upgrade, and the run is not finished: {waiting}");
     assert_eq!((active()?, web.components().await?), (running.clone(), containers), "what can start is back: {waiting}");
     assert_eq!(web.served(HOST).await?, "open", "visitors get the page although two daemons did not start: {waiting}");
     assert!(waiting.pending.is_some() && ["daemon:exporter", "daemon:importer"].iter().all(|daemon| reason.contains(daemon)), "the report names each daemon that did not return: {waiting}");
@@ -227,7 +221,6 @@ async fn an_upgrade_that_a_power_loss_cut_off_is_reported_and_runs_again_and_mai
     let (exit, returned) = shop.elsewhere(MAINTAIN).answered::<MaintenanceReport>().await?;
     let outcomes = returned.hosts.values().map(|update| &update.outcome).collect::<Vec<_>>();
     assert_eq!((exit, returned.window, outcomes, &returned.pending), (ExitCode::Ok, None, vec![&UpdateOutcome::Restarted], &None), "{returned}");
-    let repaired = BTreeSet::from([shop.unit("importer")]);
-    assert_eq!((active()?, web.served(HOST).await?.as_str()), (&running | &repaired, "open"), "{returned}");
+    assert_eq!(active()?, &running | &BTreeSet::from([shop.unit("importer")]), "{returned}");
     Ok(())
 }

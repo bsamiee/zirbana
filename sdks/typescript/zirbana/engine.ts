@@ -6,9 +6,9 @@ import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { decode, encode } from '#exchange';
-import type { Backend, OperationResult, Operations, Progress, SuggestedCall } from '#operations';
-import { findRun, isResult, OperationError, readProgress } from '#reply';
+import { decode, encode, readLines } from '#exchange';
+import { EngineError } from '#failure';
+import { type Backend, type OperationResult, type Operations, type Progress, PROGRESS_PREFIX, type RunFollowInput, type SuggestedCall } from '#operations';
 import manifest from 'zirbana/package.json' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -115,12 +115,12 @@ class Engine {
         const [name, input, { signal, timeout, definition, onProgress } = {}]: readonly [name: keyof Operations, input: unknown, options?: OperationOptions | undefined] =
             typeof args[0] === 'string' ? args : [args[0].name, args[0].arguments, args[1]];
         signal?.throwIfAborted();
-        const request = [input, definition].filter((value) => value !== undefined).map((value) => encode(value)).join('\n');
+        const request = encode(definition === undefined ? input : { ...(input as object), in: { ...(input as { readonly in?: object }).in, definition } });
         const child = this.start(['--progress', onProgress === undefined ? 'none' : 'json', 'internal', 'operation', name], { timeout });
         const ended = once(child, 'close');
         using _stopping = signal && addAbortListener(signal, () => { child.kill(); });
         const response = text(child.stdout);
-        const progress = readProgress(child.stderr, findRun(args), onProgress);
+        const progress = readProgress(child.stderr, findRun(name, input), onProgress);
         const sent = pipeline(Readable.from([request]), child.stdin).catch((error: unknown) => error);
         const [output, { diagnostics, follow }, , interrupted] = await Promise.all([response, progress, ended, sent]).catch(async (error: unknown) => {
             child.kill();
@@ -134,12 +134,14 @@ class Engine {
             throw new SyntaxError('Incomplete operation result');
         } catch (cause) {
             signal?.throwIfAborted();
-            throw new OperationError(name, child, diagnostics, follow, interrupted === undefined ? cause : new AggregateError([interrupted, cause]));
+            throw new EngineError(`Operation ${name}`, child, { cause: interrupted === undefined ? cause : new AggregateError([interrupted, cause]), timedOut: child.killed, diagnostics, follow });
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [STREAMS]
 
 const collectOutput = (stream: Readable): readonly string[] => {
     const chunks: string[] = [];
@@ -147,6 +149,50 @@ const collectOutput = (stream: Readable): readonly string[] => {
     return chunks;
 };
 
+// --- [REPLIES]
+
+const isResult = (reply: unknown): reply is OperationResult<unknown> =>
+    isRecord(reply) && ((reply['status'] === 'completed' && 'result' in reply) || (reply['status'] === 'failed' && 'failure' in reply));
+
+/** The run that a call is about, which its caller can follow when the reply gets lost. */
+const findRun = (name: keyof Operations, input: unknown): RunFollowInput | undefined =>
+    (['run-cancel', 'run-follow', 'run-resume'].includes(name) ? input as RunFollowInput : undefined);
+
+async function readProgress(stream: Readable, run: RunFollowInput | undefined, onProgress: OperationOptions['onProgress']) {
+    if (onProgress === undefined) return { diagnostics: (await text(stream)).trimEnd(), follow: run };
+    let follow = run;
+    const diagnostics: string[] = [];
+    for await (const line of readLines(stream.setEncoding('utf8').iterator({ destroyOnReturn: false }))) {
+        if (!line.startsWith(PROGRESS_PREFIX)) {
+            diagnostics.push(line);
+            continue;
+        }
+        const event = decodeEvent(line.slice(PROGRESS_PREFIX.length));
+        if (event === undefined) continue;
+        follow = begin(follow, event);
+        await onProgress(event);
+        follow = advance(follow, event);
+    }
+    return { diagnostics: diagnostics.join('').trimEnd(), follow };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const decodeEvent = (json: string): Progress | undefined => {
+    try {
+        return decode(json) as Progress;
+    } catch (cause) {
+        if (cause instanceof SyntaxError || cause instanceof RangeError) return undefined;
+        throw cause;
+    }
+};
+
+const begin = (follow: RunFollowInput | undefined, event: Progress): RunFollowInput | undefined =>
+    (event.kind === 'run' ? { ...follow, id: event.id, environment: event.environment } : follow);
+
+const advance = (follow: RunFollowInput | undefined, event: Progress): RunFollowInput | undefined =>
+    (event.kind === 'runEvent' && event.id === follow?.id && BigInt(event.sequence) === BigInt(follow.after ?? 0) + 1n ? { ...follow, after: event.sequence } : follow);
+
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { type Child, Engine, type EngineOptions, type Invocation, OperationError, type OperationOptions, type Output, type RunOptions, type StartOptions, type Suggestion };
+export { type Child, Engine, EngineError, type EngineOptions, type Invocation, type OperationOptions, type Output, type RunOptions, type StartOptions, type Suggestion };

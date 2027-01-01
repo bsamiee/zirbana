@@ -1,6 +1,7 @@
 use core::{error::Error, iter, num::NonZero};
 use std::{borrow::Cow, collections::BTreeMap, env, ffi::OsStr, path::Path};
 
+use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::{Deserializer, Value, json};
 use tempfile::TempDir;
@@ -12,7 +13,7 @@ use zirbana_code_hosts::Commit;
 use zirbana_code_hosts::github::Attempt;
 use zirbana_code_hosts::github::actions::login::Login;
 use zirbana_code_hosts::github::actions::workflow::{
-    Access, Concurrency, Dispatch, Environment, Expression, Filter, Input, InputType, Job, Queue, Runner, Step, Triggers, Work, Workflow, escape_pattern,
+    Access, Concurrency, Dispatch, Environment, Expression, Input, InputType, Job, Queue, Runner, Step, Trigger, Triggers, Work, Workflow, escape_pattern,
 };
 use zirbana_code_hosts::github::actions::{Context, Event};
 
@@ -143,8 +144,8 @@ fn a_job_behind_a_deployment_reads_its_output() -> Outcome {
         steps: vec![Step::uses("acme/hold@v1", [("environment", named("production"))])],
         ..
     };
-    let input = Input { kind: InputType::Choice { options: vec![named("staging")] }, required: true, default: Some("staging".into()), .. };
-    let on = Triggers { push: Some(Filter { branches: vec![named("main")], .. }), workflow_dispatch: Some(Dispatch { inputs: [(named("from"), input)].into() }), .. };
+    let input = Input { kind: InputType::Choice { options: NEVec::new(named("staging")) }, required: true, default: Some("staging".into()), .. };
+    let on = Triggers { push: Some(Trigger { branches: vec![named("main")], .. }), workflow_dispatch: Some(Dispatch { inputs: [(named("from"), input)].into() }), .. };
     let workflow = Workflow { name: named("Deploy"), on, jobs: [(named("deploy"), deploy), (named("hold"), hold)].into(), .. };
     let expected = json!({
         "name": "Deploy",

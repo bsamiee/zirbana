@@ -43,7 +43,6 @@ pub enum Annotation<'text> {
     #[serde(borrow)]
     Reference(Vec<&'text str>),
     Key(&'text str),
-    Named(&'text str),
     Copied(&'text str),
     Recorded {
         module: &'text str,

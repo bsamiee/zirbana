@@ -1,3 +1,4 @@
+use core::convert::identity;
 use core::error::Error;
 use core::fmt;
 use std::borrow::Cow;
@@ -6,6 +7,7 @@ use std::error::Report;
 use std::sync::Arc;
 
 use futures::future::join_all;
+use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -19,7 +21,7 @@ use zirbana::reference::{Address, Producer, Segment};
 use zirbana_docker::installation::GROUP;
 use zirbana_provisioning::errors::{ChangeError, LedgerError, Pending, StepError};
 use zirbana_service_manager::supervision::Signal;
-use zirbana_state::{Holder, StateFailure, Unreleased};
+use zirbana_state::{StateFailure, Unreleased};
 
 use self::class::{Classified, FailureClass, search};
 use self::failure::{Failure, SuggestedArguments, SuggestedCall};
@@ -31,11 +33,14 @@ pub(crate) mod failure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
+#[derive(Debug, Clone, Copy, derive_more::Display, strum::EnumDiscriminants)]
+#[strum_discriminants(name(Interruption), derive(Serialize, Deserialize, schemars::JsonSchema), serde(rename_all = "snake_case"))]
 pub enum Cancel {
     #[display("was cancelled by the caller")]
+    #[strum_discriminants(serde(rename = "cancelled"))]
     Requested,
     #[display("passed its time limit of {_0}")]
+    #[strum_discriminants(serde(rename = "deadline"))]
     Timeout(Duration),
     #[display("received the signal `{_0}`")]
     Signal(Signal),
@@ -70,10 +75,11 @@ pub struct Regroup;
 pub(crate) struct Unsupplied(pub BTreeMap<Producer, BTreeSet<String>>);
 
 #[derive(Debug, thiserror::Error)]
-#[error("the saved plan for `{environment}` no longer applies because {reason}")]
+#[error("the plan for `{environment}` no longer applies because {reason}")]
 pub struct Stale {
     environment: Name,
     pub reason: String,
+    is_rival: bool,
 }
 
 // --- [CAUSES]
@@ -134,6 +140,12 @@ impl Cause {
         }
     }
 
+    fn cancel(&self) -> Option<Cancel> {
+        let recorded = || self.exact::<Failure<Value>>().filter(|failure| failure.cancelled).map(|_| Cancel::Requested);
+        self.exact::<Ended>().map(|ended| ended.cancel).or_else(recorded)
+    }
+
+    fn is_held(&self) -> bool { matches!(self.exact(), Some(StateFailure::Held { .. })) }
     fn is_cleanup(&self) -> bool { self.context.iter().any(|context| matches!(context, Context::Cleanup)) }
 
     fn error(&self) -> &(dyn Error + 'static) {
@@ -180,7 +192,8 @@ impl DeploymentError {
 
     pub(crate) fn unplanned(name: &Name) -> Self { Self::reported(FailureClass::Defect, format!("the plan holds nothing for `{name}`, which a step of it needs")) }
     pub(crate) fn waiting(reason: impl fmt::Display) -> Self { Pending::Awaiting(reason.to_string()).into() }
-    pub(crate) fn stale(environment: &Name, reason: impl fmt::Display) -> Self { Stale { environment: environment.clone(), reason: reason.to_string() }.into() }
+    pub(crate) fn stale(environment: &Name, reason: impl fmt::Display) -> Self { Stale { environment: environment.clone(), reason: reason.to_string(), is_rival: false }.into() }
+    pub(crate) fn changed(environment: &Name, address: impl fmt::Display) -> Self { Stale { environment: environment.clone(), reason: format!("{address} changed meanwhile"), is_rival: true }.into() }
     pub(crate) fn unsupplied(producer: Producer, value: impl fmt::Display) -> Self { Unsupplied(BTreeMap::from([(producer, BTreeSet::from([value.to_string()]))])).into() }
 
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> {
@@ -194,6 +207,10 @@ impl DeploymentError {
 
     pub(crate) async fn settled<T, Values: FromIterator<T>>(works: impl IntoIterator<Item = impl Future<Output = Result<T, Self>>>) -> Result<Values, Self> { Self::collected(join_all(works).await) }
 
+    pub(crate) async fn in_turn<T, Values: FromIterator<T>>(works: impl IntoIterator<Item = impl Future<Output = Result<T, Self>>>) -> Result<Values, Self> {
+        Self::collected(stream::iter(works).then(identity).collect::<Vec<_>>().await)
+    }
+
     pub(crate) fn beside(self, Self(others): Self) -> Self {
         let Self(mut causes) = self;
         causes.extend(others);
@@ -206,32 +223,24 @@ impl DeploymentError {
     pub fn class(&self) -> FailureClass { self.causes().filter(|cause| !cause.is_cleanup()).map(Cause::class).max().unwrap_or_else(|| self.0.first().class()) }
     pub fn advice(&self) -> Option<SuggestedCall> { self.causes().find_map(Cause::advice) }
     pub fn diagnostics(&self) -> Vec<Diagnostic<String>> { self.causes().flat_map(|cause| cause.source.diagnostics()).collect() }
-    pub fn is_unfinished(&self) -> bool { self.causes().all(|cause| cause.find::<Pending>().is_some()) }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.causes().all(|cause| matches!(cause.exact(), Some(Ended { cancel: Cancel::Requested, .. })) || cause.exact::<Failure<Value>>().is_some_and(|failure| failure.cancelled))
-    }
-
-    pub fn needs_group(&self) -> bool {
-        let has_ended = |cause: &Cause| cause.exact::<Ended>().is_some() || cause.exact::<Failure<Value>>().is_some_and(|failure| failure.cancelled);
-        self.causes().any(|cause| cause.exact::<Regroup>().is_some()) && !self.causes().any(has_ended)
-    }
+    pub fn is_cancelled(&self) -> bool { self.causes().all(|cause| matches!(cause.cancel(), Some(Cancel::Requested))) }
+    pub fn needs_group(&self) -> bool { self.causes().any(|cause| cause.exact::<Regroup>().is_some()) && self.causes().all(|cause| cause.cancel().is_none()) }
 
     pub(crate) fn reason_at(&self, address: &Address) -> impl fmt::Display {
-        let is_own = move |cause: &Cause| cause.site().is_some_and(|site| site.subject.try_as_declared_ref() == Some(address));
+        let is_own = move |cause: &Cause| cause.site().is_some_and(|site| site.subject == *address);
         fmt::from_fn(move |out| write!(out, "{}", self.causes().format_with("\n", |cause, line| if is_own(cause) { line(&cause.reason()) } else { line(cause) })))
     }
 
-    pub(crate) fn holder(&self) -> Option<Box<Holder>> { if let Some(StateFailure::Held { holder, .. }) = self.only() { Some(holder.clone()) } else { None } }
     pub(crate) fn cancel(&self) -> Option<Cancel> { self.only::<Ended>().map(|ended| ended.cancel) }
-    pub(crate) fn is_waiting(&self) -> bool { self.causes().all(|cause| matches!(cause.exact(), Some(Pending::Awaiting(_))) || matches!(cause.exact(), Some(StateFailure::Held { .. }))) }
-    pub(crate) fn is_claimed(&self) -> bool { self.causes().all(|cause| matches!(cause.exact(), Some(StateFailure::Held { .. }))) }
+    pub(crate) fn is_unfinished(&self) -> bool { self.causes().all(|cause| cause.find::<Pending>().is_some()) }
+    pub(crate) fn is_held(&self) -> bool { self.causes().all(Cause::is_held) }
+    pub(crate) fn is_waiting(&self) -> bool { self.causes().all(|cause| cause.is_held() || matches!(cause.exact(), Some(Pending::Awaiting(_)))) }
 
     pub(crate) fn is_postponed(&self) -> bool {
         self.causes().all(|cause| {
-            let is_rival = matches!(cause.exact(), Some(StateFailure::Held { .. } | StateFailure::Changed { .. }));
+            let is_rival = cause.is_held() || matches!(cause.exact(), Some(Stale { is_rival: true, .. }));
             let is_stopped = matches!(cause.exact(), Some(Ended { cancel: Cancel::Requested | Cancel::Signal(_), .. }));
-            is_rival || is_stopped || matches!(cause.find(), Some(Pending::Stopped | Pending::Unobserved | Pending::Underway { .. } | Pending::Awaiting(_)))
+            is_rival || is_stopped || cause.find::<Pending>().is_some_and(|pending| !matches!(pending, Pending::Expired(_)))
         })
     }
 
@@ -239,7 +248,7 @@ impl DeploymentError {
 
     pub fn at(self, site: impl Into<Site>) -> Self {
         let site = site.into();
-        let entered = site.subject.try_as_declared_ref().and_then(|address| if let [Segment::Environment(name)] = address.segments() { Some(name) } else { None });
+        let entered = if let [Segment::Environment(name)] = site.subject.segments() { Some(name) } else { None };
         self.map(|cause| cause.at(&site)).within(entered)
     }
 
@@ -289,19 +298,14 @@ impl StepError<Address> for DeploymentError {
     fn find_source<Source: Error + 'static>(&self) -> Option<&Source> { self.find() }
 
     fn pending(&self) -> Option<&Pending> {
-        self.causes().map(Cause::find::<Pending>).max_by_key(|pending| match pending {
-            Some(Pending::Stopped) => 0,
-            Some(Pending::Expired) => 1,
-            Some(Pending::Awaiting(_)) => 2,
-            None => 3,
-            Some(Pending::Unobserved | Pending::Underway { .. }) => 4,
-        })?
+        let pending = self.causes().filter_map(Cause::find::<Pending>).max();
+        pending.filter(|most| self.is_unfinished() || matches!(most, Pending::Unobserved | Pending::Underway { .. }))
     }
 
     fn awaited(&self) -> Option<&str> {
         match self.pending() {
             Some(Pending::Awaiting(reason)) => Some(reason),
-            Some(Pending::Stopped | Pending::Expired | Pending::Unobserved | Pending::Underway { .. }) => None,
+            Some(Pending::Stopped | Pending::Expired(_) | Pending::Unobserved | Pending::Underway { .. }) => None,
             None => self.recorded().filter(|failure| failure.awaited).map(|failure| failure.message.as_str()),
         }
     }

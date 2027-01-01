@@ -2,32 +2,34 @@ use core::{mem::take, time::Duration};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::DeviceRequest;
-use futures::future::OptionFuture;
-use itertools::{Either, Itertools};
+use bollard::models::{ContainerSummary, DeviceRequest};
+use futures::future::{OptionFuture, join_all};
+use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NEVec};
-use oci_spec::image::Arch;
+use oci_spec::image::{Arch, Digest};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana::machine::Machine;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference};
-use zirbana_compute::offers::Offering;
-use zirbana_docker::ProjectClient;
-use zirbana_placement::candidates::Copies;
+use zirbana::names::Name;
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference, Segment};
+use zirbana_compute::offers::Offer;
+use zirbana_docker::{ProjectClient, containers::names};
 use zirbana_placement::inventory::Evidence;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::Unmet;
-use zirbana_placement::selection::Change;
 use zirbana_placement::{PlacementConflict, PlanError};
 use zirbana_rollouts::autoscaling::Desired;
+use zirbana_state::Scope;
 
 use crate::DeploymentError;
 use crate::accounts::Secrets;
+use crate::application::container::is_over;
 use crate::application::copies::{Awaited, Converged, Convergence, Part, Update, Waiting};
+use crate::application::image::discard_unneeded;
 use crate::application::{ContainerHost, Platform};
 use crate::errors::{Cause, refused};
 use crate::grants::Grants;
-use crate::host::each;
+use crate::host::{each, ownership::Component};
 use crate::machines::hosts::{Engine, Facts, Provision};
 use crate::machines::servers;
 use crate::network::connectivity::hosts::Reports;
@@ -37,6 +39,8 @@ use crate::state::Snapshot;
 use crate::state::availability::Availability;
 use crate::state::release::ReleaseVersion;
 use crate::state::replicas::{Member, Placed};
+use crate::state::retention::{OpenJobs, Retained};
+use crate::state::work::workloads::TaskRun;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,29 +48,7 @@ use crate::state::replicas::{Member, Placed};
 pub(crate) enum Selection<'run> {
     Apps(&'run BTreeSet<Address>),
     Machine(&'run Machine),
-    Counts { desired: &'run BTreeMap<ProcessReference, Desired>, offers: &'run BTreeMap<Id<{ Kind::MachinePool }>, Offering> },
-}
-
-impl<'run> Selection<'run> {
-    fn offer(self, machine: &Machine) -> Option<&'run Offering> {
-        match self {
-            Self::Counts { offers, .. } => offers.get(machine.pool.as_ref()?),
-            Self::Apps(_) | Self::Machine(_) => None,
-        }
-    }
-
-    fn moving(self, intent: &Intent, state: &Snapshot) -> BTreeMap<ProcessReference, Desired> {
-        match self {
-            Self::Apps(_) => BTreeMap::new(),
-            Self::Counts { desired, .. } => desired.clone(),
-            Self::Machine(machine) => {
-                let (on, takes_work_again) = (ComputeTarget::from(machine.id.clone()), state.target(machine).takes_work_again());
-                let may_run = |process: &ProcessReference| intent.run(&process.into()).is_some_and(|run| run.on.targets.contains(&on));
-                let moving = state.processes().filter(|(process, replicas)| replicas.stands_on(&on) || takes_work_again && may_run(process));
-                moving.map(|(process, replicas)| (process, replicas.desired)).collect()
-            }
-        }
-    }
+    Counts { desired: &'run BTreeMap<ProcessReference, Desired>, offers: &'run BTreeMap<Id<{ Kind::MachinePool }>, Offer> },
 }
 
 #[derive(derive_more::Deref)]
@@ -87,27 +69,43 @@ impl<'run> Fleet<'run> {
     async fn open(operator: &'run Operator<'run>, state: &Snapshot, selection: Selection<'_>) -> Result<Self, DeploymentError> {
         let (run, environment) = (operator.run, operator.environment);
         let intent = state.intent(operator)?;
+        let apps_of = |moving: &BTreeMap<ProcessReference, Desired>| moving.keys().map(|process| Address::from(&process.app)).collect::<BTreeSet<_>>();
+        let (apps, moving, offers) = match selection {
+            Selection::Apps(apps) => (apps.clone(), BTreeMap::new(), None),
+            Selection::Counts { desired, offers } => (apps_of(desired), desired.clone(), Some(offers)),
+            Selection::Machine(machine) => {
+                let (on, takes_work_again) = (ComputeTarget::from(machine.id.clone()), state.target(machine).takes_work_again());
+                let may_run = |process: &ProcessReference| intent.run(&process.into()).is_some_and(|run| run.on.targets.contains(&on));
+                let moving = state.processes().filter(|(process, replicas)| replicas.stands_on(&on) || takes_work_again && may_run(process));
+                let moving = moving.map(|(process, replicas)| (process, replicas.desired)).collect();
+                (apps_of(&moving), moving, None)
+            }
+        };
         let (serving, others): (Vec<_>, Vec<_>) = environment.machines.iter().partition(|machine| state.target(*machine).retains_work());
-        let looking = async || Ok::<_, DeploymentError>(each(serving, run.parallel, async |machine| (machine, Box::pin(operator.look(&intent, machine, state)).await)).await);
-        let (seen, reached): (Vec<_>, BTreeMap<_, _>) = run
-            .bounded(looking)
-            .await?
-            .into_iter()
-            .map(|(machine, seen)| {
-                let (host, reached) = seen.map_or_else(|error| (None, Err(error)), |(facts, reached)| (Some(facts), Ok(reached)));
-                let provision = host.is_none().then_some(Provision::Start);
-                ((machine.id.name().clone(), inventory::Machine { provision, host, ..inventory::Machine::default() }), (machine.id.clone(), reached))
-            })
-            .unzip();
+        let look = async |machine: &Machine| {
+            let workloads = gpu_workloads(&operator.project, &intent, &machine.id);
+            let facts = Box::pin(operator.observe_host(operator.client(machine, state).await?, Some(&workloads))).await?;
+            let engine = facts.engine().cloned().ok_or_else(|| servers::unsupported(machine, "its Docker does not answer"))?;
+            let devices = facts.accelerators().map(|accelerators| accelerators.inventory.claim(&workloads)).transpose();
+            let devices = devices.map_err(|error| DeploymentError::from(error).at(&machine.id))?.unwrap_or_default();
+            Ok::<_, DeploymentError>((facts, (engine, devices)))
+        };
+        let looking = async || Ok::<_, DeploymentError>(each(serving, run.parallel, async |machine| (machine, Box::pin(look(machine)).await)).await);
+        let looked = run.bounded(looking).await?.into_iter().map(|(machine, seen)| {
+            let (host, reached) = seen.map_or_else(|error| (None, Err(error)), |(facts, reached)| (Some(facts), Ok(reached)));
+            let provision = host.is_none().then_some(Provision::Start);
+            ((machine.id.name().clone(), inventory::Machine { provision, host, ..inventory::Machine::default() }), (machine.id.clone(), reached))
+        });
+        let (seen, reached): (Vec<_>, BTreeMap<_, _>) = looked.unzip();
         let others = others.into_iter().map(|machine| {
             let provision = if state.target(machine).availability == Availability::Absent { Provision::Allocate } else { Provision::Start };
-            (machine.id.name().clone(), inventory::Machine { observed: selection.offer(machine).cloned(), provision: Some(provision), ..inventory::Machine::default() })
+            let listing = offers.zip(machine.pool.as_ref()).and_then(|(offers, pool)| offers.get(pool)).cloned().map(Into::into);
+            (machine.id.name().clone(), inventory::Machine { offer: inventory::Offer { listing, .. }, provision: Some(provision), ..inventory::Machine::default() })
         });
         let mut inventory = Inventory::default();
         inventory.mesh = operator.declared_mesh(state, [], |_| false)?;
         inventory.machines.extend(seen.into_iter().chain(others));
 
-        let moving = selection.moving(&intent, state);
         let solving = (!moving.is_empty()).then(|| Box::pin(operator.solve_moves(&intent, &inventory, state, &moving)));
         let (moves, unmet) = OptionFuture::from(solving).await.transpose()?.unwrap_or_default();
         let mut placed = Cow::Borrowed(state);
@@ -116,10 +114,6 @@ impl<'run> Fleet<'run> {
             replicas.into_iter().for_each(|replicas| (replicas.desired, replicas.places) = (*desired, places.clone()));
         }
 
-        let apps = match selection {
-            Selection::Apps(apps) => apps.clone(),
-            Selection::Machine(_) | Selection::Counts { .. } => moving.keys().map(|process| Address::from(&process.app)).collect(),
-        };
         let placement = operator.place(&intent, choosing(&intent, apps), operator.evidence(&inventory, &placed)).await?;
         let releases = state.apps().filter_map(|(app, _)| {
             let (_, versions) = state.versions(&app);
@@ -128,15 +122,32 @@ impl<'run> Fleet<'run> {
         Ok(Self { operator, processes: moving.into_keys().collect(), moves, unmet, placement, inventory, reached, releases: releases.collect(), sources: OnceCell::new() })
     }
 
-    pub(super) fn engines(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &ProjectClient)> {
-        self.reached.iter().filter_map(|(machine, reached)| Some((machine, &reached.as_ref().ok()?.0.docker)))
+    pub(crate) async fn settle(&self, processes: &BTreeSet<ProcessReference>) -> Result<Converged, DeploymentError> {
+        Convergence { platform: self, processes, placed: Some(&self.moves), .. }.settle().await
     }
 
-    pub(super) const fn convergence<'fleet>(&'fleet self, processes: &'fleet BTreeSet<ProcessReference>) -> Convergence<'fleet, Self> {
-        Convergence { platform: self, processes, placed: Some(&self.moves), .. }
+    pub(super) async fn sweep(&self, apps: &BTreeSet<Address>) -> Result<(), DeploymentError> {
+        let state = self.state().await?;
+        let open = state.rolling_apps().chain(self.unsettled_copies(&state)?.into_iter().map(|process| process.app)).map(|app| Address::from(&app)).collect::<BTreeSet<_>>();
+        let settled = apps - &open;
+        if settled.is_empty() {
+            return Ok(());
+        }
+        let sweeping = self.claimed(Scope::write(&settled), "remove what no release needs", async |claimed| {
+            let (claim, state) = (claimed.claim, claimed.state());
+            let jobs = Box::pin(claimed.open_jobs(&state, claim.into())).await;
+            let without = state.without_jobs(&jobs);
+            let settling = claim.update(|state| state.settle_jobs(&without, |app| claim.writes(app)));
+            let recorded = settling.await.map_err(DeploymentError::from);
+            let engines = self.reached.iter().filter_map(|(machine, reached)| Some((machine, claim.fenced(reached.as_ref().ok()?.0.docker.clone()))));
+            let discarding = engines.map(async |(machine, docker)| {
+                let discarded = state.discard_unused(machine.name(), &docker, &jobs, |owner| settled.contains(&Address::from(owner.clone())), Vec::new(), false).await;
+                discarded.map_err(|error| error.at(machine))
+            });
+            DeploymentError::collected(join_all(discarding).await.into_iter().chain([recorded]))
+        });
+        Box::pin(sweeping).await
     }
-
-    pub(crate) async fn settle(&self, processes: &BTreeSet<ProcessReference>) -> Result<Converged, DeploymentError> { self.convergence(processes).settle().await }
 
     fn relocated(&self, state: &Snapshot) -> BTreeSet<ProcessReference> {
         let relocated = self.relocations(state, state.replicas.values());
@@ -169,7 +180,7 @@ impl Platform for Fleet<'_> {
 
     async fn sources(&self, state: &Snapshot) -> Result<(&Secrets, &Grants), DeploymentError> {
         let reading = self.sources.get_or_try_init(async || {
-            let granted = async { self.operator.grants(Some(state)).await.located(&self.connectivity(state)).announced(state).await };
+            let granted = async { self.operator.grants(Some(state)).await.located(&self.connectivity(state)).announced().await };
             let (secrets, grants) = tokio::join!(Secrets::application(self, self.run, self.host), granted);
             Ok::<_, DeploymentError>((secrets?, grants))
         });
@@ -246,7 +257,7 @@ impl Operator<'_> {
             return Ok(Converged::default());
         }
         let apps = processes.iter().map(|process| Address::from(&process.app)).collect();
-        let updating = async |fleet: &Fleet<'_>| Convergence { update, ..fleet.convergence(processes) }.settle().await;
+        let updating = async |fleet: &Fleet<'_>| Convergence { platform: fleet, processes, placed: Some(&fleet.moves), update }.settle().await;
         Box::pin(self.fleet(state, Selection::Apps(&apps), updating)).await
     }
 
@@ -260,7 +271,7 @@ impl Operator<'_> {
         let is_lost = state.target(machine).is_lost();
         let leaving = async |fleet: &Fleet<'_>| {
             let converged = fleet.settle(&fleet.processes).await?;
-            let led = fleet.complete_routes(&fleet.connectivity(&state)).await;
+            let led = fleet.complete_routes(&fleet.connectivity(&state), |_| false).await;
             led.unwrap_or_else(|error| tracing::warn!(machine = %machine.id, %error, "another entrance does not carry every route yet"));
             let unplaced = fleet.unmet.iter().filter(|_| is_lost);
             let unplaced = unplaced.map(|(process, short)| format!("{process} has a place for {} of {} copies: {}", short.placed, short.desired, short.limits.iter().format("; ")));
@@ -284,26 +295,20 @@ impl Operator<'_> {
             let shut_out = state.processes().map(|(process, _)| process).filter(|process| connectivity.unruled(&process.into(), zirbana_firewall::Change::Open).next().is_some());
             let processes = fleet.processes.iter().cloned().chain(shut_out).chain(fleet.relocated(&state)).filter(|process| !down.contains_key(&Address::from(process)));
             let Converged { waiting, failures, .. } = fleet.settle(&processes.collect()).await?;
-            let joined = fleet.environment.clusters.iter().filter(|cluster| cluster.members().any(|member| *member == machine.id));
-            let led = [fleet.complete_routes(&connectivity).await, DeploymentError::settled(joined.map(async |cluster| fleet.republish(&connectivity, &cluster.id).await)).await];
+            let joined = fleet.environment.clusters.iter().filter(|cluster| cluster.members().any(|member| *member == machine.id)).map(|cluster| ComputeTarget::from(cluster.id.clone())).collect_vec();
+            let led = fleet.complete_routes(&connectivity, |publication| joined.iter().any(|cluster| publication.runs_on(cluster))).await;
             let waiting = waiting.into_iter().filter(|(_, waiting)| waiting.part != Part::Successor && waiting.awaited <= Awaited::Answer).map(|(process, waiting)| format!("{process} {waiting}"));
-            Ok((waiting.collect_vec(), failures, DeploymentError::collected::<_, ()>(led)))
+            Ok((waiting.collect_vec(), failures, led))
         };
         let (waiting, failures, led) = Box::pin(self.fleet(&state, Selection::Machine(machine), returning)).await?;
         let state = self.state().await?;
         let is_short = |process: &Address| ProcessReference::try_from(process).is_ok_and(|process| state.process(&process).is_some_and(|process| process.is_short(&on)));
-        let (absent, others): (Vec<_>, Vec<_>) = failures.into_iter().partition_map(|failure| {
-            let process = failure.causes().find_map(Cause::part).filter(is_short);
-            match process {
-                Some(process) => {
-                    let reason = failure.reason_at(&process).to_string();
-                    Either::Left((process, reason))
-                }
-                None => Either::Right(failure),
+        for error in failures {
+            match error.causes().find_map(Cause::part).filter(is_short) {
+                Some(process) => down.extend([(process.clone(), error.reason_at(&process).to_string())]),
+                None => tracing::warn!(machine = %machine.id, %error, "copies elsewhere do not start while a machine takes work again"),
             }
-        });
-        down.extend(absent);
-        others.into_iter().for_each(|error| tracing::warn!(machine = %machine.id, %error, "copies elsewhere do not start while a machine takes work again"));
+        }
         let is_awaited = state.target(machine).is_open_to_visitors() && !state.lacking(&machine.id).is_empty();
         let unled = led.err().map(|error| error.to_string());
         unled.iter().filter(|_| !is_awaited).for_each(|error| tracing::warn!(machine = %machine.id, %error, "another entrance does not carry every route yet"));
@@ -311,15 +316,6 @@ impl Operator<'_> {
     }
 
     // --- [PLACEMENT]
-
-    async fn look(&self, intent: &Intent, machine: &Machine, state: &Snapshot) -> Result<(Facts, (Engine, BTreeMap<String, DeviceRequest>)), DeploymentError> {
-        let workloads = gpu_workloads(&self.project, intent, &machine.id);
-        let (facts, reached) = Box::pin(self.observe_host(self.client(machine, state).await?, Some(&workloads))).await?;
-        let engine = reached.engine.ok_or_else(|| servers::unsupported(machine, "its Docker does not answer"))?;
-        let devices = facts.accelerators().map(|accelerators| accelerators.inventory.claim(&workloads)).transpose();
-        let devices = devices.map_err(|error| DeploymentError::from(error).at(&machine.id))?.unwrap_or_default();
-        Ok((facts, (engine, devices)))
-    }
 
     async fn solve_moves(
         &self,
@@ -330,7 +326,7 @@ impl Operator<'_> {
     ) -> Result<(BTreeMap<Address, Placed>, BTreeMap<Address, Unmet>), DeploymentError> {
         let mut evidence = self.moving_evidence(inventory, state, moving);
         let stands = |on: &ComputeTarget| state.target(on).accepts_work() || state.target(on).takes_work_again();
-        let is_everywhere = |process: &Address| intent.run(process).is_some_and(|run| run.on.copies == Copies::Each && run.on.targets.iter().any(stands));
+        let is_everywhere = |process: &Address| intent.run(process).is_some_and(|run| run.on.copies.is_apart && run.on.targets.iter().any(stands));
         for process in moving.keys().map(Address::from).filter(is_everywhere) {
             evidence.workloads.entry(process).and_modify(|known| *known = take(known).standing(stands));
         }
@@ -386,6 +382,23 @@ impl Operator<'_> {
     }
 }
 
-fn choosing(intent: &Intent, chosen: BTreeSet<Address>) -> Change {
-    Change { chosen: NEBTreeSet::try_from_set(chosen.into_iter().filter(|address| intent.dependencies.declares(address)).collect()), .. }
+impl Snapshot {
+    pub(super) async fn discard_unused(&self, on: &Name, docker: &ProjectClient, jobs: &OpenJobs, owns: impl Fn(&Segment) -> bool, latest: Vec<Digest>, is_whole: bool) -> Result<(), DeploymentError> {
+        let retained = self.retained(jobs);
+        let staying = retained.iter().flat_map(|release| release.containers(on)).collect::<BTreeSet<_>>();
+        let attempts = self.records.values().filter_map(TaskRun::latest).map(|run| run.id).collect::<BTreeSet<_>>();
+        let is_owned = |container: &ContainerSummary| Component::read(container.labels.as_ref()).is_some_and(|component| component.app().is_some_and(|app| owns(&Segment::App(app.clone()))));
+        let listed = docker.summaries().await?;
+        let stays = |container: &ContainerSummary| names(container).chain(container.id.as_deref()).any(|name| staying.contains(name) || attempts.contains(name));
+        let unused = listed.iter().filter(|container| is_over(container) && is_owned(container) && !stays(container)).filter_map(|container| container.id.as_deref());
+        docker.remove_owned(unused).await?;
+        let known = self.images_on(on).filter(|(owner, _)| owns(owner)).map(|(_, digest)| digest.clone()).collect::<Vec<_>>();
+        let here = ComputeTarget::Machine(on.clone().into());
+        let needed = retained.iter().flat_map(Retained::images).filter(|(target, _)| **target == here).map(|(_, digest)| digest.clone()).chain(latest).collect::<Vec<_>>();
+        discard_unneeded(docker, &known, &needed, is_whole).await
+    }
+}
+
+fn choosing(intent: &Intent, chosen: BTreeSet<Address>) -> Option<NEBTreeSet<Address>> {
+    NEBTreeSet::try_from_set(chosen.into_iter().filter(|address| intent.dependencies.declares(address)).collect())
 }

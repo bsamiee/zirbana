@@ -51,7 +51,7 @@ pub(crate) struct Connections {
 }
 
 pub(crate) struct Host {
-    latest: Mutex<Option<Latest>>,
+    latest: Mutex<Option<(ClientConfig, Weak<Connection>)>>,
     opening: Mutex<Weak<OnceCell<Result<Client, Arc<SshError>>>>>,
     pub(crate) connections: Arc<Connections>,
 }
@@ -60,13 +60,13 @@ impl Host {
     pub(crate) fn new(connections: Arc<Connections>) -> Arc<Self> { Arc::new(Self { latest: Mutex::default(), opening: Mutex::default(), connections }) }
 
     pub(crate) async fn open(self: &Arc<Self>, config: ClientConfig) -> Result<Client, SshError> {
-        let former = self.latest.lock().as_ref().map_or_default(|latest| latest.config.trust.clone());
+        let former = self.latest.lock().as_ref().map_or_default(|(config, _)| config.trust.clone());
         let client = self.sign_in(ClientConfig { trust: config.trust.succeeding(former), ..config }).await?;
-        *self.latest.lock() = Some(Latest { config: ClientConfig { jump: None, ..client.config().clone() }, connection: Arc::downgrade(&client.0) });
+        *self.latest.lock() = Some((ClientConfig { jump: None, ..client.config().clone() }, Arc::downgrade(&client.0)));
         Ok(client)
     }
 
-    fn client(&self) -> Option<Client> { self.latest.lock().as_ref().and_then(|latest| latest.connection.upgrade()).map(Client).filter(|client| !client.is_closed()) }
+    fn client(&self) -> Option<Client> { self.latest.lock().as_ref().and_then(|(_, connection)| connection.upgrade()).map(Client).filter(|client| !client.is_closed()) }
 
     async fn share<Failure: From<Arc<SshError>>>(self: &Arc<Self>, resolving: impl Future<Output = Result<ClientConfig, Failure>>) -> Result<Client, Failure> {
         let current = self.client();
@@ -118,11 +118,6 @@ impl Host {
     }
 }
 
-struct Latest {
-    config: ClientConfig,
-    connection: Weak<Connection>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Client {
@@ -133,7 +128,7 @@ impl Client {
     pub(crate) async fn duplicate(&self) -> Result<Self, SshError> { self.0.host.sign_in(self.destination()).await }
 
     fn destination(&self) -> ClientConfig {
-        let latest = self.0.host.latest.lock().as_ref().map_or_else(|| self.config().clone(), |latest| latest.config.clone());
+        let latest = self.0.host.latest.lock().as_ref().map_or_else(|| self.config().clone(), |(config, _)| config.clone());
         ClientConfig { jump: self.config().jump.clone(), ..latest }
     }
 

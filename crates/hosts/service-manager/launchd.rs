@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use croner::time::days_in_month;
 use itertools::{Itertools, iproduct};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
 use tokio::time::timeout;
 use zirbana_machine::{MachineError, commands::shell, files::Content};
 use zirbana_terminal::process::{ExitStatus, line};
@@ -16,9 +16,9 @@ use zirbana_terminal::process::{ExitStatus, line};
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
 use crate::schedule::Recurrence;
-use crate::service::{Activation, FileKind, Service, ServiceId, Trigger};
+use crate::service::{FileKind, Service, ServiceId, Trigger};
 use crate::status::{ProcessState, ServiceStatus};
-use crate::supervision::{Field, Reload, Restart, Scope, ServiceReload};
+use crate::supervision::{Field, Reload, Restart, Scope, ServiceReload, Start};
 use crate::supervisor::{Control, Ending, Supervisor};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -27,26 +27,15 @@ const PERL: &str = "/usr/bin/perl";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
 struct Job {
-    #[serde(default)]
     environment_variables: BTreeMap<String, String>,
     program: Option<String>,
-    #[serde(default)]
     program_arguments: Vec<String>,
-    #[serde(default)]
     run_at_load: bool,
     user_name: Option<String>,
     working_directory: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PropertyList {
-    #[serde(default, rename = "EnvironmentVariables")]
-    pub(crate) variables: BTreeMap<String, String>,
-    #[serde(flatten)]
-    pub(crate) keys: BTreeMap<String, Value>,
 }
 
 pub(crate) struct Domain<'manager> {
@@ -108,10 +97,10 @@ impl<'manager> Domain<'manager> {
 
     async fn installed(&self, name: &str) -> Result<(PathBuf, Job), ServiceError> {
         let id = ServiceId::new(name.to_owned(), self.scope);
-        let paths = [Activation::Automatic, Activation::OnRequest].map(|start| self.manager.unit_path(&id, start));
+        let paths = [Some(Start::Automatic), Some(Start::Manual)].map(|start| self.manager.unit_path(&id, start));
         let lists = self.manager.machine.with_privilege(self.scope.into()).contents::<Vec<u8>>(paths.iter()).await?;
         let (path, bytes) = lists.into_iter().next().ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{id} has no property list")))?;
-        Ok((path, plist::from_bytes(&bytes).map_err(io::Error::other)?))
+        Ok((path, decode(&bytes)?))
     }
 
     async fn unload(&self, name: &str) -> Result<bool, ServiceError> {
@@ -124,13 +113,14 @@ impl<'manager> Domain<'manager> {
 
 #[async_trait]
 impl Supervisor for Domain<'_> {
-    async fn services(&self, prefix: &str) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
+    async fn services(&self, prefix: &str) -> Result<BTreeMap<ServiceId, ServiceStatus>, ServiceError> {
         let needs_no_sudo = self.scope == Scope::User || self.manager.machine.is_local() && rustix::process::geteuid().is_root();
-        let is_readable = needs_no_sudo || self.manager.read_units(self.scope, prefix).await?.keys().any(|path| FileKind::of(path) == Some(FileKind::Plist));
+        let is_readable = needs_no_sudo || self.manager.read_units(self.scope, prefix).await?.keys().any(|path| matches!(self.manager.identify(path), Some((_, FileKind::Plist))));
         if !is_readable {
             return Ok(BTreeMap::new());
         }
-        Ok(self.statuses().await?.into_iter().filter(|(name, status)| name.starts_with(prefix) && status.process != ProcessState::NotLoaded).collect())
+        let loaded = self.statuses().await?.into_iter().filter(|(name, status)| name.starts_with(prefix) && status.process != ProcessState::NotLoaded);
+        Ok(loaded.map(|(name, status)| (ServiceId::new(name, self.scope), status)).collect())
     }
 
     async fn observe(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(self.statuses().await?.remove(name).unwrap_or_default()) }
@@ -258,9 +248,13 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
 }
 ";
     let Service { id, user, limits, logs, start, trigger, background, stop, .. } = service;
-    let (schedule, unsupported) = (trigger.schedule(), |field, value| manager.unsupported(&id.name, field, value));
+    let unsupported = |field, value| manager.unsupported(&id.name, field, value);
+    let (timing, limit) = match trigger {
+        Trigger::Continuous { runtime_limit, .. } => (None, *runtime_limit),
+        Trigger::Schedule { timing, within, .. } => (Some(timing), Some(*within)),
+    };
     let (command, folder) = manager.execution(service)?;
-    let intervals = schedule.map(|schedule| schedule.timing.entries(&id.name, calendar_intervals)).transpose().map_err(|rules| unsupported(Field::Schedule, rules))?;
+    let intervals = timing.map(|timing| timing.entries(&id.name, calendar_intervals)).transpose().map_err(|rules| unsupported(Field::Schedule, rules))?;
     let entries = intervals.as_ref().map_or(0, BTreeSet::len);
     (entries <= ENTRIES).ok_or_else(|| unsupported(Field::Schedule, format!("{entries} calendar entries, more than {ENTRIES}")))?;
     let rollovers = intervals.iter().flatten().filter_map(|interval| match *interval {
@@ -269,7 +263,6 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     });
     let expression = |dates: BTreeSet<[Option<u16>; 5]>| dates.into_iter().map(|date| date.map(|unit| unit.map_or_else(|| r"\d+".to_owned(), |value| value.to_string())).join(" ")).join("|");
     let [declared, moved] = [intervals.clone().unwrap_or_default(), rollovers.collect()].map(expression);
-    let limit = iter::chain(schedule.map(|schedule| schedule.within), service.runtime_limit).min();
     let limit = limit.map(|within| within.max(Duration::from_micros(1)).as_secs_f64().to_string());
     let limited = limit.as_deref().map(|seconds| match moved.as_str() {
         "" => vec![PERL, "-e", LIMIT, seconds],
@@ -299,7 +292,7 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
         "LowPriorityIO": background.then_some(true),
         "Nice": background.then_some(1),
         "ProgramArguments": words,
-        "RunAtLoad": *background || schedule.is_none(),
+        "RunAtLoad": *background || !trigger.is_scheduled(),
         "SoftResourceLimits": files,
         "StandardErrorPath": log,
         "StandardOutPath": log,
@@ -335,9 +328,9 @@ fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hour
 
 // --- [DECODING]
 
-pub(crate) fn decode(list: &[u8]) -> io::Result<PropertyList> { plist::from_bytes(list).map_err(|source| io::Error::new(ErrorKind::InvalidData, source)) }
+pub(crate) fn decode<List: DeserializeOwned>(list: &[u8]) -> io::Result<List> { plist::from_bytes(list).map_err(|source| io::Error::new(ErrorKind::InvalidData, source)) }
 
 pub(crate) fn command_words(bytes: &[u8]) -> Option<BTreeSet<String>> {
-    let Job { program, program_arguments, .. } = plist::from_bytes(bytes).ok()?;
+    let Job { program, program_arguments, .. } = decode(bytes).ok()?;
     Some(iter::chain(program, program_arguments).collect())
 }

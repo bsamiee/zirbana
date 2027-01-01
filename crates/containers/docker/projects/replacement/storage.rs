@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use bollard::models::{ChangeType, ContainerCreateBody, FilesystemChange, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig, PortBinding};
 use uuid::Uuid;
 
-use super::records::{Receipt, Role, aside_name};
+use super::{Receipt, Role, aside_name};
 use crate::client::ProjectClient;
 use crate::containers::Container;
 use crate::containers::specification::ContainerSpec;

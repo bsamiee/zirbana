@@ -174,6 +174,5 @@ impl Schema {
         Ok(open.into_iter().filter(|runs| runs.needs(|origin| leaving.contains(origin))).collect())
     }
 
-    pub async fn start_schedules(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules(true)")) }
-    pub async fn stop_schedules(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules(false)")) }
+    pub async fn run_schedules(&self, executor: impl PgExecutor<'_>, runs: bool) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules($1)", runs)) }
 }

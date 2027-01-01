@@ -31,7 +31,6 @@
     "sdks/typescript/zirbana/{connections,definition}.ts",
     "sdks/typescript/zirbana/providers",
     "tests/crates/definition/configuration/{clients,messages,queries}",
-    "tests/crates/definition/configuration/readers/{consumer.ts,site.js}",
-    "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
+    "tests/crates/definition/configuration/readers/{consumer.ts,site.js}"
   ]
 }

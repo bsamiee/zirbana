@@ -6,13 +6,13 @@ use sqlx::{Connection, PgConnection};
 use zirbana_docker_tests::{Call, intercepted};
 use zirbana_faults::{Failpoint, wire};
 use zirbana_postgres::databases::{Acquisition, Contents, Prepared};
-use zirbana_postgres::docker::{Container, Instance};
+use zirbana_postgres::docker::{Container, Evaluation, Instance};
 use zirbana_postgres::hazards::{Hazard, HazardKind, InvalidRenames, Renamed, Renames};
 use zirbana_postgres::installation::{QualifiedName, RoleNames};
 use zirbana_postgres::partitions::Partitioning;
 use zirbana_postgres::schema::catalog::{Id, Kind};
 use zirbana_postgres::schema::execution::{Limits, Progress, Proposal, Review};
-use zirbana_postgres::schema::{Declaration, Desired};
+use zirbana_postgres::schema::{Declaration, Desired, version};
 use zirbana_postgres::{DatabaseSpec, Hosting, PostgresError, Server, ServerPlan, ServerSpec};
 use zirbana_postgres_tests::{Database, PASSWORD, SharedServer, sqlstate};
 
@@ -99,7 +99,7 @@ impl App {
     fn recorded(&self) -> [(String, RoleNames); 1] { [(self.name.clone(), self.roles.clone())] }
 
     const fn declared<'spec>(&'spec self, folder: &'spec Folder) -> Contents<'spec> {
-        Contents { schema: Some(Desired::Declared { declaration: folder.declaration(), evaluation: self.database.server.evaluation() }), ..self.contents() }
+        Contents { schema: Some(Desired::Declared(folder.declaration(self.database.server.evaluation()))), ..self.contents() }
     }
 
     fn server_spec<'spec>(&'spec self, database: DatabaseSpec<'spec>) -> ServerSpec<'spec> {
@@ -110,19 +110,18 @@ impl App {
         let server = *self.database.server.server(self.owner);
         let Some(user) = self.administrator.as_deref() else { return server };
         let database = if self.roles.owner == user { self.name.as_str() } else { server.administrator.database };
-        Server { administrator: zirbana_postgres::Connection { user, database, ..server.administrator }, hosting: Hosting::Managed, container: None, ..server }
+        Server { administrator: zirbana_postgres::Connection { user, database, container: None, ..server.administrator }, hosting: Hosting::Managed, ..server }
     }
 
     async fn reconcile(&self, database: DatabaseSpec<'_>) -> Result<(), PostgresError> { self.server().reconcile(&self.server_spec(database)).await }
     async fn left(&self, database: DatabaseSpec<'_>) -> Result<Option<String>, PostgresError> { left(&self.server(), &self.server_spec(database)).await }
 
-    async fn proposed(&self, database: DatabaseSpec<'_>) -> Result<Option<Proposal>, PostgresError> {
-        Ok(planned(&self.server(), &self.server_spec(database)).await?.databases.values().find_map(|database| database.schema.as_deref().cloned()))
+    async fn apply(&self, plan: &ServerPlan<'_>, report: impl Fn(Progress<'_>) + Sync) -> Result<(), PostgresError> {
+        self.server().apply_with(plan, async |prepared: Prepared<'_>| prepared.change_schema(&report).await).await.into_values().next().map_or(Ok(()), Err)
     }
 
-    async fn apply(&self, plan: &ServerPlan<'_>, report: impl Fn(Progress<'_>) + Sync) -> Result<(), PostgresError> {
-        let failures = self.server().apply_with(plan, async |_: &str, prepared: Result<Prepared<'_>, PostgresError>| prepared?.change_schema(&report).await).await;
-        failures.into_values().next().map_or(Ok(()), Err)
+    async fn proposed(&self, database: DatabaseSpec<'_>) -> Result<Option<Proposal>, PostgresError> {
+        Ok(planned(&self.server(), &self.server_spec(database)).await?.databases.values().find_map(|database| database.schema.as_deref().cloned()))
     }
 
     async fn remaining(&self) -> Result<Vec<String>, sqlx::Error> {
@@ -180,19 +179,19 @@ impl Folder {
         Self { files: files.collect(), .. }
     }
 
-    const fn declaration(&self) -> Declaration<'_> {
+    const fn declaration<'spec>(&'spec self, evaluation: Evaluation<'spec>) -> Declaration<'spec> {
         let Self { files, allowed, renames, partitions, needed, former, limits, reviewed } = self;
-        Declaration { files, allowed_hazards: allowed, renames, partitions, needed_versions: needed, former_versions: former, limits: *limits, reviewed: reviewed.as_ref() }
+        Declaration { files, evaluation, allowed_hazards: allowed, renames, partitions, needed_versions: needed, former_versions: former, limits: *limits, reviewed: reviewed.as_ref() }
     }
 
-    fn version(&self) -> BTreeSet<String> { BTreeSet::from([self.declaration().digest()]) }
+    fn version(&self) -> BTreeSet<String> { BTreeSet::from([version(&self.files)]) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [SCHEMAS]
 
-pub(super) fn hazards(named: &[(HazardKind, &str)]) -> BTreeSet<Hazard> { named.iter().map(|&(kind, path)| Hazard { kind, path: path.to_owned() }).collect() }
+fn hazards(named: &[(HazardKind, &str)]) -> BTreeSet<Hazard> { named.iter().map(|&(kind, path)| Hazard { kind, path: path.to_owned() }).collect() }
 pub(super) fn same(to: &str) -> Renamed { Renamed::Same(to.to_owned()) }
 
 pub(super) fn renames(entries: &[(&str, Renamed)]) -> Result<Renames, InvalidRenames> {

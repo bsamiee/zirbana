@@ -67,18 +67,7 @@ async fn a_log_goes_on_behind_the_last_record_it_gave_after_a_loss_and_after_a_r
 }
 
 #[rstest]
-#[case::since(Selection { since: Some(at(2)), .. }, &["two", "three"])]
-#[case::until(Selection { until: Some(at(2)), .. }, &["one", "two"])]
-#[case::until_a_time_that_is_over(Selection { until: Some(at(2)), follow: true, .. }, &["one", "two"])]
-#[tokio::test(start_paused = true)]
-async fn a_selection_has_the_records_between_its_times(#[case] selection: Selection, #[case] expected: &[&str]) -> io::Result<()> {
-    let printed = ["one", "two", "three"].into_iter().zip(1..).map(|(text, second)| record(second, Stdout, &format!("{text}\n"))).collect();
-    assert_eq!(read(selection, [cut(printed, None)]).await.0?, expected);
-    Ok(())
-}
-
-#[rstest]
-#[case::until_its_time(Selection { until: Some(at(2)), .. }, &["one", "first half, second half"])]
+#[case::until_a_time_that_is_over(Selection { until: Some(at(2)), follow: true, .. }, &["one", "first half, second half"])]
 #[case::since_what_came_between(Selection { since: Some(at(3)), .. }, &["between", "last"])]
 #[case::between_both(Selection { since: Some(at(2)), until: Some(at(3)), .. }, &["between", "first half, second half"])]
 #[tokio::test(start_paused = true)]

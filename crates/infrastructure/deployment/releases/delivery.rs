@@ -1,10 +1,9 @@
 use core::cell::RefCell;
-use core::{future::ready, num::NonZero};
-use std::collections::BTreeMap;
+use core::{fmt::Display, num::NonZero, ops::ControlFlow};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 
 use futures::future::{OptionFuture, join};
-use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
@@ -19,28 +18,25 @@ use zirbana_code_hosts::Commit;
 use zirbana_code_hosts::github::actions::{self, Event, workflow::Workflow};
 use zirbana_code_hosts::github::{GitHub, GitHubError, PullRequest, RepositoryName};
 
-use self::plans::preformatted;
 use self::preview::{Active, Preview, Previews, Summary};
-use self::records::{Entry, Journal, Progress};
+use self::records::{Entry, Journal};
 use self::workflow::Pipeline;
 use super::Applied;
 use super::redeployment::require_apart;
-use super::reviews::ApplyReport;
+use super::reviews::{ApplyReport, unadmitted};
 use crate::accounts::credentials::DOPPLER_TOKEN;
-use crate::changes::comparison::Field;
+use crate::changes::observation::Field;
 use crate::definition::target::Apps;
 use crate::definition::{Definition, EvaluationError, Language, install};
 use crate::errors::both;
-use crate::host::{DefinitionSource, Host, Run};
+use crate::host::{DefinitionSource, Host, Run, boxed, each};
 use crate::operator::{Context, Operator};
 use crate::plan::report::{PartialPlan, Plan};
-use crate::plan::{Executable, Extent, Intended, Original, Provenance, Purpose, ReleaseRequest, Review, drift};
+use crate::plan::{Executable, Extent, Proposal, Provenance, Purpose, ReleaseRequest, Review, drift};
 use crate::{Classified, DeploymentError, FailureClass, retirement};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod phase;
-mod plans;
 pub mod preview;
 mod records;
 mod workflow;
@@ -170,66 +166,62 @@ impl Candidate<'_> {
     fn located(&self, error: DeploymentError) -> DeploymentError {
         match &self.staged {
             None => error,
-            Some(staged) => staged.active.failing()(error),
+            Some(staged) => staged.active.located(error),
         }
     }
 
-    async fn release(&self, delivery: &Delivery<'_>, saved: Option<&Executable>, deployment: Option<NonZero<u64>>) -> Result<(Applied, Option<Active>), DeploymentError> {
-        let releasing = self.intending(delivery, saved, async |operator, intended, original| {
-            let extent = Extent::Apps(saved.map_or(Purpose::Release, Purpose::Execute));
-            let proposal = operator.plan(intended, Review { extent, original, .. }).await?;
-            self.require_current(delivery).await?;
-            let applying = async || Box::pin(proposal.apply()).await;
+    async fn release(&self, delivery: &Delivery<'_>, saved: Option<&Executable>, deployment: Option<NonZero<u64>>) -> (Result<Applied, DeploymentError>, Phase) {
+        let releasing = self.propose(delivery, saved.map_or(Purpose::Release, Purpose::Execute), async |proposal| {
+            let applying = async || boxed(|| proposal.apply()).await;
             match &self.staged {
-                None => Ok((applying().await?, None)),
-                Some(Staged { previews, active, .. }) => previews.host(active, deployment, applying).await.map(|(applied, active)| (applied, Some(active))),
+                None => applying().await,
+                Some(Staged { previews, active, .. }) => previews.host(active, deployment, applying).await,
             }
         });
-        releasing.await
+        let applied = releasing.await;
+        let endpoint = || self.staged.as_ref().and_then(|staged| staged.active.endpoint());
+        let phase = applied.as_ref().map_or_else(|error| Phase::Failed(error.to_string()), |applied| Phase::of(&applied.outcome, endpoint()));
+        (applied, phase)
     }
 
-    async fn intending<T>(
-        &self,
-        delivery: &Delivery<'_>,
-        saved: Option<&Executable>,
-        work: impl AsyncFnOnce(&Operator<'_>, &Intended<'_>, Option<Original<'_>>) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
-        let (operator, commit) = (self.operator, Some(self.source));
-        let declared = || ReleaseRequest { provenance: Provenance { commit, ..Provenance::default() }, ..ReleaseRequest::default() };
-        match &self.staged {
+    async fn propose<T>(&self, delivery: &Delivery<'_>, purpose: Purpose<'_>, work: impl AsyncFnOnce(Proposal<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        delivery.recorded.as_ref().is_none_or(|job| job.commit == self.source).ok_or(Superseded::Revision)?;
+        let (production, commit) = (self.operator, Some(self.source));
+        let (checkout, host, staged);
+        let (operator, original) = match &self.staged {
             None => {
-                operator.state().await?.require_delivery(operator.name())?;
+                production.state().await?.require_delivery(production.name())?;
                 self.require_current(delivery).await?;
-                let request = match (saved, &delivery.from) {
-                    (Some(saved), _) => saved.request.clone(),
-                    (None, Some(from)) => {
-                        let ReleaseRequest { provenance, promoted, .. } = operator.tested(from, &Apps::new()).await?;
-                        ReleaseRequest { provenance: Provenance { commit, ..provenance }, promoted, ..ReleaseRequest::default() }
-                    }
-                    (None, None) => declared(),
-                };
-                let intended = operator.intended(request).await?;
-                Box::pin(work(operator, &intended, None)).await
+                (production, None)
             }
             Some(Staged { previews, document, active, .. }) => {
-                let source = operator.run.bounded(async || Ok::<_, DeploymentError>(delivery.checkout(self.source).await?)).await?;
-                let host = operator.host.staged(source.path().to_owned());
-                let staged = Context::new(operator.run, &host, document).with_positions(operator.positions).operator(active.name())?;
-                let intended = staged.intended(saved.map_or_else(declared, |saved| saved.request.clone())).await?;
-                Box::pin(work(&staged, &intended, previews.original(active))).await
+                checkout = production.run.bounded(async || Ok::<_, DeploymentError>(delivery.github.checkout(self.source, delivery.scratch.path()).await?)).await?;
+                host = production.host.staged(checkout.path().to_owned());
+                staged = Context::new(production.run, &host, document).with_positions(production.positions).operator(active.name())?;
+                (&staged, previews.original(active))
             }
-        }
+        };
+        let request = match (purpose, &delivery.from) {
+            (Purpose::Execute(saved), _) => saved.request.clone(),
+            (_, Some(from)) if self.staged.is_none() => {
+                let ReleaseRequest { provenance, promoted, .. } = operator.tested(from, &Apps::new()).await?;
+                ReleaseRequest { provenance: Provenance { commit, ..provenance }, promoted, ..ReleaseRequest::default() }
+            }
+            _ => ReleaseRequest { provenance: Provenance { commit, ..Provenance::default() }, ..ReleaseRequest::default() },
+        };
+        let intended = operator.intended(request).await?;
+        let proposal = boxed(|| operator.plan(&intended, Review { extent: Extent::Apps(purpose), original, .. })).await?;
+        self.require_current(delivery).await?;
+        boxed(|| work(proposal)).await
     }
 
     async fn require_current(&self, delivery: &Delivery<'_>) -> Result<(), DeploymentError> {
         let Self { operator, source, staged } = self;
         let is_current = match (staged, &delivery.from) {
             (None, Some(from)) => {
-                let state = operator.operator(from)?.state().await?;
-                return state.releases.has_tested(*source, delivery.release).ok_or_else(|| {
-                    let reason = format!("{from} no longer runs the whole release of commit {}, which this job promotes. Go on with the run that released there last", source.id);
-                    DeploymentError::reported(FailureClass::Retry, reason)
-                });
+                let is_tested = operator.operator(from)?.state().await?.releases.has_tested(*source, delivery.release);
+                let reason = || format!("{from} no longer runs the whole release of commit {}, which this job promotes. Go on with the run that released there last", source.id);
+                return is_tested.ok_or_else(|| DeploymentError::reported(FailureClass::Retry, reason()));
             }
             (None, None) => delivery.head(operator.run).await? == *source,
             (Some(Staged { trusted, active, .. }), _) => {
@@ -259,7 +251,6 @@ struct Delivery<'run> {
     run: Run,
     host: &'run Host,
     github: GitHub,
-    credential: Option<SecretString>,
     scratch: TempDir,
     job: Option<actions::Context>,
     recorded: Option<actions::Context>,
@@ -274,23 +265,14 @@ impl Delivery<'_> {
         DeploymentError::all(printed.err().into_iter().chain(report.into_failures()))
     }
 
-    fn released(&self, result: Result<(Applied, Option<Active>), DeploymentError>) -> Result<Option<Active>, DeploymentError> {
-        let (applied, preview) = result.map_or_else(|error| (Err(error), None), |(applied, preview)| (Ok(applied), preview));
-        let report = ApplyReport::answered(applied)?;
-        let is_complete = report.applied().is_none_or(|applied| applied.outcome.is_complete());
-        match self.send(Report::Applied(report)) {
-            Err(error) if error.class() == FailureClass::Paused => {
-                tracing::warn!(%error, "the release goes on after this job");
-                return Ok(None);
-            }
-            sent => sent?,
+    async fn in_job(&self, run: &Run, write: impl AsyncFnOnce(&actions::Context) -> Result<(), GitHubError>) -> Result<(), DeploymentError> {
+        match &self.job {
+            Some(job) => run.bounded(async || Ok(write(job).await?)).await,
+            None => Ok(()),
         }
-        is_complete.ok_or(DeploymentError::unresolved("delivery rollout"))?;
-        preview.as_ref().map_or(Ok(()), |active| self.send(Report::Preview(active.summary.clone())))?;
-        Ok(preview)
     }
 
-    fn retired(&self, applied: Option<retirement::Applied>) -> Result<(), DeploymentError> { applied.map_or(Ok(()), |applied| self.send(Report::Applied(applied.into()))) }
+    async fn summarize(&self, run: &Run, markdown: &str) -> Result<(), DeploymentError> { self.in_job(run, async |job| job.summarize(markdown).await).await }
 
     async fn wait(&self, run: &Run, target: &Name, reason: &str) -> Result<(), DeploymentError> {
         tracing::warn!(environment = %target, reason, "the release goes on after this job");
@@ -302,42 +284,114 @@ impl Delivery<'_> {
     async fn head(&self, run: &Run) -> Result<Commit, DeploymentError> { run.bounded(async || Ok(self.github.head(self.branch.as_ref()).await?)).await }
 
     async fn revision(&self, pull: Option<NonZero<u64>>) -> Result<Commit, DeploymentError> {
-        let job = self.recorded.as_ref().filter(|_| pull.is_none());
-        match job.filter(|_| self.from.is_some()) {
+        match self.recorded.as_ref().filter(|_| pull.is_none() && self.from.is_some()) {
             Some(job) => Ok(job.commit),
-            None => {
-                let head = self.head(&self.run).await?;
-                job.is_none_or(|job| job.commit == head || job.run.attempt > NonZero::<u64>::MIN).then_some(head).ok_or_else(|| Superseded::Revision.into())
-            }
+            None => self.head(&self.run).await,
         }
     }
 
-    async fn checkout(&self, source: Commit) -> Result<TempDir, GitHubError> { self.github.checkout(source, self.credential.as_ref(), self.scratch.path()).await }
-
     async fn at<T>(&self, source: Commit, work: impl AsyncFnOnce(&Operator<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let fetching = self.run.bounded(async || {
-            let checkout = self.checkout(source).await?;
+            let checkout = self.github.checkout(source, self.scratch.path()).await?;
             let host = Host { root: checkout.path().to_owned(), definition: DefinitionSource::Project, ..self.host.clone() };
             Ok::<_, DeploymentError>((checkout, install(host, &[TOKEN, DOPPLER_TOKEN, zirbana_registry::AuthConfig::VARIABLE]).await?))
         });
         let (_checkout, host) = fetching.await?;
-        let definition = Definition::load(&self.run, &host).await?;
-        Box::pin(definition.operate(&self.run, &host, &self.environment, work)).await
+        Box::pin(self.run.operate(&host, &self.environment, work)).await
     }
 
     async fn pull(&self, run: &Run, number: NonZero<u64>) -> Result<Pull<'_>, DeploymentError> {
         let request = run.bounded(async || Ok::<_, DeploymentError>(self.github.pull(number).await?)).await?;
-        let pull = Pull::of(&request, self.github.id(), self.branch.as_ref(), self.preview.as_ref(), Timestamp::now())?;
-        let is_recorded = |preview: Preview| self.recorded.as_ref().is_none_or(|job| job.commit == preview.source);
-        match pull {
-            Pull::Stage(_, preview) if !is_recorded(preview) => Err(Superseded::Revision.into()),
-            Pull::Stage(..) | Pull::Unserved | Pull::Retire => Ok(pull),
-        }
+        Pull::of(&request, self.github.id(), self.branch.as_ref(), self.preview.as_ref(), Timestamp::now())
     }
 
-    fn production<'run>(&self, operator: &'run Operator<'run>, trusted: Commit) -> Result<Candidate<'run>, DeploymentError> {
-        let is_recorded = self.recorded.as_ref().is_none_or(|job| job.commit == trusted);
-        is_recorded.then_some(Candidate { operator, source: trusted, staged: None }).ok_or_else(|| Superseded::Revision.into())
+    // --- [PLANS]
+
+    async fn plan(&self) -> Result<(), DeploymentError> {
+        let pull = self.recorded.as_ref().and_then(|job| job.event.pull());
+        let trusted = self.revision(pull).await?;
+        let planning = self.at(trusted, async |operator| {
+            let (run, journal) = (operator.run, Journal::open(operator, operator.name()).await?);
+            if let Some(job) = &self.recorded
+                && let Some(entry) = journal.reviewed(job, pull, None).await?
+            {
+                let (posted, reviewed) = (journal.comment(&self.github, &entry).await, entry.approval());
+                if let Some(approval) = reviewed.filter(|_| entry.workflow.attempt == job.run.attempt) {
+                    let original = format!("### Delivery plan for `{}` at `{}`\n\n[Original plan]({})", entry.target, entry.source.id, entry.plan);
+                    both(posted, self.summarize(run, &original).await)?;
+                    return self.approve(&journal, approval, Some(&entry)).await;
+                }
+                posted?;
+                if reviewed.is_some()
+                    && let Phase::Waiting(reason) = journal.recover(self, &entry).await?
+                {
+                    return self.wait(run, &entry.target, &reason).await;
+                }
+            }
+            let candidate = match pull {
+                None => Candidate { operator, source: trusted, staged: None },
+                Some(number) => {
+                    let Pull::Stage(template, preview) = self.pull(run, number).await? else { return Ok(()) };
+                    Previews::read(operator).await?.stage(trusted, template, preview)?
+                }
+            };
+            let proposing = candidate.propose(self, Purpose::Deliver, async |Proposal { plan, executable, .. }| {
+                if self.job.is_none() || plan.is_partial() {
+                    return Ok((plan, None));
+                }
+                let saved = executable.ok_or_else(|| unadmitted(&plan.environment))?;
+                run.bounded(async || Ok::<_, DeploymentError>(journal.plan(saved.revision.id).write(&saved).await?)).await?;
+                Ok((plan, Some(saved.revision.id)))
+            });
+            let (plan, approval) = Box::pin(proposing).await.map_err(|error| candidate.located(error))?;
+            let announced = match &self.recorded {
+                Some(job) => self.announce(&journal, job, &candidate, &plan, approval).await,
+                None => Ok(None),
+            };
+            let ((), entry) = both(self.send(Report::Plan(Box::new(plan))), announced)?;
+            OptionFuture::from(approval.map(|approval| self.approve(&journal, approval, entry.as_ref()))).await.unwrap_or(Ok(()))
+        });
+        planning.await
+    }
+
+    async fn announce(&self, journal: &Journal<'_>, job: &actions::Context, candidate: &Candidate<'_>, plan: &Plan, approval: Option<Uuid>) -> Result<Option<Entry>, DeploymentError> {
+        let (run, source) = (journal.operator.run, candidate.source);
+        let title = format!("### Delivery plan for `{}` at `{}`\n\n[Workflow run]({})", plan.environment, source.id, job.run.url);
+        let written = self.summarize(run, &preformatted(&title, plan, actions::Context::SUMMARY_LIMIT)).await;
+        let posting = async {
+            let pulls = match candidate.preview() {
+                Some(preview) => BTreeSet::from([preview.pull]),
+                None => run.bounded(async || Ok::<_, DeploymentError>(self.github.merged_pulls(source, job.event.commits(), self.branch.as_ref()).await?)).await?,
+            };
+            if pulls.is_empty() && (approval.is_none() || written.is_err()) {
+                return Ok(None);
+            }
+            let entry = Entry::new(job, candidate, approval, pulls, preformatted(&title, plan, GitHub::COMMENT_LIMIT));
+            journal.remember(&entry).await?;
+            journal.comment(&self.github, &entry).await.map(|()| Some(entry))
+        };
+        both(posting.await, written).map(|(entry, ())| entry)
+    }
+
+    async fn approve(&self, journal: &Journal<'_>, approval: Uuid, entry: Option<&Entry>) -> Result<(), DeploymentError> {
+        self.in_job(journal.operator.run, async |job| job.set_output("basis", &approval.to_string()).await).await?;
+        if let Some(entry) = entry
+            && let Err(error) = journal.publish(&self.github, entry, entry.phase.clone()).await
+        {
+            tracing::warn!(run = %entry.workflow.id, %error, "GitHub delivery status remains pending");
+        }
+        Ok(())
+    }
+
+    async fn check(&self, source: Commit) -> Result<(), DeploymentError> {
+        let checking = self.at(source, async |operator| {
+            let intended = operator.declared().await?;
+            let plan = Box::pin(operator.plan(&intended, Review::default())).await?.plan;
+            let title = format!("### Plan for `{}` with the merge group at `{}`", plan.environment, source.id);
+            let written = self.summarize(operator.run, &preformatted(&title, &plan, actions::Context::SUMMARY_LIMIT)).await;
+            both(self.send(Report::Plan(Box::new(plan))), written).map(drop)
+        });
+        checking.await
     }
 
     // --- [RELEASES]
@@ -357,80 +411,75 @@ impl Delivery<'_> {
         let trusted = self.revision(pull).await?;
         let releasing = self.at(trusted, async |operator| {
             let journal = Journal::open(operator, operator.name()).await?;
-            let planned = match journal.resume(self, pull, approval).await? {
-                Progress::Serving(entry) => match entry.preview {
-                    None => return self.hand_over(operator, entry.id).await,
-                    Some(preview) => {
-                        let previews = Previews::read(operator).await?;
-                        let ready = previews.ready(&entry.target, preview, entry.id).ok_or(Superseded::Preview(preview.pull))?;
-                        return self.retire_others(&previews, preview.pull, Some(ready)).await;
-                    }
-                },
-                Progress::Waiting(target, reason) => return self.wait(operator.run, &target, &reason).await,
-                Progress::Planned(entry) => Some(entry),
-                Progress::Unrecorded => None,
-            };
+            let ControlFlow::Continue(planned) = Box::pin(journal.resume(self, pull, approval)).await? else { return Ok(()) };
             let saved = OptionFuture::from(approval.map(|approval| journal.reviewed_plan(approval))).await.transpose()?;
             let candidate = match pull {
-                None => self.production(operator, trusted)?,
+                None => Candidate { operator, source: trusted, staged: None },
                 Some(number) => {
                     let mut previews = Previews::read(operator).await?;
                     let (template, preview) = match self.pull(operator.run, number).await? {
                         Pull::Stage(..) if is_refused => return Err(Superseded::Plan.into()),
                         Pull::Stage(template, preview) => (template, preview),
                         Pull::Retire | Pull::Unserved if approval.is_some() => return Err(Superseded::Revision.into()),
-                        Pull::Retire => return self.retire_others(&previews, number, None).await,
+                        Pull::Retire => return self.retire(&previews, |active| active.preview.pull == number, None).await,
                         Pull::Unserved => return Ok(()),
                     };
-                    let ending = previews.delivered(Some(self.github.id())).filter(|active| active.preview.pull == number && active.phase == preview::Phase::Removing).collect::<Vec<_>>();
-                    if approval.is_none() && !ending.is_empty() {
-                        for active in ending {
-                            self.retired(previews.retire(active, Some(self), None).await?)?;
-                        }
+                    if approval.is_none() {
+                        self.retire(&previews, |active| active.preview.pull == number && active.phase == preview::Phase::Removing, None).await?;
                         previews = Previews::read(operator).await?;
                     }
                     previews.stage(trusted, template, preview)?
                 }
             };
             let is_planned = |entry: &Entry| (&entry.target, entry.preview) == (candidate.target(), candidate.preview());
-            let is_reviewed = |saved: &Executable| (&saved.environment, saved.request.provenance.commit) == (candidate.target(), Some(candidate.source));
-            (planned.as_ref().is_none_or(is_planned) && saved.as_ref().is_none_or(is_reviewed)).ok_or(Superseded::Plan)?;
-            let work = async |deployment: Option<NonZero<u64>>| {
-                let released = Box::pin(candidate.release(self, saved.as_ref(), deployment)).await?;
-                OptionFuture::from(approval.map(|approval| journal.discard(approval))).await;
-                Ok::<_, DeploymentError>(released)
+            saved.as_ref().is_none_or(|saved| saved.request.provenance.commit == Some(candidate.source)).ok_or(Superseded::Revision)?;
+            (planned.as_ref().is_none_or(is_planned) && saved.as_ref().is_none_or(|saved| saved.environment == *candidate.target())).ok_or(Superseded::Plan)?;
+            let delivering = async {
+                let begun = OptionFuture::from(planned.as_ref().map(|entry| journal.begin(&self.github, entry))).await.transpose()?;
+                let (entry, deployment) = begun.unzip();
+                let (applied, phase) = boxed(|| candidate.release(self, saved.as_ref(), deployment)).await;
+                let reported = OptionFuture::from(entry.as_ref().map(|entry| journal.publish(&self.github, entry, phase.clone()))).await.transpose();
+                DeploymentError::cleaned(self.released(&candidate, applied, phase).await, reported.map(drop))
             };
-            let released = match planned {
-                Some(entry) => Box::pin(journal.execute(self, entry, work)).await,
-                None => self.released(work(None).await),
-            };
-            let released = released.map_err(|error| candidate.located(error))?;
-            match (&candidate.staged, released) {
-                (None, _) => {
-                    operator.forget_inputs().await;
-                    OptionFuture::from(approval.map(|release| self.hand_over(operator, release))).await.unwrap_or(Ok(()))
-                }
-                (Some(Staged { previews, active, .. }), Some(replacement)) => self.retire_others(previews, active.preview.pull, Some(&replacement)).await,
-                (Some(_), None) => Ok(()),
-            }
+            boxed(|| delivering).await.map_err(|error| candidate.located(error))
         });
         releasing.await
     }
 
-    async fn hand_over(&self, operator: &Operator<'_>, release: Uuid) -> Result<(), DeploymentError> {
-        let Some(job) = &self.job else { return Ok(()) };
-        let state = operator.state().await?;
-        let Some(completed) = state.releases.whole().filter(|completed| completed.revision.id == release) else { return Ok(()) };
-        operator.run.bounded(async || Ok(job.set_output("release", &completed.revision.id.to_string()).await?)).await
+    async fn released(&self, candidate: &Candidate<'_>, applied: Result<Applied, DeploymentError>, phase: Phase) -> Result<(), DeploymentError> {
+        let (operator, target, report) = (candidate.operator, candidate.target(), ApplyReport::answered(applied)?);
+        let release = report.applied().and_then(|applied| Some(applied.outcome.release.as_ref()?.revision.id));
+        match (phase, release) {
+            (Phase::Waiting(reason), _) => DeploymentError::cleaned(self.print(&Report::Applied(report)), self.wait(operator.run, target, &reason).await),
+            (Phase::Succeeded(_), Some(release)) => {
+                self.send(Report::Applied(report))?;
+                self.conclude(operator, target, candidate.preview(), release).await.map(drop)
+            }
+            _ => self.send(Report::Applied(report)).and(Err(DeploymentError::unresolved("delivery rollout"))),
+        }
     }
 
-    async fn retire_others(&self, previews: &Previews<'_>, number: NonZero<u64>, replacement: Option<&Active>) -> Result<(), DeploymentError> {
-        let delivered = previews.delivered(Some(self.github.id()));
-        for active in delivered.filter(|active| active.preview.pull == number && replacement.is_none_or(|new| new.supersedes(active))) {
-            self.retired(previews.retire(active, Some(self), replacement).await?)?;
-        }
-        Ok(())
+    async fn conclude(&self, operator: &Operator<'_>, target: &Name, preview: Option<Preview>, release: Uuid) -> Result<bool, DeploymentError> {
+        let Some(preview) = preview else {
+            operator.forget_inputs().await;
+            let is_serving = operator.state().await?.releases.whole().is_some_and(|whole| whole.revision.id == release);
+            if is_serving {
+                self.in_job(operator.run, async |job| job.set_output("release", &release.to_string()).await).await?;
+            }
+            return Ok(is_serving);
+        };
+        let previews = Previews::read(operator).await?;
+        let Some(ready) = previews.ready(target, preview, release) else { return Ok(false) };
+        self.send(Report::Preview(ready.summary.clone()))?;
+        self.retire(&previews, |active| ready.supersedes(active), Some(ready)).await.map(|()| true)
     }
+
+    async fn retire(&self, previews: &Previews<'_>, is_ending: impl Fn(&Active) -> bool, replacement: Option<&Active>) -> Result<(), DeploymentError> {
+        let ending = previews.delivered(Some(self.github.id())).filter(|active| is_ending(active));
+        DeploymentError::in_turn(ending.map(async |active| self.retired(previews.retire(active, Some(self), replacement).await?))).await
+    }
+
+    fn retired(&self, applied: Option<retirement::Applied>) -> Result<(), DeploymentError> { applied.map_or(Ok(()), |applied| self.send(Report::Applied(applied.into()))) }
 
     // --- [MAINTENANCE]
 
@@ -439,35 +488,31 @@ impl Delivery<'_> {
     async fn watch(&self) -> Result<(), DeploymentError> {
         let trusted = self.head(&self.run).await?;
         let watching = self.at(trusted, async |operator| {
-            let reporting = match &self.credential {
+            let reporting = match credential() {
                 Some(_) => self.report(operator).await,
                 None => Ok(()),
             };
-            let previews = match Previews::read(operator).await {
-                Ok(previews) => previews,
-                Err(error) => return DeploymentError::cleaned(Err(error), reporting),
-            };
-            let ending = stream::iter(previews.delivered(Some(self.github.id()))).map(async |active| {
-                let judging = async {
-                    match active.phase {
+            let retiring = async {
+                let previews = Previews::read(operator).await?;
+                let ending = async |active: &Active| {
+                    let pull = match active.phase {
                         preview::Phase::Removing => Ok(Pull::Retire),
                         _ if active.preview.expires <= Timestamp::now() => Ok(Pull::Retire),
                         preview::Phase::Preparing | preview::Phase::Ready => self.pull(operator.run, active.preview.pull).await,
-                    }
+                    };
+                    let replacement = match pull.map_err(|error| active.located(error))? {
+                        Pull::Retire => None,
+                        Pull::Unserved => return Ok(()),
+                        Pull::Stage(template, preview) => match previews.delivered(Some(self.github.id())).find(|held| held.template == *template && held.serves(preview) && held.supersedes(active)) {
+                            None => return Ok(()),
+                            ready => ready,
+                        },
+                    };
+                    self.retired(previews.retire(active, Some(self), replacement).await?)
                 };
-                let replacement = match judging.await.map_err(active.failing())? {
-                    Pull::Retire => None,
-                    Pull::Unserved => return Ok(None),
-                    Pull::Stage(template, preview) => {
-                        let mut ready = previews.delivered(Some(self.github.id())).filter(|held| held.template == *template && held.serves(preview) && held.supersedes(active));
-                        let Some(ready) = ready.next() else { return Ok(None) };
-                        Some(ready)
-                    }
-                };
-                previews.retire(active, Some(self), replacement).await
-            });
-            let ending = ending.buffer_unordered(operator.run.parallel.get()).map(|ended| ended.and_then(|applied| self.retired(applied)).err());
-            let failures = ending.filter_map(ready).collect::<Vec<_>>().await;
+                DeploymentError::collected::<(), ()>(each(previews.delivered(Some(self.github.id())), operator.run.parallel, ending).await)
+            };
+            let retired = retiring.await;
             let comparing = async {
                 let applied = operator.state().await?.releases.applied().and_then(|applied| applied.source);
                 if applied.is_none() {
@@ -478,8 +523,7 @@ impl Delivery<'_> {
                     None => self.compare(operator, trusted).await,
                 }
             };
-            let drift = Box::pin(comparing).await;
-            DeploymentError::all(drift.err().into_iter().chain(reporting.err()).chain(failures))
+            DeploymentError::collected([Box::pin(comparing).await, reporting, retired])
         });
         watching.await
     }
@@ -505,12 +549,9 @@ impl Delivery<'_> {
 pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<Action>, send: &mut dyn FnMut(&Report) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
     let job = run.bounded(async || Ok::<_, DeploymentError>(actions::Context::current().await?)).await?;
     let event = job.as_ref().map(|job| &job.event);
-    let reads_definition = match (&action, event) {
-        (Some(Action::Pipeline(pipeline)), _) => !pipeline.no_definition,
-        (_, None) => true,
-        (_, Some(Event::PullRequest { .. })) => false,
-        (_, Some(Event::Push { .. } | Event::PullRequestTarget { .. } | Event::MergeGroup { .. } | Event::Schedule | Event::WorkflowDispatch { .. } | Event::Other(_))) =>
-            settings.environment.is_none(),
+    let reads_definition = match &action {
+        Some(Action::Pipeline(pipeline)) => !pipeline.no_definition,
+        _ => event.is_none_or(|event| settings.environment.is_none() && !matches!(event, Event::PullRequest { .. })),
     };
     let reading = reads_definition.then(async || match Definition::load(run, host).await {
         Err(error) if matches!(error.find(), Some(EvaluationError::Missing)) && settings.environment.is_some() => Ok(None),
@@ -531,13 +572,11 @@ pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<
         (template, lifetime) => Some(template.zip(lifetime).ok_or_else(|| undeclared("the template and the lifetime of previews together", "preview and --preview-for"))?),
     };
 
-    let credential = credential();
     let connecting = run.bounded(async || {
-        let client = GitHub::client(credential.as_ref())?;
         Ok::<_, DeploymentError>(match (repository, &job) {
-            (Some(Repository { owner, name }), _) => GitHub::open(client, &RepositoryName { owner, name }).await?,
-            (None, Some(job)) => GitHub::by_id(client, job.commit.repository).await?,
-            (None, None) => GitHub::open(client, &RepositoryName::origin(&host.root)?).await?,
+            (Some(Repository { owner, name }), _) => GitHub::open(credential(), &RepositoryName { owner, name }).await?,
+            (None, Some(job)) => GitHub::by_id(credential(), job.commit.repository).await?,
+            (None, None) => GitHub::open(credential(), &RepositoryName::origin(&host.root)?).await?,
         })
     });
     let main = |github: &GitHub| github.default_branch().parse::<Branch>();
@@ -548,11 +587,7 @@ pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<
         };
         let language = match pipeline.language {
             Some(language) => language,
-            None => run
-                .bounded(async || Language::project_at(&host.root).await)
-                .await?
-                .1
-                .ok_or_else(|| DeploymentError::reported(FailureClass::Refused, "no definition file names a language. Pass it to --language"))?,
+            None => run.bounded(async || Language::project_at(&host.root).await).await?.1.ok_or_else(|| DeploymentError::refused("language", "no definition file names it. Pass it to --language"))?,
         };
         let policy = Policy { environment, branch, preview, from };
         return send(&Report::Workflow(Box::new(Pipeline::new(pipeline, language, &policy, document.as_ref())?.workflow())));
@@ -566,7 +601,7 @@ pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<
     let policy = Policy { environment, branch, preview, from };
     let release = env::var(RELEASE).ok().filter(|release| !release.is_empty()).map(|release| release.parse::<Uuid>()).transpose();
     let release = release.map_err(|error| DeploymentError::refused(RELEASE, format!("the variable holds no release: {error}")))?;
-    let delivery = Delivery { policy, release, run, host, github, credential, scratch: TempDir::new()?, job, recorded, reports: RefCell::new(send) };
+    let delivery = Delivery { policy, release, run, host, github, scratch: TempDir::new()?, job, recorded, reports: RefCell::new(send) };
     match action {
         Action::Plan if let Some(actions::Context { event: Event::MergeGroup { .. }, commit, .. }) = &delivery.job => Box::pin(delivery.check(*commit)).await,
         Action::Plan => Box::pin(delivery.plan()).await,
@@ -592,7 +627,18 @@ fn triggered(event: Option<&Event>, branch: &Branch) -> Result<Option<Action>, D
     }
 }
 
+fn preformatted(title: &str, report: impl Display, limit: usize) -> String {
+    const MORE: &str = "\n\nSee the workflow run for the complete report.";
+    let text = report.to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let document = |text: &str, more: &str| format!("{title}\n\n<pre>{text}</pre>{more}\n");
+    Some(document(&text, "")).filter(|whole| whole.len() <= limit).unwrap_or_else(|| {
+        let room = limit.saturating_sub(document("", MORE).len());
+        let start = text.split_at(text.floor_char_boundary(room)).0;
+        document(start.rsplit_once('\n').map_or(start, |(lines, _)| lines), MORE)
+    })
+}
+
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::phase::{Phase, ReleaseState};
+pub use self::records::{Phase, ReleaseState};
 pub use self::workflow::PipelineSettings;

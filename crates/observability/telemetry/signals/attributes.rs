@@ -18,7 +18,6 @@ macro_rules! service_identity {
     ($($(#[$attribute:meta])* $field:ident = $key:expr,)+) => {
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[cfg_attr(feature = "storage", derive(sqlx::FromRow), sqlx(default))]
         pub struct ServiceIdentity {
             $($(#[$attribute])* pub $field: Option<String>,)+
         }
@@ -50,7 +49,6 @@ service_identity! {
     #[serde(skip_serializing_if = "Option::is_none")]
     session = SESSION_ID,
     #[serde(rename = "service")]
-    #[cfg_attr(feature = "storage", sqlx(rename = "service"))]
     name = SERVICE_NAME,
     #[serde(skip_serializing_if = "Option::is_none")]
     process = "zirbana.process",
@@ -96,7 +94,7 @@ pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::K
     pairs.collect::<Vec<_>>().join(",")
 }
 
-pub(super) fn key_value((key, value): (String, serde_json::Value)) -> KeyValue { KeyValue { key, value: Some(any_value(value)), ..KeyValue::default() } }
+pub(crate) fn key_value((key, value): (String, serde_json::Value)) -> KeyValue { KeyValue { key, value: Some(any_value(value)), ..KeyValue::default() } }
 
 fn any_value(value: serde_json::Value) -> AnyValue {
     let value = match value {

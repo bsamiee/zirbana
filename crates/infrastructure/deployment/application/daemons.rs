@@ -4,19 +4,17 @@ use std::path::PathBuf;
 use futures::future::join_all;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use zirbana::daemon::HostDuty;
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{InstalledService, Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::supervision::{Manager, Scope};
+use zirbana_service_manager::{Control, InstalledService, ProcessState, ServiceId, ServiceManager, ServiceStatus};
 
 use super::workloads::recorded;
 use crate::DeploymentError;
-use crate::continuity::lost_machine::Awaited;
+use crate::errors::failure::report;
 use crate::errors::refused;
 use crate::host::each;
 use crate::host::paths::EngineHome;
@@ -28,7 +26,7 @@ use crate::state::work::continuity::Database;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[report]
 pub struct DaemonReport {
     pub daemon: Id<{ Kind::Daemon }>,
     pub environment: Name,
@@ -58,14 +56,13 @@ impl Display for DaemonReport {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[report]
 pub struct DaemonInstance {
     pub machine: Option<Name>,
     pub scope: Scope,
     pub supervisor: Manager,
     pub unit: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<ServiceStatus>,
+    pub status: Option<ServiceStatus> = None,
 }
 
 struct Lookup<'run> {
@@ -134,7 +131,7 @@ impl Lookup<'_> {
                 self.refused(format!("it has installations in {places}. Select one machine with --machine when they are on separate hosts"))
             }
         })?;
-        services.restart(&self.unit(instance.scope), admit).await.map_err(|error: DeploymentError| match &instance.machine {
+        services.control_with(&self.unit(instance.scope), Control::Restart, admit).await.map_err(|error: DeploymentError| match &instance.machine {
             Some(machine) => error.at(Segment::Machine(machine.clone())),
             None => error,
         })?;
@@ -168,7 +165,7 @@ impl Context<'_> {
             let state = claimed.state();
             state.require_idle(claimed.name(), None)?;
             let is_written = |database: &Database| state.writer(&database.instance).is_ok_and(|server| machine.is_none_or(|selected| server.machine == Some(selected)));
-            let is_relay = HostDuty::try_from(daemon.name()) == Ok(HostDuty::OutboxRelay) && Awaited::of(&state).databases(&state).iter().any(is_written);
+            let is_relay = HostDuty::try_from(daemon.name()) == Ok(HostDuty::OutboxRelay) && state.awaited_databases().iter().any(is_written);
             (!is_relay && !claimed.waiting_writers(&state)?.contains(&Address::from(daemon))).ok_or_else(|| lookup.refused("waits for data restoration"))?;
             self.run.bounded(async || lookup.restart(&state, async || Ok(claimed.claim.admit().await?)).await).await
         };

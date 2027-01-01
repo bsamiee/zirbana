@@ -27,7 +27,7 @@ impl Alternatives {
             && has(&|form| matches!(form, Form::Object(object) if object.properties.is_empty() && is_whole(&object.others)))
     }
 
-    pub(super) fn annotation<Name>(&self, value: Type<Name>) -> Type<Name> { if self.is_nullable { value.nullable() } else { value } }
+    pub(super) fn annotation(&self, value: Type) -> Type { if self.is_nullable { value.nullable() } else { value } }
 }
 
 #[derive(Default)]
@@ -85,11 +85,12 @@ impl Contract<'_> {
         match schema.form {
             Form::AnyOf { members, tag } => {
                 let members = members.iter().map(|member| self.alternatives(member)).collect_vec();
-                Alternatives {
-                    is_nullable: members.iter().any(|member| member.is_nullable),
-                    tag: tag.or_else(|| members.iter().find_map(|member| member.tag.clone())),
-                    schemas: members.into_iter().flat_map(|member| member.schemas).unique_by(|schema| schema.form.clone()).collect(),
-                }
+                let is_nullable = members.iter().any(|member| member.is_nullable);
+                let tag = tag.or_else(|| members.iter().find_map(|member| member.tag.clone()));
+                let schemas = members.into_iter().flat_map(|member| member.schemas).unique_by(|schema| schema.form.clone()).collect_vec();
+                let words = schemas.iter().filter(|_| !self.declares_every && schemas.len() > 1).flat_map(|schema| self.forms(schema)).collect_vec();
+                let is_text = !words.is_empty() && words.iter().all(|word| word.form.types() == JsonType::String.into());
+                Alternatives { is_nullable, tag, schemas: if is_text { words } else { schemas } }
             }
             Form::Constants(values) => {
                 let (nulls, values): (Vec<_>, Vec<_>) = values.into_iter().partition(Value::is_null);

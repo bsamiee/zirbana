@@ -5,30 +5,30 @@ use std::collections::BTreeSet;
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, NetworkingConfig};
 use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret;
-use zirbana::app::process::{Lifecycle, Live, Probe, Probed};
+use zirbana::app::process::{Lifecycle, Live, Probe};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::Container;
 use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
-use zirbana::reference::{Address, RecordedName, Segment};
+use zirbana::reference::{Address, Segment};
 use zirbana_docker::containers::files::{FileOwner, Upload, UploadChange};
 use zirbana_docker::containers::health;
 use zirbana_docker::containers::liveness::{Liveness, Question};
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::{ContainerSpec, Gateway, Label, Project, SharedNetwork};
+use zirbana_placement::dependencies::Dependencies;
 use zirbana_registry::PinnedImage;
-use zirbana_service_manager::supervision::{Logs, OnChange, Stop};
+use zirbana_service_manager::supervision::{Check, Logs, OnChange, Stop};
 
 use crate::DeploymentError;
 use crate::definition::values::{FileInput, Inputs};
 use crate::errors::refused;
 use crate::host::ownership::{Component, NAMESPACE, ServiceRole};
-use crate::machines::supervisor;
 use crate::network::ingress::{PROBE_INTERVAL, PROBE_TIMEOUT};
 use crate::state::Snapshot;
-use crate::state::record::Instance;
+use crate::state::record::Record;
 use crate::state::volumes::Volumes;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,13 +57,17 @@ impl Base {
             Gateway::Bridge(address) => Some(format!("{HOST_ALIAS}:{address}")),
             Gateway::Native => None,
         };
+        let Logs { max_size: Size(size), max_files } = logs;
+        let labels = [Label::Project, Label::Name].map(|label| NAMESPACE.key(label)).join(",");
+        let limited = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", labels)].map(|(option, value)| (option.to_owned(), value));
+        let log_config = Some(HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(limited.into()) });
         let hosts = host.extra_hosts.take().into_iter().flatten().chain(gateway).collect::<Vec<_>>();
         let endpoint = EndpointSettings { aliases: alias.map(|alias| vec![alias]), ..EndpointSettings::default() };
         let endpoints = networks.iter().map(|network| (network.clone(), endpoint.clone())).collect();
         let body = ContainerCreateBody {
             labels: Some(body.labels.into_iter().flatten().chain([component.label()]).collect()),
             networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints) }),
-            host_config: Some(HostConfig { log_config: Some(log_limits(logs)), network_mode: Some(networks.first().clone()), extra_hosts: (!hosts.is_empty()).then_some(hosts), ..host }),
+            host_config: Some(HostConfig { log_config, network_mode: Some(networks.first().clone()), extra_hosts: (!hosts.is_empty()).then_some(hosts), ..host }),
             ..body
         };
         Ok(ContainerSpec { identity: spec.name.clone(), body: body.into(), ..spec }.sharing(project, shared))
@@ -86,15 +90,12 @@ pub(crate) struct Program<'run> {
 impl Program<'_> {
     pub(crate) fn spec<I>(self, project: &Project, gateway: Gateway, container: &Container<(), I>) -> Result<ContainerSpec, DeploymentError> {
         let Self { name, component, image, alias, volumes, retained, inputs: Inputs { variables, files, hosts, networks }, addresses, is_routed, body } = self;
-        let Lifecycle { ready, live, reload, stop: Stop { signal, within: stop }, .. } = &container.keep;
+        let Lifecycle { ready, start_timeout, live, reload, stop: Stop { signal, within: stop }, .. } = &container.keep;
         let owner = Address::from(&component);
         let asked = |probe: &Probe| probe.check(container.port).map_err(|unknown| refused(&owner, unknown));
-        let probe = match ready {
-            None => health::Probe { port: container.port, .. },
-            Some(Probed { probe, times }) => health::Probe { check: Some(asked(probe)?), within: times.within.into(), .. },
-        };
-        let live = live.as_ref().map(|Probed { probe, times }| Ok::<_, DeploymentError>(supervisor::declared(*times, asked(probe)?))).transpose()?;
-        let routed = |port| Liveness { question: Question::Response(port), every: PROBE_INTERVAL, within: PROBE_TIMEOUT, failures: Live::default().failures };
+        let probe = health::Probe { check: ready.as_ref().map(asked).transpose()?, port: container.port.filter(|_| ready.is_none()), within: (*start_timeout).into(), .. };
+        let live = live.as_ref().map(|live| Ok::<_, DeploymentError>(liveness(live, asked(&live.probe)?))).transpose()?;
+        let routed = |port| Liveness { question: Question::Response(port), every: PROBE_INTERVAL, within: PROBE_TIMEOUT, failures: const { NonZero::new(3).unwrap() } };
         let liveness = live.or_else(|| container.port.filter(|_| is_routed).map(routed));
         let declared = volumes::mounts(project, volumes, &container.mounts);
         let existing_volumes = declared.iter().filter_map(|mount| mount.source.clone()).collect();
@@ -142,18 +143,25 @@ pub(crate) fn limits(host: HostConfig, memory: Option<Size>, cpus: Option<Cpus>,
     Ok(HostConfig { memory: memory.or(host.memory), nano_cpus: nano_cpus.or(host.nano_cpus), ..host })
 }
 
-impl Snapshot {
-    pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
-        let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
-        let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
-        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
-        let instances = self.services.instances.iter().filter(|(name, _)| awaited.contains::<Name>(name) || is_kept(&self.services.address(name)));
-        let servers = instances.clone().map(|(name, _)| ServiceRole::Server.container_name(project, name));
-        let declared = self.services.instances.iter().filter(|(name, _)| is_declared(&self.services.address(name)));
-        containers.chain(proxies).map(|name| project.container_name(name)).chain(servers).chain(poolers(project, instances.chain(declared))).collect()
-    }
+pub(crate) fn liveness(live: &Live, check: Check) -> Liveness { Liveness { question: Question::Check(check), every: live.every.into(), within: live.within.into(), failures: live.failures } }
 
-    pub(crate) fn pooler_units(&self, project: &Project) -> impl Iterator<Item = String> { poolers(project, &self.services.instances) }
+impl Snapshot {
+    pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, dependencies: &Dependencies) -> BTreeSet<String> {
+        let is_kept = |address: &Address| !dependencies.declares(address) && self.protection(address).is_some();
+        let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
+        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !dependencies.declares(&Segment::Instance(proxy.clone()).into()));
+        let stays = |name: &Name| awaited.contains(name) || is_kept(&self.services.address(name));
+        let servers = self.services.instances.keys().filter(|name| stays(name)).map(|name| name.0.clone());
+        let poolers = self.services.pooler_units(project, |name| stays(name) || dependencies.declares(&self.services.address(name)));
+        containers.chain(proxies).chain(servers).map(|name| project.container_name(name)).chain(poolers).collect()
+    }
+}
+
+impl Record {
+    pub(crate) fn pooler_units(&self, project: &Project, includes: impl Fn(&Name) -> bool) -> impl Iterator<Item = String> {
+        let pooled = self.instances.iter().filter(move |(name, held)| !held.poolers.is_empty() && includes(name));
+        pooled.map(|(name, _)| ServiceRole::Pooler.container_name(project, name))
+    }
 }
 
 impl From<&FileInput> for Upload {
@@ -169,14 +177,4 @@ impl From<&FileInput> for Upload {
         });
         Self { path: path.clone(), mode: *mode, owner, bytes: content.expose_secret().to_vec().into(), on_change, .. }
     }
-}
-
-fn poolers<'record>(project: &Project, instances: impl IntoIterator<Item = (&'record RecordedName, &'record Instance)>) -> impl Iterator<Item = String> {
-    instances.into_iter().filter(|(_, held)| !held.poolers.is_empty()).map(|(name, _)| ServiceRole::Pooler.container_name(project, name))
-}
-
-fn log_limits(Logs { max_size: Size(size), max_files }: Logs<Size>) -> HostConfigLogConfig {
-    let labels = [Label::Project, Label::Name].map(|label| NAMESPACE.key(label)).join(",");
-    let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", labels)];
-    HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect()) }
 }

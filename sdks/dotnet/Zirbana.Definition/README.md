@@ -27,7 +27,7 @@ var api = App("api", Dotnet("./Api/Api.csproj"),
     settings: new() { ["title"] = title },
     env: new() { ["DATABASE_URL"] = db.PoolUrl, ["LABEL"] = $"{title} on {db.Host}:{db.Port}" },
     processes: new() { ["web"] = new() { Entry = ["./Api"], Port = 8080 } });
-var web = Machine("web", Ssh(host: "203.0.113.7"));
+var web = Machine("web", Ssh("203.0.113.7"));
 
 return Backend("guestbook", [api, Environment("production", [web, Route(api.Processes["web"])])]).Write(args);
 ```

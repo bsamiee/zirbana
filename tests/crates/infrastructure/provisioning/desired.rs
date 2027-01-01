@@ -10,12 +10,12 @@ use crate::{TestResources, Work};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DECLARED: Work = Work { .. };
-const FORMER: Work = Work { seconds: 2, .. };
+const DECLARED: Work = Work { seconds: 1, is_failing: false, is_idle: false };
+const FORMER: Work = Work { seconds: 2, ..DECLARED };
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn fields<const COUNT: usize>(names: [&str; COUNT]) -> BTreeSet<String> { names.map(str::to_owned).into() }
+fn fields(name: &str) -> BTreeSet<String> { [name.to_owned()].into() }
 fn disk(management: Management) -> Desired<TestResources<String, Work>> { Desired { address: "disk/data".to_owned(), management, work: DECLARED, .. } }
 fn open(work: Work) -> Record<TestResources<String, Work>> { Record { latest: Some(Request::new(Action::Create, work)), .. } }
 
@@ -28,26 +28,21 @@ fn completed(work: Work) -> Record<TestResources<String, Work>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::is_ordered_at_a_supplier(Management::Supplied(Action::Create), ObservedState::Current, Action::Create, Reason::Missing)]
-#[case::is_read_at_a_supplier(Management::Supplied(Action::Read), ObservedState::Current, Action::Read, Reason::Unrecorded)]
-#[case::is_created_in_its_place(Management::Placed(Action::Create), ObservedState::Absent, Action::Create, Reason::Missing)]
-#[case::is_taken_over_in_its_place(Management::Placed(Action::Create), ObservedState::Current, Action::Update, Reason::Unrecorded)]
-fn an_object_without_a_record(#[case] management: Management, #[case] observed: ObservedState, #[case] action: Action, #[case] reason: Reason) {
-    let change = disk(management).change(None, Some(&observed));
-    assert_eq!((change.action, change.reason, change.recorded), (action, reason, true));
-}
-
-#[rstest]
-#[case::is_made_again_once_it_is_gone(Management::Supplied(Action::Create), DECLARED, Some(ObservedState::Absent), Action::Create, Reason::Missing)]
-#[case::follows_its_declaration_first(Management::Supplied(Action::Create), FORMER, Some(fields(["owner"]).into()), Action::Update, Reason::Declared(fields(["seconds"])))]
-#[case::goes_back_to_its_declaration(Management::Placed(Action::Create), DECLARED, Some(fields(["owner"]).into()), Action::Update, Reason::Drifted(fields(["owner"])))]
-#[case::of_somebody_else_is_only_read(Management::Supplied(Action::Read), FORMER, Some(ObservedState::Current), Action::Read, Reason::Declared(fields(["seconds"])))]
-#[case::is_kept_at_a_supplier(Management::Supplied(Action::Create), DECLARED, Some(ObservedState::Current), Action::Keep, Reason::Standing)]
-#[case::is_requested_again_where_nobody_looked(Management::Supplied(Action::Create), DECLARED, None, Action::Update, Reason::Drifted(fields(["disk/data"])))]
-#[case::is_checked_in_its_place(Management::Placed(Action::Create), DECLARED, None, Action::Check, Reason::Standing)]
-fn an_object_with_a_record(#[case] management: Management, #[case] former: Work, #[case] observed: Option<ObservedState>, #[case] action: Action, #[case] reason: Reason) {
-    let change = disk(management).change(Some(&completed(former)), observed.as_ref());
-    assert_eq!((change.action, change.reason), (action, reason), "{observed:?}");
+#[case::is_ordered_at_a_supplier(Management::Supplied(Action::Create), None, Some(ObservedState::Current), Action::Create, Reason::Missing)]
+#[case::is_read_at_a_supplier(Management::Supplied(Action::Read), None, Some(ObservedState::Current), Action::Read, Reason::Unrecorded)]
+#[case::is_created_in_its_place(Management::Placed(Action::Create), None, Some(ObservedState::Absent), Action::Create, Reason::Missing)]
+#[case::is_taken_over_in_its_place(Management::Placed(Action::Create), None, Some(ObservedState::Current), Action::Update, Reason::Unrecorded)]
+#[case::is_made_again_once_it_is_gone(Management::Supplied(Action::Create), Some(DECLARED), Some(ObservedState::Absent), Action::Create, Reason::Missing)]
+#[case::follows_its_declaration_first(Management::Supplied(Action::Create), Some(FORMER), Some(fields("owner").into()), Action::Update, Reason::Declared(fields("seconds")))]
+#[case::goes_back_to_its_declaration(Management::Placed(Action::Create), Some(DECLARED), Some(fields("owner").into()), Action::Update, Reason::Drifted(fields("owner")))]
+#[case::of_somebody_else_is_only_read(Management::Supplied(Action::Read), Some(FORMER), Some(ObservedState::Current), Action::Read, Reason::Declared(fields("seconds")))]
+#[case::is_kept_at_a_supplier(Management::Supplied(Action::Create), Some(DECLARED), Some(ObservedState::Current), Action::Keep, Reason::Standing)]
+#[case::is_requested_again_where_nobody_looked(Management::Supplied(Action::Create), Some(DECLARED), None, Action::Update, Reason::Drifted(fields("disk/data")))]
+#[case::is_checked_in_its_place(Management::Placed(Action::Create), Some(DECLARED), None, Action::Check, Reason::Standing)]
+#[case::is_removed_once_nothing_declares_it(Management::Withdrawn, Some(DECLARED), None, Action::Remove, Reason::Undeclared)]
+fn an_object(#[case] management: Management, #[case] former: Option<Work>, #[case] observed: Option<ObservedState>, #[case] action: Action, #[case] reason: Reason) {
+    let change = disk(management).change(former.map(completed).as_ref(), observed.as_ref());
+    assert_eq!((change.action, change.reason, change.recorded), (action, reason, action != Action::Check), "only a look leaves no record");
 }
 
 #[rstest]

@@ -1,7 +1,7 @@
 use http::StatusCode;
 use http::header::{ETAG, HeaderValue, IF_MATCH};
 use itertools::Itertools;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Answered, Call, Objects, array, found, json_reply, merged, text};
@@ -51,13 +51,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
             objects.edit(&format!("instances/{name}"), &json!({ "status_code": status_code })).ok_or(StatusCode::NOT_FOUND)?;
             Ok(started(objects))
         }
-        ("PUT" | "PATCH", _) => {
-            if method == "PUT" {
-                objects.edit(&place, &cleared(&call.body));
-            }
-            objects.edit(&place, &call.body).ok_or(StatusCode::NOT_FOUND)?;
-            Ok(started(objects))
-        }
+        ("PUT", _) => objects.replace(&place, &call.body).is_some().then(|| started(objects)).ok_or(StatusCode::NOT_FOUND),
+        ("PATCH", _) => objects.edit(&place, &call.body).is_some().then(|| started(objects)).ok_or(StatusCode::NOT_FOUND),
         ("DELETE", _) => objects.remove(&place).map(|_| started(objects)).ok_or(StatusCode::NOT_FOUND),
         _ => Err(StatusCode::NOT_FOUND),
     }
@@ -82,8 +77,6 @@ fn users(objects: &Objects, place: &str) -> impl Iterator<Item = Value> {
         holds.then(|| json!(format!("/1.0/{instance}")))
     })
 }
-
-fn cleared(stated: &Value) -> Value { Value::Object(stated.as_object().into_iter().flat_map(Map::keys).map(|field| (field.clone(), Value::Null)).collect()) }
 
 fn revision(held: &Value) -> HeaderValue {
     let editable = ["architecture", "config", "devices", "description", "ephemeral", "profiles"].map(|field| &held[field]);

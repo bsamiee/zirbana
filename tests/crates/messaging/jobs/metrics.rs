@@ -8,11 +8,11 @@ use zirbana_telemetry::metrics::{Point, points};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn readings(statistics: &Statistics) -> BTreeMap<(String, String), f64> {
-    let metrics = statistics.metrics().collect::<Vec<_>>();
+    let metrics = statistics.metrics();
     let readings = metrics.iter().flat_map(points).flat_map(Point::readings).filter_map(|reading| {
-        let names = reading.point.attributes.iter().filter_map(|attribute| match attribute.value.as_ref()?.value.as_ref()? {
-            Value::StringValue(name) => Some(name.as_str()),
-            _ => None,
+        let names = ["messaging.destination.name", "messaging.consumer.group.name"].into_iter().filter_map(|key| {
+            let attribute = reading.point.attributes.iter().find(|attribute| attribute.key == key)?;
+            if let Value::StringValue(name) = attribute.value.as_ref()?.value.as_ref()? { Some(name.as_str()) } else { None }
         });
         Some(((reading.name.to_string(), names.collect::<Vec<_>>().join("/")), reading.value?))
     });

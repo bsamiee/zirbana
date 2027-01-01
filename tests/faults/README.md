@@ -48,6 +48,7 @@ async fn write(&self, key: &str, bytes: Bytes) -> Result<(), StoreError> { self.
 - Faults also happen to a request that never reached its server, as its caller cannot tell the difference
 - `sweep` begins with a trial without a fault, whose calls it then faults in turn. So a program that fails by itself is reported as `no fault`
 - It runs up to `width` trials at once. It fails when no trial reached its fault, or fewer than half of them did
+- `SweepError` names the fault and call before the failure of the trial. `?` passes it on, whatever error the trial has
 
 ## [02]-[RIVALS]
 
@@ -114,8 +115,7 @@ Each poll of a `Schedule` is followed by a turn of the runtime, as requests insi
 
 ```rust
 let serving = async {
-    let listener = endpoint.claim()?.bind(io::stderr())?;
-    drop(listener.serve(&broker, IDLE, pending()).await);
+    drop(endpoint.claim()?.serve(io::stderr(), &broker, IDLE, pending()).await?);
     Ok::<_, LeaseError>(())
 };
 let mut server = child_process(serving).await?.current_dir(&folder).spawn()?;

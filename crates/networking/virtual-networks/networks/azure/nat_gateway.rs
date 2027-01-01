@@ -1,15 +1,15 @@
 use core::{future::ready, net::Ipv4Addr, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::azure::{PROVIDER, PUBLIC_ADDRESSES, PublicAddress, Reference, ResourceIndex, ResourceType, Subscription};
 use zirbana_accounts::{Condition, Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission, azure};
 
 use super::{NETWORKS, attach, attached, observed, owned, parent_resource_id, ready_once, reference};
-use crate::networks::named;
+use crate::networks::{named, reserved};
 use crate::resources::{Integrity, NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, TimeoutSeconds};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -19,18 +19,12 @@ const NAT_GATEWAYS: ResourceType = ResourceType { name: "natGateways", ..NETWORK
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Gateway {
-    resource_guid: Option<String>,
     idle_timeout_in_minutes: Option<NonZero<u32>>,
-    #[serde(default)]
     public_ip_addresses: Vec<Reference>,
-    #[serde(default)]
     public_ip_prefixes: Vec<Reference>,
-    #[serde(default)]
     subnets: Vec<Reference>,
-    #[serde(flatten)]
-    rest: Map<String, Value>,
 }
 
 impl Gateway {
@@ -65,12 +59,12 @@ impl Kind<Subscription> for NatGateway {
         let observation = Self {
             integrity: if is_stale { Integrity::Stale } else { Integrity::Intact },
             size: None,
-            placements: placements.map(|subnet| Placement { network: parent_resource_id(&subnet), subnet: Some(subnet), default_gateway: false }).collect(),
+            placements: placements.map(|subnet| Placement { network: parent_resource_id(&subnet), subnet: Some(subnet) }).collect(),
             uplink: None,
             addresses: held.filter_map(|id| addresses.get(id)?.properties.ipv4()).collect(),
             timeouts: TimeoutSeconds { tcp, ..TimeoutSeconds::default() },
         };
-        observed(native, gateway.resource_guid, observation).map(|found| ready_once(!is_stale, found))
+        observed(native, observation).map(|found| ready_once(!is_stale, found))
     }
 
     fn check(_: &Subscription, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
@@ -141,7 +135,6 @@ fn own_address(gateway: &str, owner: Uuid) -> String { format!("{}/{}/{}", paren
 fn minutes(timeouts: TimeoutSeconds) -> Option<NonZero<u32>> { timeouts.tcp.and_then(|tcp| NonZero::new(tcp.get() / 60)) }
 
 async fn references(account: &Subscription, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<Reference>, ProviderError> {
-    let listed = stream::iter((!addresses.is_empty()).then(|| account.resources::<PublicAddress>(PUBLIC_ADDRESSES))).flatten();
-    let held = listed.try_filter_map(|native| ready(Ok(native.properties.ipv4().zip(native.id)))).try_collect::<BTreeMap<_, _>>().await?;
-    addresses.iter().map(|ip| held.get(ip).map(|id| reference(id)).ok_or_else(|| PROVIDER.refuse(ip, Refusal::Absent))).collect()
+    let held = account.resources::<PublicAddress>(PUBLIC_ADDRESSES).try_filter_map(|native| ready(Ok(native.properties.ipv4().zip(native.id.as_deref().map(reference)))));
+    reserved(PROVIDER, addresses, held).await
 }

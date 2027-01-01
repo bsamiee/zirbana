@@ -6,7 +6,7 @@ use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{DnsError, Publication, Stage, ZoneClient, ZoneProvider, zones::Zone};
 use zirbana_docker_tests::Service;
 
-use crate::publications::SHOP;
+use crate::publications::{SHOP, held};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -14,11 +14,9 @@ const DOMAIN: &str = "example.com";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
-
 async fn replace(zone: &ZoneClient, former: &BTreeSet<RecordSet>, desired: &BTreeSet<RecordSet>) -> Outcome {
     let revised = Publication::new(zone, SHOP, former.clone()).revised(desired.clone());
-    let accepted = zone.advance(Publication { stage: Stage::Sent, attempted: Some(desired.clone()), ..revised }).await?.0;
+    let accepted = zone.advance(Publication { stage: Stage::Sent, ..revised }).await?.0;
     let Stage::Accepted { operation } = &accepted.stage else { return Err(format!("Route 53 left the change at {:?}", accepted.stage).into()) };
     assert_ne!(zone.managed()?.status(operation).await?, Progress::Expired, "{operation} is known to the provider");
     Ok(())

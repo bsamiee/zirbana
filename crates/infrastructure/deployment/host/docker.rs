@@ -2,8 +2,7 @@ use core::time::Duration;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use futures::future::OptionFuture;
-use zirbana::app::process::Ready;
+use zirbana::app::process::Lifecycle;
 use zirbana_docker::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
 use zirbana_docker::installation::{Installation, Membership};
 use zirbana_docker::{Daemon, Docker, DockerError, Host};
@@ -80,30 +79,23 @@ impl<'home> LocalEngine<'home> {
 
     pub(crate) async fn running(&self) -> Result<Option<Docker>, DeploymentError> {
         match self.host().answer(Duration::ZERO).await {
-            Ok(docker) => Ok(Some(docker)),
             Err(refused) if refused.is_stopped() => Ok(None),
-            Err(refused) => Err(self.refusal(refused).await),
+            answer => self.reached(answer).await.map(Some),
         }
     }
 
-    pub(crate) async fn observe(&self) -> Result<Option<(Docker, Daemon)>, DeploymentError> { Ok(OptionFuture::from(self.running().await?.map(identified)).await.transpose()?) }
+    pub(crate) async fn observe(&self) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
+        let Some(docker) = self.running().await? else { return Ok(None) };
+        Ok(Some(identified(docker).await?))
+    }
 
     pub(crate) async fn reached(&self, answer: Result<Docker, DockerError>) -> Result<Docker, DeploymentError> {
         match answer {
-            Ok(docker) => Ok(docker),
-            Err(refused) => Err(self.refusal(refused).await),
-        }
-    }
-
-    async fn refusal(&self, refused: DockerError) -> DeploymentError {
-        let joining = match self.provider {
-            Provider::System if is_forbidden(&refused) => Installation::observe(&Machine::LOCAL).await.map(|installation| installation.membership == Membership::NextLogin),
-            Provider::Guest | Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other => Ok(false),
-        };
-        match joining {
-            Ok(true) => Regroup.into(),
-            Ok(false) => refused.into(),
-            Err(unread) => unread.into(),
+            Err(refused) if self.provider == Provider::System && is_forbidden(&refused) => match Installation::observe(&Machine::LOCAL).await?.membership {
+                Membership::NextLogin => Err(Regroup.into()),
+                Membership::Effective | Membership::Absent => Err(refused.into()),
+            },
+            answer => Ok(answer?),
         }
     }
 }
@@ -127,7 +119,7 @@ pub(crate) enum Provider {
 pub(crate) fn is_forbidden(refused: &DockerError) -> bool { matches!(refused, DockerError::Unreachable(_)) && refused.kind() == ErrorKind::PermissionDenied }
 
 pub(crate) async fn identified(docker: Docker) -> Result<(Docker, Daemon), DockerError> {
-    let daemon = docker.clone().with_request_timeout(Ready::within().into()).daemon().await?;
+    let daemon = docker.clone().with_request_timeout(Lifecycle::START_TIMEOUT.into()).daemon().await?;
     Ok((docker, daemon))
 }
 

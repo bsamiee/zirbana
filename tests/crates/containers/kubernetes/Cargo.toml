@@ -24,9 +24,10 @@ nonempty-collections.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-tokio = { workspace = true, features = ["io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 zirbana-kubernetes.workspace = true
 zirbana-registry.workspace = true
 zirbana-service-manager.workspace = true

@@ -1,16 +1,13 @@
-use core::{num::NonZero, time::Duration};
+use core::{num::NonZero, ops::RangeInclusive, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use jiff::Timestamp;
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::{Condition, Deadline, ObjectReference, Observation, ProviderError, Refusal, Supplier, gone};
 
-use crate::client::{Administrator, ServerClient};
+use crate::client::{Access, ServerClient};
 use crate::servers::{Capacity, Change, CopyMethod, Copying, Network, Origin, Point, Request, Route, Server, Source};
-use crate::service::DatabaseService;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,11 +28,14 @@ pub struct CopyOrder {
 }
 
 impl CopyOrder {
-    pub async fn prepare(source: &ServerClient, point: Point) -> Result<Self, ProviderError> {
+    pub async fn prepare(source: &ServerClient, point: Point, expires_at: Option<Timestamp>) -> Result<Self, ProviderError> {
         let ServerClient { service, reference, server, .. } = source;
         let (provider, id) = (service.provider(), &server.identity.id);
-        source.named_administrator()?;
+        source.require_administrator()?;
         let copying = service.copying(server, &point)?;
+        let now = Timestamp::now();
+        let expires_at = expires_at.map(|end| copying.lifetime.map_or(end, |longest| end.min(now + longest)));
+        expires_at.is_none_or(|end| end > now).ok_or_else(|| provider.refuse(format_args!("a copy of {id}"), Refusal::State("it would end before it is made")))?;
         let (point, since) = match point {
             Point::Latest => service.latest(server).await?,
             Point::Time(at) => {
@@ -55,16 +55,9 @@ impl CopyOrder {
         let parameters = service.parameters(server).await?;
         let Server { capacity, network, sources, .. } = &server.observed;
         let capacity = capacity.clone().ok_or_else(|| ProviderError::incomplete(provider, id))?;
+        let capacity = Capacity { nodes: expires_at.map_or(capacity.nodes, |_| Some(NonZero::<u32>::MIN)), ..capacity };
         let sources = sources.clone().filter(|_| copying.method != CopyMethod::Branch);
-        Ok(Self { source: reference.clone(), point, since, copying, capacity, network: network.clone(), sources, parameters, expires_at: None })
-    }
-
-    pub fn temporary(self, service: &dyn DatabaseService, expires_at: Timestamp) -> Result<Self, ProviderError> {
-        let left = expires_at.duration_since(Timestamp::now());
-        let refuse = |refusal| service.provider().refuse(format_args!("a copy of {} until {expires_at}", self.source.identity.id), refusal);
-        left.is_positive().ok_or_else(|| refuse(Refusal::State("it would end before it is made")))?;
-        self.copying.lifetime.is_none_or(|longest| left <= longest).ok_or_else(|| refuse(Refusal::Unsupported("its supplier keeps no copy for that long")))?;
-        Ok(Self { capacity: Capacity { nodes: Some(NonZero::<u32>::MIN), ..self.capacity }, expires_at: Some(expires_at), ..self })
+        Ok(Self { source: reference.clone(), point, since, copying, capacity, network: network.clone(), sources, parameters, expires_at })
     }
 
     pub fn request<'order>(&'order self, name: &'order str) -> Request<'order> {
@@ -78,17 +71,10 @@ impl CopyOrder {
         }
     }
 
-    pub async fn open(&self, service: Arc<dyn DatabaseService>, copy: &ObjectReference) -> Result<Option<ServerClient>, ProviderError> {
-        let client = ServerClient::open(service, copy).await?;
-        Ok(client.map(|client| match self.copying.method {
-            CopyMethod::Branch => ServerClient { firewall: self.source.clone(), ..client },
-            CopyMethod::Clone | CopyMethod::Restore => client,
-        }))
-    }
-
-    pub async fn complete(&self, copy: ServerClient, password: Option<&SecretString>, request: Uuid, within: Duration) -> Result<Copied, ProviderError> {
+    pub async fn complete(&self, copy: ServerClient, request: Uuid, within: Duration) -> Result<Copied, ProviderError> {
         let deadline = Deadline::after(within);
-        let copy = copy.settle(&self.request(&copy.reference.identity.id).change(), request, deadline.left()).await?;
+        let firewall = (self.copying.method == CopyMethod::Branch).then(|| self.source.clone());
+        let copy = ServerClient { firewall, ..copy.change(&self.request(&copy.reference.identity.id).change(), request, deadline.left()).await? };
         let ServerClient { service, server, .. } = &copy;
         service.configure(server, &self.parameters, request, deadline.left()).await?;
         let latest = match self.point {
@@ -97,22 +83,22 @@ impl CopyOrder {
             Point::Backup(_) => self.since,
         };
         let route = if self.network.as_ref().is_some_and(|network| !network.public) { Route::Private } else { Route::Public };
-        let administrator = copy.issue_administrator(route, password, request, deadline.left()).await?;
-        Ok(Copied { client: copy, administrator, cutoff: Cutoff { earliest: self.since, latest } })
+        let administrator = copy.issue_administrator(route, request, deadline.left()).await?;
+        Ok(Copied { client: copy, administrator, cutoff: self.since..=latest })
     }
 
-    pub async fn discard(&self, servers: &dyn Supplier<Server>, name: &str, owner: Uuid, request: Uuid, within: Duration) -> Result<(), ProviderError> {
+    pub async fn discard(&self, servers: &dyn Supplier<Server>, copy: &ObjectReference, request: Uuid, within: Duration) -> Result<(), ProviderError> {
         let deadline = Deadline::after(within);
-        let Some(server) = servers.recover(&self.request(name), owner).await? else { return Ok(()) };
-        let copy = servers.record(&server, Some(owner)).await?;
+        copy.owner.ok_or_else(|| servers.provider().refuse(&copy.identity.id, Refusal::Invalid("its reference names no request that ordered it")))?;
+        let Some(server) = servers.recorded(copy).await? else { return Ok(()) };
         let expires_at = self.expires_at.or((self.copying.method != CopyMethod::Branch).then_some(self.since));
         let server = match server.condition {
             Condition::Leaving => return Ok(()),
             Condition::Failed(_) => server,
-            Condition::Ready | Condition::Pending => match servers.settle(&copy, &Change { expires_at, .. }, request, deadline.left()).await {
+            Condition::Ready | Condition::Pending => match servers.change(copy, &Change { expires_at, ..Change::default() }, request, deadline.left()).await {
                 Ok(server) => server,
                 Err(error) => {
-                    let server = servers.require(&copy).await?;
+                    let server = servers.require(copy).await?;
                     server.failure().is_some().ok_or(error)?;
                     server
                 }
@@ -127,15 +113,6 @@ impl CopyOrder {
 #[derive(Debug)]
 pub struct Copied {
     pub client: ServerClient,
-    pub administrator: Administrator,
-    pub cutoff: Cutoff,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Cutoff {
-    #[schemars(with = "String")]
-    pub earliest: Timestamp,
-    #[schemars(with = "String")]
-    pub latest: Timestamp,
+    pub administrator: Access,
+    pub cutoff: RangeInclusive<Timestamp>,
 }

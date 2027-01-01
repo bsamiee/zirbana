@@ -5,21 +5,20 @@ use std::io::ErrorKind;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, join, join_all, join3, join4};
-use itertools::{Either, Itertools};
+use itertools::{Itertools, chain};
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
-use k8s_openapi::api::core::v1::{self, Container, Node, PersistentVolumeClaim, Pod, PodSpec};
-use k8s_openapi::api::storage::v1::StorageClass;
+use k8s_openapi::api::core::v1::{Container, Node, PersistentVolumeClaim, Pod, PodSpec};
 use kube::ResourceExt;
-use kube::api::{ListParams, ObjectMeta, PostParams};
+use kube::api::{ListParams, ObjectMeta, PatchParams, PostParams};
 use serde_json::{Value, json};
 
-use crate::claims::{AccessMode, Claim, Storage};
+use crate::claims::{AccessMode, Claim};
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
+use crate::objects::LIFECYCLE;
 use crate::program::{Program, Workload, claims, takes_gpus};
-use crate::quotas::{Amount, Room, amounts, requests};
-use crate::versions::Version;
+use crate::quotas::{Room, amounts, quantity, requests};
+use crate::versions::{Version, running};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,12 +61,7 @@ impl Finding {
         }
     }
 
-    fn judge<T>(answer: Result<T, KubernetesError>, conclude: impl FnOnce(T) -> Result<Vec<Self>, KubernetesError>) -> Result<Vec<Self>, KubernetesError> {
-        match answer {
-            Ok(answer) => conclude(answer),
-            Err(failure) => failure.denied().map(|failure| vec![Self::Unknown(failure)]),
-        }
-    }
+    fn judge(answer: Result<Vec<Self>, KubernetesError>) -> Result<Vec<Self>, KubernetesError> { answer.or_else(|failure| failure.denied().map(|failure| vec![Self::Unknown(failure)])) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -84,19 +78,11 @@ impl Version {
         };
         let (lifecycle, quotas, modes, nodes) =
             join4(self.rehearse(workload.clone(), copies), self.namespace.quotas(&pod, |limit, _| limit), self.modes(&pod), self.namespace.objects::<Node>().list(&ListParams::default())).await;
-        let quotas = Finding::judge(quotas, |quotas| Ok(quotas.into_iter().filter(|room| room.copies < usize::from(copies)).map(Finding::Limited).collect()));
-        let access = Finding::judge(modes, |modes| Ok(modes.into_iter().filter_map(|(claim, mode)| access(claim, mode, copies)).collect()));
-        let nodes = Finding::judge(nodes.map_err(KubernetesError::from), |nodes| Ok(crowded(&nodes.items, &pod, copies)?.into_iter().collect()));
+        let quotas = Finding::judge(quotas.map(|quotas| quotas.into_iter().filter(|room| room.copies < usize::from(copies)).map(Finding::Limited).collect()));
+        let access = Finding::judge(modes.map(|modes| modes.into_iter().filter_map(|(claim, mode)| access(claim, mode, copies)).collect()));
+        let nodes = Finding::judge(nodes.map_err(KubernetesError::from).and_then(|nodes| Ok(crowded(&nodes.items, &pod, copies)?.into_iter().collect())));
         let findings = [admission, lifecycle?, access?, quotas?, nodes?].into_iter().flatten().chain(unreadable(&pod));
-        let (mut absent, others): (BTreeSet<_>, Vec<_>) = findings.partition_map(|finding| match finding {
-            Finding::Absent(object) => Either::Left(object),
-            finding => Either::Right(finding),
-        });
-        let absent = match absent.take(&ObjectName::of::<v1::Namespace>(&self.namespace.name)) {
-            Some(namespace) => BTreeSet::from([namespace]),
-            None => absent,
-        };
-        Ok(absent.into_iter().map(Finding::Absent).chain(others).collect())
+        Ok(findings.unique_by(ToString::to_string).collect())
     }
 
     async fn admitted(&self, workload: &Workload) -> Result<PodSpec, KubernetesError> {
@@ -108,45 +94,32 @@ impl Version {
     }
 
     async fn is_admissible(&self, pod: &PodSpec) -> Result<bool, KubernetesError> {
-        let creation = ResourceAttributes { namespace: Some(self.namespace.name.clone()), resource: Some("pods".to_owned()), verb: Some("create".to_owned()), ..ResourceAttributes::default() };
-        let spec = SelfSubjectAccessReviewSpec { non_resource_attributes: None, resource_attributes: Some(creation) };
-        let review = self.namespace.objects::<SelfSubjectAccessReview>().create(&PostParams::default(), &SelfSubjectAccessReview { spec, ..SelfSubjectAccessReview::default() }).await?;
-        let is_allowed = review.status.is_some_and(|status| status.allowed);
-        let is_full = readable(self.namespace.quotas(pod, Sub::sub).await)?.iter().any(|room| room.copies == 0);
-        Ok(is_allowed && !is_full)
+        let (denied, quotas) = join(self.namespace.denied::<Pod>(None, &["create"]), self.namespace.quotas(pod, Sub::sub)).await;
+        Ok(denied.is_empty() && readable(quotas)?.iter().all(|room| room.copies > 0))
     }
 
     async fn rehearse(&self, Workload { template, secrets, listener, min_ready, .. }: Workload, copies: u16) -> Result<Vec<Finding>, KubernetesError> {
-        let namespace = &self.namespace;
-        let (selection, strategy) = (ListParams::default().labels(&self.selector()), self.strategy(&template).await?);
-        let lifecycle = [
-            namespace.rehearse(self.deployment(template, copies, min_ready, strategy)).boxed(),
-            namespace.rehearse(self.disruption_budget()).boxed(),
-            namespace.rehearse_watch::<Deployment>(&selection).boxed(),
-            namespace.rehearse_watch::<Pod>(&selection).boxed(),
-            namespace.rehearse_end::<Deployment>(&self.name).boxed(),
+        let (namespace, strategy) = (&self.namespace, self.strategy(&template).await?);
+        let own = [
+            namespace.rehearse(self.deployment(template, copies, min_ready, strategy), &LIFECYCLE).boxed(),
+            namespace.rehearse(self.disruption_budget(), &[]).boxed(),
+            namespace.denied::<Pod>(None, &["list"]).boxed(),
         ];
-        let secrets = secrets.into_iter().map(|secret| namespace.rehearse(secret).boxed());
-        let service = listener.map(|listener| namespace.rehearse(self.service(listener)).boxed());
-        Finding::all(lifecycle.into_iter().chain(secrets).chain(service)).await
+        let secrets = secrets.into_iter().map(|secret| namespace.rehearse(secret, &[]).boxed());
+        Finding::all(chain!(own, secrets, listener.map(|listener| namespace.rehearse(self.service(listener), &[]).boxed()))).await
     }
 }
 
 impl Namespace {
     pub async fn propose_claim(&self, claim: &Claim) -> Result<Vec<Finding>, KubernetesError> {
-        let volume = self.volume(claim).map(|volume| self.rehearse(volume).boxed());
-        let (findings, classless) = join(Finding::all(volume.into_iter().chain([self.rehearse(self.request(claim)).boxed()])), self.classless(claim)).await;
-        Ok(findings?.into_iter().chain(classless?).collect())
-    }
-
-    async fn classless(&self, claim: &Claim) -> Result<Vec<Finding>, KubernetesError> {
-        const DEFAULT: &str = "storageclass.kubernetes.io/is-default-class";
-        let Storage::Provisioned { class: None, .. } = claim.storage else { return Ok(Vec::new()) };
-        let is_default = |class: &StorageClass| class.annotations().get(DEFAULT).is_some_and(|stated| stated == "true");
-        let listed = self.objects::<StorageClass>().list(&ListParams::default()).await.map_err(KubernetesError::from);
+        let (volume, request) = self.declared(claim);
+        let volume = volume.map(|volume| self.rehearse(volume, &[]).boxed());
+        let rehearsals = Finding::all(volume.into_iter().chain([self.rehearse(request.clone(), &[]).boxed()]));
+        let (findings, admitted) = join(rehearsals, self.send(request, PatchParams::default().dry_run())).await;
+        let is_classless = admitted.is_ok_and(|claim| claim.spec.is_some_and(|spec| spec.storage_class_name.is_none()));
         let reason = "it names no storage class, and the cluster has none by default".to_owned();
-        let refusal = Finding::Refused(KubernetesError::Refused { object: ObjectName::of::<PersistentVolumeClaim>(&claim.name), reason });
-        Finding::judge(listed, |classes| Ok((!classes.iter().any(is_default)).then_some(refusal).into_iter().collect()))
+        let refusal = is_classless.then(|| Finding::Refused(KubernetesError::Refused { object: ObjectName::of::<PersistentVolumeClaim>(&claim.name), reason }));
+        Ok(findings?.into_iter().chain(refusal).collect())
     }
 }
 
@@ -157,8 +130,7 @@ fn readable<T: Default>(answer: Result<T, KubernetesError>) -> Result<T, Kuberne
 fn changes(declared: &PodSpec, admitted: &PodSpec) -> Vec<Finding> {
     let names = |pod: &PodSpec| json!(pod.containers.iter().chain(pod.init_containers.iter().flatten()).map(|container| &container.name).collect::<BTreeSet<_>>());
     let limits = |pod: &PodSpec| program(pod).and_then(|program| program.resources.as_ref()?.limits.clone()).unwrap_or_default();
-    let ([known, all], stated) = ([declared, admitted].map(names), limits(declared));
-    let containers = (known != all).then(|| Finding::Changed { field: "containers".to_owned(), declared: Some(known), admitted: Some(all) });
+    let (containers, stated) = (differences("containers", &names(declared), Some(&names(admitted))), limits(declared));
     let limited = limits(admitted).into_iter().filter(|(resource, _)| !stated.contains_key(resource));
     let limited = limited.map(|(resource, amount)| Finding::Changed { field: format!("limits.{resource}"), declared: None, admitted: Some(json!(amount)) });
     differences("spec", &json!(declared), Some(&json!(admitted))).into_iter().chain(limited).chain(containers).collect()
@@ -183,7 +155,7 @@ fn differences(field: &str, declared: &Value, admitted: Option<&Value>) -> Vec<F
 }
 
 fn is_same(declared: &Value, admitted: &Value) -> bool {
-    let amount = |value: &Value| value.as_str().and_then(|text| text.parse::<Amount>().ok());
+    let amount = |value: &Value| value.as_str().and_then(|text| quantity(text).ok());
     declared == admitted || amount(declared).is_some_and(|declared| amount(admitted) == Some(declared))
 }
 
@@ -207,10 +179,11 @@ impl Version {
             admitted => admitted.unwrap_or_else(|_| workload.template.spec.clone().unwrap_or_default()),
         };
         let versions = format!("{}={}", Self::PROGRAM, self.program);
-        let (versions, quotas, modes) = join3(self.namespace.list::<Deployment>(&versions), self.namespace.quotas(&pod, Sub::sub), self.modes(&pod)).await;
+        let (versions, quotas, modes) = join3(self.namespace.list::<Deployment>(Some(&versions)), self.namespace.quotas(&pod, Sub::sub), self.modes(&pod)).await;
         let (own, others) = versions?.into_iter().partition::<Vec<_>, _>(|version| version.name_any() == self.name);
-        let own = own.iter().filter_map(|version| usize::try_from(version.status.as_ref()?.replicas?).ok()).sum::<usize>();
-        let others = others.iter().filter(|version| occupies(version)).filter_map(|version| Some((version, version.spec.template.spec.as_ref()?))).collect::<Vec<_>>();
+        let own = usize::try_from(own.iter().map(running).sum::<u32>()).unwrap_or(usize::MAX);
+        let others =
+            others.iter().filter(|version| version.spec.replicas != Some(0) || running(version) > 0).filter_map(|version| Some((version, version.spec.template.spec.as_ref()?))).collect::<Vec<_>>();
         let quotas = readable(quotas)?.into_iter().map(|room| Room { copies: room.copies.saturating_add(own), ..room });
         let modes = readable(modes)?.into_iter().filter_map(|(claim, mode)| Room::of_claim(&claim, mode?, others.iter().any(|(_, pod)| claims(pod).contains(&claim.as_str()))));
         let taken = others.iter().find(|(_, other)| takes_gpus(&pod) && takes_gpus(other));
@@ -249,10 +222,4 @@ fn access(claim: String, mode: Option<AccessMode>, copies: u16) -> Option<Findin
     let Some(mode) = mode else { return Some(Finding::Absent(ObjectName::of::<PersistentVolumeClaim>(claim))) };
     let alone = Room::of_claim(&claim, mode, false).map(|room| (room.copies < usize::from(copies)).then_some(Finding::Limited(room)));
     alone.unwrap_or_else(|| (copies > 1 && !mode.is_shared()).then_some(Finding::Crowded { copies, nodes: 1, claim: Some(claim) }))
-}
-
-fn occupies(version: &Deployment) -> bool {
-    let status = version.status.as_ref();
-    let counts = [version.spec.replicas.or(Some(1)), status.and_then(|status| status.replicas), status.and_then(|status| status.terminating_replicas)];
-    counts.into_iter().flatten().any(|copies| copies > 0)
 }

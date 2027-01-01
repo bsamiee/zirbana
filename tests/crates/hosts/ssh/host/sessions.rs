@@ -68,6 +68,10 @@ async fn a_jump_host_supports_keys_certificates_and_agent_identities() -> Result
     assert_eq!(signed_in, [b"trial\n"; 3]);
     let stranger = Client::open(ClientConfig { auth: Auth::Key(Arc::new(generate_key())), ..inner }).await;
     assert_matches!(stranger, Err(SshError::Login { user, .. }) if user == "trial");
+
+    container.configure("MaxAuthTries 1", "")?;
+    let cut = Client::open(ClientConfig { auth: generate_key().into(), ..container.options.clone() }).await;
+    assert_matches!(cut, Err(SshError::Disconnected { source, .. }) if matches!(*source, SshError::PeerDisconnect(_)), "the client tells why the server ended the connection");
     Ok(())
 }
 

@@ -1,5 +1,4 @@
 use core::fmt;
-use std::collections::BTreeMap;
 use std::error::Report;
 use std::ffi::OsStr;
 use std::io;
@@ -7,11 +6,10 @@ use std::path::{Path, PathBuf};
 
 use futures::future::join_all;
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
 use tokio::task;
 use zirbana::literal;
 use zirbana::reference::LOCAL;
-use zirbana_docker::{Daemon, Docker, DockerError, Project};
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_state::{Holder, Scope, StateFailure};
 use zirbana_terminal::process::line;
@@ -19,6 +17,7 @@ use zirbana_terminal::process::line;
 use super::cleanup::reach;
 use super::sessions::SessionKey;
 use crate::errors::class::Classified;
+use crate::errors::failure::report;
 use crate::host::docker::LocalEngine;
 use crate::host::ownership::NAMESPACE;
 use crate::host::paths::{EngineHome, Location};
@@ -30,7 +29,7 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[report(derive_more::Display)]
 #[display("checkout {} uses Docker engine {} at {} in place of {former}\n", folder.display(), docker.daemon, docker.socket.display())]
 pub struct Rebound {
     pub folder: PathBuf,
@@ -50,7 +49,7 @@ pub(crate) async fn rebind(run: &Run, host: &Host, folder: &Path, former: &str) 
     let (engines, silent) = reach(home, &records, Some((current.daemon.clone(), docker))).await?;
     let projects = records.projects.into_iter().filter(|(_, checkout)| checkout.folder == *folder && checkout.docker.as_ref().is_some_and(|docker| docker.daemon == former));
     let rebinding = projects.map(async |(project, _)| {
-        let Some((_holding, claim)) = enter(&ClaimStore::checkout(home, &project), home, &project, &host.claimant("rebind")).await? else { return Ok(false) };
+        let Some((_holding, claim)) = enter(&ClaimStore::checkout(home, &project), home, &project, &run.claimant("rebind")).await? else { return Ok(false) };
         let binding = async {
             let state = claim.state();
             let Some(bound) = state.checkout.as_ref().and_then(|checkout| checkout.docker.as_ref()).filter(|docker| docker.daemon == former) else { return Ok(false) };
@@ -74,9 +73,7 @@ pub(crate) async fn rebind(run: &Run, host: &Host, folder: &Path, former: &str) 
                 }
                 (None, _) => (),
             }
-            let recording = claim.update(|next| next.checkout = next.checkout.take().map(|checkout| Checkout { docker: Some(current.clone()), ..checkout }));
-            recording.await?;
-            Ok(true)
+            Ok(claim.update(|next| next.checkout.as_mut().map_or((), |checkout| checkout.docker = Some(current.clone()))).await.map(|()| true)?)
         };
         let outcome = binding.await;
         claim.finish(outcome).await
@@ -122,11 +119,6 @@ impl Checkout {
             Err(DeploymentError::refused(self.folder.display(), reason))
         })
     }
-
-    pub(crate) fn bound(self, docker: &Docker, daemon: &Daemon) -> Result<Self, DeploymentError> {
-        self.require(Some(&daemon.id))?;
-        Ok(Self { docker: Some(CheckoutDocker::reached(docker, daemon.id.clone())?), ..self })
-    }
 }
 
 impl CheckoutDocker {
@@ -145,17 +137,14 @@ impl Context<'_> {
             };
             let root = self.host.root.clone();
             let disk = task::spawn_blocking(move || mounted_at(&root)).await.map_err(io::Error::from)??;
-            let claim = open(self.store().await?, &self.host.claimant("run the local environment")).await?;
+            let claim = open(self.store().await?, &self.run.claimant("run the local environment")).await?;
             Ok::<_, DeploymentError>((holding, disk, claim))
         };
         let (_holding, disk, claim) = self.run.bounded(entering).await?;
         let working = async {
             let registering = claim.update(|state| {
-                let folder = self.host.root.clone().into_os_string();
-                state.checkout = Some(match state.checkout.take() {
-                    Some(earlier) => Checkout { folder, disk, guest: guest.or(earlier.guest), ..earlier },
-                    None => Checkout { folder, disk, docker: None, guest, ports: BTreeMap::new(), .. },
-                });
+                let earlier = state.checkout.take().unwrap_or_default();
+                state.checkout = Some(Checkout { folder: self.host.root.clone().into_os_string(), disk, guest: guest.or(earlier.guest), ..earlier });
                 state.keep_key(&Snapshot::fresh_key());
             });
             registering.await?;
@@ -172,7 +161,7 @@ impl Context<'_> {
     }
 
     pub(super) async fn registered<T>(&self, command: impl fmt::Display, work: impl AsyncFnOnce(&Claimed<'_, Self>) -> Result<T, DeploymentError>) -> Result<Option<T>, DeploymentError> {
-        let entering = async || enter(self.store().await?, self.home(), &self.project.name, &self.host.claimant(command)).await;
+        let entering = async || enter(self.store().await?, self.home(), &self.project.name, &self.run.claimant(command)).await;
         let Some((_holding, claim)) = self.run.bounded(entering).await? else { return Ok(None) };
         let worked = self.run.bounded(async || work(&Claimed::new(self, &claim)).await).await;
         claim.finish(worked).await.map(Some)

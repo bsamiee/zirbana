@@ -23,13 +23,12 @@ pub async fn adopt(token: &str, id: &str, owner: Uuid) -> Result<Option<ObjectRe
     let team = Team::connect(token, None)?;
     let disks: &dyn Supplier<Disk> = &team;
     let Some(disk) = disks.read(Lookup::Id(id)).await? else { return Ok(None) };
-    let reference = disks.record(&disk, Some(owner)).await?;
-    disks.adopt(&reference, None).await?;
+    let (reference, _) = disks.adopt(&disk, owner, None, disks.limits().step).await?;
     Ok(Some(reference))
 }
 ```
 
-Inspect the disk before adopting it. Save the reference with the request. It identifies the kind of object, the supplier, account when known, location, native ID and immutable identity. Later calls refuse a replacement at the same ID, and a supplier of disks refuses the reference of a server before it asks. Hostinger exposes no account ID.
+Inspect the disk before adopting it. `adopt` refuses another one that took its ID since you read it. Save the UUID before the call and the reference after it. The reference identifies the kind of object, the supplier, account when known, location, native ID and immutable identity. Later calls refuse a replacement at the same ID, and a supplier of disks refuses the reference of a server before it asks. Hostinger exposes no account ID.
 
 ## [02]-[CREDENTIALS]
 
@@ -37,7 +36,7 @@ Enable the features you need. The default build includes the supplier interfaces
 
 | [INDEX] | [FEATURE] | [ACCOUNT]                              | [CREDENTIAL]                                                          |
 | :-----: | :-------- | :------------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | `aws`     | `aws::connect`, `aws::Account`         | Access key, web identity, role to assume, or default chain of the SDK |
+|  [01]   | `aws`     | `aws::Account`                         | Access key, web identity, role to assume, or default chain of the SDK |
 |  [02]   | `azure`   | `azure::Client`, `azure::Subscription` | Access token, secret, workload or managed identity, or `Environment`  |
 |  [03]   | `google`  | `google::Client`, `google::Project`    | Service account, external account, Application Default Credentials    |
 |  [04]   | Default   | `digitalocean::Team`                   | API token                                                             |
@@ -54,7 +53,7 @@ AWS `Environment` uses the SDK credential chain. A missing developer login repor
 
 ### [02.1]-[SECRET_VALUES]
 
-`aws::secret` (`aws-secrets`), `google::Client::secret` (`google-secrets`), `azure::Client::secret` (`azure-key-vault`) and `openbao::Client::secret` return `Option<SecretVersion<T>>`. A missing secret gives `None`. Omit the stage or version for the current value. AWS and Google return bytes, Azure text and OpenBao a map of strings. OpenBao takes a mount and a relative path and reports deleted, destroyed or mismatched versions.
+`aws::secret` (`aws-secrets`), `google::Client::secret` (`google-secrets`), `azure::Client::secret` (`azure-key-vault`) and `openbao::Client::secret` return a `SecretVersion<T>`. A missing secret is a failure with `Status::Absent`, which `present` turns into `None`. Omit the stage or version for the current value. AWS and Google return bytes, Azure text and OpenBao a map of strings. OpenBao takes a mount and a relative path and reports deleted, destroyed or mismatched versions.
 
 `doppler::Client::download` reads the current static config and checks its project and config names. Omit `DOPPLER_PROJECT`, `DOPPLER_CONFIG` and `DOPPLER_ENVIRONMENT` when passing values on. Doppler and OpenBao return `ProviderError::Unusable` for malformed values without the decoder diagnostic.
 
@@ -64,7 +63,7 @@ Enable `object-store`. `Bucket::s3` takes an S3 endpoint and the key for it. Wit
 
 Programs that sign in by themselves, such as backup tools, read `endpoint`, `service` and `login`. `login`, which each account has as well, holds the access key, the key of a service account or `Machine`. For a credential that only this process can use, it is the refusal with its reason.
 
-`object_store(None)` uses the defaults of that crate. For transfers, pass how long the supplier may stay silent, such as ten minutes. A request then has no other limit and is repeated until it goes through. For clients of the AWS SDK that you build yourself, `aws_sdk::http_client` keeps session tokens out of errors, as `Bucket` does for its own. `aws_sdk::http_client_with` takes the proxy and the certificate authorities to trust.
+For clients of the AWS SDK that you build yourself, `aws_sdk::http_client` keeps session tokens out of errors, as `Bucket` does for its own. `aws_sdk::http_client_with` takes the proxy and the certificate authorities to trust.
 
 Policies of AWS and S3-compatible servers are `aws_sdk::policies::Policy`, which decodes from JSON and keeps the fields it does not know. An action stated as text comes back as a list of one. `names_everyone` of a `Statement` also counts one that leaves somebody out, such as with `NotPrincipal`, and `covers_everyone` does not.
 
@@ -72,49 +71,45 @@ Policies of AWS and S3-compatible servers are `aws_sdk::policies::Policy`, which
 
 `quotas::ServiceLimits` holds the limits a supplier lists for one service, by name and in one scope. `find` and `quota` relate a limit to the use listed with it, and `count` to a use you counted yourself. `aws::Account::service_limits` (`aws-quotas`) reads them from Service Quotas, those applied to the account before the defaults, in GiB where AWS counts in TiB. `google::Project::service_quotas` (`google-quotas`) lists those of a Google Cloud service from Cloud Quotas. Each client reads a service once.
 
-`quotas::Quota` relates a limit to what is used and what an order requires. Build it with `QuotaScope::quota`, which returns an error when the supplier leaves one of them out. `Quota::is_exceeded` says whether the order goes beyond it, and `headroom` how many such orders fit, those in free slots of `reservations` included.
+`quotas::Quota` relates a limit to what is used and what an order requires. Build it with `QuotaScope::quota`, which returns an error when the supplier leaves one of them out. `Quota::slots` counts the free places in matching reservations. `headroom` includes those places in the number of orders that fit. `is_exceeded` is true when no order fits.
 
 ## [03]-[OPERATIONS]
 
 - `discover` streams objects and read errors
-- `survey` keeps both and says who holds each object by your records. It reads those you name by ID even where a listing leaves them out
+- `survey` keeps both and says who holds each object by your records, as a `Holder`
+- Name objects by ID and `survey` reads them even where a listing leaves them out. `is_named` finds them in the answer
 - `read` looks up one ID or owner. `compare` reports the desired and observed values of each field that differs
 - `review` refuses a request the supplier cannot order, without a call to it
 - State a part you order first, such as a subnet, under any name. It has no ID yet, and `review` asks whether it is there and not which one it is
 - `read` finds nothing by owner at a supplier that records none, such as the DNS of Cloudflare. Look objects up by ID there
-- `create` places an order. `adopt` claims an unmarked object or one with the former UUID you pass as `lost`
-- `release` clears your mark, and `change` applies a difference
-- `remove` also succeeds when the object is already gone
+- `order` places [an order](#04-orders). `adopt` claims an unmarked object or one with the former UUID you pass as `lost`
+- `change` applies a difference, and `release` clears your mark
+- `remove` deletes the object, and succeeds when it is already gone
+- After `remove`, `Some` is what the supplier still shows, such as a server paid to the end of its term
 
 `Observation::condition` says how an object stands at its supplier: `Ready`, `Pending`, `Leaving` on its way out, or `Failed` with the reason. A failed object can still cost money.
 
-`adopt`, `release`, `change` and `remove` read the object, refuse one of somebody else and send one change at most.
+`order`, `adopt`, `change`, `release` and `remove` take a time limit, leave an object of somebody else as it is and return once the supplier shows the result. They send nothing for an object that already is as you ask.
 
-Save the returned `Submission`. Its `Operation` holds the receipts of what the supplier still works on, and none when the change is finished. `status` follows all receipts, and `finish` waits up to your deadline. `Awaiting` needs intervention. `Ending` means the object goes at term end. Read the object again to confirm the result, including after a receipt expires.
+Each sends the part that can go now and follows its operation. The next part goes out once the comparison differs from the one before the last request. After a lost reply the call pauses and looks, and sends the same part again if the object still lacks it. An accepted part goes out again too, once the supplier had the time to show it and does not. A read that the supplier refuses is repeated when the supplier says so. A refusal ends the call unless the object shows the change all the same, and your limit ends it with the last thing it waited for. From the first part on, every failure is unconfirmed, as the object may have changed. When a finished change replaced [what another program wrote](../../networking/edge/README.md#031-other_writers), the call ends with an unconfirmed `Refusal::State` that says so.
 
-`settle` sends the part of a change that can go now and follows its operation. The next part goes out once the comparison differs from the one before the last request, and `settle` returns when no difference is left. After a lost reply it pauses and looks, and sends the same part again if the object still lacks it. An accepted part goes out again too, once the supplier had the time to show it and does not. A read that the supplier refuses is repeated when the supplier says so. A refused change ends `settle` unless the object shows it all the same, and your deadline ends it with the last thing it waited for. From the first part on, every failure is unconfirmed, as the object may have changed.
+Suppliers implement `create`, `mark`, `apply` and `delete`, which send a request without these checks and return at once. The `Operation` they answer with holds the receipts of what the supplier still works on, and none when the change is finished. `status` follows all receipts, and `finish` waits up to your limit. `Awaiting` needs intervention. Read the object again to confirm the result, including after a receipt expires.
 
 Writable marks use `Owner::KEY`. Another owner's mark prevents changes and removal. Objects without a writable mark need [a record of your own](#041-lost_replies) of who may act.
 
 ## [04]-[ORDERS]
 
-`order` places an order, waits for its object and sends what the supplier takes only from a finished one, such as the settings of a bucket. Then it applies the changes you pass. It returns the reference and the object. Save a fresh UUID and the request before you call it. When the program runs again, pass how long ago it first sent the order. `order` then goes on with the object it finds.
+`order` places an order, waits for its object and sends what the supplier takes only from a finished one, such as the settings of a bucket. It returns the reference and the object. Send further changes with `change`. Save a fresh UUID and the request before you call it. When the program runs again, pass how long ago it first sent the order. `order` then goes on with the object it finds.
 
 ```rust
 use std::time::Duration;
 
 use uuid::Uuid;
 use zirbana_accounts::{ObjectReference, Observation, ProviderError, Supplier};
-use zirbana_compute::disks::{Change, Disk, Request};
+use zirbana_compute::disks::{Disk, Request};
 
-pub async fn provide(
-    disks: &dyn Supplier<Disk>,
-    request: &Request<'_>,
-    changes: &[Change<'_>],
-    owner: Uuid,
-    earlier: Option<Duration>,
-) -> Result<(ObjectReference, Observation<Disk>), ProviderError> {
-    disks.order(request, owner, earlier, changes, Duration::from_mins(10)).await
+pub async fn provide(disks: &dyn Supplier<Disk>, request: &Request<'_>, owner: Uuid, earlier: Option<Duration>) -> Result<(ObjectReference, Observation<Disk>), ProviderError> {
+    disks.order(request, owner, earlier, Duration::from_mins(10)).await
 }
 ```
 
@@ -136,14 +131,11 @@ When a failure `is_rejected()`, it left nothing behind, so correct its cause bef
 |  [02]   | `Name`        | Is refused, as the name is taken                                           |
 |  [03]   | `None`        | Buys a second object. Wait for the first, then look for it at the supplier |
 
-`order` follows both. To decide yourself, call `create` and `recover` with the same request and UUID:
-- `Some` is the object of the request
-- `None` leaves the order open. `Idempotency::repeats` says whether it can go out again after the time that passed
-- Refusals can name an object that exists as ordered while nothing says who ordered it. Confirm its identity before you call `adopt`
+`order` follows both. It can refuse an object that exists as ordered while nothing says who ordered it. Confirm its identity before you call `adopt`.
 
 ### [04.2]-[RECORDS]
 
-`order` and `settle` save nothing. For a program that can be killed at any time, call `reconcile` with a `Journal` of your own. It saves the `Order` before each request and after each answer:
+These operations save nothing. For a program that can be killed at any time, call `reconcile` with a `Journal` of your own. It saves the `Order` before each request and after each answer:
 
 ```rust
 use std::error::Error;
@@ -204,6 +196,7 @@ Each turn looks at the object first. While it lacks what you asked for, a reques
 - Suppliers can show an object late, so `Evidence::Nothing` counts from `Order::shows_by` on
 - Pass `Evidence::Unknown` to settle an order without knowing more. An order that was refused then ends in place of going out again
 - Orders can stand although they were refused, as clients of suppliers repeat by themselves. If no look shows it, the refusal comes as `Unread`
+- State `immutable` in `Intent::Adopt` to refuse another object that has taken the ID since you read it
 - Give `Intent::Change` a `forced` change for a supplier that can be made to do it, such as cutting the power of a server that does not shut down
 - Forced changes go out after a refusal, a failure or half of the time
 
@@ -231,10 +224,10 @@ serde_json = "1"
 
 ```rust
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Condition, Kind, Observation, Owner, ProviderError, Resource, Submission};
+use zirbana_accounts::{Condition, Kind, Observation, Owner, ProviderError, Resource};
 
 #[derive(Debug, Serialize)]
 pub struct Certificate {
@@ -284,14 +277,15 @@ impl Kind<Team> for Certificate {
         Ok(Observation { name: Some(name), ..found })
     }
 
-    async fn create(team: &Team, domain: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let body = json!({ "name": Owner::name("certificate", owner), "type": "lets_encrypt", "dns_names": [domain] });
-        team.post(&["certificates"], body).await
+    fn order(_: &Team, domain: &Self::Request<'_>, owner: Uuid) -> Result<Option<Value>, ProviderError> {
+        Ok(Some(json!({ "name": Owner::name("certificate", owner), "type": "lets_encrypt", "dns_names": [domain] })))
     }
 }
 ```
 
-`observe` is a calculation. Give each object an immutable identity and the condition its supplier's words mean. What it needs beyond the native object is read before it:
+`order` states the whole request for a new object and sends nothing. `check` asks for that order and then for its ID, so a plan hears a refusal before a purchase, and hears what the supplier cannot make before what the account lacks. `create` hands the order and its ID to the account, which sends them. When an order takes more than the request, such as the root device of an image, write `create` yourself and state in `check` what you can tell without a read.
+
+`observe` is a calculation too. Give each object an immutable identity and the condition its supplier's words mean. What it needs beyond the native object is read before it:
 
 | [INDEX] | [OPERATION] | [READS]                                                       | [WHEN_IT_FAILS]                                          |
 | :-----: | :---------- | :------------------------------------------------------------ | :------------------------------------------------------- |
@@ -304,7 +298,7 @@ Lookups make the same reads for their one object and fail with either. `Kind::cu
 - State `Idempotency::Name` only when a second order must fail on the same name
 - Return the name an order asks for from `Resource::name`. An order without an answer is looked up by it, and otherwise by its owner
 - Write `Self::Request<'_>` and `&Self::Change<'_>` in the methods of a kind. The compiler refuses your own type there for its lifetimes (E0195)
-- Refuse in `Resource::review` what its capabilities rule out at every supplier, and in `check` what this one cannot order
+- Refuse in `Resource::review` what its capabilities rule out at every supplier, and in `order` what this one cannot make
 - Look in both at whether a part is stated, and not at the form of its ID. A plan asks before it buys, with a name in place of each missing ID
 - Return from `Resource::completion` the change that states what a supplier takes only from a finished object
 - `order` applies that change, and `reconcile` leaves it to you
@@ -349,11 +343,6 @@ pub struct Harbor {
 impl Harbor {
     pub fn connect(token: &str, account: String) -> Result<Self, ProviderError> { Ok(Self { api: Client::hosted(HARBOR, "https://api.harbor.example/v1/")?.authorized("Bearer", token)?, account }) }
 
-    pub async fn order(&self, kind: &str, owner: Uuid, stated: &Value) -> Result<Submission, ProviderError> {
-        let name = Owner::name("harbor", owner);
-        self.api.submit(Method::PUT, [kind, &name], Some(stated)).await.map(|operation| Submission::new(name, operation))
-    }
-
     pub async fn change(&self, kind: &str, id: &str, stated: &Value) -> Result<Operation, ProviderError> { self.api.submit(Method::PATCH, [kind, id], Some(stated)).await }
 }
 
@@ -366,12 +355,18 @@ impl Scope for Harbor {
 
 impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Harbor {
     type Endpoint = &'static str;
+    type Order = Value;
 
     fn guarantees(_: &'static str) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
     fn rows(&self, kind: &'static str, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { self.api.rows([kind], []) }
 
     async fn fetch(&self, kind: &'static str, id: &str) -> Result<Option<N>, ProviderError> { self.api.find([kind, id]).await }
+
+    async fn submit(&self, kind: &'static str, _: Option<String>, owner: Uuid, stated: Value) -> Result<Submission, ProviderError> {
+        let name = Owner::name("harbor", owner);
+        self.api.submit(Method::PUT, [kind, &name], Some(&stated)).await.map(|operation| Submission::new(name, operation))
+    }
 
     async fn tag<T: Sync>(&self, kind: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         self.change(kind, &found.identity.id, &json!({ "owner": owner })).await
@@ -390,6 +385,7 @@ impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Harbor 
   - How long to repeat a change while another one runs
   - Pauses between tries
 - State in `Natives::guarantees` what holds for all kinds of the account. With `Guarantees { .. }`, it marks its objects and may do an order twice
+- State in `Natives::Order` what an order consists of, and send one in `submit`. The ID it gets is `None` where the supplier gives one
 - Leave `Endpoint` out when the native type alone says where its objects are, as those of EC2 and Compute Engine do
 - Otherwise each kind states its `ENDPOINT`, a text or a type of yours with `impl zirbana_accounts::Endpoint for Collection {}`
 - Override `Scope::reaches` when one login reaches more than one account
@@ -463,7 +459,7 @@ pub fn opened(api: Client) -> Client { api.with_protocol(Protocol { open, page_s
 | :-----: | :------------ | :------------------------------------------------------------------------------------------------- |
 |  [01]   | `open`        | Content, link to the next page, size of the listing and work that goes on, or the supplier's error |
 |  [02]   | `page_size`   | Parameter that each listing asks its first page with                                               |
-|  [03]   | `limits`      | How long to pause when the supplier asks for it, and how long to repeat a change of a locked one   |
+|  [03]   | `limits`      | How often to repeat a request, and how long to wait for a pause or a lock the supplier asks for    |
 |  [04]   | `sends_nulls` | That a `null` in a body means something. Otherwise bodies go out without them                      |
 
 - Where a supplier sends no link to the next page, `Response::call` forms it: `next_page` from the number of the last one, `with` from a cursor
@@ -504,4 +500,4 @@ Stored operations and object references carry `Provider::name`, which a new word
 
 `http::Client::fenced` runs a callback before each write attempt, including after a login refresh. When the callback fails, the call returns `ProviderError::NotSent` with its `io::Error`. Queries and GET and HEAD requests skip it. Use `Client::hosted` or disable redirects in the client you give `Client::new`.
 
-`digitalocean::Team`, `cloudflare::Account`, `neon::Account` and `hostinger::Client` are made from such a client with `From`. Other built-in accounts expose no such callback.
+`digitalocean::Team`, `cloudflare::Account`, `neon::Account`, `incus::Project` and `hostinger::Client` hold such a client. Once connected, one takes the callback as `Team { client: team.client.fenced(check), ..team }`, and a proxy or certificate authority of yours through `with_transport`. Other built-in accounts expose neither.

@@ -7,7 +7,7 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_ssh_tests::Container;
 use zirbana_volumes::mounts::Format;
-use zirbana_volumes::{Data, Dataset, VolumeError, Writers};
+use zirbana_volumes::{Data, Dataset, Pause, VolumeError};
 
 use super::machines::{Site, WITHIN, is_in_use, losing_power};
 
@@ -51,9 +51,7 @@ async fn restore(disk: &Site, id: Uuid) -> Result<String, Box<dyn Error>> {
 
 async fn move_in(disk: &Site, id: Uuid) -> Result<String, Box<dyn Error>> {
     let (mut data, source) = (disk.open::<Data>(id).await?, disk.tree("next").await?);
-    for writers in [Writers::Running, Writers::Stopped(&[(&disk.machine, &disk.mount)])] {
-        data.copy(NEXT, source.path(), writers, WITHIN).await?;
-    }
+    data.copy(NEXT, source.path(), Pause { writers: &[(&disk.machine, &disk.mount)], .. }, ready(Ok::<_, VolumeError>(()))).await?;
     let files = data.install(NEXT).await?;
     data.discard(NEXT).await?;
     Ok(disk.entry(&files).await?)
@@ -61,7 +59,7 @@ async fn move_in(disk: &Site, id: Uuid) -> Result<String, Box<dyn Error>> {
 
 async fn capture(disk: &Site, id: Uuid) -> Result<String, Box<dyn Error>> {
     let mut data = disk.open::<Data>(id).await?;
-    let captured = data.capture(NEXT, &[], WITHIN, WITHIN, ready(Ok::<_, VolumeError>(()))).await?;
+    let captured = data.capture(NEXT, Pause { writers: &[], .. }, ready(Ok::<_, VolumeError>(()))).await?;
     let entry = disk.entry(captured.path()).await?;
     data.discard(NEXT).await?;
     Ok(entry)
@@ -131,7 +129,7 @@ async fn no_files_are_lost_or_move_under_a_program_when_an_exchange_stopped_anyw
         let kept = if data.former(NEXT).is_some() { "next" } else { "own" };
         if let Ok(started) = disk.entry(&present).await {
             let working = Box::pin(async {
-                data.capture(OTHER, &[], WITHIN, WITHIN, ready(Ok::<_, VolumeError>(()))).await?;
+                data.capture(OTHER, Pause { writers: &[], .. }, ready(Ok::<_, VolumeError>(()))).await?;
                 data.discard(OTHER).await?;
                 let installed = data.install(NEXT).await.map(drop);
                 let former = OptionFuture::from(data.former(NEXT).as_deref().map(|former| disk.entry(former))).await.transpose()?;

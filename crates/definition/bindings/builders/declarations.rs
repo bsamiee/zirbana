@@ -37,7 +37,6 @@ impl Catalog {
 
     pub(super) fn target(&self, value: &Type) -> Option<&Target> { self.targets.get(value.declared()?) }
     pub(super) fn handle<'value>(&self, value: &'value Type) -> Option<&'value str> { value.declared().filter(|name| self.targets.get(*name) == Some(&Target::Handle)).map(String::as_str) }
-    pub(super) fn handles(&self, name: &str) -> impl Iterator<Item = &str> { self.cases(name).iter().filter_map(|case| self.handle(&case.annotation)) }
     pub(super) fn body(&self, name: &str) -> Option<&Body> { self.types.declarations.get(name).filter(|_| !self.targets.contains_key(name)).map(|own| &own.body) }
     pub(super) fn cases(&self, name: &str) -> &[Case] { self.body(name).map_or(&[], Body::cases) }
 
@@ -85,4 +84,5 @@ impl Type {
     pub(super) const fn word(&self) -> Option<&Word> { if let Shape::Word { word, .. } = &self.0 { Some(word) } else { None } }
 }
 
+pub(super) fn local(name: &str) -> &str { split_qualified(name).1 }
 pub(super) fn split_qualified(name: &str) -> (Option<&str>, &str) { name.split_once('.').map_or((None, name), |(module, name)| (Some(module), name)) }

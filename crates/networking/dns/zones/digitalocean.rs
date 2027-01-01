@@ -1,15 +1,15 @@
-use core::{future::ready, iter};
+use core::iter;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use futures::future::join_all;
+use hickory_resolver::proto::rr::{RData, RecordType};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, PROVIDER, Team};
-use zirbana_accounts::{Condition, Discovery, Guarantees, Kind, Lookup, Mutations, Observation, Operation, Ownership, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Condition, Guarantees, Kind, Observation, Operation, Ownership, ProviderError, Submission};
 
 use super::{Content, Record, Zone, ZoneProvider, apex, bare_name, check_unused, single_name};
 use crate::capabilities::{Capabilities, Capacity, TtlLimits, Unsupported};
@@ -20,12 +20,7 @@ use crate::records::{RecordKey, RecordSet, relative_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CAPABILITIES: Capabilities = Capabilities {
-    types: Some(&[RecordType::A, RecordType::AAAA, RecordType::CAA, RecordType::CNAME, RecordType::MX, RecordType::NS, RecordType::SRV, RecordType::TXT]),
-    ttl: TtlLimits { minimum: 30, lowest: 30, .. },
-    separate_records: true,
-    ..
-};
+const CAPABILITIES: Capabilities = Capabilities { ttl: TtlLimits { minimum: 30, lowest: 30, .. }, separate_records: true, .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,7 +44,7 @@ impl NativeRecord {
     fn decode(&self, domain: &str, key: &RecordKey) -> Result<RecordSet, DnsError> {
         let is_apex = key.kind != RecordType::TXT && self.fields.get("data").is_some_and(|data| data == "@");
         let fields = if is_apex { self.fields.as_object().cloned().into_iter().flatten().chain([("data".to_owned(), format!("{domain}.").into())]).collect() } else { self.fields.clone() };
-        RecordSet::from_provider(key, self.ttl, [decode(key, names(key.kind), &fields)])
+        RecordSet::from_provider(key, self.ttl, [names(key).and_then(|names| decode(key, names, &fields))])
     }
 }
 
@@ -79,10 +74,6 @@ impl Kind<Team> for Zone {
 
 #[async_trait]
 impl ZoneProvider for Team {
-    fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> {
-        stream::once(async move { Supplier::<Zone>::find(self, Lookup::Id(&bare_name(apex))).await }).try_filter_map(|found| ready(Ok(found))).boxed()
-    }
-
     async fn capacity(&self, _: &Observation<Zone>) -> Result<Capacity, DnsError> { Ok(Capacity { capabilities: CAPABILITIES, .. }) }
 
     fn check_values(&self, set: &RecordSet) -> Result<(), DnsError> { bodies(set).map(drop) }
@@ -99,17 +90,15 @@ impl ZoneProvider for Team {
 
     async fn send(&self, zone: &Observation<Zone>, writes: &[Write<'_>], _: Option<Uuid>) -> Result<Operation, DnsError> {
         let apex = zone.observed.apex()?;
-        let requests = writes.iter().map(|Write { key, current, desired }| {
-            let name = ("name".to_owned(), Value::from(relative_name(&key.name, &apex)));
-            let fields = desired.as_ref().map(bodies).transpose()?.into_iter().flatten().next();
-            Ok((current.map(|row| row.identity.id.as_str()), fields.map(|fields| fields.into_iter().chain([name]).collect::<Value>())))
-        });
-        let send = async |(row, body): (Option<&str>, Option<Value>)| {
+        let requests = writes.iter().map(async |Write { key, current, desired }| {
+            let row = current.map(|row| row.identity.id.as_str());
             let path = ["domains", &zone.identity.id, "records"].into_iter().chain(row);
+            let fields = desired.as_ref().map(bodies).transpose()?.into_iter().flatten().next();
+            let body = fields.map(|fields| fields.into_iter().chain([("name".to_owned(), relative_name(&key.name, &apex).into())]).collect::<Value>());
             let method = row.map_or(Method::POST, |_| Method::PUT);
-            if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }
-        };
-        Ok(Mutations::new().then_each(requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(send)).await?)
+            Ok::<_, DnsError>(if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }?)
+        });
+        join_all(requests).await.into_iter().collect()
     }
 
     async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, ttl: u32) -> Result<Operation, ProviderError> {
@@ -118,19 +107,20 @@ impl ZoneProvider for Team {
     }
 }
 
-const fn names(kind: RecordType) -> &'static [&'static str] {
-    match kind {
+fn names(key: &RecordKey) -> Result<&'static [&'static str], DnsError> {
+    Ok(match key.kind {
+        RecordType::A | RecordType::AAAA | RecordType::CNAME | RecordType::NS | RecordType::TXT => &["data"],
         RecordType::CAA => &["flags", "tag", "data"],
         RecordType::MX => &["priority", "data"],
         RecordType::SRV => &["priority", "weight", "port", "data"],
-        _ => &["data"],
-    }
+        _ => return Err(DnsError::unsupported(key)(Unsupported::Type)),
+    })
 }
 
 fn bodies(set: &RecordSet) -> Result<Vec<Map<String, Value>>, DnsError> {
-    let (key, ttl) = (set.key(), set.seconds()?);
+    let key = set.key();
     let refused = |reason| DnsError::unsupported(key)(Unsupported::Value(reason));
-    let encoded = iter::zip(encode(set, names(key.kind))?, set.values()).map(|(mut fields, value)| {
+    let encoded = iter::zip(encode(set, names(key)?)?, set.values()).map(|(mut fields, value)| {
         let data = match value {
             RData::CAA(issuer) if issuer.tag != "iodef" => {
                 let authority = str::from_utf8(&issuer.value).ok().filter(|authority| !authority.is_empty() && !authority.contains(';'));
@@ -146,7 +136,7 @@ fn bodies(set: &RecordSet) -> Result<Vec<Map<String, Value>>, DnsError> {
         fields.extend(data.map(|data| ("data".to_owned(), data.into())));
         let has_escape = matches!(value, RData::TXT(_)) && fields.get("data").and_then(Value::as_str).is_some_and(|text| text.contains('\\'));
         (!has_escape).ok_or_else(|| refused("the provider holds no TXT value that needs a backslash"))?;
-        fields.extend([("type", json!(key.kind)), ("ttl", ttl.into())].map(|(field, stated)| (field.to_owned(), stated)));
+        fields.extend([("type", json!(key.kind)), ("ttl", json!(set.ttl().seconds()))].map(|(field, stated)| (field.to_owned(), stated)));
         Ok(fields)
     });
     encoded.collect()

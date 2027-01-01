@@ -2,10 +2,9 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Itertools, chain};
-use serde::{Deserialize, Serialize};
 
 use self::columns::Table;
-use self::objects::current_path;
+use self::objects::current_id;
 use super::catalog::{Catalog, Column, Detail, Id, Kind, Object, View, Work};
 use super::changes::{Mode, Step};
 use super::versions::{Conversion, Records, SCHEMA, State};
@@ -30,17 +29,16 @@ pub struct Due {
     pub limitations: Vec<Limitation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Limitation {
     #[display("the database holds no {former} and no {current}, so the new one is created")]
     Absent { former: String, current: String },
-    #[display("{former} is a view of {current}, which takes no COPY, TRUNCATE, TABLESAMPLE, WHERE CURRENT OF or ON CONFLICT ON CONSTRAINT and has no system columns, sequences or former row type")]
+    #[display("{former} is a view of {current}, which {}", if former.kind == Kind::MaterializedView { "REFRESH MATERIALIZED VIEW does not take" } else {
+        "takes no COPY, TRUNCATE, TABLESAMPLE, WHERE CURRENT OF or ON CONFLICT ON CONSTRAINT and has no system columns, sequences or former row type"
+    })]
     View { former: Id, current: String },
     #[display("{former} applies the row security of {current} to whoever reads it, which takes rights on every column and on the schema")]
     RowSecurity { former: Id, current: String },
-    #[display("{former} is a view of {current}, which REFRESH MATERIALIZED VIEW does not take")]
-    Materialized { former: Id, current: String },
     #[display("{trigger} fires for writes that name {column}, and for none that name {other}")]
     Trigger { trigger: Id, column: String, other: String },
     #[display("{constraint} also judges what a write of {column} becomes")]
@@ -73,7 +71,7 @@ impl<'schema> Transition<'schema> {
         let columns = columns.into_iter().filter_map(|(current, entries)| Some((entries.first()?.object.parent.as_ref()?, (current, entries)))).into_group_map();
         let recorded = self.records.renames.keys().filter_map(|path| self.live.held(Kind::Table, path)).map(|(id, _)| id);
         let tables = recorded.chain(columns.keys().copied()).collect::<BTreeSet<_>>();
-        let tables = tables.into_iter().map(|id| self.table(id, current_path(&moves, id), columns.get(id).map_or_default(Vec::as_slice)));
+        let tables = tables.into_iter().map(|id| self.table(id, current_id(&moves, id), columns.get(id).map_or_default(Vec::as_slice)));
         let (tables, unlinked): (Vec<_>, Vec<_>) = tables.partition_result();
         PostgresError::all(chain!(misled, unmoved, unlinked))?;
 
@@ -104,7 +102,7 @@ impl<'schema> Transition<'schema> {
         let declared = |path: &str| self.declared.renameable(path).filter(|(id, _)| (id.kind == Kind::Column) == is_column);
         let (current, _) = declared(&target).ok_or_else(|| format!("leads to `{target}`, which the folder does not declare"))?;
         declared(&former).is_none().ok_or_else(|| "names what the folder still declares".to_owned())?;
-        let conversion = renamed.conversion();
+        let conversion = if let Renamed::Converted { up, down, .. } = renamed { Some(Conversion { up: up.clone(), down: down.clone() }) } else { None };
         (is_column || conversion.is_none()).ok_or_else(|| "has `up` and `down`, which compute a column".to_owned())?;
         let held = self.located(entry, conversion.is_some());
         Ok((current, held.map(|(id, object)| Entry { path: entry, conversion, id, object }).ok_or(entry)))
@@ -121,7 +119,7 @@ impl<'schema> Transition<'schema> {
             Some(FormerView { view, .. }) => view.columns.iter().find(|column| column.name == name)?.base.as_deref().filter(|held| !is_converted || *held == name)?,
             None => name,
         };
-        self.live.held(Kind::Column, &format!("{}.{held}", source.path))
+        self.live.objects.get_key_value(&source.column(held))
     }
 
     // --- [QUESTIONS]
@@ -174,13 +172,9 @@ impl Renames {
     fn extended(&self, others: Vec<(String, String)>) -> Self { Self(others.into_iter().map(|(former, to)| (former, Renamed::Same(to))).chain(self.0.clone()).collect()) }
 }
 
-impl Renamed {
-    fn conversion(&self) -> Option<Conversion> { if let Self::Converted { up, down, .. } = self { Some(Conversion { up: up.clone(), down: down.clone() }) } else { None } }
-}
-
 impl Catalog {
     fn held(&self, kind: Kind, path: &str) -> Option<(&Id, &Object)> { self.objects.get_key_value(&Id { kind, path: path.to_owned() }) }
-    fn held_column(&self, table: &str, name: &str) -> Option<(&Id, &Column)> { self.held(Kind::Column, &format!("{table}.{name}")).and_then(|(id, object)| Some((id, object.column()?))) }
+    fn held_column(&self, table: &Id, name: &str) -> Option<(&Id, &Column)> { self.objects.get_key_value(&table.column(name)).and_then(|(id, object)| Some((id, object.column()?))) }
 
     fn renameable(&self, path: &str) -> Option<(&Id, &Object)> {
         let kinds = [Kind::Table, Kind::Column, Kind::View, Kind::MaterializedView, Kind::Sequence, Kind::Type, Kind::Domain, Kind::Routine, Kind::Aggregate];
@@ -188,8 +182,7 @@ impl Catalog {
     }
 }
 
-fn column_id(table: &str, name: &str) -> Id { Id { kind: Kind::Column, path: format!("{table}.{name}") } }
-fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. }) }
+fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Some(Work::Definition)), statements, .. }) }
 fn refusal(entry: &str, reason: String) -> PostgresError { PostgresError::refused(format_args!("rename of `{entry}`"), reason) }
 
 fn copied_privileges(source: &str, target: &str, columns: &[(&str, &str)]) -> String {

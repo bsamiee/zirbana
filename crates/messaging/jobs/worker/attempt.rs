@@ -1,11 +1,11 @@
 use core::{iter, mem, time::Duration};
+use std::sync::Arc;
 
 use jiff::fmt::friendly::SpanPrinter;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::workflow::Workflow;
-use super::{Call, Command, Reply, Revocation};
+use super::{Call, Command, Link, Reply, delivery::Delivery, workflow::Workflow};
 use crate::configuration::WorkerConfig;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{CancellationReason, DeadLetterCause, Envelope, Lease, Outcome};
@@ -17,10 +17,11 @@ use crate::store::{DeliveryChange, Draining, LeaseGrant, LeaseStatus};
 #[derive(Debug)]
 pub(super) struct Attempt {
     pub(super) lease: Lease,
-    deadline: Option<Instant>,
+    limit: Option<(Instant, CancellationReason)>,
     is_streamed: bool,
     handler: Handler,
     record: Record,
+    settlement: Option<Reply<()>> = None,
     pub(super) handled: Duration = Duration::ZERO,
     pub(super) update_at: Instant,
     refusals: u32 = 0,
@@ -29,33 +30,35 @@ pub(super) struct Attempt {
 impl Attempt {
     pub(super) fn new(LeaseGrant { envelope, remaining }: LeaseGrant, renewal: Instant, now: Instant, config: &WorkerConfig) -> Self {
         let lease = envelope.lease;
-        let deadline = remaining.map(|length| now + length);
+        let limit = remaining.map(|length| (now + length, CancellationReason::Expired));
         let is_streamed = envelope.position.is_some();
-        let schema = config.message.as_ref().filter(|_| deadline.is_none_or(|at| at > now));
+        let schema = config.message.as_ref().filter(|_| remaining != Some(Duration::ZERO));
         let (handler, record, update_at) = match schema.and_then(|schema| schema.check(&envelope.payload).err()) {
             None => (Handler::Unread(envelope), Record::Open(Workflow::new(lease)), renewal),
             Some(mismatch) => {
                 tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), %mismatch, "Payload does not match the schema of its message");
-                (Handler::Ended, Record::Settling { change: config.retry.change(&lease, None, Some(mismatch.to_string()), DeadLetterCause::Invalid), completion: None, recording: 0 }, now)
+                (Handler::Ended, Record::Settling { change: config.retry.change(&lease, None, Some(mismatch.to_string()), DeadLetterCause::Invalid), refusal: None, recording: 0 }, now)
             }
         };
-        Self { lease, deadline, is_streamed, handler, record, update_at, .. }
+        Self { lease, limit, is_streamed, handler, record, update_at, .. }
     }
 
-    pub(super) fn is_ready(&self, now: Instant) -> bool { matches!(self.handler, Handler::Unread(_)) && self.deadline.is_none_or(|at| at > now) }
+    pub(super) fn is_ready(&self, now: Instant) -> bool { matches!(self.handler, Handler::Unread(_)) && self.limit.is_none_or(|(at, _)| at > now) }
     pub(super) const fn is_settling(&self) -> bool { matches!(self.record, Record::Settling { .. }) }
     pub(super) const fn is_over(&self) -> bool { matches!((&self.record, &self.handler), (Record::Settled(_) | Record::Revoked, Handler::Unread(_) | Handler::Ended)) }
     pub(super) const fn is_recorded(&self) -> bool { matches!(self.record, Record::Settled(DeliveryChange::Done | DeliveryChange::Retry { .. } | DeliveryChange::Dead { .. })) }
 
     // --- [HANDLER]
 
-    pub(super) fn start(&mut self, now: Instant, config: &WorkerConfig) -> Option<(Envelope, watch::Receiver<Option<Revocation>>)> {
-        let deadline = self.deadline.map(|at| (at, CancellationReason::Expired));
-        let timeout = config.timeout.map(|length| (now + length.get(), CancellationReason::Timeout));
+    pub(super) fn start(&mut self, now: Instant, config: &WorkerConfig, link: &Arc<Link>) -> Option<Delivery<'static>> {
         let (revocation, revoked) = watch::channel(None);
-        let running = Running { started: now, limit: iter::chain(deadline, timeout).min_by_key(|(at, _)| *at), revocation, .. };
-        match mem::replace(&mut self.handler, Handler::Running(running)) {
-            Handler::Unread(envelope) => Some((envelope, revoked)),
+        match mem::replace(&mut self.handler, Handler::Running(Running { started: now, revocation, .. })) {
+            Handler::Unread(envelope) => {
+                let timeout = config.timeout.map(|length| (now + length.get(), CancellationReason::Timeout));
+                let (settlement, settled) = oneshot::channel();
+                (self.limit, self.settlement) = (iter::chain(self.limit, timeout).min_by_key(|(at, _)| *at), Some(settlement));
+                Some(Delivery::new(envelope, revoked, settled, Arc::clone(link)))
+            }
             handler @ (Handler::Running(_) | Handler::Ended) => {
                 self.handler = handler;
                 None
@@ -72,7 +75,7 @@ impl Attempt {
 
     fn ending(&self) -> Option<CancellationReason> {
         match &self.handler {
-            Handler::Running(running) => running.revocation.borrow().map(|told| told.reason),
+            Handler::Running(running) => *running.revocation.borrow(),
             Handler::Unread(_) | Handler::Ended => None,
         }
     }
@@ -85,100 +88,69 @@ impl Attempt {
 
     // --- [CALLS]
 
-    pub(super) fn call(&mut self, call: Call, now: Instant, config: &WorkerConfig) -> Vec<Command> {
+    pub(super) fn call(&mut self, call: Call, now: Instant, config: &WorkerConfig) {
         let ending = self.ending();
-        let answer = match (&mut self.record, call) {
-            (_, Call::Leave) => {
-                self.leave(now, config);
-                None
-            }
+        match (&mut self.record, call) {
+            (_, Call::Leave) => self.leave(now, config),
             (Record::Open(workflow), Call::Ask { request, action, reply }) => workflow.ask(request, action, ending, reply),
-            (Record::Open(workflow), Call::End { request, failure }) => {
+            (Record::Open(workflow), Call::End { request, failure }) =>
                 if workflow.end(request, failure).is_break() {
                     self.record = Record::Settled(DeliveryChange::Done);
-                }
-                None
-            }
-            (Record::Open(_), Call::Complete(outcome, reply)) => {
-                self.conclude(Some((outcome, reply)), now, config);
-                None
-            }
-            (Record::Settled(DeliveryChange::Done), Call::Complete(_, reply)) => Some(Command::Answer(reply, Ok(Answer::null()))),
-            (Record::Settling { .. } | Record::Settled(_) | Record::Revoked, Call::Ask { .. } | Call::End { .. } | Call::Complete(..)) => None,
-        };
-        self.advance(answer)
+                    self.answer(Ok(()));
+                },
+            (Record::Open(_), Call::Complete(outcome)) => self.conclude(Some(outcome), now, config),
+            (Record::Settling { .. } | Record::Settled(_) | Record::Revoked, Call::Ask { .. } | Call::End { .. } | Call::Complete(_)) => {}
+        }
     }
 
-    pub(super) fn recorded(&mut self, request: u32, record: Result<Answer, JobsError>, now: Instant, config: &WorkerConfig) -> Vec<Command> {
+    pub(super) fn recorded(&mut self, request: u32, record: Result<Answer, JobsError>, now: Instant, config: &WorkerConfig) {
         let code = record.as_ref().err().and_then(JobsError::code);
-        let answer = match (&mut self.record, record) {
-            (_, Err(revoked @ JobsError::Revoked { .. })) => self.withdraw(revoked, now, config),
-            (_, Err(_)) if code == Some(ErrorCode::LeaseExpired) => self.withdraw(self.lease.revoked(CancellationReason::Lost), now, config),
-            (Record::Open(workflow), record) => workflow.recorded(request, record),
-            (Record::Settling { change, recording, .. }, _) => {
+        if code == Some(ErrorCode::LeaseExpired) {
+            let reason = if let Err(JobsError::Revoked { reason, .. }) = record { reason } else { CancellationReason::Lost };
+            self.withdraw(reason, now, config);
+        }
+        match &mut self.record {
+            Record::Open(workflow) => workflow.recorded(request, record),
+            Record::Settling { change, recording, .. } => {
                 (*recording, self.update_at) = (*recording - 1, now);
                 if code == Some(ErrorCode::NonDeterministic) {
                     *change = DeliveryChange::Dead { cause: DeadLetterCause::Diverged, reason: None };
                 }
-                None
             }
-            (Record::Settled(_) | Record::Revoked, _) => None,
-        };
-        self.advance(answer)
+            Record::Settled(_) | Record::Revoked => {}
+        }
     }
 
-    fn advance(&mut self, answer: Option<Command>) -> Vec<Command> {
-        let turns = if let Record::Open(workflow) = &mut self.record { workflow.turns().collect() } else { Vec::new() };
-        iter::chain(answer, turns).collect()
+    pub(super) fn turns(&mut self) -> impl Iterator<Item = Command> {
+        let workflow = if let Record::Open(workflow) = &mut self.record { Some(workflow) } else { None };
+        workflow.into_iter().flat_map(Workflow::turns)
     }
 
     // --- [LIMITS]
 
     pub(super) fn limits(&self) -> impl Iterator<Item = Instant> {
-        let (limit, until) = match &self.handler {
-            Handler::Unread(_) => (self.deadline, None),
-            Handler::Running(running) => (running.limit.map(|(at, _)| at), running.until),
-            Handler::Ended => (None, None),
-        };
-        iter::chain(limit, until)
+        let until = if let Handler::Running(running) = &self.handler { running.until } else { None };
+        iter::chain(self.limit.map(|(at, _)| at), until)
     }
 
     pub(super) fn expire(&mut self, now: Instant, draining: Option<Draining>, config: &WorkerConfig) {
+        let limit = self.limit.filter(|(at, _)| *at <= now);
         match &mut self.handler {
-            Handler::Unread(_) => {
-                let overdue = self.deadline.filter(|at| *at <= now).map(|_| DeliveryChange::Expire);
-                if let Some(change) = overdue.or_else(|| draining.map(|_| DeliveryChange::Release)) {
+            Handler::Unread(_) =>
+                if let Some(change) = limit.map(|_| DeliveryChange::Expire).or_else(|| draining.map(|_| DeliveryChange::Release)) {
                     self.handler = Handler::Ended;
                     self.settle(change, None, 0, now);
-                }
-            }
+                },
             Handler::Running(running) => {
-                let limit = running.limit.filter(|(at, _)| *at <= now).map(|(at, reason)| (reason, at + config.grace_period.get()));
+                let limited = limit.map(|(at, reason)| (reason, at + config.grace_period.get()));
                 let drained = draining.map(|draining| (CancellationReason::Shutdown, draining.handling_until));
-                iter::chain(limit, drained).for_each(|(reason, until)| running.cancel(reason, until));
+                iter::chain(limited, drained).for_each(|(reason, until)| running.cancel(reason, until));
                 if let Some(ended) = running.until.filter(|at| *at <= now) {
-                    running.revocation.send_modify(|told| told.iter_mut().for_each(|told| told.is_final = true));
                     self.leave(ended, config);
                 }
             }
             Handler::Ended => {}
         }
-    }
-
-    pub(super) fn withdraw(&mut self, refusal: JobsError, now: Instant, config: &WorkerConfig) -> Option<Command> {
-        let reason = if let JobsError::Revoked { reason, .. } = refusal { reason } else { CancellationReason::Lost };
-        let completion = match mem::replace(&mut self.record, Record::Revoked) {
-            Record::Open(_) => None,
-            Record::Settling { completion, .. } => completion,
-            settled @ (Record::Settled(_) | Record::Revoked) => {
-                self.record = settled;
-                return None;
-            }
-        };
-        if let Handler::Running(running) = &mut self.handler {
-            running.cancel(reason, now + config.grace_period.get());
-        }
-        completion.map(|(reply, _)| Command::Answer(reply, Err(refusal)))
     }
 
     // --- [UPDATES]
@@ -194,64 +166,76 @@ impl Attempt {
         (self.lease, change)
     }
 
-    pub(super) fn updated(&mut self, change: &DeliveryChange, status: LeaseStatus, now: Instant, config: &WorkerConfig) -> Option<Command> {
-        let refusal = match (status, change) {
-            (LeaseStatus::Lost, _) => return self.withdraw(self.lease.revoked(CancellationReason::Lost), now, config),
-            (LeaseStatus::Busy, _) => {
-                (self.update_at, self.refusals) = (now + config.busy_interval(self.refusals), self.refusals + 1);
-                return None;
-            }
-            (LeaseStatus::Applied, DeliveryChange::Renew) => {
-                self.refusals = 0;
-                return None;
-            }
-            (LeaseStatus::Applied, _) => None,
-            (LeaseStatus::Diverged, _) => Some(JobsError::Diverged { id: self.lease.id, step: None }),
-        };
-        match mem::replace(&mut self.record, Record::Revoked) {
-            Record::Settling { change, completion, .. } => {
-                self.record = Record::Settled(change);
-                completion.map(|(reply, answer)| Command::Answer(reply, refusal.map_or(answer, Err)))
-            }
-            record @ (Record::Open(_) | Record::Settled(_) | Record::Revoked) => {
-                self.record = record;
-                None
+    pub(super) fn updated(&mut self, change: &DeliveryChange, status: LeaseStatus, now: Instant, config: &WorkerConfig) {
+        match (status, change) {
+            (LeaseStatus::Lost, _) => self.withdraw(CancellationReason::Lost, now, config),
+            (LeaseStatus::Busy, _) => (self.update_at, self.refusals) = (now + config.busy_interval(self.refusals), self.refusals + 1),
+            (LeaseStatus::Applied, DeliveryChange::Renew) => self.refusals = 0,
+            (LeaseStatus::Applied | LeaseStatus::Diverged, _) => {
+                let Record::Settling { refusal, .. } = mem::replace(&mut self.record, Record::Settled(change.clone())) else { return };
+                let divergence = (status == LeaseStatus::Diverged).then(|| JobsError::Diverged { id: self.lease.id, step: None });
+                self.answer(divergence.or(refusal).map_or(Ok(()), Err));
             }
         }
     }
 
     pub(super) fn next_lease(&self, now: Instant) -> Option<Instant> {
         match &self.record {
-            Record::Settled(DeliveryChange::Retry { delay, .. }) => Some(self.deadline.map_or(now + *delay, |at| at.min(now + *delay))),
+            Record::Settled(DeliveryChange::Retry { delay, .. }) => Some(now + *delay),
             Record::Open(_) | Record::Settling { .. } | Record::Settled(_) | Record::Revoked => self.is_streamed.then_some(now),
         }
     }
 
-    fn conclude(&mut self, completion: Option<(Outcome, Reply)>, ended: Instant, config: &WorkerConfig) {
+    // --- [SETTLEMENT]
+
+    fn conclude(&mut self, outcome: Option<Outcome>, ended: Instant, config: &WorkerConfig) {
         let Record::Open(workflow) = &self.record else { return };
-        let ending = self.ending();
+        let (ending, recording) = (self.ending(), workflow.recording());
         let explanation = match ending {
             Some(CancellationReason::Timeout) => config.timeout.map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get()))),
             Some(CancellationReason::Expired) => Some("ran past the deadline of its job".to_owned()),
             Some(CancellationReason::Shutdown | CancellationReason::Lost | CancellationReason::Suspended) | None => None,
         };
-        let (outcome, reply) = completion.unzip();
-        let is_released = outcome.is_none() && ending == Some(CancellationReason::Shutdown);
-        let (recording, (outcome, answer)) = (workflow.recording(), workflow.conclude(outcome, explanation));
-        let change = match outcome {
-            Outcome::Retry { .. } if is_released => DeliveryChange::Release,
-            Outcome::Retry { reason, .. } if self.deadline.is_some_and(|at| at <= ended) => DeliveryChange::Dead { cause: DeadLetterCause::Expired, reason },
-            Outcome::Retry { delay, reason } => config.retry.change(&self.lease, delay, reason, DeadLetterCause::Attempts),
-            Outcome::Failed { reason } => DeliveryChange::Dead { cause: DeadLetterCause::Failed, reason },
-            Outcome::Diverged => DeliveryChange::Dead { cause: DeadLetterCause::Diverged, reason: None },
-            Outcome::Completed => DeliveryChange::Done,
+        let retry = |delay, reason| config.retry.change(&self.lease, delay, reason, DeadLetterCause::Attempts);
+        drop(self.settlement.take_if(|_| outcome.is_none()));
+        let outcome = if workflow.has_diverged { Some(Outcome::Diverged) } else { outcome };
+        let (change, refusal) = match (outcome, workflow.unfinished(None)) {
+            (None, _) if ending == Some(CancellationReason::Shutdown) => (DeliveryChange::Release, None),
+            (None, unfinished) => {
+                let left = || unfinished.map_or_else(|| "the handler ended without an outcome".to_owned(), |unfinished| unfinished.to_string());
+                (retry(None, Some(explanation.unwrap_or_else(left))), None)
+            }
+            (Some(Outcome::Completed), None) => (DeliveryChange::Done, None),
+            (Some(Outcome::Completed), Some(unfinished)) => (retry(None, Some(unfinished.to_string())), Some(unfinished)),
+            (Some(Outcome::Retry { delay, reason }), _) => (retry(delay, reason.or(explanation)), None),
+            (Some(Outcome::Failed { reason }), _) => (DeliveryChange::Dead { cause: DeadLetterCause::Failed, reason }, None),
+            (Some(Outcome::Diverged), _) => (DeliveryChange::Dead { cause: DeadLetterCause::Diverged, reason: None }, None),
         };
-        self.settle(change, reply.map(|reply| (reply, answer)), recording, ended);
+        self.settle(change, refusal, recording, ended);
     }
 
-    fn settle(&mut self, change: DeliveryChange, completion: Option<(Reply, Result<Answer, JobsError>)>, recording: usize, now: Instant) {
-        (self.record, self.update_at, self.refusals) = (Record::Settling { change, completion, recording }, now, 0);
+    fn settle(&mut self, change: DeliveryChange, refusal: Option<JobsError>, recording: usize, now: Instant) {
+        (self.record, self.update_at, self.refusals) = (Record::Settling { change, refusal, recording }, now, 0);
     }
+
+    pub(super) fn fail(&mut self, failure: JobsError, now: Instant, config: &WorkerConfig) -> bool {
+        let is_awaited = self.settlement.is_some() && self.is_settling();
+        is_awaited.then(|| self.answer(Err(failure)));
+        self.withdraw(CancellationReason::Lost, now, config);
+        is_awaited
+    }
+
+    fn withdraw(&mut self, reason: CancellationReason, now: Instant, config: &WorkerConfig) {
+        if matches!(self.record, Record::Open(_) | Record::Settling { .. }) {
+            if let Handler::Running(running) = &mut self.handler {
+                running.cancel(reason, now + config.grace_period.get());
+            }
+            self.answer(Err(self.lease.revoked(reason)));
+            self.record = Record::Revoked;
+        }
+    }
+
+    fn answer(&mut self, settled: Result<(), JobsError>) { drop(self.settlement.take().map(|settlement| settlement.send(settled))); }
 }
 
 #[derive(Debug)]
@@ -264,16 +248,15 @@ enum Handler {
 #[derive(Debug)]
 struct Running {
     started: Instant,
-    limit: Option<(Instant, CancellationReason)>,
     until: Option<Instant> = None,
-    revocation: watch::Sender<Option<Revocation>>,
+    revocation: watch::Sender<Option<CancellationReason>>,
 }
 
 impl Running {
     fn cancel(&mut self, reason: CancellationReason, until: Instant) {
         self.until = iter::chain(self.until, [until]).min();
         self.revocation.send_if_modified(|told| {
-            let latest = (*told).max(Some(Revocation { is_final: false, reason }));
+            let latest = (*told).max(Some(reason));
             mem::replace(told, latest) != latest
         });
     }
@@ -282,7 +265,7 @@ impl Running {
 #[derive(Debug)]
 enum Record {
     Open(Workflow),
-    Settling { change: DeliveryChange, completion: Option<(Reply, Result<Answer, JobsError>)>, recording: usize },
+    Settling { change: DeliveryChange, refusal: Option<JobsError>, recording: usize },
     Settled(DeliveryChange),
     Revoked,
 }

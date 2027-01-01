@@ -8,26 +8,27 @@ use std::path::{Path, PathBuf};
 
 use futures::future::join_all;
 use itertools::Itertools;
-use jiff::Timestamp;
 use tokio::task;
+use url::{Host, Url};
+use zirbana::app::App;
 use zirbana::literal;
 use zirbana::project::Document;
-use zirbana::reference::{Address, LOCAL, ProcessReference, RecordedName};
+use zirbana::reference::{Address, LOCAL};
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_filesystem::{entries, existing};
+use zirbana_reachability::paths;
 use zirbana_service_manager::ServiceId;
 
 use super::work::{Infrastructure, stored};
 use super::{ClaimStore, Snapshot};
-use crate::definition::values::Endpoint;
 use crate::host::ownership::{checkout_name, network_alias};
 use crate::host::paths::{EngineHome, Location};
 use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[stored(schemars::JsonSchema)]
+#[stored(Default, schemars::JsonSchema)]
 pub struct Checkout {
     pub folder: OsString,
     pub disk: Option<OsString>,
@@ -36,19 +37,18 @@ pub struct Checkout {
     pub ports: BTreeMap<Address, NonZero<u16>> = BTreeMap::new(),
     pub container_ports: BTreeMap<Address, NonZero<u16>> = BTreeMap::new(),
     pub paused: Writers = Writers { containers: BTreeSet::new(), daemons: BTreeSet::new() },
-    pub databases: BTreeMap<Address, BranchedDatabase> = BTreeMap::new(),
+    pub databases: BTreeMap<Address, String> = BTreeMap::new(),
 }
 
 impl Checkout {
     pub(crate) fn without_session(self) -> Self { Self { ports: self.ports.into_iter().chain(self.container_ports.clone()).collect(), ..self } }
 
-    #[expect(clippy::expect_used, reason = "names and a digest form a hostname")]
-    pub(crate) fn endpoints(&self, project: &Project, document: &Document) -> BTreeMap<Address, Endpoint> {
+    pub(crate) fn endpoints(&self, project: &Project, document: &Document) -> BTreeMap<Address, PublishedWorkload> {
         let checkout = checkout_name(project);
-        let published = listening(project, document).filter_map(|Listening { workload, name, alias, port }| {
-            let published = self.ports.get(&workload)?.get();
-            let url = format!("http://{name}.{checkout}.localhost:{published}").parse().expect("the URL of a workload");
-            Some((workload, Endpoint { url, host: (Ipv4Addr::LOCALHOST, published).into(), network: format!("{alias}:{port}") }))
+        let published = listening(project, document).filter_map(|(workload, name, network)| {
+            let port = Some(*self.ports.get(&workload)?);
+            let [public, local] = [Host::Domain(format!("{name}.{checkout}.localhost")), Host::Ipv4(Ipv4Addr::LOCALHOST)].map(|host| paths::Endpoint { host: Some(host), port, .. });
+            Some((workload, PublishedWorkload { public, local, network }))
         });
         published.collect()
     }
@@ -62,14 +62,6 @@ impl Checkout {
         });
         judging.await?
     }
-}
-
-#[stored(schemars::JsonSchema)]
-pub struct BranchedDatabase {
-    pub url: String,
-    pub environment: RecordedName,
-    #[schemars(with = "Option<String>")]
-    pub expires: Option<Timestamp>,
 }
 
 #[stored(schemars::JsonSchema)]
@@ -88,12 +80,17 @@ impl Writers {
     pub(crate) const fn is_empty(&self) -> bool { self.containers.is_empty() && self.daemons.is_empty() }
 }
 
-#[derive(Debug)]
-pub(crate) struct Listening {
-    pub workload: Address,
-    pub name: String,
-    pub alias: String,
-    pub port: NonZero<u16>,
+pub(crate) struct PublishedWorkload {
+    pub public: paths::Endpoint,
+    pub local: paths::Endpoint,
+    pub network: paths::Endpoint,
+}
+
+impl PublishedWorkload {
+    pub(crate) fn url(&self) -> Option<Url> {
+        let (host, port) = self.public.socket()?;
+        format!("http://{host}:{port}").parse().ok()
+    }
 }
 
 #[derive(Default)]
@@ -121,17 +118,15 @@ impl Records {
 
 zirbana::Rewrite! { Infrastructure: OsString }
 
-pub(crate) fn listening(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
-    let processes = document.apps.iter().flat_map(move |app| {
-        app.processes().filter_map(move |(process, declared)| {
-            let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
-            let (name, alias) = (format!("{process}.{}", app.id.name()), network_alias(project, reference.hostname()));
-            Some(Listening { workload: (&reference).into(), name, alias, port: app.serving_port(declared)? })
-        })
+pub(crate) fn listening(project: &Project, document: &Document) -> impl Iterator<Item = (Address, String, paths::Endpoint)> {
+    let processes = document.apps.iter().flat_map(App::processes).filter_map(move |process| {
+        let network = paths::Endpoint { host: Some(Host::Domain(network_alias(project, process.reference().hostname()))), port: Some(process.serving_port()?), .. };
+        Some((process.address(), format!("{}.{}", process.name, process.app.id.name()), network))
     });
     let containers = document.local.environment.containers.iter().filter_map(move |container| {
         let name = container.id.name();
-        Some(Listening { workload: (&container.id).into(), name: name.to_string(), alias: network_alias(project, name), port: container.port? })
+        let network = paths::Endpoint { host: Some(Host::Domain(network_alias(project, name))), port: Some(container.port?), .. };
+        Some(((&container.id).into(), name.to_string(), network))
     });
     processes.chain(containers)
 }

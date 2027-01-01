@@ -51,11 +51,10 @@ impl Kind<Account> for RouteTable {
             return Err(PROVIDER
                 .refuse(format_args!("route table {id} of subnet {} ({routes})", wanted.subnet), Refusal::State("the subnet uses another table. Remove its association before ordering new routes")));
         }
-        let found = marked.or(joined);
-        if let Some(shared) = found.filter(|table| associations(table).any(|(subnet, _)| subnet != wanted.subnet) || is_main(table)) {
+        if let Some(shared) = marked.filter(|table| associations(table).any(|(subnet, _)| subnet != wanted.subnet) || is_main(table)) {
             return Err(PROVIDER.refuse(shared.route_table_id().unwrap_or(wanted.subnet), Refusal::State("the table also serves other subnets. Give this subnet a separate table")));
         }
-        found.map(|native| Self::observe(account, native.clone(), &())).transpose()
+        marked.map(|native| Self::observe(account, native.clone(), &())).transpose()
     }
 
     async fn create(account: &Account, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

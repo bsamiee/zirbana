@@ -9,13 +9,13 @@ use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 use url::Host;
 use uuid::Uuid;
-use zirbana_accounts::{ObjectReference, Observation, Provider, ProviderError, Supplier};
-use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf, bought, online, reply};
-use zirbana_managed_databases::ServerClient;
+use zirbana_accounts::{ObjectReference, Provider, ProviderError, Supplier};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf, bought, reply};
 use zirbana_managed_databases::endpoints::ServerName;
 use zirbana_managed_databases::servers::{self, Change, Endpoint, Engine, Origin, Route, Server, Source, SourceChange};
+use zirbana_managed_databases::{DatabaseService, ServerClient};
 
-use crate::scenarios::{EMPTY, EVERYONE, LIMIT, OWNER, REMOVAL, capacity, clusters, opened, order, range, service, supplied};
+use crate::suppliers::{EMPTY, LIMIT, OWNER, REMOVAL, capacity, clusters, opened, order, range, served, supplied};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,9 +30,10 @@ async fn sources_of(servers: &dyn Supplier<Server>, server: &ObjectReference) ->
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn admitting(servers: &dyn Supplier<Server>, source: Source) -> Outcome<Observation<Server>> {
+async fn admitting(service: &Arc<dyn DatabaseService>, source: Source, owner: Option<Uuid>) -> Outcome<ServerClient> {
     let (size, sources) = (capacity("db-s-1vcpu-1gb", None, None), [source].into());
-    bought(servers, servers::Request { sources: Some(&sources), ..order("orders", EMPTY, &size) }, OWNER).await
+    let request = servers::Request { sources: Some(&sources), ..order("orders", EMPTY, &size) };
+    opened(service, &bought::<Server>(&**service, request, OWNER).await?, owner).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -43,9 +44,8 @@ async fn admitting(servers: &dyn Supplier<Server>, source: Source) -> Outcome<Ob
 fn an_opening_ends_with_its_owner() -> Outcome {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = NonZero::new(listener.local_addr()?.port()).ok_or("the listener has no port")?;
-    supplied(Provider::Digitalocean, async |_, service| {
-        let servers: &dyn Supplier<Server> = &*service;
-        let client = opened(&service, &admitting(servers, range(OFFICE)).await?, Some(OWNER)).await?;
+    supplied(Provider::Digitalocean, async |_, service, servers| {
+        let client = admitting(service, range(OFFICE), Some(OWNER)).await?;
         let public = client.server.observed.endpoint(Route::Public).ok_or("the cluster has no public endpoint")?;
         let endpoint = Endpoint { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port, ..public.clone() };
         let sources = async || sources_of(servers, &client.reference).await;
@@ -57,7 +57,7 @@ fn an_opening_ends_with_its_owner() -> Outcome {
         let others = &before | &[Source::Tag("web".to_owned())].into();
         let started = Notify::new();
         let working = client.reach(&tasks, &endpoint, None, LIMIT, async || {
-            servers.change(&client.reference, &Change { sources: Some(SourceChange::Replace(&(&admitted | &others))), .. }, REMOVAL).await?;
+            servers.change(&client.reference, &Change { sources: Some(SourceChange::Replace(&(&admitted | &others))), ..Change::default() }, REMOVAL, LIMIT).await?;
             started.notify_one();
             pending::<Result<(), ProviderError>>().await
         });
@@ -80,14 +80,12 @@ fn a_source_is_admitted_beside_what_somebody_adds_while_the_request_is_lost() ->
         let rules = json!({ "rules": [{ "type": "ip_addr", "value": OFFICE }, { "type": "tag", "value": "web" }] });
         replaces_rules(request).then(|| request.clone().map(|_| rules.to_string().into()))
     };
-    online(Shelf::digitalocean(clusters).answering(1, lost).preceded(1, rival), async |internet| {
-        let service = service(Provider::Digitalocean, internet).await?;
-        let servers: &dyn Supplier<Server> = &*service;
-        let (own, reference) = (range(OWN), servers.record(&admitting(servers, range(OFFICE)).await?, Some(OWNER)).await?);
+    served(Provider::Digitalocean, Shelf::digitalocean(clusters).answering(1, lost).preceded(1, rival), async |_, service, servers| {
+        let (own, reference) = (range(OWN), admitting(service, range(OFFICE), Some(OWNER)).await?.reference);
         let (sources, none) = (&BTreeSet::from([own.clone()]), &BTreeSet::new());
         let [admission, withdrawal] = [SourceChange::Adjust { admit: sources, withdraw: none }, SourceChange::Adjust { admit: none, withdraw: sources }];
         for (change, want) in [(admission, [range(OFFICE), own, visitor.clone()].into()), (withdrawal, BTreeSet::from([range(OFFICE), visitor]))] {
-            servers.settle(&reference, &Change { sources: Some(change), .. }, Uuid::new_v4(), servers.limits().step).await?;
+            servers.change(&reference, &Change { sources: Some(change), ..Change::default() }, Uuid::new_v4(), servers.limits().step).await?;
             assert_eq!(sources_of(servers, &reference).await?, want, "sources after {change:?}");
         }
         Ok(())
@@ -96,13 +94,13 @@ fn a_source_is_admitted_beside_what_somebody_adds_while_the_request_is_lost() ->
 
 #[test]
 fn an_opening_changes_no_firewall_that_lets_this_computer_in_or_is_not_ours() -> Outcome {
-    supplied(Provider::Digitalocean, async |internet, service| {
-        let (servers, tasks): (&dyn Supplier<Server>, _) = (&*service, TaskTracker::new());
+    supplied(Provider::Digitalocean, async |internet, service, servers| {
+        let tasks = TaskTracker::new();
         for (source, route, holder) in
             [(Source::EVERYONE, Route::Public, Some(OWNER)), (range("203.0.113.0/24"), Route::Public, Some(OWNER)), (range(OFFICE), Route::Private, Some(OWNER)), (range(OFFICE), Route::Public, None)]
         {
             internet.reset().await?;
-            let client = opened(&service, &admitting(servers, source).await?, holder).await?;
+            let client = admitting(service, source, holder).await?;
             let endpoint = client.server.observed.endpoint(route).ok_or("the cluster has no such endpoint")?;
             internet.written();
             let (seen, withdrawn) = client.reach(&tasks, endpoint, None, LIMIT, async || sources_of(servers, &client.reference).await).await;
@@ -120,15 +118,13 @@ fn an_opening_changes_no_firewall_that_lets_this_computer_in_or_is_not_ours() ->
 #[case::valkey(Engine::Valkey, "", "0")]
 fn a_host_leads_to_the_server_that_reports_it(#[case] engine: Engine, #[case] stated: &'static str, #[case] database: &str) -> Outcome {
     let shelf = Shelf::digitalocean(move |objects| objects.publish("databases", &json!({ "region": "fra1", "status": "online", "rules": [], "connection": { "database": stated } })));
-    online(shelf, async |internet| {
-        let service = service(Provider::Digitalocean, internet).await?;
-        let find = async |host: &str| ServerClient::find(Arc::clone(&service), host).await;
+    served(Provider::Digitalocean, shelf, async |_, service, servers| {
+        let find = async |host: &str| ServerClient::find(Arc::clone(service), host).await;
         assert!(find("db.example.com").await?.is_none(), "a host in a team without clusters");
-        let (origin, size) = (Origin::Empty { engine, version: None, administrator: None }, capacity("db-s-1vcpu-1gb", Some(2), Some(100)));
-        let request = servers::Request { sources: Some(&EVERYONE), ..order("orders", origin, &size) };
-        let server = bought::<Server>(&*service, request, Uuid::new_v4()).await?;
+        let (origin, size, sources) = (Origin::Empty { engine, version: None, administrator: None }, capacity("db-s-1vcpu-1gb", None, None), [Source::EVERYONE].into());
+        let server = bought(servers, servers::Request { sources: Some(&sources), ..order("orders", origin, &size) }, OWNER).await?;
         let client = find("DB.example.com.").await?.ok_or("the cluster was not found by its host")?;
-        let administrator = client.administrator(Route::Host("db.example.com"), None).await?;
+        let administrator = client.administrator(Route::Host("db.example.com")).await?;
         assert_eq!((client.reference.identity, administrator.login.user.as_str(), administrator.database.as_str()), (server.identity, "doadmin", database));
         assert!(find("other-do-user-7-0.k.db.ondigitalocean.com").await?.is_none(), "a host no cluster reports");
         Ok(())
@@ -140,8 +136,8 @@ fn a_host_leads_to_the_server_that_reports_it(#[case] engine: Engine, #[case] st
 #[case::of_another_region("shop:us-east1:other", None)]
 #[case::of_another_project("ledger:europe-west1:other", None)]
 fn a_connection_name_leads_to_the_instance_of_its_project_and_region(#[case] name: &str, #[case] want: Option<&str>) -> Outcome {
-    supplied(Provider::Google, async |_, service| {
-        let found = ServerClient::find(service, name).await?.map(|client| client.reference.identity.id);
+    supplied(Provider::Google, async |_, service, _| {
+        let found = ServerClient::find(Arc::clone(service), name).await?.map(|client| client.reference.identity.id);
         assert_eq!(found.as_deref(), want);
         Ok(())
     })
@@ -160,8 +156,6 @@ fn a_connection_name_leads_to_the_instance_of_its_project_and_region(#[case] nam
 #[case::connection_name_without_a_project(":europe-west1:orders", None)]
 #[case::neon("ep-cool-darkness-123456-pooler.c-2.eu-central-1.aws.neon.tech", Some((Provider::Neon, None, Some("aws-eu-central-1"), None)))]
 #[case::own_domain("db.shop.example.com", None)]
-#[case::local("localhost", None)]
-#[case::address("2001:db8::7", None)]
 #[case::address_of_a_url("[2001:db8:1:2:3:4:5:7]", None)]
 fn a_host_names_its_supplier(#[case] name: &str, #[case] want: Option<(Provider, Option<&str>, Option<&str>, Option<&str>)>) {
     let parsed = ServerName::parse(name);

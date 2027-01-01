@@ -8,7 +8,7 @@ use crate::declaration::Body;
 
 crate::declaration::types! {
     /// Purchase and set up a prepaid VPS in the selected data center.
-    Order from serde_json::Value;
+    Order;
     Vps by vps;
 }
 

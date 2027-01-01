@@ -56,10 +56,25 @@ fn evaluating(docker: &Docker, platform: &Platform, secrets: BTreeMap<VariableNa
     Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation, &secrets).await)
 }
 
-async fn captured(docker: &Docker, case: &str, content: Content, generated: &[(&str, &str)], label: &str) -> Outcome<Capture> {
+fn image(content: Content) -> Image {
+    let generated = if let Content::Application(Application { ecosystem, .. }) = &content {
+        let (path, text) = match ecosystem {
+            Ecosystem::Node { folder, .. } => (folder.join("zirbana/resources.js"), "export default 37;\n"),
+            Ecosystem::Python { folder } => (folder.join(folder.file_name().unwrap_or_default()).join("app_resources/__init__.py"), "proof = 37\n"),
+            Ecosystem::Rust { folder, .. } => (folder.join("backend/mod.rs"), "pub const PROOF: u8 = 37;\n"),
+            Ecosystem::Dotnet { project } => (project.with_file_name("zirbana").join("Zirbana.g.cs"), "namespace Zirbana;\n\npublic static class Proof { public const int Value = 37; }\n"),
+        };
+        [(path.display().to_string(), text.to_owned())].into()
+    } else {
+        BTreeMap::new()
+    };
+    Image { content, generated, .. }
+}
+
+async fn captured(docker: &Docker, folder: &Path, content: Content, label: &str) -> Outcome<Capture> {
     let platform = docker.daemon().await?.platform;
-    let image = Image { content, generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(), labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]) };
-    Ok(WorkingTree::read(&checkout(case), None).await?.capture(&image, evaluating(docker, &platform, BTreeMap::new())?).await?)
+    let image = Image { labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]), ..image(content) };
+    Ok(WorkingTree::read(folder, None).await?.capture(&image, evaluating(docker, &platform, BTreeMap::new())?).await?)
 }
 
 // --- [IMAGES]
@@ -75,9 +90,9 @@ async fn loaded(docker: &Docker, capture: &Capture, repository: &Reference) -> R
     capture.build(Destination::Engines(repository, &nev![docker]), &Build { builders: &builders, registry: &registry, .. }).await
 }
 
-async fn built(docker: &Docker, case: &str, content: Content, generated: &[(&str, &str)]) -> Outcome<PinnedImage> {
+async fn built(docker: &Docker, folder: &Path, content: Content) -> Outcome<PinnedImage> {
     let repository = repository()?;
-    let capture = captured(docker, case, content, generated, repository.repository()).await?;
+    let capture = captured(docker, folder, content, repository.repository()).await?;
     Ok(loaded(docker, &capture, &repository).await?)
 }
 

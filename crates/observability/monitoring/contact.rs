@@ -5,21 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OBSERVATIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(transparent)]
-pub struct StoreTime(#[cfg_attr(feature = "schema", schemars(with = "String"))] pub Timestamp);
+pub struct StoreTime(#[schemars(with = "String")] pub Timestamp);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Attempt {
-    Answered { boot: Option<Uuid> },
+    Answered,
     Failed,
 }
 
@@ -28,13 +26,13 @@ pub enum Attempt {
 struct Observation {
     attempt: Option<Attempt>,
     first: Option<StoreTime>,
-    answered: Option<(StoreTime, Option<Uuid>)>,
+    answered: Option<StoreTime>,
 }
 
 impl Observation {
     fn received(self, at: StoreTime) -> Self {
-        let answered = self.attempt.and_then(|attempt| if let Attempt::Answered { boot } = attempt { Some((at, boot)) } else { None });
-        Self { attempt: None, first: self.first.or_else(|| self.attempt.map(|_| at)), answered: answered.or(self.answered) }
+        let latest = (self.attempt == Some(Attempt::Answered)).then_some(at);
+        Self { attempt: None, first: self.first.or(self.attempt.map(|_| at)), answered: latest.or(self.answered) }
     }
 }
 
@@ -71,9 +69,9 @@ impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Sub
         let is_fresh = |at: StoreTime| now.0.duration_since(at.0).unsigned_abs() <= self.fresh_for;
         let enrolled = records.iter().filter_map(|(location, record)| Some((location, self.enrolled.get(location)?.as_ref(), record)));
         let evidence = enrolled.flat_map(|(location, own, (received, Observations(observations)))| {
-            let has_contact = observations.iter().any(|(subject, observation)| own != Some(subject) && matches!(observation.attempt, Some(Attempt::Answered { .. })));
+            let has_contact = observations.iter().any(|(subject, observation)| own != Some(subject) && observation.attempt == Some(Attempt::Answered));
             let is_unasked = |own: &&Subject| observations.get(*own).is_none_or(|observation| observation.attempt.is_none());
-            let arrival = own.filter(is_unasked).map(|own| (own, (*received, Some((*received, None)), BTreeMap::new())));
+            let arrival = own.filter(is_unasked).map(|own| (own, (*received, Some(*received), BTreeMap::new())));
             let looked = observations.iter().filter_map(move |(subject, observation)| {
                 let missing = (observation.attempt == Some(Attempt::Failed) && is_fresh(*received)).then(|| (location.clone(), has_contact));
                 let Observation { first, answered, .. } = observation.received(*received);
@@ -86,9 +84,9 @@ impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Sub
         let contacts = joined.into_iter().map(|(subject, (first, answered, missing))| {
             let is_unwatched = missing.is_empty();
             let missed_by = missing.into_iter().filter_map(|(location, has_contact)| has_contact.then_some(location)).collect::<BTreeSet<_>>();
-            let silence = NonZero::new(missed_by.len()).zip(NonZero::new(self.enrolled.len())).map(|(observers, of)| Silence { since: answered.map_or(first, |(at, _)| at), observers, of });
-            let contact = match (answered.filter(|(at, _)| is_fresh(*at)), silence) {
-                (Some((at, boot)), _) => Contact::Reachable { boot, at, missed_by },
+            let silence = NonZero::new(missed_by.len()).zip(NonZero::new(self.enrolled.len())).map(|(observers, of)| Silence { since: answered.unwrap_or(first), observers, of });
+            let contact = match (answered.filter(|at| is_fresh(*at)), silence) {
+                (Some(at), _) => Contact::Reachable { at, missed_by },
                 (None, Some(silence)) => Contact::Silent(silence),
                 (None, None) => Contact::Unknown { reason: if is_unwatched { Unobserved::Unwatched } else { Unobserved::Isolated } },
             };
@@ -107,11 +105,10 @@ impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Sub
 
 // --- [VERDICTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Contact<Location: Ord, Subject> {
-    Reachable { boot: Option<Uuid>, at: StoreTime, missed_by: BTreeSet<Location> },
+    Reachable { at: StoreTime, missed_by: BTreeSet<Location> },
     Silent(Silence),
     Unknown { reason: Unobserved<Subject> },
 }
@@ -119,7 +116,7 @@ pub enum Contact<Location: Ord, Subject> {
 impl<Location: Ord + fmt::Display, Subject: fmt::Display> fmt::Display for Contact<Location, Subject> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Reachable { at, missed_by, .. } => {
+            Self::Reachable { at, missed_by } => {
                 write!(out, "reachable at {at}")?;
                 missed_by.iter().try_for_each(|location| write!(out, ", missed by {location}"))
             }
@@ -129,8 +126,8 @@ impl<Location: Ord + fmt::Display, Subject: fmt::Display> fmt::Display for Conta
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ContactSilence"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[schemars(rename = "ContactSilence")]
 #[display("silent since {since}, seen from {observers} of {of} locations")]
 pub struct Silence {
     pub since: StoreTime,
@@ -138,8 +135,7 @@ pub struct Silence {
     pub of: NonZero<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Unobserved<Subject> {
     #[display("no location that is heard has looked at it")]
@@ -154,8 +150,8 @@ pub enum Unobserved<Subject> {
 pub enum Doubt<Subject> {
     #[display("{_0}")]
     Unobserved(Unobserved<Subject>),
-    #[display("{observers} of {of} locations miss it, and a loss needs most of them, at least two")]
-    Outvoted { observers: NonZero<usize>, of: NonZero<usize> },
+    #[display("it is {_0}, and a loss needs most of them, at least two")]
+    Outvoted(Silence),
     #[display("it is silent since {_0}, which is too short for a verdict")]
     Recent(StoreTime),
     #[display("it is one of {_0} that are silent at once, as after a failure of the network")]
@@ -177,8 +173,7 @@ pub fn losses<'contact, Location: Ord + 'contact, Subject: Clone + 'contact>(
             Contact::Reachable { .. } => return None,
             Contact::Unknown { reason } => Err(Doubt::Unobserved(reason.clone())),
             Contact::Silent(_) if is_serving(subject) => Err(Doubt::Serving),
-            Contact::Silent(silence) if silence.observers.get() > (silence.of.get() / 2).max(1) => Ok(*silence),
-            &Contact::Silent(Silence { observers, of, .. }) => Err(Doubt::Outvoted { observers, of }),
+            &Contact::Silent(silence) => (silence.observers.get() > (silence.of.get() / 2).max(1)).then_some(silence).ok_or(Doubt::Outvoted(silence)),
         };
         Some((subject, missed))
     });

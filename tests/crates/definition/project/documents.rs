@@ -51,8 +51,7 @@ fn assert_refused_at(document: &Value, places: &Places, sources: &SourceMap, pat
 fn schema_examples_round_trip_through_json() -> Result<(), Box<dyn Error>> {
     for stated in documents() {
         let document = Document::decode(stated.to_string().as_bytes()).map_err(|error| format!("{error}: {stated}"))?;
-        let mut written = Vec::new();
-        document.write_json(&mut written)?;
+        let written = serde_json::to_vec(&document)?;
         assert_eq!(Document::decode(&written)?, document, "{stated}");
     }
     Ok(())

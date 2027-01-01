@@ -23,7 +23,7 @@ use zirbana_deployment::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use zirbana_deployment::inspection::{ClaimRemoval, Inspection};
 use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::containers::events::{Action, ContainerEvent};
-use zirbana_docker_tests::{Endpoint, Outage};
+use zirbana_docker_tests::Endpoint;
 use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
 use zirbana_postgres_tests::{Database, PASSWORD, SharedServer};
 use zirbana_state::{Postgres, StateKey};
@@ -32,14 +32,14 @@ use super::{Deployment, WITHIN, internet};
 use crate::support::Invocation;
 use crate::support::checkout::Workspace;
 use crate::support::fixtures::{eventually, eventually_within};
-use crate::support::machines::{Interrupted, Machine};
+use crate::support::machines::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct SharedState {
     url: String,
     database: Database,
-    endpoint: Endpoint,
+    _joined: Endpoint,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -49,8 +49,8 @@ pub(super) struct SharedState {
 impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) async fn with_shared_state(self) -> Outcome<Self> {
         let (server, key) = (SharedServer::of_this_run()?, StateKey::generate());
-        let (database, endpoint) = (server.database("state").await?, self.network.join(&server.container())?);
-        let (login, url) = (server.login(&database.name), format!("postgresql://{ADMINISTRATOR}@{}:{PORT}/{}", endpoint.address, database.name));
+        let (database, joined) = (server.database("state").await?, self.network.join(&server.container())?);
+        let (login, url) = (server.login(&database.name), format!("postgresql://{ADMINISTRATOR}@{}:{PORT}/{}", joined.address, database.name));
         let access = [("PGPASSWORD", PASSWORD), (ROOT_KEY, key.expose_secret())].map(|(name, value)| (name.to_owned(), value.to_owned()));
         let author = Workspace {
             store: ClaimStore::new(Postgres::open(login).await?, &self.backend, Some(key.expose_secret().parse()?)),
@@ -58,7 +58,7 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
             base: self.backend().state(postgres_store(&url)),
             ..self.author
         };
-        Ok(Self { author, shared: Some(SharedState { url, database, endpoint }), ..self })
+        Ok(Self { author, shared: Some(SharedState { url, database, _joined: joined }), ..self })
     }
 
     pub(crate) async fn expire_claims(&self) -> Outcome {
@@ -76,11 +76,6 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
         let shared = self.shared.as_ref().ok_or("no controller leads an environment whose state is on files")?;
         let leases = sqlx::query_scalar::<_, String>(LEASES).fetch_all(&shared.database.pool).await?;
         Ok(leases.into_iter().exactly_one().map_err(|leases| format!("one controller leads, and not {:?}", leases.collect_vec()))?)
-    }
-
-    pub(crate) async fn cut_off(&self, machine: &Machine) -> Outcome<Interrupted> {
-        let shared = self.shared.as_ref().ok_or("the state is on files beside its commands")?;
-        Ok(machine.interrupt(Outage::Partition(vec![shared.endpoint.address.into()])).await?)
     }
 
     pub(crate) fn lose_state(&self) -> io::Result<()> { fs_err::remove_dir_all(EngineHome::User(self.home.path()).path(Location::Store)) }

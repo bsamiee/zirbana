@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-#[cfg(feature = "layout")]
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
@@ -13,11 +12,10 @@ use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest};
 use serde::de::DeserializeOwned;
-#[cfg(feature = "layout")]
 use tokio::{io::AsyncWriteExt, task};
 
 use crate::connection::{Registry, repeated};
-use crate::content::{BlobStream, Content, StandIn, all, first_of, walk, waves};
+use crate::content::{BlobStream, Content, all, first_of, walk, waves};
 use crate::credentials::Host;
 use crate::errors::RegistryError;
 use crate::manifest::{Contents, Document, decode};
@@ -28,21 +26,19 @@ use crate::reference::{PinnedImage, attachment_tags, digest, referrers_tag, tagg
 pub(crate) struct Repository {
     pub(crate) reference: Reference,
     pub(crate) registry: Arc<Registry>,
-    others: Vec<(StandIn, Self)>,
+    others: Vec<(fn(ErrorKind) -> bool, Self)>,
     api: oci_client::Client,
 }
 
 impl Repository {
-    pub(crate) fn new(registry: Arc<Registry>, reference: Reference) -> Self {
+    pub(crate) fn new(registry: Arc<Registry>, reference: Reference, others: Vec<(fn(ErrorKind) -> bool, Self)>) -> Self {
         let api = registry.protocol(reference.repository());
-        Self { reference, registry, others: Vec::new(), api }
+        Self { reference, registry, others, api }
     }
-
-    pub(crate) fn or(self, others: Vec<(StandIn, Self)>) -> Self { Self { others, ..self } }
 
     pub(crate) fn at_digest(&self, id: &Digest) -> Reference { self.reference.clone_with_digest(id.to_string()) }
 
-    fn others(&self) -> Vec<(StandIn, &Self)> { self.others.iter().map(|(place, other)| (*place, other)).collect() }
+    fn others(&self) -> Vec<(fn(ErrorKind) -> bool, &Self)> { self.others.iter().map(|(follows, other)| (*follows, other)).collect() }
 
     // --- [READING]
 
@@ -72,7 +68,6 @@ impl Repository {
 
     pub(crate) async fn configuration<C: DeserializeOwned>(&self, config: &Descriptor) -> Result<C, RegistryError> { decode(config.digest().as_ref(), &self.bytes(config.digest()).await?) }
 
-    #[cfg(feature = "layout")]
     pub(crate) async fn download(&self, id: &Digest) -> Result<File, RegistryError> {
         let downloading = repeated(async || {
             let file = task::spawn_blocking(tempfile::tempfile).await.map_err(io::Error::from)??;

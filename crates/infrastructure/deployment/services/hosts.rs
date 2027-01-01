@@ -1,30 +1,34 @@
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::nonpoison::Mutex;
 
 use bollard::models::{ContainerCreateBody, Mount};
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use nonempty_collections::nev;
+use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
+use zirbana::app::process::Lifecycle;
 use zirbana::container::{Container, Lifetime};
 use zirbana::declaration::Listed;
+use zirbana::errors::{self, grouped, repeated};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::resource::postgres::Structure;
 use zirbana_docker::containers::succession::Order;
 use zirbana_docker::containers::{self, published_ports};
 use zirbana_docker::expiry::{self, Deadlines};
 use zirbana_docker::ports::{lasting, reserve};
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Applied, Desired};
+use zirbana_docker::projects::plan::{Applied, Desired, Plan};
 use zirbana_docker::{ContainerSpec, Daemon, DockerError, Label, Owner, ProjectClient, Resource};
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{ServiceEngine, interface};
 use zirbana_placement::dependencies::Dependencies;
 use zirbana_placement::services::{Instance, Share};
+use zirbana_postgres::databases::Retirement;
 use zirbana_postgres::installation::Installation;
 use zirbana_postgres::pgbackrest::Archiving;
 use zirbana_postgres::pgbouncer::PoolerLimits;
@@ -32,14 +36,17 @@ use zirbana_postgres::replication::Membership;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_registry::PinnedImage;
+use zirbana_reverse_proxy::traefik::startup::Tls;
+use zirbana_reverse_proxy::traefik::{RouteError, Routes};
+use zirbana_ssh::forwarding::Listener;
+use zirbana_ssh::{Client, SshError};
 
 use super::access::Access;
-use super::containers::{ServiceHost, ServiceInstance, check_names, within};
-use super::operations::{OperationPart, Operations, assigned, part, unmounted};
 use super::postgres::DatabaseRequest;
+use super::postgres::queues::MessageExchange;
 use super::postgres::schemas::{SchemaInput, SchemaInputs};
-use super::traefik::{Overwrites, STARTUP};
-use super::{Administration, RecordSource, ServiceTarget, Terms, access, postgres, unserved};
+use super::traefik::{self, Front, Overwrites, STARTUP};
+use super::{Administration, Installing, RecordSource, ServiceHost, ServiceInstance, ServiceTarget, Settled, access, conclude, postgres, unclaimed, unserved, within};
 use crate::DeploymentError;
 use crate::containers::{Program, volumes};
 use crate::definition::values::{Inputs, Unstarted};
@@ -48,13 +55,15 @@ use crate::host::each;
 use crate::host::ownership::{Component, home_identity, labelled, network_alias};
 use crate::host::paths::{self, EngineHome};
 use crate::network::connectivity::Connectivity;
+use crate::network::ingress;
 use crate::operator::{Claimed, Context};
 use crate::state::checkouts::Records;
-use crate::state::record::{self, Cluster, Engine, ListeningPort, Location, Member, Record, assign_ports};
+use crate::state::record::{self, ListeningPort, Location, Member, Record, assign_ports};
 use crate::state::release::Replica;
 use crate::state::volumes::{VolumeSource, Volumes, stamp};
 use crate::state::work::Infrastructure;
 use crate::state::work::registration::Registration;
+use crate::state::work::routes::Carrier;
 use crate::state::work::servers::Server;
 use crate::state::work::workloads::{self, Containers};
 use crate::state::{Claim, Snapshot};
@@ -95,17 +104,17 @@ impl<'run> ShareRequest<'run> {
 pub(crate) struct ServiceRequest<'run> {
     pub(crate) source: &'run Instance,
     pub(super) shares: Vec<ShareRequest<'run>>,
-    server: Result<(Engine, Option<Installation>), DeploymentError>,
+    server: Result<Option<Installation>, DeploymentError>,
 }
 
 impl<'run> ServiceRequest<'run> {
     pub(crate) fn new(source: &'run Instance, schemas: &SchemaInputs, includes: impl Fn(&Address) -> bool) -> Self {
-        let engine = Engine::of(source.hosting).ok_or_else(|| DeploymentError::from(unserved(source, source.hosting)));
-        let server = engine.and_then(|engine| Ok((engine, source.postgres_installation().map_err(postgres::invalid(source.name()))?)));
+        let served = source.hosting.is_runnable().ok_or_else(|| DeploymentError::from(unserved(source.address(), source.hosting, source.category)));
+        let server = served.and_then(|()| source.postgres_installation().map_err(postgres::invalid(source.name())));
         Self { source, shares: source.shares.iter().map(|share| ShareRequest::new(share, schemas, includes(&share.owner))).collect(), server }
     }
 
-    pub(crate) fn server(&self) -> Result<&(Engine, Option<Installation>), DeploymentError> { self.server.as_ref().map_err(Clone::clone) }
+    pub(crate) fn server(&self) -> Result<Option<&Installation>, DeploymentError> { self.server.as_ref().map(Option::as_ref).map_err(Clone::clone) }
 
     pub(crate) fn refusals(&self) -> impl Iterator<Item = (Address, DeploymentError)> {
         let shares = self.shares.iter().filter_map(|request| Some((request.share.owner.clone(), request.refusal()?.clone())));
@@ -149,6 +158,7 @@ pub(crate) struct Services<'run, S> {
     pub(crate) archiving: Option<&'run BTreeMap<Name, Archiving>> = None,
     pub(crate) membership: Option<Membership> = None,
     pub(crate) fronted: BTreeSet<Address> = BTreeSet::new(),
+    pub(crate) dialed: BTreeSet<Address> = BTreeSet::new(),
     pub(crate) session: Option<&'run Owner> = None,
     pub(crate) kept: &'run BTreeSet<String> = const { &BTreeSet::new() },
     pub(crate) keeps_undeclared: bool = false,
@@ -161,10 +171,12 @@ impl<S> Services<'_, S> {
 
     fn ports(&self, request: &ServiceRequest<'_>, joined: Option<&Joined<'_>>) -> impl Iterator<Item = (Name, ListeningPort)> {
         let Instance { name, hosting, .. } = request.source;
-        let encrypted = hosting.tls_port().filter(|_| joined.is_some_and(|(network, on)| network.server_tls(&request.source.address(), on).is_some()));
+        let encrypted = hosting
+            .tls_port()
+            .filter(|_| joined.is_some_and(|(network, on)| network.placement.instance(&request.source.address()).is_some_and(|instance| network.certificate(instance, on).is_some())));
         let fronts = self.fronted.iter().filter(move |_| request.is_proxy()).cloned().map(ListeningPort::Front);
         let pooler = (self.machine.is_none() && *hosting == ServiceEngine::Postgres).then_some(ListeningPort::Pooler);
-        hosting.ports().iter().copied().chain(encrypted).map(ListeningPort::Server).chain(fronts).chain(pooler).map(move |listening| (name.clone(), listening))
+        hosting.port().into_iter().chain(encrypted).map(ListeningPort::Server).chain(fronts).chain(pooler).map(move |listening| (name.clone(), listening))
     }
 
     async fn pin(&self, image: &Reference) -> Result<PinnedImage, DeploymentError> {
@@ -174,19 +186,9 @@ impl<S> Services<'_, S> {
         }
     }
 
-    async fn assign(&self, recorded: &Ports, wanted: BTreeSet<(Name, ListeningPort)>, observed: &Observation, refused: &BTreeSet<NonZero<u16>>) -> Result<Ports, DeploymentError> {
-        let published = published_ports(&observed.containers);
-        match self.docker.host().machine.client() {
-            Some(connection) => assigned(connection, recorded, wanted, &published, refused).await,
-            None => {
-                let (Records { ports: elsewhere, .. }, _) = Records::read(self.context.home()).await?;
-                Ok(assign_ports(recorded, wanted, &published, refused, lasting(&elsewhere), async |port| reserve([port])).await?.0)
-            }
-        }
-    }
-
     async fn read_volume(&self, request: &ServiceRequest<'_>, Snapshot { services, volumes, .. }: &Snapshot, observed: &Observation, recovers: bool) -> Result<VolumeContents, DeploymentError> {
-        let ((engine, _), source, project) = (request.server()?, request.source, &self.docker.project);
+        let (source, project) = (request.source, &self.docker.project);
+        request.server()?;
         let (instance, former, owner) = (source.name(), zirbana_placement::catalog::instance(source.category), source.address());
         let (unit, displaced) = (project.container_name(instance), project.container_name(&former));
         let named = source.volume.as_ref().map(|id| volumes::source(project, volumes, id));
@@ -197,9 +199,9 @@ impl<S> Services<'_, S> {
         let lost = volumes.mounted_by(&owner).filter(|(_, volume)| volume.machine() == self.on()).filter_map(|(_, volume)| volume.lost(observed));
         DeploymentError::retained(displaced.into_iter().chain(lost).chain(services.storage_conflict(volumes, source)))?;
 
-        let recovers_secrets = recovers && services.instances.get(instance).is_none_or(|held| !held.is_initialized(engine));
+        let recovers_secrets = recovers && services.instances.get(instance).is_none_or(|held| !held.is_initialized(source.hosting));
         let filled = match &named {
-            Some(VolumeSource { volume, subpath, .. }) if recovers_secrets => self.docker.volume_has_entries(volume, subpath.as_deref()).await?.then_some(volume.as_str()),
+            Some(source) if recovers_secrets => source.lend(self.docker, async |mounted| mounted.has_entries().await).await?.then_some(source.volume.as_str()),
             _ => volume.filter(|name| exists(name)),
         };
         let recovering = filled.filter(|_| recovers_secrets).map(async |name| {
@@ -208,24 +210,27 @@ impl<S> Services<'_, S> {
         });
         let recovered = OptionFuture::from(recovering).await.transpose()?.flatten();
         let known = recovered.as_ref().map(|access| &access.instance).or_else(|| services.instances.get(instance));
-        known.unwrap_or(&record::Instance::default()).require_secret(engine, filled.filter(|_| recovers))?;
+        known.unwrap_or(&record::Instance::default()).require_secret(source.hosting, filled.filter(|_| recovers))?;
         Ok(VolumeContents { is_empty: filled.is_none(), volume: named, recovered })
     }
 
     fn draw(&self, requests: &[(&ServiceRequest<'_>, VolumeContents)], assigned: &Ports, record: &mut Record) -> Refusals {
         let (misplaced, location) = (record.place(requests.iter().map(|(request, _)| request.source)), Location::from(self.machine));
         let placed = requests.iter().filter(|(request, _)| misplaced.iter().all(|(owner, _)| *owner != request.source.address()));
-        for (ServiceRequest { source, shares, .. }, VolumeContents { is_empty, volume, recovered }) in placed {
+        for (request, VolumeContents { is_empty, volume, recovered }) in placed {
+            let ServiceRequest { source, shares, .. } = request;
             let held = record.instances.entry(source.name().clone().into()).or_default();
             recovered.iter().cloned().for_each(|access| access.restore(held, location.clone()));
-            if let Some(Engine::Postgres(cluster @ None)) = held.ownership.as_deref_mut().map(|held| &mut held.engine).filter(|_| *is_empty) {
-                *cluster = Some(Cluster::default());
+            if *is_empty && held.engine() == Some(ServiceEngine::Postgres) {
+                held.cluster.get_or_insert_default();
             }
             let is_moved = |member: &Member| volume.as_ref().zip(member.volume.as_ref()).is_some_and(|(volume, former)| former.volume == volume.volume);
             held.members.retain(|other, member| *other == location || !is_moved(member));
             let member = held.members.entry(location.clone()).or_default();
             member.volume.clone_from(volume);
             member.fronts.retain(|process, _| self.fronted.contains(process));
+            member.dialed.retain(|process| self.fronted.contains(process));
+            member.dialed.extend(self.dialed.iter().filter(|_| request.is_proxy()).cloned());
             held.declare(source, location.clone(), shares.iter().map(|request| request.share));
             record.record_ports(self.machine, assigned.iter().filter(|((server, _), _)| server == source.name()).map(|(slot, port)| (slot.clone(), *port)).collect());
         }
@@ -241,17 +246,22 @@ impl<S: Site> Services<'_, S> {
         taken: &BTreeSet<NonZero<u16>>,
         is_chosen: impl Fn(&Address) -> bool,
     ) -> Result<Operations, DeploymentError> {
-        check_names(&self.docker.project, self.containers, self.requests.iter().map(|request| request.source))?;
+        let declared = self.containers.iter().map(|container| (container.id.name(), errors::Site::from(&container.id)));
+        let servers = self.requests.iter().map(|request| (request.source.name(), errors::Site::from(request.source.address())));
+        let clashes = repeated(declared.chain(servers), |name| format!("another container is named `{}`", self.docker.project.container_name(name)));
+        NEVec::try_from_vec(clashes).map_or(Ok(()), |refusals| Err(PlanError::Refused(refusals)))?;
         let (state, refused) = self.record(records, observed, taken, is_chosen).await?;
         let plan = HostPlan::new(self, records, observed, &state);
 
         let fronts = state.services.fronts(self.on(), Overwrites::Refused, |name| self.is_requested(name));
+        let carrier = self.machine.cloned().map(Carrier::ServiceProxy);
+        let recorded = carrier.iter().flat_map(|carrier| state.recorded_routes(carrier)).collect_vec();
         let unencrypted = plan.joined.as_ref().map_or_default(|(network, on)| network.unencrypted_addresses(on));
-        let placed = ServiceHost { gateway: self.daemon.gateway, session: self.session, fronts: &fronts, addresses: &plan.addresses(), unencrypted: &unencrypted, .. };
+        let placed = ServiceHost { gateway: self.daemon.gateway, session: self.session, fronts: &fronts, recorded: &recorded, addresses: &plan.addresses(), unencrypted: &unencrypted, .. };
         let accepted = self.requests.iter().filter(|request| refused.iter().all(|(owner, _)| *owner != request.source.address()));
         let (servers, undescribed) = attributed(accepted.map(|request| (request.source.address(), plan.described(request, &placed))));
-        let asking = stream::iter(&servers).map(async |server| (server.address(), server.pending_restart(self.docker, observed).await));
-        let (restarting, unanswered) = attributed(asking.buffered(self.docker.concurrency.get()).collect::<Vec<_>>().await);
+        let asking = each(&servers, self.docker.concurrency, async |server| (server.address(), server.pending_restart(self.docker, observed).await));
+        let (restarting, unanswered) = attributed(asking.await);
         let programs = self.containers.iter().map(|container| (container, self.context.values().container(container)));
         let started = programs.filter(|(_, program)| !program.is_deferred() && self.site.includes(program.owner()));
         let started = started.map(|(container, program)| (container, program.resolve(&Unstarted))).collect();
@@ -261,19 +271,26 @@ impl<S: Site> Services<'_, S> {
 
     async fn record(&self, records: RecordSource<'_>, observed: &Observation, taken: &BTreeSet<NonZero<u16>>, is_chosen: impl Fn(&Address) -> bool) -> Result<(Snapshot, Refusals), DeploymentError> {
         let current = records.state();
-        let reading = stream::iter(&self.requests).map(async |request| {
-            let contents = self.read_volume(request, &current, observed, records.claim().is_some()).await;
+        let reading = each(&self.requests, self.docker.concurrency, async |request| {
+            let contents = self.read_volume(request, &current, observed, records.try_as_claim().is_some()).await;
             (request.source.address(), contents.map(|contents| (request, contents)))
         });
-        let (read, unread) = attributed(reading.buffered(self.docker.concurrency.get()).collect::<Vec<_>>().await);
-        let is_open = |owner: Address| is_chosen(&owner) && records.claim().is_none_or(|claim| claim.writes(&owner));
+        let (read, unread) = attributed(reading.await);
+        let is_open = |owner: Address| is_chosen(&owner) && records.try_as_claim().is_none_or(|claim| claim.writes(&owner));
         let (open, others): (Vec<_>, Vec<_>) = read.into_iter().partition(|(request, _)| is_open(request.source.address()));
 
         let joined = self.site.joined(&current);
-        let wanted = open.iter().flat_map(|(request, _)| self.ports(request, joined.as_ref())).collect();
+        let wanted = open.iter().flat_map(|(request, _)| self.ports(request, joined.as_ref())).collect::<BTreeSet<_>>();
         let former = current.services.ports(self.on());
-        let reserved = self.requests.iter().filter(|request| request.is_proxy()).map(|_| STARTUP.administration.port).chain(taken.iter().copied()).collect();
-        let assigned = self.assign(&former, wanted, observed, &reserved).await?;
+        let reserved = self.requests.iter().filter(|request| request.is_proxy()).map(|_| STARTUP.administration).chain(taken.iter().copied()).collect::<BTreeSet<_>>();
+        let published = published_ports(&observed.containers);
+        let assigned = match self.docker.host().machine.client() {
+            Some(connection) => assigned(connection, &former, wanted, &published, &reserved).await?,
+            None => {
+                let (Records { ports: elsewhere, .. }, _) = Records::read(self.context.home()).await?;
+                assign_ports(&former, wanted, &published, &reserved, lasting(&elsewhere), async |port| reserve([port])).await?.0
+            }
+        };
         let moved = assigned.iter().filter_map(|(slot, port)| Some((slot, former.get(slot).filter(|former| *former != port)?, port)));
         moved.for_each(|((server, listening), former, port)| tracing::warn!(%server, %listening, former, port, "another program holds the port of this server, so it has a new one"));
 
@@ -318,22 +335,15 @@ impl<'held, S: Site> HostPlan<'held, S> {
         let Services { docker, memory: budgets, archiving, membership, .. } = self.services;
         let (name, address, stored) = (request.source.name(), request.source.address(), self.state.services.member(request.source.name(), self.services.on())?);
         let target = ServiceTarget { docker, stored };
-        let (_, installation) = request.server()?;
-        let installation = installation.clone().map(|requested| {
+        let installation = request.server()?.cloned().map(|requested| {
             let is_filled = stored.member.volume.is_some() || self.observed.volume(&target.container()).is_some();
-            if is_filled { requested.preserving(stored.instance.cluster().map(|cluster| &cluster.installation)) } else { Ok(requested) }
+            if is_filled { requested.preserving(stored.instance.cluster.as_ref().map(|cluster| &cluster.installation)) } else { Ok(requested) }
         });
         let installation = installation.transpose().map_err(postgres::invalid(name))?;
-        let joined = self.joined.as_ref();
-        let host = ServiceHost { session: within(host.session, self.observed.container(&target.container())), ..*host };
-        target.service(&host, Terms {
-            budgets: *budgets,
-            engine: installation.map(|installation| Engine::Postgres(Some(Cluster { installation, system: None }))),
-            tls: joined.and_then(|(network, on)| network.server_tls(&address, on)),
-            peers: joined.map_or_default(|(network, on)| network.peers(request.source, on)),
-            archiving: archiving.and_then(|archiving| archiving.get(name)),
-            membership: membership.as_ref(),
-        })
+        let (session, archiving) = (within(host.session, self.observed.container(&target.container())), archiving.and_then(|archiving| archiving.get(name)));
+        let peers = self.joined.as_ref().map_or_default(|(network, on)| network.peers(request.source, on));
+        let tls = self.joined.as_ref().and_then(|(network, on)| network.server_tls(network.placement.instance(&address)?, on));
+        target.service(&ServiceHost { session, peers: &peers, budgets: *budgets, installation: installation.as_ref(), tls: tls.as_ref(), archiving, membership: membership.as_ref(), ..*host })
     }
 
     fn specification(&self, container: &Container, image: &PinnedImage, retained: Vec<Mount>, inputs: &Inputs) -> Result<ContainerSpec, DeploymentError> {
@@ -370,15 +380,15 @@ impl<'held, S: Site> HostPlan<'held, S> {
         desired: Desired,
     ) -> Result<Operations, DeploymentError> {
         let Self { services: Services { context, docker, machine, containers, requests, kept, session, .. }, observed, state, serving, .. } = self;
-        let (project, claim, now) = (&docker.project, self.records.claim(), Timestamp::now());
+        let (project, claim, now) = (&docker.project, self.records.try_as_claim(), Timestamp::now());
         let named = |container: &Container| project.container_name(container.id.name());
         let is_written = |owner: &Address| claim.is_none_or(|claim| claim.writes(owner));
         let owners = requests.iter().map(|request| (request.source.address(), project.container_name(request.source.name())));
         let owners = owners.chain(programs.iter().map(|(container, _)| (Address::from(&container.id), named(container)))).collect_vec();
 
-        let lifetimes = containers.iter().filter_map(|container| match container.lifetime {
-            Lifetime::Expiring { time, renew } => Some((named(container), expiry::Lifetime { time: *time.as_ref(), renews_on_activity: renew })),
-            Lifetime::Stable => None,
+        let lifetimes = containers.iter().filter_map(|container| {
+            let Lifetime { time, renew } = container.lifetime?;
+            Some((named(container), expiry::Lifetime { time: *time.as_ref(), renews_on_activity: renew }))
         });
         let home = context.home();
         let deadlines = Deadlines::read(&docker.host().machine.with_privilege(home.scope().into()), &home.path(paths::Location::Deadlines), observed, lifetimes.collect()).await?;
@@ -391,13 +401,13 @@ impl<'held, S: Site> HostPlan<'held, S> {
                 let replica = Replica { owner: (&container.id).into(), target: machine.cloned().map(ComputeTarget::Machine), number: None };
                 let required = async {
                     let (inputs, image) = (inputs?, pinned.clone()?);
-                    let keeps_data = !container.run.is_task() && matches!(container.lifetime, Lifetime::Stable);
+                    let keeps_data = !container.run.is_task() && container.lifetime.is_none();
                     let mounted = state.volumes.mounted_by(&replica.owner).filter(|(point, _)| keeps_data && point.replica == replica);
                     DeploymentError::retained(mounted.filter_map(|(_, volume)| volume.lost(observed)))?;
                     let held = match (container.lifetime, claim) {
-                        (Lifetime::Expiring { .. }, _) => None,
-                        (Lifetime::Stable, Some(_)) => Some(docker.acquire(&image, None).await?),
-                        (Lifetime::Stable, None) => docker.image(image.digest.as_ref(), None).await?,
+                        (Some(_), _) => None,
+                        (None, Some(_)) => Some(docker.acquire(&image, None).await?),
+                        (None, None) => docker.image(image.digest.as_ref(), None).await?,
                     };
                     let paths = held.filter(|_| keeps_data).and_then(|image| image.config?.volumes);
                     let unmounted = paths.into_iter().flatten().filter(|path| container.mounts.keys().all(|mounted| mounted.as_ref() != path)).collect::<Vec<_>>();
@@ -427,7 +437,7 @@ impl<'held, S: Site> HostPlan<'held, S> {
         let absent = containers.iter().filter(|declared| is_current(declared) && specified.iter().all(|(container, _)| container.id != declared.id));
         let staying = absent.flat_map(Container::names).map(|name| project.container_name(name)).collect::<BTreeSet<_>>();
         let staying = observed.containers.iter().filter(|held| staying.contains(&held.name) || kept.contains(&held.name)).map(|held| held.id.clone());
-        let (specs, mut installing): (Vec<_>, BTreeMap<_, _>) = servers.into_iter().map(|server| (nev![server.container], (server.stored.instance.address(server.stored.name), server.server))).unzip();
+        let (specs, mut installing): (Vec<_>, BTreeMap<_, _>) = servers.into_iter().map(|server| (nev![server.container], (server.stored.address(), server.server))).unzip();
         let (continuous, mut tasks): (Vec<_>, BTreeMap<_, _>) = specified.into_iter().partition_map(|(container, spec)| {
             if container.run.is_task() {
                 let registration = Registration::container(machine.cloned().map(ComputeTarget::from), None, container.timeout, spec);
@@ -441,30 +451,61 @@ impl<'held, S: Site> HostPlan<'held, S> {
             (None, home @ EngineHome::User(_)) => Some(home_identity(home)?),
             (None, EngineHome::System) => None,
         };
-        let desired = Desired { containers: specs.into_iter().chain(continuous).collect(), serving: staying.chain(serving.iter().cloned()).collect(), ready: serving.clone(), home, ..desired };
+        let desired = Desired { containers: specs.into_iter().chain(continuous).collect(), serving: staying.chain(serving.iter().cloned()).collect(), home, ..desired };
         let plan = docker.plan(&desired, observed)?;
         let mut failures = refused.into_iter().chain(unspecified).into_group_map();
-        let plan = if failures.is_empty() { plan } else { plan.without_removals() };
+        let plan = if failures.is_empty() { plan } else { plan.split_removals().0 };
         let parts = owners.into_iter().map(|(owner, container)| {
-            let part = OperationPart { container, outputs: tasks.remove(&owner).unwrap_or_default(), server: installing.remove(&owner), failures: failures.remove(&owner).unwrap_or_default() };
-            (owner, part)
+            let (outputs, server, failures) = (tasks.remove(&owner).unwrap_or_default(), installing.remove(&owner), failures.remove(&owner).unwrap_or_default());
+            (container, OperationPart { owner, outputs, server, failures })
         });
         Ok(Operations { plan, parts: parts.collect() })
     }
 }
 
+pub(crate) struct OperationPart {
+    pub(crate) owner: Address,
+    outputs: Outputs<Infrastructure>,
+    pub(crate) server: Option<Installing>,
+    pub(crate) failures: Vec<DeploymentError>,
+}
+
+pub(crate) struct Operations {
+    pub(crate) plan: Plan,
+    pub(crate) parts: BTreeMap<String, OperationPart>,
+}
+
+impl Operations {
+    pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
+        let Self { plan, parts } = self;
+        let plan = plan.select(|container| parts.get(container).is_none_or(|part| is_included(&part.owner)))?;
+        Ok(Self { plan, parts: parts.into_iter().filter(|(_, part)| is_included(&part.owner)).collect() })
+    }
+
+    fn separated(self) -> Vec<Self> {
+        let Self { plan, mut parts } = self;
+        let started = plan.separate().into_iter().map(|plan| {
+            let changing = plan.containers().map(str::to_owned).collect::<BTreeSet<_>>();
+            Self { plan, parts: parts.extract_if(.., |container, _| changing.contains(container)).collect() }
+        });
+        let started = started.collect::<Vec<_>>();
+        started.into_iter().chain(parts.into_iter().map(|idle| Self { plan: Plan { .. }, parts: BTreeMap::from([idle]) })).collect()
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [START]
+
 impl<S: Site> Claimed<'_, Services<'_, S>> {
-    pub(crate) async fn serve(&self, observed: &Observation, step: &Step<'_, Infrastructure, DeploymentError>, dependencies: &Dependencies) -> Result<(), DeploymentError> {
+    pub(crate) async fn serve(&self, observed: &Observation, step: &Step<'_, Infrastructure>, dependencies: &Dependencies) -> Result<(), DeploymentError> {
         let (state, blocked) = (self.state(), unmounted(step, dependencies));
         let servers = self.requests.iter().map(|request| request.source).filter(|source| self.machine.is_some() && source.hosting == ServiceEngine::Postgres);
         let founding = servers.filter(|source| state.replication(source.name()).is_none()).map(|source| source.address().operation());
         let starting = self.claim.beside(founding, async |replicating| {
             let operations = self.chosen(observed, &BTreeSet::new(), |owner| !blocked.contains(owner)).await?;
-            let starting = stream::iter(operations.separated()).map(async |operations| self.start(operations, &blocked, replicating, step).await);
-            let started = starting.buffered(self.docker.concurrency.get()).collect::<Vec<_>>().await;
-            DeploymentError::collected(started)
+            let starting = each(operations.separated(), self.docker.concurrency, async |operations| self.start(operations, &blocked, replicating, step).await);
+            DeploymentError::collected(starting.await)
         });
         DeploymentError::cleaned(Box::pin(starting).await, stamp(self.claim, self.docker, self.on()).await)
     }
@@ -473,16 +514,16 @@ impl<S: Site> Claimed<'_, Services<'_, S>> {
         &self,
         container: &Container,
         inputs: Inputs,
-        step: &Step<'_, Infrastructure, DeploymentError>,
+        step: &Step<'_, Infrastructure>,
         before_stop: impl AsyncFn(&[containers::Container]) -> Result<(), E>,
     ) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (state, observed) = (self.state(), self.docker.observe().await?);
         let plan = HostPlan::new(&**self, self.claim.into(), &observed, &state);
         let Operations { plan, mut parts } = plan.planned(Vec::new(), vec![(container, Ok(inputs))], Vec::new(), Desired { keeps_undeclared: true, .. }).await?;
-        let OperationPart { outputs, failures, .. } = parts.remove(&Address::from(&container.id)).unwrap_or_default();
+        let (outputs, failures) = parts.remove(&self.docker.project.container_name(container.id.name())).map_or_default(|part| (part.outputs, part.failures));
         DeploymentError::all(failures)?;
         step.admit().await?;
-        let Applied { failed, .. } = self.docker.apply(plan, before_stop).await;
+        let Applied { failed, .. } = self.docker.apply_with(plan, before_stop).await;
         let applied = DeploymentError::all(failed.into_iter().map(|(_, failure)| failure.into()));
         both(applied, stamp(self.claim, self.docker, self.on()).await).map(|((), ())| outputs)
     }
@@ -491,21 +532,20 @@ impl<S: Site> Claimed<'_, Services<'_, S>> {
         let includes = |owner: &Address| is_chosen(owner) && self.site.includes(owner);
         let Operations { plan, parts } = self.operations(self.claim.into(), observed, taken, includes).await?;
         let plan = match self.machine {
-            Some(_) => plan.without_removals(),
+            Some(_) => plan.split_removals().0,
             None => plan,
         };
         Ok(Operations { plan, parts }.of(includes)?)
     }
 
-    async fn start(&self, mut operations: Operations, blocked: &BTreeSet<Address>, replicating: &Claim, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
-        let (owners, mut taken) = (operations.parts.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::new());
+    async fn start(&self, mut operations: Operations, blocked: &BTreeSet<Address>, replicating: &Claim, step: &Step<'_, Infrastructure>) -> Result<(), DeploymentError> {
+        let (owners, mut taken) = (operations.parts.values().map(|part| part.owner.clone()).collect::<BTreeSet<_>>(), BTreeSet::new());
         let applied = loop {
-            let applied = self.docker.apply(operations.plan.clone(), async |_: &[containers::Container]| Ok::<_, DeploymentError>(())).await;
+            let applied = self.docker.apply_with(operations.plan.clone(), async |_: &[containers::Container]| Ok::<_, DeploymentError>(())).await;
             let occupied = applied.failed.iter().map(|(_, error)| error.find().and_then(DockerError::allocated_port).filter(|port| !taken.contains(port)));
             let occupied = occupied.collect::<Option<BTreeSet<_>>>().unwrap_or_default();
             let state = self.state();
-            let holders = state.services.instances.iter().filter(|(_, held)| held.members.values().flat_map(Member::listening).any(|(_, port)| occupied.contains(&port)));
-            let holders = holders.map(|(name, held)| held.address(name)).collect::<BTreeSet<_>>();
+            let holders = state.services.ports(self.on()).into_iter().filter(|(_, port)| occupied.contains(port)).map(|((name, _), _)| state.services.address(&name)).collect::<BTreeSet<_>>();
             if holders.is_empty() {
                 break applied;
             }
@@ -513,9 +553,9 @@ impl<S: Site> Claimed<'_, Services<'_, S>> {
             let is_drawn = |owner: &Address| !blocked.contains(owner) && (owners.contains(owner) || holders.contains(owner));
             operations = self.chosen(&self.docker.observe().await?, &taken, is_drawn).await?.of(|owner| owners.contains(owner))?;
         };
-        let told = operations.parts.values().flat_map(|part| applied.causes(&part.container)).map(|(resource, _)| resource).collect::<BTreeSet<_>>();
+        let told = operations.parts.keys().flat_map(|container| applied.causes(container)).map(|(resource, _)| resource).collect::<BTreeSet<_>>();
         let untold = applied.failed.iter().filter(|(resource, _)| !told.contains(resource)).map(|(_, failure)| failure.clone()).collect::<Vec<_>>();
-        let settling = stream::iter(operations.parts).map(async |(owner, OperationPart { container, outputs, server, failures })| {
+        let settling = each(operations.parts, self.docker.concurrency, async |(container, OperationPart { owner, outputs, server, failures })| {
             let causes = applied.causes(&container).map(|(resource, failure)| failure.clone().during(format!("change {resource}")));
             let failures = failures.into_iter().chain(causes).collect::<Vec<_>>();
             let running = applied.completed.get(&Resource::Container(container.clone())).map(|id| (container, id.clone()));
@@ -526,14 +566,108 @@ impl<S: Site> Claimed<'_, Services<'_, S>> {
             step.settle_part(&part(&owner), DeploymentError::all(failures.into_iter().chain(recorded.err())).map(|()| outputs));
             Ok::<_, DeploymentError>(())
         });
-        let settled = settling.buffered(self.docker.concurrency.get()).collect::<Vec<_>>().await;
-        DeploymentError::all(settled.into_iter().filter_map(Result::err).chain(untold))
+        DeploymentError::all(settling.await.into_iter().filter_map(Result::err).chain(untold))
     }
 }
+
+// --- [CONTENTS]
+
+impl<S: Site> Claimed<'_, Services<'_, S>> {
+    pub(crate) async fn create(&self, exchange: &MessageExchange, owners: &BTreeSet<Address>) -> Result<(), DeploymentError> {
+        let state = self.claim.with_current_writers().await?;
+        let named = self.requests.iter().map(|service| service.source).filter(|source| state.writes_on(source.name(), self.on()) && source.shares.iter().any(|share| owners.contains(&share.owner)));
+        let unsettled = Mutex::new(Vec::new());
+        let settled = |owner: &Address, result: Result<(), DeploymentError>| unsettled.lock().extend(result.err().map(|error| error.at(owner.clone())));
+        let creating = named.map(async |source| Box::pin(self.contents(source.name(), exchange, Retirement::Deferred, Some(&settled))).await.err());
+        let failed = join_all(creating).await;
+        DeploymentError::all(failed.into_iter().flatten().chain(unsettled.into_inner()))
+    }
+
+    pub(crate) async fn contents(
+        &self,
+        name: &Name,
+        exchange: &MessageExchange,
+        retirement: Retirement,
+        settled: Option<&dyn Fn(&Address, Result<(), DeploymentError>)>,
+    ) -> Result<bool, DeploymentError> {
+        let service = self.requests.iter().find(|service| service.source.name() == name).ok_or_else(|| DeploymentError::unplanned(name))?;
+        service.server()?;
+        let (source, shares) = (service.source, &service.shares);
+        if source.hosting == ServiceEngine::Postgres {
+            let lead = async |server: &Administration<'_>, limits| self.site.open_poolers(self, source, server, limits).await;
+            return Box::pin(Claimed::new(self.context, self.claim).settle_server(source, shares, exchange, retirement, settled, lead)).await;
+        }
+        let state = self.state();
+        let target = |server: &Name| Ok::<_, DeploymentError>(ServiceTarget { docker: self.docker, stored: state.services.member(server, self.on())? });
+        let departed = if retirement == Retirement::Due { unclaimed(source, &state) } else { BTreeSet::new() };
+        let filling = Box::pin(async {
+            let leaving = departed.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            let Settled { locked, refused, failures } = target(name)?.settle(shares, &state, leaving.clone(), &[]).await?;
+            let owners = shares.iter().filter(|request| request.is_selected).map(|request| (request.share.native_name.as_str(), &request.share.owner)).into_group_map();
+            let own = refused.iter().filter(|(login, _)| owners.contains_key(login.as_str()) || leaving.contains(login.as_str()));
+            let untold = own.filter_map(|(login, failure)| conclude(owners.get(login.as_str()).into_iter().flatten().copied(), login, settled, Err(failure.clone())).err());
+            DeploymentError::all(failures.into_iter().chain(untold))?;
+            Ok::<_, DeploymentError>((locked, refused))
+        });
+        let Some(proxy) = self.requests.iter().find(|service| service.is_proxy()).filter(|_| interface(source.category).is_proxied) else {
+            return filling.await.map(|_| false);
+        };
+
+        let proxy = target(proxy.source.name())?;
+        let users = shares.iter().filter_map(|request| Some((request.share.object(), [(request, request.share.kind.try_as_bucket_ref()?.lock)])));
+        let selected = grouped::<_, _, Vec<_>>(users).into_iter().filter(|(_, users)| users.iter().any(|(request, _)| request.is_selected));
+        let (locked, open): (BTreeMap<_, _>, BTreeMap<_, _>) = selected.partition(|(_, users)| {
+            let owner = users.iter().find(|(request, _)| !request.share.is_read());
+            owner.map_or_else(|| users.iter().any(|(_, is_locked)| *is_locked), |(_, is_locked)| *is_locked)
+        });
+        let (serving, nothing) = (ingress::serving(self.docker, proxy.container()), Routes::default());
+        let is_left = |bucket: &str| !locked.contains_key(bucket) && !open.contains_key(bucket);
+        let is_retired = |front: &str, bucket: &str| self.requests.iter().all(|service| front != service.source.name().as_ref()) || front == name.as_ref() && is_left(bucket);
+        let is_published = |file: &str| state.publications.values().any(|publication| publication.file == file);
+        let loaded = serving.answering(Lifecycle::START_TIMEOUT.into()).await?;
+        let retired = loaded.files().filter(|file| retirement == Retirement::Due && !is_published(file) && file.split_once('_').is_some_and(|(front, bucket)| is_retired(front, bucket)));
+        let closed = locked.keys().map(|bucket| traefik::bucket_file(name, bucket)).chain(retired.map(str::to_owned)).collect::<BTreeSet<_>>();
+        serving.install(&loaded, closed.iter().map(|file| (file.as_str(), &nothing)), Lifecycle::START_TIMEOUT.into()).await?;
+
+        let (locked, refused) = filling.await?;
+        let tls = if proxy.stored.member.has_certificate { Tls::Optional } else { Tls::Disabled };
+        let front = Front { tls, ..Front::new(target(name)?.stored, Overwrites::Refused)? };
+        let unlocked = open.iter().filter(|(bucket, users)| !locked.contains(**bucket) && users.iter().all(|(request, _)| !refused.contains_key(&request.share.native_name)));
+        let opened = unlocked.map(|(bucket, _)| Ok((traefik::bucket_file(name, bucket), front.bucket(bucket)?))).collect::<Result<BTreeMap<_, _>, RouteError>>()?;
+        serving.install(&loaded, opened.iter().map(|(file, routes)| (file.as_str(), routes)), Lifecycle::START_TIMEOUT.into()).await?;
+        Ok(false)
+    }
+}
+
+// --- [PARTS]
 
 fn attributed<T>(outcomes: impl IntoIterator<Item = (Address, Result<T, DeploymentError>)>) -> (Vec<T>, Refusals) {
     outcomes.into_iter().partition_map(|(owner, outcome)| match outcome {
         Ok(value) => Either::Left(value),
         Err(error) => Either::Right((owner, error)),
     })
+}
+
+pub(crate) fn unmounted(step: &Step<'_, Infrastructure>, dependencies: &Dependencies) -> BTreeSet<Address> {
+    let is_unavailable = |volume: &Address| volume.kind() == Kind::Volume && matches!(step.earlier(volume), Some(Err(_)));
+    dependencies.links().iter().filter(|link| is_unavailable(&link.to)).map(|link| link.from.clone()).collect()
+}
+
+pub(crate) fn part(owner: &Address) -> Address { if owner.kind() == Kind::Instance { owner.child(Segment::Runtime) } else { owner.clone() } }
+pub(crate) fn settle(step: &Step<'_, Infrastructure>, owner: &Address, result: Result<(), DeploymentError>) { step.settle_part(&part(owner), result.map(|()| Outputs::default())); }
+
+pub(super) async fn assigned(
+    connection: &Client,
+    recorded: &Ports,
+    wanted: impl IntoIterator<Item = (Name, ListeningPort)>,
+    published: &BTreeSet<NonZero<u16>>,
+    refused: &BTreeSet<NonZero<u16>>,
+) -> Result<Ports, DeploymentError> {
+    let reserve = async |port: NonZero<u16>| match connection.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())).into()).await {
+        Err(SshError::Forward { .. }) => Ok(None),
+        reserved => reserved.map(Some),
+    };
+    let (assigned, reserved) = assign_ports(recorded, wanted, published, refused, lasting(&BTreeSet::new()), reserve).await?;
+    let closed = join_all(reserved.into_iter().map(Listener::close)).await;
+    DeploymentError::all(closed.into_iter().filter_map(Result::err).map(DeploymentError::from)).map(|()| assigned)
 }

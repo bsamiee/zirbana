@@ -1,26 +1,25 @@
-use core::{assert_matches, error::Error, str::FromStr};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use core::assert_matches;
+use core::error::Error;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Digest, Platform};
+use oci_spec::image::Platform;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Application, Build, BuildContext, BuildError, Capture, Content, Dockerfile, Ecosystem, EcosystemError, Files, Image, Offer, Variable, VariableError, VariableName, WorkingTree};
+use zirbana_build::{
+    Application, Build, BuildContext, BuildError, BuildInputs, Content, Dockerfile, Ecosystem, EcosystemError, Files, Image, Offer, Stages, Variable, VariableError, VariableName, WorkingTree,
+};
 use zirbana_registry::{Client, RegistryError, platforms::parse};
 
 use crate::{capture, shell, unasked};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Change = fn(Application) -> Image;
-
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn platform(name: &str) -> Platform { parse(name).unwrap_or_default() }
-fn one<K: FromStr + Ord>(name: &str, value: &str) -> BTreeMap<K, String> { name.parse().into_iter().map(|name| (name, value.to_owned())).collect() }
+fn shop() -> Application { Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. } }
 const fn image(application: Application) -> Image { Image { content: Content::Application(application), .. } }
 fn dockerfile(contexts: BTreeMap<String, BuildContext>) -> Image { Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), contexts, .. }), .. } }
 fn site() -> Content { Content::Files("site".into()) }
@@ -33,35 +32,21 @@ echo 'serve()' > server.js"#;
     shell(folder, &[SOURCE, committed].join("\n"), &[]).await.map(drop)
 }
 
-async fn captured(folder: &Path, change: impl Fn(Application) -> Image) -> Result<Capture, BuildError> {
-    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-    capture(folder, &change(application)).await
-}
-
-async fn digest(folder: &Path, change: Change) -> Result<Digest, BuildError> { Ok(captured(folder, change).await?.digest()) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CAPTURES]
 
 #[tokio::test]
 async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    let [folder, checkout, nested] = ["folder", "checkout", "parent/apps/lone"].map(|name| home.path().join(name));
-    for (place, commit) in [(&folder, ""), (&checkout, "git init -q; git add -A; git commit -qm own"), (&nested, "cd ../..; echo beside > notes.txt; git init -q; git add -A; git commit -qm parent")] {
-        source(place, commit).await?;
+    let (home, mut names) = (TempDir::new()?, HashSet::new());
+    for (place, commit) in
+        [("folder", ""), ("checkout", "git init -q; git add -A; git commit -qm own"), ("parent/apps/lone", "cd ../..; echo beside > notes.txt; git init -q; git add -A; git commit -qm parent")]
+    {
+        let folder = home.path().join(place);
+        source(&folder, commit).await?;
+        names.insert(capture(&folder, &image(shop())).await?.digest());
     }
-    let first = digest(&folder, image).await?;
-    assert_eq!([digest(&checkout, image).await?, digest(&nested, image).await?], [first.clone(), first.clone()], "a checkout, and a folder of a larger one");
-    shell(&folder, "chmod +x server.js", &[]).await?;
-    assert_ne!(digest(&folder, image).await?, first, "the mode of a file is an input");
-    let served: Change = |_| Image { content: site(), .. };
-    shell(&folder, "mkdir site; echo first > site/index.html", &[]).await?;
-    let before = digest(&folder, served).await?;
-    shell(&folder, "echo elsewhere > notes.txt", &[]).await?;
-    assert_eq!(digest(&folder, served).await?, before, "a file outside the folder that is built");
-    shell(&folder, "echo other > site/index.html", &[]).await?;
-    assert_ne!(digest(&folder, served).await?, before, "the content of a file is an input");
+    assert_eq!(names.len(), 1, "a folder, a checkout and a folder of a larger one: {names:?}");
     Ok(())
 }
 
@@ -69,16 +54,16 @@ async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Re
 async fn an_image_has_a_name_for_its_capture_and_each_set_of_platforms() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     source(home.path(), "").await?;
-    let (capture, repository) = (captured(home.path(), image).await?, "registry.example/shop".parse::<Reference>()?);
-    let name = |platforms: NEVec<Platform>| capture.reference(&repository, &platforms, None).whole();
+    let (capture, repository) = (capture(home.path(), &image(shop())).await?, "registry.example/shop".parse::<Reference>()?);
+    let inputs = BuildInputs { capture: capture.digest(), .. };
+    let name = |platforms: NEVec<Platform>| inputs.reference(&repository, &platforms).whole();
     let [amd64, arm64] = ["linux/amd64", "linux/arm64"].map(platform);
-    let (mut windows, mut later) = (platform("windows/amd64"), platform("windows/amd64"));
-    windows.set_os_version(Some("10.0.20348.1".to_owned()));
-    later.set_os_version(Some("10.0.20348.1".to_owned())).set_os_features(Some(vec!["win32k".to_owned()]));
-
     assert_eq!(name(nev![amd64.clone()]), format!("registry.example/shop:{}-linux-amd64", capture.digest().digest()));
     let both = name(nev![amd64.clone(), arm64.clone()]);
     assert_eq!(name(nev![platform("linux/arm64/v8"), amd64.clone(), arm64.clone()]), both, "in another order and spelling");
+    let (mut windows, mut later) = (platform("windows/amd64"), platform("windows/amd64"));
+    windows.set_os_version(Some("10.0.20348.1".to_owned()));
+    later.set_os_version(Some("10.0.20348.1".to_owned())).set_os_features(Some(vec!["win32k".to_owned()]));
     let sets = [nev![amd64.clone()], nev![arm64], nev![platform("linux/amd64/v3")], nev![windows.clone()], nev![later.clone()], nev![windows, later], nev![amd64, platform("linux/arm/v6")]];
     let names = sets.map(name).into_iter().chain([both]).collect::<BTreeSet<_>>();
     assert_eq!(names.len(), 8, "{names:?}");
@@ -87,49 +72,22 @@ async fn an_image_has_a_name_for_its_capture_and_each_set_of_platforms() -> Resu
 
 #[tokio::test]
 async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<(), Box<dyn Error>> {
-    let changes: [(&str, Change); 6] = [
+    let changes: [(&str, fn(Application) -> Image); 6] = [
         ("nothing", image),
-        ("generated file", |application| Image { generated: one("zirbana/resources.js", "1"), ..image(application) }),
+        ("generated file", |application| Image { generated: [("zirbana/resources.js".to_owned(), "1".to_owned())].into(), ..image(application) }),
         ("command", |application| image(Application { command: Some(nev!["true".to_owned()]), ..application })),
         ("secret", |application| image(Application { variables: "TOKEN".parse().into_iter().map(|name| (name, Variable::Secret)).collect(), ..application })),
         ("cache", |application| image(Application { cache: vec!["dist".into()], ..application })),
-        ("project of a cache", |application| image(Application { project: "other".to_owned(), cache: vec!["dist".into()], ..application })),
+        ("cache of another project", |application| image(Application { project: "other".to_owned(), cache: vec!["dist".into()], ..application })),
     ];
     let home = TempDir::new()?;
     source(home.path(), "").await?;
     let working = WorkingTree::read(home.path(), None).await?;
     let mut named = HashMap::new();
     for (input, change) in changes {
-        let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-        let capture = working.capture(&change(application), unasked).await?;
+        let capture = working.capture(&change(shop()), unasked).await?;
         assert_eq!(named.insert(capture.digest(), input), None, "`{input}` has the name of another build");
     }
-    Ok(())
-}
-
-#[rstest]
-#[case::nobody_set_it(None, |failure: &VariableError| matches!(failure, VariableError::Unset { .. }))]
-#[case::no_text(Some(vec![0xFE, 0xFF]), |failure: &VariableError| matches!(failure, VariableError::Encoding { .. }))]
-#[tokio::test]
-async fn a_secret_no_generated_step_can_read_is_refused_before_a_builder_is_asked(#[case] value: Option<Vec<u8>>, #[case] is_refusal: fn(&VariableError) -> bool) -> Result<(), Box<dyn Error>> {
-    let (home, secret, registry) = (TempDir::new()?, "TOKEN".parse::<VariableName>()?, Client::default());
-    source(home.path(), "").await?;
-    let capture = captured(home.path(), |application| image(Application { variables: [(secret.clone(), Variable::Secret)].into(), ..application })).await?;
-    let secrets = value.into_iter().map(|value| (secret.clone(), value.into())).collect();
-    let build = Build { builders: &[], registry: &registry, secrets: &secrets, .. };
-    let refused = capture.files(&platform("linux/amd64"), Files::Stage, &build, tokio::io::sink()).await;
-    assert_matches!(refused, Err(BuildError::Variable(failure)) if is_refusal(&failure));
-    Ok(())
-}
-
-#[rstest]
-#[case::cache(|application: Application| image(Application { cache: vec!["../x".into()], ..application }))]
-#[case::generated_file(|application: Application| Image { generated: one("../x", ""), ..image(application) })]
-#[tokio::test]
-async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change: Change) -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    source(home.path(), "").await?;
-    assert_matches!(captured(home.path(), change).await, Err(BuildError::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../x"));
     Ok(())
 }
 
@@ -178,7 +136,7 @@ echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.ya
     let home = TempDir::new()?;
     source(home.path(), MEMBER).await?;
     let inputs = input.map(|input| BTreeSet::from([PathBuf::from(input)]));
-    let image = image(Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, command, inputs, .. });
+    let image = image(Application { command, inputs, ..shop() });
     let before = capture(home.path(), &image).await?;
     fs_err::write(home.path().join(edited), "edited")?;
     let after = capture(home.path(), &image).await?;
@@ -189,20 +147,21 @@ echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.ya
 // --- [CONTEXTS]
 
 #[rstest]
-#[case::folder("shared/word.txt", true)]
-#[case::file_a_folder_ignores("shared/run.log", false)]
-#[case::app("site/index.html", true)]
-#[case::file_beside_them("notes.txt", false)]
+#[case::folder("echo edited > shared/word.txt", true)]
+#[case::file_a_folder_ignores("echo edited > shared/run.log", false)]
+#[case::app("echo edited > site/index.html", true)]
+#[case::mode_of_a_file("chmod +x site/index.html", true)]
+#[case::file_beside_them("echo edited > notes.txt", false)]
 #[tokio::test]
-async fn a_dockerfile_is_named_by_the_files_its_contexts_hold(#[case] edited: &str, #[case] is_input: bool) -> Result<(), Box<dyn Error>> {
+async fn a_dockerfile_is_named_by_the_files_its_contexts_hold(#[case] edit: &str, #[case] is_input: bool) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     shell(home.path(), "mkdir shared site; echo '*.log' > shared/.dockerignore; echo page > site/index.html; echo 'FROM scratch' > Dockerfile; echo '*' > .dockerignore", &[]).await?;
     let app = BuildContext::App(Box::new(Image { content: site(), .. }));
     let image = dockerfile([("shared".to_owned(), BuildContext::Folder("shared".into())), ("site".to_owned(), app)].into());
-    let digest = async || Ok::<_, BuildError>(captured(home.path(), |_| image.clone()).await?.digest());
+    let digest = async || Ok::<_, BuildError>(capture(home.path(), &image).await?.digest());
     let before = digest().await?;
-    fs_err::write(home.path().join(edited), "edited")?;
-    assert_eq!(digest().await? != before, is_input, "`{edited}`");
+    shell(home.path(), edit, &[]).await?;
+    assert_eq!(digest().await? != before, is_input, "`{edit}`");
     Ok(())
 }
 
@@ -213,7 +172,7 @@ async fn a_context_takes_the_place_of_an_image_under_each_name_of_that_image() -
     let mut digests = Vec::new();
     for name in ["node", "node:latest", "docker.io/library/node:latest", "node:24"] {
         let image = dockerfile([(name.to_owned(), BuildContext::Folder("shared".into()))].into());
-        digests.push(captured(home.path(), |_| image.clone()).await?.digest());
+        digests.push(capture(home.path(), &image).await?.digest());
     }
     let [short, tagged, whole, other] = digests.as_array::<4>().ok_or("four digests")?;
     assert_eq!([tagged, whole], [short; 2]);
@@ -240,9 +199,14 @@ async fn a_platform_goes_to_the_builder_that_runs_it_best(
     let home = TempDir::new()?;
     shell(home.path(), "mkdir site; echo page > site/index.html; echo 'FROM scratch' > Dockerfile", &[]).await?;
     let image = if cross_compiles { Image { content: site(), .. } } else { dockerfile(BTreeMap::new()) };
-    let capture = captured(home.path(), |_| image.clone()).await?;
-    let offers = builders.iter().map(|&(name, native, emulated)| (name, [Offer { native: platform(native), emulated: emulated.into_iter().map(platform).collect() }])).collect::<Vec<_>>();
-    assert_eq!(capture.select(&platform(wanted), offers.iter().map(|(name, offers)| (*name, offers.as_slice()))), selected);
+    let capture = capture(home.path(), &image).await?;
+    let offers = builders.iter().map(|&(name, native, emulated)| (name, Offer { native: platform(native), emulated: emulated.into_iter().map(platform).collect() })).collect::<Vec<_>>();
+    let builder = match capture.select(&platform(wanted), offers.iter().map(|(name, offer)| (*name, offer))) {
+        Ok(builder) => Some(builder),
+        Err(BuildError::Unoffered { .. }) => None,
+        Err(failure) => return Err(failure.into()),
+    };
+    assert_eq!(builder, selected);
     Ok(())
 }
 
@@ -276,7 +240,7 @@ async fn a_platform_goes_to_the_builder_that_runs_it_best(
 async fn a_plan_without_a_builder_says_which_input_only_a_builder_can_resolve(#[case] text: &str, #[case] unresolved: Option<&str>) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     fs_err::write(home.path().join("Dockerfile"), text)?;
-    let capture = captured(home.path(), |_| dockerfile([("shared".to_owned(), BuildContext::Folder("./".into()))].into())).await?;
+    let capture = capture(home.path(), &dockerfile([("docker.io/library/shared:latest".to_owned(), BuildContext::Folder("./".into()))].into())).await?;
     let answer = match capture.sources(&nev![platform("linux/amd64")], &Build { builders: &[], registry: &Client::default(), .. }).await {
         Err(BuildError::Unresolved { input }) => Err(input),
         Err(failure) => return Err(failure.into()),
@@ -292,9 +256,48 @@ async fn a_frontend_or_a_stage_that_cannot_exist_is_refused_by_name() -> Result<
     let sources = async |text: &str, target: Option<&str>| {
         fs_err::write(home.path().join("Dockerfile"), text)?;
         let image = Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), target: target.map(str::to_owned), .. }), .. };
-        captured(home.path(), |_| image.clone()).await?.sources(&nev![platform("linux/amd64")], &Build { builders: &[], registry: &registry, .. }).await
+        capture(home.path(), &image).await?.sources(&nev![platform("linux/amd64")], &Build { builders: &[], registry: &registry, .. }).await
     };
     assert_matches!(sources("# syntax=$SYNTAX\nFROM scratch\n", None).await, Err(BuildError::Registry(RegistryError::Reference { image, .. })) if image == "$SYNTAX");
     assert_matches!(sources("FROM scratch AS build\n", Some("server")).await, Err(BuildError::Ecosystem(EcosystemError::Malformed { source, .. })) if source.to_string().contains("server"));
+    Ok(())
+}
+
+// --- [REFUSALS]
+
+#[rstest]
+#[case::nobody_set_it(None, |failure: &VariableError| matches!(failure, VariableError::Unset { .. }))]
+#[case::no_text(Some(vec![0xFE, 0xFF]), |failure: &VariableError| matches!(failure, VariableError::Encoding { .. }))]
+#[tokio::test]
+async fn a_secret_no_generated_step_can_read_is_refused_before_a_builder_is_asked(#[case] value: Option<Vec<u8>>, #[case] is_refusal: fn(&VariableError) -> bool) -> Result<(), Box<dyn Error>> {
+    let (home, secret, registry) = (TempDir::new()?, "TOKEN".parse::<VariableName>()?, Client::default());
+    source(home.path(), "").await?;
+    let capture = capture(home.path(), &image(Application { variables: [(secret.clone(), Variable::Secret)].into(), ..shop() })).await?;
+    let secrets = value.into_iter().map(|value| (secret.clone(), value.into())).collect();
+    let build = Build { builders: &[], registry: &registry, secrets: &secrets, .. };
+    let refused = capture.files(&platform("linux/amd64"), Files::Stage, &build, tokio::io::sink()).await;
+    assert_matches!(refused, Err(BuildError::Variable(failure)) if is_refusal(&failure));
+    Ok(())
+}
+
+#[rstest]
+#[case::cache(Image { content: Content::Application(Application { cache: vec!["../x".into()], ..shop() }), .. })]
+#[case::generated_file(Image { generated: [("../x".to_owned(), String::new())].into(), ..image(shop()) })]
+#[case::served_folder(Image { content: Content::Files("../x".into()), .. })]
+#[tokio::test]
+async fn a_path_outside_the_repository_is_refused(#[case] image: Image) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    source(home.path(), "").await?;
+    assert_matches!(capture(home.path(), &image).await, Err(BuildError::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../x"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn system_packages_are_refused_for_a_file_server_that_cannot_install_them() -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    source(home.path(), "").await?;
+    let packages = Stages { builder: BTreeSet::new(), runtime: ["curl".to_owned()].into() };
+    let refused = capture(home.path(), &image(Application { static_files: Some("dist".into()), packages, ..shop() })).await;
+    assert_matches!(refused, Err(BuildError::Ecosystem(EcosystemError::StaticPackages)));
     Ok(())
 }

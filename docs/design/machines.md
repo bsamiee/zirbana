@@ -4,7 +4,7 @@ Machines are Linux servers that run Docker workloads and native services. The en
 
 ## [01]-[DECLARATION]
 
-For a server you operate, write `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Put `user` and `port` inside `ssh`. The defaults are `root` and 22. A non-root login needs passwordless `sudo`. When a name has more than one address, the engine tries the next after 250 ms and keeps the first connection.
+For a server you operate, write `machine('web', ssh('203.0.113.7', { user: 'deploy' }))`. Put `user` and `port` inside `ssh`. The defaults are `root` and 22. A non-root login needs passwordless `sudo`. When a name has more than one address, the engine tries the next after 250 ms and keeps the first connection.
 
 For a provider machine, put the login in `connection` on `machine`. Choose one way to acquire the server.
 
@@ -13,7 +13,7 @@ For a provider machine, put the login in `connection` on `machine`. Choose one w
 - Give `machine` an `adopt` ID to take over management. The first apply can stop the server to resize it
 - Omit both launch settings and native ID to price the offering without ordering
 
-State `site` where a building, a room or a rack fails as a whole: `machine('a', ssh({ host: 'a.internal' }), { site: 'vienna' })`. Machines with the same `site` count as one place, whatever their supplier. Without it, the zone of the supplier counts, or its region or data center where it names no zones. Over SSH the place stays unknown. A plan then says which copies one loss could take together, and also when the loss of one place would end the quorum of a K3s cluster.
+State `site` where a building, a room or a rack fails as a whole: `machine('a', ssh('a.internal'), { site: 'vienna' })`. Machines with the same `site` count as one place, whatever their supplier. Without it, the zone of the supplier counts, or its region or data center where it names no zones. Over SSH the place stays unknown. A plan then says which copies one loss could take together, and also when the loss of one place would end the quorum of a K3s cluster.
 
 Both `ssh` and `existing` allow [changes inside the host](#03-host_changes). To enroll a running server separately from deployment, run `zirbana state adopt production machine:web`. This records its SSH host key. For a provider server it also acquires the native ID according to `existing` or `adopt`.
 
@@ -54,7 +54,7 @@ New servers get `connection.user` as a login with your key, `sudo` and no passwo
 
 On `machine`, set `boot: { size: '80 GiB' }` for a new AWS, Azure, Google Cloud or Incus server. Add `boot.kind` for a provider disk type. AWS and Google Cloud accept provisioned rates where supported. Azure derives them from the type. Incus uses the storage pool's type. DigitalOcean and Hostinger set the boot disk from the plan.
 
-Plans check the order of each new server by the rules of its supplier, such as a missing subnet at AWS, and refuse it before anything is bought. Networks and subnets that the same plan orders count as present there. Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`, as do adopted zones, buckets at an account, addresses, snapshots, images, NAT gateways and [some disks](#05-disks_and_addresses). The last line of a plan names them. Networks, routes, peerings and tunnels cost nothing by themselves.
+Plans check the order of each new server by the rules of its supplier, such as a missing subnet at AWS, a login as `root` at DigitalOcean or another one at Hostinger, and refuse it before anything is bought. Networks and subnets that the same plan orders count as present there. Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`, as do adopted zones, buckets at an account, addresses, snapshots, images, NAT gateways and [some disks](#05-disks_and_addresses). The last line of a plan names them. Networks, routes, peerings and tunnels cost nothing by themselves.
 
 AWS, Azure and Google Cloud bill the boot disk and the public address beside the server, and the plan shows them with it. Without `boot` the disk takes the size of its image. Without `boot.kind` it has the kind its supplier picks for the size of the server. State `boot.kind` at Azure for a size without premium storage, whose kind Azure does not name. Allow for traffic beyond these prices.
 
@@ -119,7 +119,7 @@ Put `upkeep` on a machine and `maintenance` on its environment. Here `apply` ins
 ```ts
 import { environment, machine, ssh } from 'zirbana';
 
-const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }), {
+const web = machine('web', ssh('203.0.113.7', { user: 'deploy' }), {
     upkeep: {
         packages: ['ca-certificates'],
         files: { '/etc/motd': { content: 'Production\n' } },
@@ -253,7 +253,7 @@ export default backend('shop', shop, environment('production', web, storage, dat
 
 `on` selects the machine, account and location. Where the offering omits the AWS or Azure zone or DigitalOcean region, the order of an attached disk waits for the machine's observed location. So does an attached address at DigitalOcean, and one with IPv6 at Google Cloud waits for the subnet of its machine. Plans refuse an order that breaks a rule of its supplier, such as an image of a running server. A new disk needs a size. Increase it to grow the disk and any declared filesystem. A disk cannot shrink or change type.
 
-At AWS, Azure and Google Cloud, pass a type such as `diskKind('io2', { iops: 4000 })` to `disk`. Some types also take `throughput`. Defaults are `gp3`, `Standard_LRS` and `pd-standard` respectively.
+At AWS, Azure and Google Cloud, pass a type such as `diskKind('io2', { iops: 4000 })` to `disk`. Some types also take `throughput`. Defaults are `gp3`, `Standard_LRS` and `pd-standard` respectively. `slot` is the device name to attach at, or a LUN at Azure. `placement` names another resource group at Azure or storage pool at Incus than the machine has.
 
 Disk prices cover the capacity and the IOPS and throughput beyond those that come free. Requests to a disk can cost extra. Incus disks give `cost: unknown`, as do `io1`, `io2`, `pd-extreme` and `UltraSSD_LRS` without rates in the declaration. So do `gp3a` and `io2a`, which AWS bills for the data they store.
 
@@ -504,7 +504,7 @@ Once a machine is lost, a [controller](releases.md#041-controllers) works throug
 
 Copies that find no place at the first try, or whose app is being changed, are tried again every ten seconds while the machine is away, also while its supplier starts the server.
 
-Workloads that do not start there keep no machine from returning. They get no requests, and the machine serves with the others. The change stays open until they run or a newer one takes its place, and `machine status` names them. Copies have `keep.ready.within` to get ready. What failed is tried again after as long as the return has lasted by then, at most five minutes, and at once when you repeat `machine return`. No other host is updated meanwhile.
+Workloads that do not start there keep no machine from returning. They get no requests, and the machine serves with the others. The change stays open until they run or a newer one takes its place, and `machine status` names them. Copies have `keep.startTimeout` to get ready. What failed is tried again after as long as the return has lasted by then, at most five minutes, and at once when you repeat `machine return`. No other host is updated meanwhile.
 
 If the machine was being drained or retired when it was lost, that goes on once it is back, and no visitor is led to it in between.
 
@@ -586,17 +586,16 @@ Keep each service's address, engine and any surviving container in place. For a 
 
 ## [08]-[RETIREMENT]
 
-Ordered or adopted servers stay billable after their declarations leave. To retire the current server, replace its declaration with `retireMachine` using its original name, provider, credential prefix, location and native ID. Here `former` identifies the machine to retire. Only `web-2` joins the environment.
+Ordered or adopted servers stay billable after their declarations leave. To retire the current server, replace its declaration with `retireMachine` and the address of the machine. The environment has a record of the server, its supplier and its native ID. Here only `web-2` joins the environment.
 
 ```ts
 import { environment, machine, retireMachine } from 'zirbana';
 import { digitalocean } from 'zirbana/digitalocean';
 
-const size = { region: 'fra1', size: 's-1vcpu-1gb' };
-const former = machine('web', digitalocean.droplet(size));
-const web = machine('web-2', digitalocean.droplet({ ...size, launch: { image: 'debian-13-x64' } }), { connection: { user: 'deploy' } });
+const offer = digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', launch: { image: 'debian-13-x64' } });
+const web = machine('web-2', offer, { connection: { user: 'deploy' } });
 
-export const production = environment('production', web, retireMachine(former, digitalocean.droplet(size), '481516234', { storage: 'delete' }));
+export const production = environment('production', web, retireMachine('machine:web', { storage: 'delete' }));
 ```
 
 Move retained data and apply the new placement first. Review `zirbana destroy production` for the server and the disks it will erase or leave. Add `--apply` to retire it.
@@ -606,7 +605,7 @@ Move retained data and apply the new placement first. Review `zirbana destroy pr
 - EC2 Spot and instance-store servers, and Azure servers with an ephemeral boot disk, use the supplier's direct removal operation
 - End an EC2 fleet or Auto Scaling group before retiring a member to prevent an automatic replacement
 - Active workloads or routes block retirement. `storage: 'delete'` also refuses any retained volume on the server
-- Hostinger servers lose their renewal, and run with their disk until the paid term ends. The environment forgets them at once
+- Hostinger servers run with their disk until the paid term ends. The environment forgets them once their subscription renews no more
 
 When `destroy` lists a separate [failed order](releases.md#07-removal), `--delete machine:web/order:<uuid>` selects that request and leaves the current server in place. Removal deletes the failed server's boot disk, including any data on it. Separate data disks stay.
 

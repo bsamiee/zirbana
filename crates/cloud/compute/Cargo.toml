@@ -24,7 +24,7 @@ aws = ["dep:aws-sdk-ec2", "dep:aws-smithy-types", "dep:aws-smithy-types-convert"
 azure = ["dep:azure_core", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:serde_with", "zirbana-costs/digitalocean"]
 google = ["dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-oslogin-common", "dep:google-cloud-oslogin-v1", "dep:google-cloud-wkt", "zirbana-accounts/google-compute", "zirbana-accounts/google-quotas", "zirbana-costs/google"]
-hostinger = ["dep:serde_with"]
+hostinger = ["dep:serde_with", "zirbana-costs/hostinger"]
 incus = ["dep:base64", "dep:sha2"]
 
 [dependencies]

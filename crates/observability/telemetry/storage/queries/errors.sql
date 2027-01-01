@@ -1,21 +1,14 @@
-WITH selected AS (
-    SELECT error.id, error.at, error.name, error.message, error.exception, thrown.kind, thrown.function, thrown.file, thrown.frame, ifnull(thrown.first, error.at) AS first,
-           thrown.deployment AS first_deployment, record.batch, record.severity, record.trace, record.attributes AS resource, record.namespace, record.environment, record.checkout,
-           record.session, record.service, record.process, record.container, record.instance, record.host, record.version, record.deployment,
-           ifnull(record.deployment = ?1 ->> 'deployment', ?1 ->> 'deployment' IS NULL) AS is_current, record.deployment IS ?1 ->> 'baseline' AS is_earlier
-    FROM telemetry_error AS error JOIN telemetry_latest AS record ON record.id = error.record LEFT JOIN telemetry_exception AS thrown ON thrown.id = error.exception
-    WHERE error.at BETWEEN ?1 ->> 'since' AND ?1 ->> 'until' AND record.batch > ?1 ->> 'after' AND record.resource IN (SELECT value FROM json_each(?1, '$.resources'))
-        AND ifnull(record.trace = unhex(?1 ->> 'trace', '-'), ?1 ->> 'trace' IS NULL) AND ifnull(record.severity >= ?2, ?2 IS NULL)
-        AND (?1 ->> 'route' IS NULL OR ?1 ->> 'route' IN (record.path, record.address))
-        AND (?1 ->> 'contains' IS NULL OR record.id IN (
-            SELECT rowid FROM telemetry_text WHERE telemetry_text MATCH 'text : "' || replace(?1 ->> 'contains', '"', '""') || '" *'
-        ))
-), ranked AS (
-    SELECT *, row_number() OVER (PARTITION BY ifnull(exception, -id), is_current ORDER BY at DESC, trace DESC, id DESC) AS rank,
-           first_value(trace) OVER (PARTITION BY ifnull(exception, -id), is_current ORDER BY trace IS NULL, at DESC, id DESC) AS traced,
-           count(*) FILTER (WHERE is_current AND severity IS NULL) OVER whole AS span_events, count(severity) FILTER (WHERE is_current) OVER whole AS log_records,
-           iif(exception IS NULL OR ?1 ->> 'baseline' IS NULL, NULL, count(*) FILTER (WHERE is_earlier) OVER whole) AS baseline
-    FROM selected WINDOW whole AS (PARTITION BY ifnull(exception, -id))
+with selected as (
+    select batch, position, severity, trace, attributes, error.value ->> 'at' as at, error.value ->> 'name' as name, error.value -> 'exception' as exception, error.value ->> 'identity' as identity,
+           thrown.first, thrown.deployment as first_deployment, ifnull(error.value ->> 'identity', json_array(batch, position, error.key)) as failure,
+           attributes ->> 'deployment.id' is ifnull(?1 ->> 'deployment', attributes ->> 'deployment.id') as is_current, attributes ->> 'deployment.id' is ?1 ->> 'baseline' as is_earlier
+    from telemetry_latest cross join jsonb_each(errors) as error left join telemetry_exception as thrown on thrown.id = error.value ->> 'identity'
+    where errors is not null and errors ->> '$[#-1].at' >= ?1 ->> 'since' and at between ?1 ->> 'since' and ?1 ->> 'until' and batch > ?1 ->> 'after'
+        and resource in (select value from json_each(?1, '$.resources')) and trace is ifnull(unhex(?1 ->> 'trace', '-'), trace) and ifnull(severity >= ?2, ?2 is null)
+        and (?1 ->> 'route' is null or ?1 ->> 'route' in (route, address)) and (?3 is null or (batch, position) in (select batch, position from telemetry_passage where words match ?3))
 )
-SELECT *, at AS last, nullif(lower(hex(traced)), '') AS latest_trace, count(*) OVER () AS total
-FROM ranked WHERE is_current AND rank = 1 ORDER BY at DESC, id DESC LIMIT ?1 ->> 'limit'
+select batch, severity, attributes as resource, name, exception, ifnull(first, at) as first, first_deployment,
+       max(at) filter (where is_current) as last, count(*) filter (where is_current and severity is null) as span_events, count(severity) filter (where is_current) as log_records,
+       iif(identity is not null and ?1 ->> 'baseline' is not null, count(*) filter (where is_earlier)) as baseline,
+       json_group_array(lower(hex(trace)) order by at desc) filter (where is_current and trace is not null) ->> 0 as latest_trace, count(*) over () as total
+from selected group by failure having last is not null order by last desc, batch desc, position desc, failure limit ?1 ->> 'limit'

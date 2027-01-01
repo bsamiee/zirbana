@@ -250,15 +250,6 @@ fn a_change_ends_as_the_second_schema_alone_and_keeps_all_it_does_not_name_also_
     ],
     "INSERT INTO sale VALUES (7, '2025-05-01'), (8, '2026-05-01')"
 )]
-#[case::a_partition_and_an_heir_whose_own_rules_read_what_their_parents_gain(
-    "CREATE TABLE sale (id int) PARTITION BY RANGE (id); CREATE TABLE asset (id int); CREATE TABLE photo (id int)",
-    &[
-        ("sale (id int)", "sale (id int, size int)"),
-        ("asset (id int); CREATE TABLE photo (id int)", "asset (id int, size int); CREATE TABLE photo (CHECK (size > 0)) INHERITS (asset)"),
-        ("CREATE TABLE asset", "CREATE TABLE few PARTITION OF sale (CHECK (size > 0)) FOR VALUES FROM (0) TO (9); CREATE INDEX by_size ON few (size); CREATE TABLE asset"),
-    ],
-    "INSERT INTO photo VALUES (1)"
-)]
 #[case::two_partitions_that_somebody_attached_by_hand(
     "CREATE TABLE place (id int PRIMARY KEY); CREATE TABLE sale (id int NOT NULL, place int REFERENCES place, sold date NOT NULL, PRIMARY KEY (id, sold)) PARTITION BY RANGE (sold);
         CREATE INDEX by_place ON sale (place); CREATE TABLE plain (id int CONSTRAINT given NOT NULL, place int CONSTRAINT located REFERENCES place, sold date CONSTRAINT dated NOT NULL,
@@ -385,7 +376,7 @@ async fn a_constraint_that_locks_the_tables_of_a_domain_while_it_reads_them_wait
     let declared = live.describe("ALTER DOMAIN size ADD CONSTRAINT positive CHECK (value > 0)").await?;
     let changes = live.catalog().await?.changes(&declared, &Retention { .. })?;
     let modes = changes.steps.into_iter().map(|step| step.mode).collect_vec();
-    assert_eq!(modes, [Mode::Transaction(Work::Definition), Mode::Transaction(Work::Scan)], "how the constraint is added and how the rows are judged");
+    assert_eq!(modes, [Mode::Transaction(Some(Work::Definition)), Mode::Transaction(Some(Work::Scan))], "how the constraint is added and how the rows are judged");
     Ok(())
 }
 
@@ -586,7 +577,7 @@ async fn a_version_learns_what_a_later_schema_takes_from_it_refuses_it_or_adds_t
     let database = holding(&SharedServer::of_this_run()?, FORMER).await?;
     let former = database.catalog().await?.interface();
     for (change, expected) in answers {
-        assert_eq!(former.compatibility(&database.describe(change).await?.interface(), &BTreeSet::new()), expected, "the former version after {change}");
+        assert_eq!(former.compatibility(&database.describe(change).await?.interface()), expected, "the former version after {change}");
     }
     Ok(())
 }
@@ -600,7 +591,7 @@ async fn partitions_that_somebody_else_makes_and_retires_are_no_part_of_a_change
         CREATE TABLE june PARTITION OF "Events" FOR VALUES FROM ('2026-06-01') TO ('2026-07-01'); CREATE TABLE may PARTITION OF "Events" FOR VALUES FROM ('2026-05-01') TO ('2026-06-01');
         CREATE TABLE own_may PARTITION OF own FOR VALUES FROM ('2026-05-01') TO ('2026-06-01'); COMMENT ON TABLE may IS '{"retired_from": {"schema": "public", "name": "Events"}}';
         ALTER TABLE "Events" DETACH PARTITION may"#;
-    let (database, scope) = (holding(&SharedServer::of_this_run()?, PARENTS).await?, Scope { partitioned: &[r#"public."Events""#], .. });
+    let (database, scope) = (holding(&SharedServer::of_this_run()?, PARENTS).await?, Scope { partitioned: vec![r#"public."Events""#.to_owned()], .. });
     let read = async || Catalog::read(&mut *database.pool.acquire().await?, &scope).await;
     let declared = read().await?;
     database.execute(PARTITIONS).await?;

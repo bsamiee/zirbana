@@ -1,9 +1,8 @@
-use core::error;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use aws_sdk_sts::config::{Region, endpoint::EndpointFuture};
-use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_sts::error::SdkError;
 use aws_smithy_async::future::pagination_stream::PaginationStream;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
@@ -15,7 +14,7 @@ use reqwest::Url;
 #[cfg(feature = "aws-secrets")]
 use secrecy::SecretSlice;
 
-use crate::aws_sdk;
+use crate::aws_sdk::{self, OperationError};
 use crate::errors::{ProviderError, Refusal, causes, is_unconnected, present};
 use crate::http::{Cache, reachability, record_reachable, record_unreachable};
 use crate::operations::{Operation, Progress};
@@ -48,15 +47,6 @@ impl Account {
     pub fn new(config: &SdkConfig, location: Location) -> Self {
         let config = regional(config, &location).http_client(config.http_client().unwrap_or_else(transport)).build();
         Self { config, location, login: Ok(Login::Machine), cache: Cache::default() }
-    }
-
-    pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> Self {
-        let login = match credential {
-            Credential::Key(key) => key.login(),
-            Credential::Environment => Ok(Login::Machine),
-            Credential::WebIdentity { .. } | Credential::AssumeRole { .. } => Err(Refusal::Unsupported("its login takes on a role. Supply an access key, or give the role to the machine")),
-        };
-        Self { login, ..Self::new(&connect(credential, region).await, Location { region: region.map(str::to_owned), zone: None }) }
     }
 
     pub const fn config(&self) -> &SdkConfig { &self.config }
@@ -121,13 +111,11 @@ impl HttpConnector for ReachabilityConnector {
 // --- [ACCOUNTS]
 
 #[cfg(feature = "aws-secrets")]
-pub async fn secret(config: &SdkConfig, name: &str, stage: Option<&str>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
+pub async fn secret(config: &SdkConfig, name: &str, stage: Option<&str>) -> Result<crate::SecretVersion<SecretSlice<u8>>, ProviderError> {
     let request = aws_sdk_secretsmanager::Client::new(config).get_secret_value().secret_id(name).set_version_stage(stage.map(str::to_owned));
-    let found = present(request.send().await.map_err(read_error))?.map(|found| {
-        let value = found.secret_string.map(String::into_bytes).or_else(|| found.secret_binary.map(aws_smithy_types::Blob::into_inner));
-        crate::SecretVersion::of(PROVIDER, name, value.map(SecretSlice::from), found.version_id)
-    });
-    found.transpose()
+    let found = request.send().await.map_err(read_error)?;
+    let value = found.secret_string.map(String::into_bytes).or_else(|| found.secret_binary.map(aws_smithy_types::Blob::into_inner));
+    crate::SecretVersion::of(PROVIDER, name, value.map(SecretSlice::from), found.version_id)
 }
 
 fn transport() -> SharedHttpClient {
@@ -173,22 +161,13 @@ fn resolved(endpoint: EndpointFuture<'_>) -> Option<Endpoint> { endpoint.now_or_
 
 pub fn submitted(change: &aws_sdk_route53::types::ChangeInfo) -> Operation { Operation::new(change.id()) }
 
-pub fn items<T, E>(pages: PaginationStream<Result<T, SdkError<E>>>) -> impl Stream<Item = Result<T, ProviderError>>
-where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    pages.into_stream_03x().map_err(read_error)
-}
+pub fn items<T, E: OperationError>(pages: PaginationStream<Result<T, SdkError<E>>>) -> impl Stream<Item = Result<T, ProviderError>> { pages.into_stream_03x().map_err(read_error) }
 
-pub fn read_error<E>(source: SdkError<E>) -> ProviderError
-where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    aws_sdk::read_error(PROVIDER)(source)
-}
+pub fn read_error<E: OperationError>(source: SdkError<E>) -> ProviderError { aws_sdk::read_error(PROVIDER)(source) }
 
-pub fn write_error<E>(source: SdkError<E>) -> ProviderError
-where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    aws_sdk::write_error(PROVIDER)(source)
-}
+pub fn write_error<E: OperationError>(source: SdkError<E>) -> ProviderError { aws_sdk::write_error(PROVIDER)(source) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use credentials::answer;
-pub use credentials::{Credential, connect};
+pub use credentials::Credential;
+pub(crate) use credentials::role_status;

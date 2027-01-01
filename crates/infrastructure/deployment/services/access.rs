@@ -21,7 +21,7 @@ use crate::machines::hosts;
 use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::state::logins::{Credential, Login, PasswordLogin};
-use crate::state::record::{Engine, Instance, Location, Member, MemberRecord};
+use crate::state::record::{Instance, Location, Member, MemberRecord};
 use crate::state::release::Replica;
 use crate::state::renames::{archive_owners, conflict};
 use crate::state::volumes::{MountPoint, StoredVolume, VolumeKey, VolumeSource, created};
@@ -40,17 +40,15 @@ pub(super) struct Access {
 
 impl Access {
     pub(super) fn restore(self, instance: &mut Instance, location: Location) {
-        let Instance { administrator, encryption_key, member_logins, mut logins, ownership, members, .. } = self.instance;
+        let Instance { administrator, encryption_key, member_logins, mut logins, cluster, members, .. } = self.instance;
         let server = instance.members.entry(location).or_default();
         server.slot = server.slot.take().or_else(|| members.into_values().next()?.slot);
         instance.administrator = instance.administrator.take().or(administrator);
         instance.encryption_key = instance.encryption_key.take().or(encryption_key);
         instance.member_logins = instance.member_logins.take().or(member_logins);
+        instance.cluster = instance.cluster.take().or(cluster);
         logins.append(&mut instance.logins);
         instance.logins = logins;
-        if let (Some(Engine::Postgres(cluster)), Some(Engine::Postgres(recovered))) = (instance.ownership.as_deref_mut().map(|held| &mut held.engine), ownership.map(|held| held.engine)) {
-            *cluster = cluster.take().or(recovered);
-        }
     }
 }
 
@@ -61,8 +59,7 @@ pub(crate) async fn keep(docker: &ProjectClient, state: &Snapshot, server: Membe
     let (name, stored, ownership) = (server.name, server.instance, server.ownership()?);
     let retained = state.member_volume(server);
     let mount = retained.and_then(|volume| Some((volume.id()?.clone(), volume.stored.clone())));
-    let whole = || VolumeSource::whole(retained.map_or_else(|| ServiceTarget { docker, stored: server }.volume(), |volume| volume.name().to_owned()));
-    let source = mount.as_ref().map_or_else(whole, |(_, recorded)| recorded.source());
+    let source = retained.map_or_else(|| VolumeSource::whole(ServiceTarget { docker, stored: server }.volume()), |volume| volume.source());
     let mounted = mount.as_ref().map(|(id, _)| Address::from(id));
     let owners = ownership.shares.values().chain(&mounted);
     let archives = owners.filter_map(|owner| state.archive_owners.get(owner).map(|original| (owner.clone(), original.clone()))).collect();
@@ -78,23 +75,17 @@ pub(crate) async fn keep(docker: &ProjectClient, state: &Snapshot, server: Membe
     {
         return Ok(());
     }
-    Ok(docker.write_volume_file(&source.volume, source.subpath.as_deref(), &location, bytes.into()).await?)
+    Ok(source.lend(docker, async |mounted| mounted.write(&location, bytes.into()).await).await?)
 }
 
-pub(super) async fn recover(
-    docker: &ProjectClient,
-    source: &services::Instance,
-    renames: &Renames,
-    VolumeSource { volume, subpath, .. }: &VolumeSource,
-    observed: &Observation,
-) -> Result<Option<Access>, DeploymentError> {
-    match docker.read_volume_file(volume, subpath.as_deref(), &location(&docker.project)).await? {
+pub(super) async fn recover(docker: &ProjectClient, source: &services::Instance, renames: &Renames, volume: &VolumeSource, observed: &Observation) -> Result<Option<Access>, DeploymentError> {
+    match volume.lend(docker, async |mounted| mounted.read(&location(&docker.project)).await).await? {
         Some(bytes) => {
             let stored: Access = zirbana::decoding::read(bytes.expose_secret())?;
-            let (owner, is_same) = (source.address(), stored.instance.engine().is_some_and(|held| ServiceEngine::from(held) == source.hosting));
-            (renames.current(&stored.owner) == owner && is_same).then_some(Some(stored)).ok_or_else(|| refused(&owner, format!("volume {volume} holds the data of another service")))
+            let (owner, is_same) = (source.address(), stored.instance.engine() == Some(source.hosting));
+            (renames.current(&stored.owner) == owner && is_same).then_some(Some(stored)).ok_or_else(|| refused(&owner, format!("volume {} holds the data of another service", volume.volume)))
         }
-        None => running(docker, source, volume, observed).await,
+        None => running(docker, source, &volume.volume, observed).await,
     }
 }
 
@@ -120,7 +111,7 @@ impl Operator<'_> {
             let Some(bytes) = docker.read_file(unit, &location).await? else { return Ok::<_, DeploymentError>(None) };
             let mut access: Access = zirbana::decoding::read(&bytes)?;
             let Some(ownership) = access.instance.ownership.take() else { return Ok(None) };
-            (ServiceEngine::from(&ownership.engine) == engine).then_some(()).ok_or_else(|| refused(&access.owner, "the surviving volume belongs to another service engine"))?;
+            (ownership.engine == engine).ok_or_else(|| refused(&access.owner, "the surviving volume belongs to another service engine"))?;
             Ok(Some((machine, name, source, volume, target, ownership, access)))
         });
         let entries = reading.buffered(self.run.parallel.get()).try_filter_map(async |entry| Ok(entry)).try_collect::<Vec<_>>().await?;
@@ -137,10 +128,10 @@ impl Operator<'_> {
                 let Member { ports, slot, .. } = access.instance.members.into_values().next().unwrap_or_default();
                 let members = BTreeMap::from([(Location::Machine(on.clone()), Member { ports, volume: source, slot, .. })]);
                 let mut instance = Instance { ownership: Some(ownership.rewritten(renaming)), members, ..access.instance };
-                (owner == instance.address(&name)).then_some(()).ok_or_else(|| refused(&owner, "the surviving volume belongs to another service"))?;
-                let known = recovered.services.instances.get(&name).and_then(Instance::cluster).and_then(|cluster| cluster.system);
-                let is_copy = known.is_some() && known == instance.cluster().and_then(|cluster| cluster.system);
-                let claim = |address: &Address| owners.insert(address.clone()).then_some(()).ok_or_else(|| refused(address, "more than one service holds its data"));
+                (owner == instance.address(&name)).ok_or_else(|| refused(&owner, "the surviving volume belongs to another service"))?;
+                let known = recovered.services.instances.get(&name).and_then(Instance::system);
+                let is_copy = known.is_some() && known == instance.system();
+                let claim = |address: &Address| owners.insert(address.clone()).ok_or_else(|| refused(address, "more than one service holds its data"));
                 core::iter::once(&owner).chain(instance.owners()).filter(|_| !is_copy).try_for_each(claim)?;
                 let (key, recorded) = match access.mount.take() {
                     None => {
@@ -173,20 +164,22 @@ fn location(project: &Project) -> String { format!(".{}.access", project.namespa
 
 async fn running(docker: &ProjectClient, source: &services::Instance, volume: &str, observed: &Observation) -> Result<Option<Access>, DeploymentError> {
     let (name, unit) = (source.name().as_ref(), docker.project.container_name(source.name()));
-    let is_server = |held: &&Container| {
+    let is_server = |held: &Container| {
         let is_ours = held.name == unit && docker.project.owns(held.labels()) && service_engine(held.labels()) == Some(source.hosting);
         is_ours && held.volumes().any(|held| held == volume)
     };
-    let Some(engine) = observed.containers.iter().find(is_server).and_then(|_| Engine::of(source.hosting)) else { return Ok(None) };
+    if !observed.containers.iter().any(is_server) {
+        return Ok(None);
+    }
     let administered = |(user, password): (String, SecretString)| Instance { administrator: Some(Login::new(Credential::Password(PasswordLogin { user, password: password.into() }))), .. };
-    let recovered = match engine {
-        Engine::Postgres(_) => Box::pin(zirbana_postgres::docker::Container { docker, name, .. }.administrator()).await?.map(administered),
-        Engine::KeyValue(engine) => zirbana_valkey::container::Container { docker, name: &unit, engine }.administrator().await?.map(administered),
-        Engine::ObjectStorage(engine) => {
+    let recovered = match source.hosting {
+        ServiceEngine::Postgres => Box::pin(zirbana_postgres::docker::Container { docker, name, .. }.administrator()).await?.map(administered),
+        ServiceEngine::KeyValue(engine) => zirbana_valkey::container::Container { docker, name: &unit, engine }.administrator().await?.map(administered),
+        ServiceEngine::ObjectStorage(engine) => {
             let key = zirbana_object_storage::container::Container { docker, name: &unit, engine, .. }.encryption_key().await?;
             Some(Instance { encryption_key: Some(key.into()), .. })
         }
-        Engine::ReverseProxy => None,
+        ServiceEngine::Traefik | ServiceEngine::Zitadel => None,
     };
     Ok(recovered.map(|instance| Access { owner: source.address(), instance, .. }))
 }

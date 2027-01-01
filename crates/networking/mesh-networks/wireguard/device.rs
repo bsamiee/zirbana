@@ -2,13 +2,14 @@ use core::net::Ipv4Addr;
 use core::slice;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::future::BoxFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use uuid::Uuid;
+use zirbana_accounts::Identity;
 use zirbana_firewall::{Family, Table};
 use zirbana_machine::commands::shell;
 use zirbana_machine::files::Content;
@@ -17,7 +18,7 @@ use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::units::{Exec, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 
-use super::{Contact, PublicKey};
+use super::Contact;
 use crate::mesh::MeshError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -26,7 +27,7 @@ use crate::mesh::MeshError;
 pub(super) struct Registration {
     pub(super) name: String,
     pub(super) request: Uuid,
-    pub(super) keys: NEVec<PublicKey>,
+    pub(super) keys: NEVec<Identity>,
 }
 
 #[derive(Debug)]
@@ -39,11 +40,6 @@ pub(super) struct Device<'network> {
 impl<'network> Device<'network> {
     pub(super) fn new(machine: &Machine, interface: &'network str) -> Self { Self { machine: machine.root(), interface, folder: Path::new("/etc/wireguard").join(interface) } }
 
-    async fn read<T>(&self, subject: &str, script: &str, argument: impl AsRef<OsStr>, parse: impl FnOnce(&str) -> Option<T>) -> Result<T, MachineError> {
-        let reply = self.machine.text(shell(script).args([argument])).await?;
-        parse(&reply).ok_or_else(|| self.machine.malformed(subject, None))
-    }
-
     // --- [KEYS]
 
     pub(super) async fn registered(&self) -> Result<Option<Registration>, MachineError> {
@@ -55,10 +51,10 @@ impl<'network> Device<'network> {
         let parse = |reply: &str| {
             let Some((member, keys)) = reply.split_once('\n') else { return reply.is_empty().then_some(None) };
             let (request, name) = member.split_once(' ')?;
-            let keys = keys.lines().map(|key| key.parse().ok()).collect::<Option<Vec<_>>>()?;
+            let keys = keys.lines().map(identity).collect::<Option<Vec<_>>>()?;
             Some(Some(Registration { name: name.to_owned(), request: request.parse().ok()?, keys: NEVec::try_from_vec(keys)? }))
         };
-        self.read("membership in WireGuard", READ, &self.folder, parse).await
+        self.machine.parse("membership in WireGuard", shell(READ).args([&self.folder]), parse).await
     }
 
     pub(super) async fn register(&self, name: &str, request: Uuid) -> Result<(), MachineError> {
@@ -77,16 +73,16 @@ impl<'network> Device<'network> {
         self.machine.exec(shell(GENERATE).args([&self.folder])).await.map(drop)
     }
 
-    pub(super) async fn switch_key(&self) -> Result<PublicKey, MachineError> {
+    pub(super) async fn switch_key(&self) -> Result<Identity, MachineError> {
         const SWITCH: &str = r#"
             test ! -e "$1/next" || { mv -- "$1/next" "$1/key" && sync -- "$1"; } || exit
             exec wg pubkey <"$1/key""#;
-        self.read("public key of WireGuard", SWITCH, &self.folder, |key| key.trim_ascii().parse().ok()).await
+        self.machine.parse("public key of WireGuard", shell(SWITCH).args([&self.folder]), |key| identity(key.trim_ascii())).await
     }
 
     // --- [INTERFACE]
 
-    pub(super) async fn contacts(&self) -> Result<BTreeMap<PublicKey, Contact>, MachineError> {
+    pub(super) async fn contacts(&self) -> Result<BTreeMap<Identity, Contact>, MachineError> {
         const READ: &str = r#"peers=$(wg show "$1" dump) && date +%s && printf '%s\n' "$peers" | tail -n +2"#;
         let parse = |reply: &str| {
             let (clock, peers) = reply.split_once('\n')?;
@@ -100,11 +96,11 @@ impl<'network> Device<'network> {
                     received: received?.parse().ok()?,
                     sent: sent?.parse().ok()?,
                 };
-                Some((key?.parse().ok()?, contact))
+                Some((identity(key?)?, contact))
             });
             contacts.collect()
         };
-        self.read("peers of WireGuard", READ, self.interface, parse).await
+        self.machine.parse("peers of WireGuard", shell(READ).args([self.interface]), parse).await
     }
 
     pub(super) async fn start(&self, settings: impl IntoIterator<Item = String>, connections: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), MeshError> {
@@ -167,3 +163,7 @@ impl<'network> Device<'network> {
         Unit { definition: service.into(), options, wanted_by: [target("multi-user")].into() }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn identity(key: &str) -> Option<Identity> { STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32).then(|| Identity { id: key.to_owned(), immutable: key.to_owned() }) }

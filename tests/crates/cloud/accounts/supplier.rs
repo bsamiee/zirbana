@@ -3,10 +3,14 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_accounts::{Guarantees, Lookup, ObjectReference, Observation, Operation, Owner, Ownership, Progress, ProviderError, Resource, Submission, Supplier, http};
+use zirbana_accounts::{Guarantees, Lookup, Observation, Operation, Owner, Ownership, Progress, ProviderError, Resource, Submission, Supplier, http};
 use zirbana_faults::{Failpoint, Fault};
 
 use crate::proxy::{Injection, Internet, Loss, Outcome, swept};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const WITHIN: Duration = Duration::from_hours(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,12 +45,16 @@ where
         let (supplier, Guarantees { ownership, idempotency }, owner) = (self.supplier, self.supplier.guarantees(), Uuid::new_v4());
         let (held, before) = self.prepare().await?;
         let answer = line.during(supplier.create((self.request)(&held), owner)).await;
-        let leaves_something = self.internet.standing() > 0;
+        let leaves_something = self.internet.leaves_something();
         let (made, left) = (supplier.find_order(&(self.request)(&held), owner).await?, census(supplier).await?);
         let count = left.len() - before.len();
         assert!(count <= 1, "a {} was created {count} times, {line}", T::KIND);
         assert!(count == 0 || made.is_some() || ownership == Ownership::Unrecorded, "nobody can recover a {}, {line}", T::KIND);
-        self.follow(line, &answer, count == 1, leaves_something).await?;
+        Self::require_consistent(line, &answer, count == 1, leaves_something);
+        if let Ok(Submission { operation, .. }) = &answer {
+            let recorded = http::parse::<Operation>(&serde_json::to_vec(operation)?)?;
+            assert_eq!(supplier.status(&recorded).await?, Progress::Finished, "{operation} after serialization");
+        }
         if idempotency.repeats(Duration::ZERO) || answer.is_err_and(|error| error.is_rejected()) {
             let repeated = supplier.create((self.request)(&held), owner).await;
             let after = census(supplier).await?;
@@ -61,7 +69,7 @@ where
         let (sent, request) = (supplier.create((self.request)(&held), owner).await?, (self.request)(&held));
         let id = created(supplier, &sent, owner).await?.identity.id;
         let (is_found, listed) = (supplier.find_order(&request, owner).await?.is_some(), census(supplier).await?.len());
-        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.recover(&request, owner).await, census(supplier).await, supplier.status(&sent.operation).await) };
+        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.find_order(&request, owner).await, census(supplier).await, supplier.status(&sent.operation).await) };
         let (read, made, discovered, progress) = line.during(reads).await;
         let is_absent = matches!(read, Ok(None)) || (is_found && matches!(made, Ok(None))) || discovered.as_ref().is_ok_and(|left| left.len() != listed);
         assert!(!is_absent, "a {} is absent from {read:?}, {made:?} or {discovered:?}, {line}", T::KIND);
@@ -73,12 +81,13 @@ where
         let (supplier, owner) = (self.supplier, Uuid::new_v4());
         let (held, before) = self.prepare().await?;
         let unmarked = before.into_iter().find(|found| act == Act::Adopt && found.owner.is_none());
-        let object = match unmarked {
-            Some(found) => ObjectReference::new::<T>(found.identity, Some(owner)),
-            None => supplier.record(&bought(supplier, (self.request)(&held), owner).await?, Some(owner)).await?,
+        let found = match unmarked {
+            Some(found) => found,
+            None => bought(supplier, (self.request)(&held), owner).await?,
         };
+        let object = supplier.record(&found, Some(owner)).await?;
         if act == Act::Adopt {
-            supplier.release(&object).await?;
+            supplier.release(&object, WITHIN).await?;
         }
         let rows = async || Outcome::Ok(census(supplier).await?.into_iter().map(|found| (found.identity, found.owner, found.observed)).collect::<Vec<_>>());
         let goal = rows().await?.into_iter().filter_map(|(identity, mark, observed)| match act {
@@ -89,42 +98,38 @@ where
         });
         let goal = goal.collect::<Vec<_>>();
         let send = async || match act {
-            Act::Adopt => supplier.adopt(&object, None).await,
-            Act::Release => supplier.release(&object).await,
-            Act::Remove => supplier.remove(&object, owner).await,
+            Act::Adopt => supplier.adopt(&found, owner, None, WITHIN).await.map(drop),
+            Act::Release => supplier.release(&object, WITHIN).await,
+            Act::Remove => supplier.remove(&object, owner, WITHIN).await.map(drop),
         };
         self.internet.written();
         let answer = line.during(send()).await;
         let (was_sent, left) = (self.internet.written() > 0, rows().await?);
         let is_half_marked = act != Act::Remove && was_sent && left != goal && answer.is_err();
         if !is_half_marked {
-            self.follow(line, &answer, left == goal, was_sent).await?;
+            Self::require_consistent(line, &answer, left == goal, was_sent);
         }
         send().await?;
         self.internet.written();
         send().await?;
         assert_eq!((rows().await?, self.internet.written()), (goal, 0), "{act:?} of a {} was repeated, {line}", T::KIND);
         if act != Act::Remove {
-            let next = ObjectReference { owner: Some(Uuid::new_v4()), ..object.clone() };
-            supplier.release(&object).await?;
-            supplier.adopt(&next, None).await?;
-            assert_eq!(supplier.require(&next).await?.owning_request(), next.owner, "a {} goes to its next owner, {line}", T::KIND);
+            let next = Uuid::new_v4();
+            supplier.release(&object, WITHIN).await?;
+            let (taken, adopted) = supplier.adopt(&found, next, None, WITHIN).await?;
+            assert_eq!((taken.owner, adopted.owning_request()), (Some(next), Some(next)), "a {} goes to its next owner, {line}", T::KIND);
         }
         Ok(())
     }
 
-    async fn follow(&self, line: &Injection<'_>, answer: &Result<Submission, ProviderError>, took_effect: bool, was_sent: bool) -> Outcome {
+    #[track_caller]
+    fn require_consistent(line: &Injection<'_>, answer: &Result<impl Debug, ProviderError>, took_effect: bool, was_sent: bool) {
         let is_consistent = match answer {
             Ok(_) => took_effect,
             Err(error) if took_effect || was_sent => !error.is_rejected(),
             Err(error) => error.is_rejected() || !matches!(line.loss, Loss::Throttled | Loss::Denied),
         };
         assert!(is_consistent, "a request for a {} was answered with {answer:?}, sent: {was_sent}, took effect: {took_effect}, {line}", T::KIND);
-        if let Ok(Submission { operation, .. }) = answer {
-            let recorded = http::parse::<Operation>(&serde_json::to_vec(operation)?)?;
-            assert_eq!(self.supplier.status(&recorded).await?, Progress::Finished, "{operation} after serialization");
-        }
-        Ok(())
     }
 }
 

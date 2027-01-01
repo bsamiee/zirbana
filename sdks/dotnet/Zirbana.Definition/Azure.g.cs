@@ -57,48 +57,6 @@ public enum AzureSecurity
     [JsonStringEnumMemberName("trusted-launch")] TrustedLaunch,
 }
 
-/// <summary>An Azure virtual machine in a subscription and location. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>
-public sealed partial class AzureVirtualMachine : Declaration
-{
-    internal AzureVirtualMachine(Call call) : base(call) { }
-}
-
-/// <summary>Azure Files share with NFS in a subscription and location.</summary>
-public sealed partial class AzureFiles : Declaration
-{
-    internal AzureFiles(Call call) : base(call) { }
-}
-
-/// <summary>Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.</summary>
-public sealed partial class AzureFlexibleServer : Declaration
-{
-    internal AzureFlexibleServer(Call call) : base(call) { }
-}
-
-/// <summary>Azure virtual network in one region of a resource group.</summary>
-public sealed partial class AzureVirtualNetwork : Declaration
-{
-    internal AzureVirtualNetwork(Call call) : base(call) { }
-}
-
-/// <summary>An Azure Key Vault secret holding a JSON object of string values.</summary>
-public sealed partial class AzureKeyVault : Declaration
-{
-    internal AzureKeyVault(Call call) : base(call) { }
-}
-
-/// <summary>Existing Azure Blob Storage container.</summary>
-public sealed partial class AzureBlob : Declaration
-{
-    internal AzureBlob(Call call) : base(call) { }
-}
-
-/// <summary>A public Azure DNS zone in its subscription and resource group.</summary>
-public sealed partial class AzureDns : Declaration
-{
-    internal AzureDns(Call call) : base(call) { }
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static class Azure
 {
@@ -110,7 +68,7 @@ public static class Azure
     /// <param name="launch">Image and network of the virtual machine to create.</param>
     /// <param name="resourceGroup">Resource group for the machine and the objects created with it. Required with <c>launch</c>.</param>
     /// <param name="zone">A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.</param>
-    public static AzureVirtualMachine VirtualMachine(string subscription, string region, string size, string? credential = null, AzureLaunch? launch = null, string? resourceGroup = null, string? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Capacity VirtualMachine(string subscription, string region, string size, string? credential = null, AzureLaunch? launch = null, string? resourceGroup = null, string? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Azure.VirtualMachine", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.virtualMachine", Fields = [("subscription", subscription), ("region", region), ("size", size), ("credential", credential), ("launch", launch), ("resourceGroup", resourceGroup), ("zone", zone)] });
 
     /// <summary>Azure Files share with NFS in a subscription and location.</summary>
@@ -126,33 +84,32 @@ public static class Azure
     /// <param name="size">Capacity. Required for a new share. A larger size grows it.</param>
     /// <param name="subnet">The ARM resource ID of an existing subnet for the private endpoint of the share. Leave it out when a declared subnet lists the machines that mount it.</param>
     /// <param name="throughput">Provisioned throughput in MiB per second. Omit to use what Azure recommends for the size.</param>
-    public static AzureFiles Files(string subscription, string region, string resourceGroup, string? adopt = null, string? credential = null, string? existing = null, long? iops = null, string? mark = null, AzureRedundancy? redundancy = null, string? size = null, string? subnet = null, long? throughput = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static FilesystemSource Files(string subscription, string region, string resourceGroup, string? adopt = null, string? credential = null, string? existing = null, long? iops = null, string? mark = null, AzureRedundancy? redundancy = null, string? size = null, string? subnet = null, long? throughput = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Azure.Files", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.files", Fields = [("subscription", subscription), ("region", region), ("resourceGroup", resourceGroup), ("adopt", adopt), ("credential", credential), ("existing", existing), ("iops", iops), ("mark", mark), ("redundancy", redundancy), ("size", size), ("subnet", subnet), ("throughput", throughput)] });
 
     /// <summary>Azure Database for PostgreSQL Flexible Server. Servers take queues and streams from PostgreSQL 19. New ones require databases without extensions and schema files.</summary>
     /// <param name="subscription">The Azure subscription ID.</param>
     /// <param name="region">The Azure location name.</param>
     /// <param name="resourceGroup">Resource group of the server.</param>
-    /// <param name="tier">The Flexible Server SKU tier.</param>
     /// <param name="size">The Flexible Server SKU name.</param>
     /// <param name="admits">Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and <c>runner</c> for the computer that applies. Omit to admit those machines alone.</param>
-    public static AzureFlexibleServer FlexibleServer(string subscription, string region, string resourceGroup, string tier, string size, IEnumerable<Admission>? admits = null, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Azure.FlexibleServer", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.flexibleServer", Fields = [("subscription", subscription), ("region", region), ("resourceGroup", resourceGroup), ("tier", tier), ("size", size), ("admits", admits), ("credential", credential)] });
+    public static HostedService FlexibleServer(string subscription, string region, string resourceGroup, string size, IEnumerable<Admission>? admits = null, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Azure.FlexibleServer", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.flexibleServer", Fields = [("subscription", subscription), ("region", region), ("resourceGroup", resourceGroup), ("size", size), ("admits", admits), ("credential", credential)] });
 
     /// <summary>Azure virtual network in one region of a resource group.</summary>
-    public static AzureVirtualNetwork VirtualNetwork(string subscription, string resourceGroup, string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static NetworkProvider VirtualNetwork(string subscription, string resourceGroup, string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Azure.VirtualNetwork", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.virtualNetwork", Fields = [("subscription", subscription), ("resourceGroup", resourceGroup), ("region", region), ("credential", credential)] });
 
     /// <summary>An Azure Key Vault secret holding a JSON object of string values.</summary>
     /// <param name="credential">Credential variable prefix. Omit to allow the machine's Azure identity.</param>
     /// <param name="version">Version identifier. Omit to read the current version.</param>
-    public static AzureKeyVault KeyVault(string vault, string secret, string? credential = null, string? version = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SecretSource KeyVault(string vault, string secret, string? credential = null, string? version = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Azure.KeyVault", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.keyVault", Fields = [("vault", vault), ("secret", secret), ("credential", credential), ("version", version)] });
 
     /// <summary>Existing Azure Blob Storage container.</summary>
     /// <param name="account">Storage account name.</param>
     /// <param name="credential">Credential variable prefix for Azure.</param>
-    public static AzureBlob Blob(string account, string container, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Store Blob(string account, string container, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Azure.Blob", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.blob", Fields = [("account", account), ("container", container), ("credential", credential)] });
 
     /// <summary>A public Azure DNS zone in its subscription and resource group.</summary>
@@ -162,6 +119,6 @@ public static class Azure
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
-    public static AzureDns Dns(string domain, string subscription, string resourceGroup, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Zone Dns(string domain, string subscription, string resourceGroup, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Azure.Dns", new(sourceFilePath, sourceLineNumber)) { Tag = "azure.dns", Fields = [("id", $"zone:{domain}"), ("subscription", subscription), ("resourceGroup", resourceGroup), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
 }

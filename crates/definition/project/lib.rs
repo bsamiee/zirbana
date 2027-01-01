@@ -38,6 +38,7 @@ pub mod schema;
 pub mod secrets;
 pub mod telemetry;
 pub mod values;
+mod view;
 pub mod volume;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
@@ -45,4 +46,5 @@ pub mod volume;
 pub use app::App;
 pub use environment::Environment;
 pub use project::Document;
-pub use rules::{DocumentError, Project};
+pub use rules::DocumentError;
+pub use view::View;

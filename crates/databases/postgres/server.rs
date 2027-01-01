@@ -1,4 +1,4 @@
-use core::{iter, net::IpAddr, num::NonZero, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::{env, io};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -7,15 +7,13 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, PgConnection, Postgres, Transaction, query::QueryScalar};
 use tokio::time::{sleep, timeout};
-use url::Host;
+use zirbana_reachability::paths::{Transport, ip_address};
 
-use crate::connection::{Connection, Tls};
+use crate::connection::{Connection, ssl_mode};
 use crate::errors::PostgresError;
-use crate::hazards::split_path;
-use crate::installation::{IDLE_IN_TRANSACTION, LOCK_TIMEOUT, QualifiedName};
-use crate::pgbouncer::Pooler;
+use crate::installation::{IDLE_IN_TRANSACTION, LOCK_TIMEOUT};
 #[cfg(feature = "docker")]
-use crate::{docker::Container, installation::ADMINISTRATOR};
+use crate::{docker::Container, installation::ADMINISTRATOR, pgbouncer::Pooler};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,16 +62,15 @@ pub struct Server<'server> {
     pub system: Option<u64> = None,
     pub concurrency: NonZero<usize>,
     pub drain: Duration = DRAIN,
-    pub poolers: &'server [Pooler<'server>] = &[],
     #[cfg(feature = "docker")]
-    pub container: Option<Container<'server>> = None,
+    pub poolers: &'server [Pooler<'server>] = &[],
 }
 
 impl Server<'_> {
     pub fn options(&self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let options = Connection { database, ..self.administrator }.maintenance_options(LOCK_TIMEOUT)?;
         let assumed = cfg_select! {
-            feature = "docker" => self.container.filter(|_| self.administrator.user != ADMINISTRATOR).map(|_| ("role", ADMINISTRATOR)),
+            feature = "docker" => self.administrator.container.filter(|_| self.administrator.user != ADMINISTRATOR).map(|_| ("role", ADMINISTRATOR)),
             _ => None,
         };
         Ok(options.options(self.hosting.is_superuser().then_some(("session_preload_libraries", "")).into_iter().chain(assumed)))
@@ -86,12 +83,10 @@ impl Server<'_> {
             }
             run(connection).await
         };
-        self.with_options(self.options(database)?, session).await
+        self.administrator.with_options(self.options(database)?, session).await
     }
 
-    pub async fn verify_login(&self, user: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> {
-        self.with_options(self.login(user, password, database).options()?, async |_| Ok(())).await
-    }
+    pub async fn verify_login(&self, user: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> { self.login(user, password, database).with_session(async |_| Ok(())).await }
 
     pub(crate) const fn login<'login>(&'login self, user: &'login str, password: &'login SecretString, database: &'login str) -> Connection<'login> {
         Connection { user, password, database, ..self.administrator }
@@ -104,13 +99,6 @@ impl Server<'_> {
             None => Ok(found),
         }
     }
-
-    pub(crate) async fn with_options<T>(&self, options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        cfg_select! {
-            feature = "docker" => with_container_connection(self.container, &options, run).await,
-            _ => with_connection(&options, run).await,
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -119,19 +107,14 @@ impl Server<'_> {
 
 impl Connection<'_> {
     pub fn options(&self) -> Result<PgConnectOptions, PostgresError> {
-        let numeric = match self.host {
-            Host::Ipv4(address) => Some(IpAddr::V4(*address)),
-            Host::Ipv6(address) => Some(IpAddr::V6(*address)),
-            Host::Domain(_) => None,
-        };
-        let address = self.address.map(|address| address.ip()).or(numeric);
-        let is_encrypted = *self.tls != Tls::Disabled;
+        let address = self.address.map(|address| address.ip()).or_else(|| ip_address(self.host));
+        let is_encrypted = *self.tls != Transport::Plain;
         let inherited = [("PGOPTIONS", true), ("PGHOSTADDR", address.is_none()), ("PGSSLCERT", is_encrypted), ("PGSSLKEY", is_encrypted)];
         let inherited = inherited.into_iter().filter(|&(name, is_read)| is_read && env::var_os(name).is_some_and(|value| !value.is_empty()));
         PostgresError::unless("client", inherited.map(|(name, _)| format!("has `{name}` set, which would change every session")))?;
         let authority = self.tls.authority().unwrap_or_default();
         let options = PgConnectOptions::new_without_pgpass().host(&unbracketed(self.host)).port(self.reached_port()).username(self.user).password(self.password.expose_secret());
-        let options = options.database(self.database).application_name(env!("CARGO_PKG_NAME")).ssl_mode(self.tls.ssl_mode().parse()?).ssl_root_cert_from_pem(authority.into());
+        let options = options.database(self.database).application_name(env!("CARGO_PKG_NAME")).ssl_mode(ssl_mode(self.tls).parse()?).ssl_root_cert_from_pem(authority.into());
         Ok(match address {
             Some(address) => options.hostaddr(address),
             None => options,
@@ -143,17 +126,20 @@ impl Connection<'_> {
         Ok(self.options()?.options(SESSION_SETTINGS.iter().chain(LOGIN_SETTINGS).copied()).options(bounds))
     }
 
-    pub async fn with_session<T>(&self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> { with_connection(&self.options()?, run).await }
-}
+    pub async fn with_session<T>(&self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> { self.with_options(self.options()?, run).await }
 
-pub(crate) fn unbracketed(host: &Host<String>) -> String {
-    match host {
-        Host::Ipv6(address) => address.to_string(),
-        Host::Domain(_) | Host::Ipv4(_) => host.to_string(),
+    pub(crate) async fn with_options<T>(&self, options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        cfg_select! {
+            feature = "docker" => match self.container {
+                Some(Container { docker, .. }) => docker.with_loopback(self.port, async |local| with_connection(options.port(local.get()), run).await).await,
+                None => with_connection(options, run).await,
+            },
+            _ => with_connection(options, run).await,
+        }
     }
 }
 
-pub(crate) async fn with_connection<T>(options: &PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+async fn with_connection<T>(options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
     const ANSWERING: Duration = Duration::from_secs(15);
     let session = async {
         let connecting = async || bounded(options.connect()).boxed().await;
@@ -172,18 +158,6 @@ pub(crate) async fn with_connection<T>(options: &PgConnectOptions, run: impl Asy
         outcome
     };
     session.await.map_err(|failure: PostgresError| failure.with_session_context(options.get_username(), options.get_database().unwrap_or_default()))
-}
-
-#[cfg(feature = "docker")]
-pub(crate) async fn with_container_connection<T>(
-    container: Option<Container<'_>>,
-    options: &PgConnectOptions,
-    run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>,
-) -> Result<T, PostgresError> {
-    match container.zip(NonZero::new(options.get_port())) {
-        Some((Container { docker, .. }, port)) => docker.with_loopback(port, async |local| with_connection(&options.clone().port(local.get()), run).await).await,
-        None => with_connection(options, run).await,
-    }
 }
 
 fn is_unanswered(failure: &sqlx::Error) -> bool {
@@ -248,11 +222,6 @@ pub(crate) async fn execute_formatted(connection: &mut PgConnection, statement: 
     }
 }
 
-impl QualifiedName {
-    pub(crate) fn from_sql(path: &str) -> Option<Self> {
-        let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |quoted| quoted.replace("\"\"", "\""));
-        split_path(path).map(|[schema, name, _]| Self { schema: unquoted(schema), name: unquoted(name) })
-    }
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-    pub(crate) fn sql(&self) -> String { format!("{}.{}", identifier(&self.schema), identifier(&self.name)) }
-}
+pub(crate) use zirbana_reachability::paths::unbracketed;

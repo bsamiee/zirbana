@@ -8,13 +8,13 @@ use itertools::Itertools;
 use serde_json::Value;
 use url::Url;
 use zirbana::errors::grouped;
-use zirbana::resource::message::{Form, JsonType, JsonTypeSet, Object, Subschema};
+use zirbana::resource::message::{Form, JsonType, JsonTypeSet, Object, Reference, Scalar, Subschema};
 use zirbana_bindings::messages::Direction;
-use zirbana_bindings::unique_names;
+use zirbana_bindings::unique_name;
 
 use crate::openapi::documents::{Documents, Node, Place, line};
 use crate::openapi::schemas::{Schemas, is_compound};
-use crate::openapi::{Body, Case, Content, Description, Encoding, Field, FormEncoding, Items, Key, Location, Omission, Operation, Parameter, RequestContent, Results, Status};
+use crate::openapi::{Case, Content, Description, Encoding, Key, Location, Omission, Operation, Parameter, Status, Stream};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -100,8 +100,7 @@ struct Declared<'doc> {
 
 struct Answer<'doc> {
     case: Case,
-    media_type: Option<String>,
-    stream: Option<(Offer<'doc>, Items)>,
+    stream: Option<(Offer<'doc>, Stream, Vec<Case>)>,
 }
 
 struct Reading<'doc> {
@@ -115,8 +114,10 @@ struct Reading<'doc> {
 impl<'doc> Reading<'doc> {
     fn operations(&mut self, Declared { name, method, template, item, node }: &Declared<'doc>) -> Result<Vec<Operation>, Omission> {
         self.omissions.extend(node.child("callbacks").map(|callbacks| callbacks.omit(CALLBACKS)));
-        let body = node.child("requestBody").map(|body| self.body(name, body)).transpose()?.flatten();
-        let parameters = self.parameters(name, [item, node], body.is_some())?;
+        let mut names = BTreeSet::new();
+        let placed = self.parameters(name, template, [item, node], &mut names)?;
+        let (sent, required_form) = node.child("requestBody").map(|body| self.body(name, body, &mut names)).transpose()?.unwrap_or_default();
+        let parameters = [placed, sent].concat();
         let path = path(&base_path([node, item, &self.root])?, template, &parameters).map_err(|reason| node.omit(reason))?;
         let (results, failures) = self.answers(name, method, node)?;
         let stated = [node.get::<&str>("description")?, node.get("summary")?].into_iter().flatten().map(str::trim).find(|text| !text.is_empty());
@@ -127,15 +128,15 @@ impl<'doc> Reading<'doc> {
         let other = self.names.get(&streamed).filter(|_| results.len() > 1);
         self.omissions.extend(other.map(|other| node.omit(format_args!("is a stream beside a whole answer, whose operation would be `{streamed}`, as the one at {other} already is"))));
         let names = iter::once(name.clone()).chain(other.is_none().then_some(streamed));
-        let operations = iter::zip(names, results).map(|(name, (accept, results))| Operation {
+        let operations = iter::zip(names, results).map(|(name, (stream, results))| Operation {
             name,
             description: description.clone(),
             is_deprecated,
             method: method.clone(),
             path: path.clone(),
             parameters: parameters.clone(),
-            body: body.clone(),
-            accept,
+            required_form,
+            stream,
             results,
             failures: failures.clone(),
         });
@@ -144,7 +145,7 @@ impl<'doc> Reading<'doc> {
 
     // --- [PARAMETERS]
 
-    fn parameters(&mut self, operation: &str, owners: [&Node<'doc>; 2], has_body: bool) -> Result<Vec<Parameter>, Omission> {
+    fn parameters(&mut self, operation: &str, template: &str, owners: [&Node<'doc>; 2], names: &mut BTreeSet<String>) -> Result<Vec<Parameter>, Omission> {
         let declared = owners.into_iter().map(|owner| owner.items("parameters")).flatten_ok().map(|parameter| {
             let node = parameter?.follow()?;
             Ok((node.require::<&str>("name")?, node.require::<&str>("in")?, node))
@@ -152,10 +153,11 @@ impl<'doc> Reading<'doc> {
         let declared = declared.collect::<Result<Vec<_>, Omission>>()?;
         let is_ignored = |name: &str| HeaderName::try_from(name).is_ok_and(|name| [ACCEPT, AUTHORIZATION, CONTENT_TYPE].contains(&name));
         let last = declared.into_iter().rev().unique_by(|(name, location, _)| (*name, *location)).filter(|(name, location, _)| *location != "header" || !is_ignored(name)).collect_vec();
-        let arguments = unique_names(has_body.then_some("body"), last.iter().rev().map(|(name, ..)| identifier(name)));
-        let parameters = iter::zip(last.into_iter().rev(), arguments).map(|((name, location, node), argument)| {
-            let location = location.parse::<Location>().map_err(|_| node.omit(format_args!("is a parameter in `{location}`, where a client writes none")))?;
-            let (encoding, schema) = match node.members("content")?.into_iter().next() {
+        let place = |name: &str, location: &str| template.find(&format!("{{{name}}}")).filter(|_| location == "path").unwrap_or(template.len());
+        let parameters = last.into_iter().rev().sorted_by_key(|(name, location, _)| place(name, location)).map(|(name, stated, node)| {
+            let location = stated.parse::<Location>().ok().filter(|location| *location <= Location::Cookie);
+            let location = location.ok_or_else(|| node.omit(format_args!("is a parameter in `{stated}`, where a client writes none")))?;
+            let (encoding, schema): (fn(Reference) -> Encoding, _) = match node.members("content")?.into_iter().next() {
                 Some(media) if Format::new(media.name) == Some(Format::Json) => (Encoding::Json, self.requests.read(&media.schema("schema"))?),
                 Some(media) => return Err(media.omit(format_args!("is `{}`, where a parameter takes JSON alone", media.name))),
                 None => {
@@ -165,50 +167,54 @@ impl<'doc> Reading<'doc> {
                     (encoding, schema)
                 }
             };
-            let schema = self.requests.define([operation, &argument], schema);
+            let argument = unique_name(names, &identifier(name));
+            let encoding = encoding(self.requests.define([operation, &argument], schema));
             let is_required = location == Location::Path || node.get("required")?.unwrap_or_default();
-            Ok(Parameter { argument, name: name.to_owned(), location, description: node.line("description")?, is_required, encoding, schema })
+            Ok(Parameter { argument, name: name.to_owned(), location, description: node.line("description")?, is_required, encoding, media_type: None })
         });
         parameters.collect()
     }
 
     // --- [BODIES]
 
-    fn body(&mut self, operation: &str, node: Node<'doc>) -> Result<Option<Body>, Omission> {
+    fn body(&mut self, operation: &str, node: Node<'doc>, names: &mut BTreeSet<String>) -> Result<(Vec<Parameter>, Option<Location>), Omission> {
         let node = node.follow()?;
+        let (description, is_required) = (node.line("description")?, node.get::<bool>("required")?);
+        let argument = unique_name(&mut names.clone(), "body");
         let offers = Offer::all(&node, &mut self.requests)?;
         let taken = Offer::first(&offers, |format, offer| {
-            Ok(match format {
-                Format::Json => Some(RequestContent::Whole(Content::Json(self.requests.define([operation, "body"], offer.schema()?)))),
-                Format::Multipart => Some(RequestContent::Form(FormEncoding::Multipart, self.fields(operation, offer)?)),
-                Format::Form => Some(RequestContent::Form(FormEncoding::Form, self.fields(operation, offer)?)),
-                Format::Text => Some(RequestContent::Whole(Content::Text(self.requests.text()))),
-                Format::Bytes => Some(RequestContent::Whole(Content::Bytes)),
-                Format::Lines | Format::Events => None,
-            })
+            let (encoding, media_type) = match format {
+                Format::Json => (Encoding::Json(self.requests.define([operation, &argument], offer.schema()?)), offer.media_type.clone()),
+                Format::Text => (Encoding::Verbatim(self.requests.define([operation, &argument], Form::Scalar(Scalar::String).into())), format!("{}; charset=utf-8", essence(&offer.media_type))),
+                Format::Bytes => (Encoding::Bytes { is_repeated: false }, offer.media_type.clone()),
+                Format::Multipart => return self.fields(operation, offer, Location::Multipart, is_required, names).map(Some),
+                Format::Form => return self.fields(operation, offer, Location::Form, is_required, names).map(Some),
+                Format::Lines | Format::Events => return Ok(None),
+            };
+            let (argument, name, is_required) = (argument.clone(), "body".to_owned(), is_required.unwrap_or_default());
+            Ok(Some(vec![Parameter { argument, name, location: Location::Body, description: description.clone(), is_required, encoding, media_type: Some(media_type) }]))
         })?;
         self.omissions.extend(Offer::left(&offers, taken.as_ref().map(|(offer, _)| *offer).as_slice())?);
-        let (description, is_required) = (node.line("description")?, node.get("required")?.unwrap_or_default());
-        Ok(taken.map(|(offer, content)| {
-            let is_text = matches!(content, RequestContent::Whole(Content::Text(_)));
-            let media_type = if is_text { format!("{}; charset=utf-8", essence(&offer.media_type)) } else { offer.media_type.clone() };
-            Body { description, is_required, media_type, content }
-        }))
+        let sent = taken.map_or_default(|(_, sent)| sent);
+        let is_form_required = is_required.unwrap_or_else(|| sent.iter().any(|field| field.is_required));
+        let form = sent.first().map(|parameter| parameter.location).filter(|location| is_form_required && *location != Location::Body);
+        Ok((sent, form))
     }
 
-    fn fields(&mut self, operation: &str, offer: &Offer<'doc>) -> Result<Vec<Field>, Omission> {
+    fn fields(&mut self, operation: &str, offer: &Offer<'doc>, location: Location, is_form_required: Option<bool>, names: &mut BTreeSet<String>) -> Result<Vec<Parameter>, Omission> {
         let fieldless = || offer.media.schema("schema").omit("names no fields for its form");
         let form = self.requests.forms(&offer.schema()?).into_iter().exactly_one().map_err(|_| fieldless())?;
         let Form::Object(Object { properties, required, .. }) = form.form else { return Err(fieldless()) };
         (!properties.is_empty()).ok_or_else(fieldless)?;
         let fields = properties.into_iter().map(|(name, property)| {
             let encoding = offer.media.child("encoding").and_then(|encodings| encodings.child(&name)).map(Node::follow).transpose()?;
-            let media_type = encoding.map_or(Ok(None), |encoding| self.part_type(&encoding))?;
-            let item = self.requests.forms(&property).iter().map(items).collect::<Option<Vec<_>>>().and_then(|items| items.into_iter().next());
-            let (description, is_required, is_repeated) = (property.description.as_deref().and_then(line), required.contains(&name), item.is_some());
-            let content = self.field_content(&[operation, "body", &name], item.unwrap_or(property), media_type, offer.format);
-            let media_type = media_type.filter(|media_type| !media_type.contains(['*', ','])).or(matches!(content, Content::Json(_)).then_some("application/json"));
-            Ok(Field { name, description, is_required, is_repeated, media_type: media_type.map(str::to_owned), content })
+            let stated = encoding.map_or(Ok(None), |encoding| self.part_type(&encoding))?;
+            let (argument, description) = (unique_name(names, &identifier(&name)), property.description.as_deref().and_then(line));
+            let encoding = self.field_encoding([operation, &argument], property, stated.and_then(Format::new), location);
+            let media_type = stated.filter(|media_type| !media_type.contains(['*', ','])).or(matches!(encoding, Encoding::Json(_) | Encoding::Items(_)).then_some("application/json"));
+            let media_type = media_type.filter(|_| location == Location::Multipart).map(str::to_owned);
+            let is_required = is_form_required != Some(false) && required.contains(&name);
+            Ok(Parameter { argument, name, location, description, is_required, encoding, media_type })
         });
         fields.collect()
     }
@@ -221,24 +227,27 @@ impl<'doc> Reading<'doc> {
         }
     }
 
-    fn field_content(&mut self, place: &[&str], schema: Subschema, media_type: Option<&str>, body: Option<Format>) -> Content {
-        let forms = self.requests.forms(&schema);
+    fn field_encoding(&mut self, place: [&str; 2], property: Subschema, stated: Option<Format>, location: Location) -> Encoding {
+        let item = self.requests.forms(&property).iter().map(items).collect::<Option<Vec<_>>>().and_then(|items| items.into_iter().next());
+        let (is_repeated, forms) = (item.is_some(), self.requests.forms(item.as_ref().unwrap_or(&property)));
         let is_binary = |schema: &Subschema| {
             let states = |keyword: &str| schema.extensions.contains_key(keyword);
-            schema.format.as_deref() == Some("binary") || states("x-contentMediaType") && !states("x-contentEncoding") || body == Some(Format::Multipart) && schema.form == Form::Any
+            schema.format.as_deref() == Some("binary") || states("x-contentMediaType") && !states("x-contentEncoding") || location == Location::Multipart && schema.form == Form::Any
         };
-        match media_type.and_then(Format::new) {
-            Some(Format::Json) => Content::Json(self.requests.define(place.iter().copied(), schema)),
-            Some(Format::Bytes) => Content::Bytes,
-            _ if forms.iter().any(is_binary) => Content::Bytes,
-            _ if forms.iter().any(is_compound) => Content::Json(self.requests.define(place.iter().copied(), schema)),
-            _ => Content::Text(self.requests.define(place.iter().copied(), schema)),
-        }
+        let is_json = stated == Some(Format::Json);
+        let is_bytes = stated == Some(Format::Bytes) || !is_json && forms.iter().any(is_binary);
+        let encoding: fn(Reference) -> Encoding = match is_repeated {
+            _ if is_bytes => return Encoding::Bytes { is_repeated },
+            _ if !is_json && !forms.iter().any(is_compound) => Encoding::Exploded,
+            true => Encoding::Items,
+            false => Encoding::Json,
+        };
+        encoding(self.requests.define(place, property))
     }
 
     // --- [ANSWERS]
 
-    fn answers(&mut self, operation: &str, method: &Method, node: &Node<'doc>) -> Result<(Vec<(Option<String>, Results)>, Vec<Case>), Omission> {
+    fn answers(&mut self, operation: &str, method: &Method, node: &Node<'doc>) -> Result<(Vec<(Option<Stream>, Vec<Case>)>, Vec<Case>), Omission> {
         let declared = node.members("responses")?.into_iter().filter(|answer| !answer.name.starts_with("x-")).map(|answer| {
             let status = Status::new(answer.name).ok_or_else(|| answer.omit("is malformed: expected an HTTP status"))?;
             Ok((status, answer.follow()?))
@@ -259,29 +268,17 @@ impl<'doc> Reading<'doc> {
             self.answer(&place, *status, answer, is_read(*status), Some(operation))
         });
         let results = results.collect::<Result<Vec<_>, _>>()?;
-        let failures = others.iter().map(|(status, answer)| self.answer(&[operation, &status.name(), "body"], *status, answer, is_read(*status), None));
-        let failures = failures.collect::<Result<Vec<_>, _>>()?;
+        let failures = others.iter().map(|(status, answer)| Ok(self.answer(&[operation, &status.name(), "body"], *status, answer, is_read(*status), None)?.case));
+        let failures = failures.collect::<Result<Vec<_>, Omission>>()?;
 
-        let accept = |answers: Vec<&str>| {
-            let refusals = failures.iter().filter_map(|failure| failure.media_type.as_deref());
-            Some(answers.into_iter().chain(refusals).unique().join(", ")).filter(|accept| !accept.is_empty())
-        };
-        let (has_content, has_stream) = (results.iter().any(|answer| answer.media_type.is_some()), results.iter().any(|answer| answer.stream.is_some()));
-        let whole = results.iter().filter(|answer| answer.media_type.is_some() || answer.stream.is_none() && (has_content || !has_stream)).collect_vec();
-        let accepted = accept(whole.iter().filter_map(|answer| answer.media_type.as_deref()).collect());
-        let whole = match whole.as_slice() {
-            [] => None,
-            [only] => Some(Results::One(only.case.clone())),
-            answers => Some(Results::Several(answers.iter().map(|answer| answer.case.clone()).collect())),
-        };
-        let streams = results.iter().filter_map(|answer| Some((&answer.case.key, answer.stream.as_ref()?))).collect_vec();
-        self.omissions.extend(streams.array_windows().map(|[(_, (taken, _)), (_, (other, _))]| other.beside(taken)));
-        let stream = streams
-            .first()
-            .map(|(key, (Offer { media_type, .. }, items))| (accept(vec![media_type.as_str()]), Results::Stream { key: (*key).clone(), media_type: media_type.clone(), items: items.clone() }));
-        let results = iter::chain(whole.map(|whole| (accepted, whole)), stream).collect_vec();
+        let (has_content, has_stream) = (results.iter().any(|answer| answer.case.content.is_some()), results.iter().any(|answer| answer.stream.is_some()));
+        let whole = results.iter().filter(|answer| answer.case.content.is_some() || answer.stream.is_none() && (has_content || !has_stream)).map(|answer| answer.case.clone()).collect_vec();
+        let whole = (!whole.is_empty()).then_some((None, whole));
+        let streams = results.iter().filter_map(|answer| answer.stream.as_ref()).collect_vec();
+        self.omissions.extend(streams.array_windows().map(|[(taken, ..), (other, ..)]| other.beside(taken)));
+        let results = iter::chain(whole, streams.first().map(|(_, stream, items)| (Some(stream.clone()), items.clone()))).collect_vec();
         (!results.is_empty()).ok_or_else(|| node.omit("describes no answer of a call that succeeds"))?;
-        Ok((results, failures.into_iter().map(|failure| failure.case).collect()))
+        Ok((results, failures))
     }
 
     fn answer(&mut self, place: &[&str], status: Status, node: &Node<'doc>, is_read: bool, streaming: Option<&str>) -> Result<Answer<'doc>, Omission> {
@@ -289,27 +286,29 @@ impl<'doc> Reading<'doc> {
         let whole = Offer::first(&offers, |format, offer| {
             Ok(match format {
                 Format::Json => Some(Content::Json(self.answers.define(place.iter().copied(), offer.schema()?))),
-                Format::Text => Some(Content::Text(self.answers.text())),
+                Format::Text => Some(Content::Text),
                 Format::Bytes => Some(Content::Bytes),
-                Format::Lines | Format::Events => streaming.is_none().then(|| Content::Text(self.answers.text())),
+                Format::Lines | Format::Events => streaming.is_none().then_some(Content::Text),
                 Format::Multipart | Format::Form => None,
             })
         })?;
         let stream = streaming.map(|operation| Offer::first(&offers, |format, offer| self.stream(operation, format, offer))).transpose()?.flatten();
         let taken = iter::chain(whole.as_ref().map(|(offer, _)| *offer), stream.as_ref().map(|(offer, _)| *offer)).collect_vec();
         self.omissions.extend(Offer::left(&offers, &taken)?);
-        let description = node.line("description")?.unwrap_or_else(|| format!("Answer {status}."));
         let (media_type, content) = whole.map(|(offer, content)| (offer.media_type.clone(), content)).unzip();
-        Ok(Answer { case: Case { key: Key::Status(status), description, content }, media_type, stream: stream.map(|(offer, items)| (offer.clone(), items)) })
+        let key = Key::Status(status);
+        let description = node.line("description")?.unwrap_or_else(|| key.description());
+        let stream = stream.map(|(offer, items)| (offer.clone(), Stream { status, media_type: offer.media_type.clone() }, items));
+        Ok(Answer { case: Case { key, description, media_type, content }, stream })
     }
 
     // --- [STREAMS]
 
-    fn stream(&mut self, operation: &str, format: Format, offer: &Offer<'doc>) -> Result<Option<Items>, Omission> {
+    fn stream(&mut self, operation: &str, format: Format, offer: &Offer<'doc>) -> Result<Option<Vec<Case>>, Omission> {
         Ok(match format {
             Format::Lines => {
                 let item = self.item(offer)?.map_or_else(|| offer.schema(), Ok)?;
-                Some(Items::Lines(self.answers.define([operation, "item"], item)))
+                Some(vec![Case::item(Key::Line, Content::Json(self.answers.define([operation, "item"], item)))])
             }
             Format::Events => Some(self.events(operation, offer)?),
             Format::Json | Format::Multipart | Format::Form | Format::Text | Format::Bytes => None,
@@ -323,42 +322,36 @@ impl<'doc> Reading<'doc> {
         }
     }
 
-    fn events(&mut self, operation: &str, offer: &Offer<'doc>) -> Result<Items, Omission> {
+    fn events(&mut self, operation: &str, offer: &Offer<'doc>) -> Result<Vec<Case>, Omission> {
         let item = self.item(offer)?;
         let described = item.iter().flat_map(|item| self.answers.forms(item)).filter_map(|form| {
             let Form::Object(Object { mut properties, .. }) = form.form else { return None };
-            let names = properties.remove("event").into_iter().flat_map(|event| self.answers.forms(&event)).flat_map(|form| words(form.form)).map(Some).collect_vec();
-            let names = if names.is_empty() { vec![None] } else { names };
-            Some(names.into_iter().zip(iter::repeat([properties.remove("data")?])))
+            let names = properties.remove("event").into_iter().flat_map(|event| self.answers.forms(&event)).flat_map(|form| words(form.form)).map(Key::Event).collect_vec();
+            let keys = if names.is_empty() { vec![Key::OtherEvent] } else { names };
+            Some(keys.into_iter().zip(iter::repeat([properties.remove("data")?])))
         });
         let described = described.flatten().collect_vec();
-        let whole = item.map_or_else(|| offer.schema.clone().transpose(), |item| Ok(Some(item)))?.filter(|_| described.is_empty()).map(|data| (None, [data]));
-        let events = grouped::<_, _, Vec<_>>(described.into_iter().chain(whole)).into_iter().map(|(name, alternatives)| {
+        let whole = item.map_or_else(|| offer.schema.clone().transpose(), |item| Ok(Some(item)))?.unwrap_or_else(|| Form::Scalar(Scalar::String).into());
+        let whole = described.is_empty().then_some((Key::OtherEvent, [whole]));
+        let events = grouped::<_, _, Vec<_>>(described.into_iter().chain(whole)).into_iter().map(|(key, alternatives)| {
             let schemas = alternatives.into_iter().map(|data| self.event_schema(data, &offer.media)).collect::<Result<Vec<_>, _>>()?;
-            let (is_text, stated) = (schemas.iter().all(Option::is_none), name.as_deref());
+            let (is_text, name) = (schemas.iter().all(Option::is_none), key.label());
             let content = match schemas.into_iter().collect::<Option<Vec<_>>>() {
                 Some(schemas) => {
                     let schema = <[Subschema; 1]>::try_from(schemas).map_or_else(|schemas| Form::any_of(schemas, None).into(), |[schema]| schema);
-                    Content::Json(self.answers.define([operation, stated.unwrap_or("event")], schema))
+                    Content::Json(self.answers.define([operation, name.as_deref().unwrap_or("event")], schema))
                 }
-                None if is_text => Content::Text(self.answers.text()),
+                None if is_text => Content::Text,
                 None => {
-                    let name = stated.unwrap_or("message");
+                    let name = name.as_deref().unwrap_or("message");
                     return Err(offer.media.omit(format_args!("describes the event `{name}` as text in one place and as JSON in another. Give each a name of its own")));
                 }
             };
-            Ok((name, content))
+            Ok(Case::item(key, content))
         });
-        let mut events = events.collect::<Result<BTreeMap<_, _>, Omission>>()?;
-        let others = events.remove(&None);
-        let named = events.into_iter().filter_map(|(name, data)| Some(Case { key: Key::Event(name.clone()?), description: format!("Event `{}`.", name?), content: Some(data) })).collect_vec();
-        let (key, description) = match &others {
-            Some(_) => (Key::OtherEvent, "Event of any other name, whose data the description states."),
-            None => (Key::UnrecognizedEvent, "Event of a name that the description does not state."),
-        };
-        let content = others.unwrap_or_else(|| Content::Text(self.answers.text()));
-        let other = Case { key, description: description.to_owned(), content: Some(content.clone()) };
-        Ok(if named.is_empty() { Items::Events(content) } else { Items::Cases(named.into_iter().chain([other]).collect()) })
+        let events = events.collect::<Result<Vec<_>, Omission>>()?;
+        let has_others = events.iter().any(|event| event.key == Key::OtherEvent);
+        Ok(events.into_iter().chain((!has_others).then(|| Case::item(Key::UnrecognizedEvent, Content::Text))).collect())
     }
 
     fn event_schema(&self, data: Subschema, media: &Node<'doc>) -> Result<Option<Subschema>, Omission> {
@@ -456,11 +449,13 @@ fn path(base: &str, template: &str, parameters: &[Parameter]) -> Result<String, 
     refused.map_or(Ok(address), Err)
 }
 
-fn encoding(node: &Node<'_>, location: Location) -> Result<Encoding, Omission> {
+fn encoding(node: &Node<'_>, location: Location) -> Result<fn(Reference) -> Encoding, Omission> {
     Ok(match (location, node.get::<&str>("style")?, node.get::<bool>("explode")?) {
-        (Location::Path | Location::Header, None | Some("simple"), Some(true)) | (Location::Query, None | Some("form"), None | Some(true)) => Encoding::Exploded,
-        (Location::Path | Location::Header, None | Some("simple"), None | Some(false)) | (Location::Query, None | Some("form"), Some(false)) | (Location::Cookie, None | Some("form"), _) =>
-            Encoding::Delimited,
+        (Location::Path | Location::Header, None | Some("simple"), Some(true)) | (Location::Query | Location::Form | Location::Multipart | Location::Body, None | Some("form"), None | Some(true)) =>
+            Encoding::Exploded,
+        (Location::Path | Location::Header, None | Some("simple"), None | Some(false))
+        | (Location::Query | Location::Form | Location::Multipart | Location::Body, None | Some("form"), Some(false))
+        | (Location::Cookie, None | Some("form"), _) => Encoding::Delimited,
         (Location::Cookie, Some("cookie"), _) => Encoding::Verbatim,
         (_, Some(style), _) => return Err(node.omit(format_args!("has the style `{style}`, which a client cannot write"))),
     })

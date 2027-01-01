@@ -9,9 +9,9 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Producer, Segment};
 use zirbana_accounts_tests::Outcome;
-use zirbana_deployment::host::progress::{Activity, Current, Exception, Phase, Progress, RunEvent, Serving, Session, Steps, Transfer};
+use zirbana_deployment::host::progress::{Current, Exception, Phase, Progress, RunEvent, Serving, Session};
 use zirbana_deployment::{DeploymentError, Failure, FailureClass};
-use zirbana_docker::progress::{Event, Step};
+use zirbana_docker::progress::{Activity, Transfer};
 use zirbana_provisioning::graph::Wait;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -135,28 +135,4 @@ fn the_time_of_work_leaves_out_the_wait_and_follows_the_step() {
         session.activities().map(|(_, activity)| at(*second).duration_since(activity.since)).collect::<Vec<_>>()
     });
     assert_eq!(elapsed.collect::<Vec<_>>(), events.iter().map(|(.., elapsed)| vec![SignedDuration::from_secs(*elapsed)]).collect::<Vec<_>>());
-}
-
-#[test]
-fn a_build_shows_the_step_it_is_at_with_the_bytes_of_all_its_layers() {
-    let build = Step::new("api");
-    let (base, install) = (build.part("sha256:1", "[1/2] FROM node"), build.part("sha256:2", "[2/2] RUN npm ci"));
-    let [first, second] = ["sha256:3", "sha256:4"].map(|id| base.part(id, id));
-    let loading = |transfer| Some(Some(activity(&base.name, transfer, 1)));
-    let reports = [
-        (&build, Event::Started, Some(Some(activity("api", None, 0)))),
-        (&base, Event::Started, loading(None)),
-        (&first, Event::Started, None),
-        (&first, Event::advanced(40, 100), loading(Some((40, 100)))),
-        (&second, Event::advanced(10, 50), loading(Some((50, 150)))),
-        (&install, Event::Started, None),
-        (&first, Event::Completed { cached: false }, loading(Some((110, 150)))),
-        (&base, Event::Completed { cached: false }, Some(Some(activity(&install.name, None, 5)))),
-        (&build, Event::Failed { reason: "cancelled".to_owned() }, Some(None)),
-    ];
-    let mut steps = Steps::default();
-    for ((step, event, want), second) in reports.into_iter().zip(0..) {
-        let shown = steps.advance(zirbana_docker::progress::Progress { step: step.clone(), event }, at(second));
-        assert_eq!(shown.map(|phase| if let Phase::Advanced { activity } = phase { activity } else { None }), want, "after {second} seconds");
-    }
 }

@@ -26,7 +26,7 @@ const archive = app('archive', node('./archive'), {
     processes: { worker: { entry: ['node', 'worker.ts'] } },
 });
 const primary = instance('postgres', 'primary', { serves: [api, archive] });
-const web = machine('web', ssh({ host: '203.0.113.7' }));
+const web = machine('web', ssh('203.0.113.7'));
 
 export default backend('book', api, archive, local(primary), environment('production', web, primary));
 ```
@@ -44,7 +44,7 @@ api = app(
     resources={"db": postgres(structure="./sql", queries="./queries", extensions=["pg_trgm"])},
     processes={"web": {"entry": ["node", "server.ts"], "port": 8080}},
 )
-web = machine("web", ssh(host="203.0.113.7"))
+web = machine("web", ssh("203.0.113.7"))
 
 project = backend("guestbook", api, environment("production", web))
 ```
@@ -60,7 +60,7 @@ using static Zirbana.Definition.Builders;
 var api = App("api", Node("./api"),
     resources: new() { ["db"] = Postgres(structure: "./sql", queries: "./queries", extensions: ["pg_trgm"]) },
     processes: new() { ["web"] = new() { Entry = ["node", "server.ts"], Port = 8080 } });
-var web = Machine("web", Ssh(host: "203.0.113.7"));
+var web = Machine("web", Ssh("203.0.113.7"));
 
 return Backend("guestbook", [api, Environment("production", [web])]).Write(args);
 ```
@@ -130,7 +130,7 @@ Instances without `serves` take the remaining requests of their kind. Each unass
 - `place(archive, { on: web, replicas: 2 })` runs 2 workers on `web`. `replicas: 'each'` runs one per eligible machine
 - `place(archive, { replicas: autoscale(0, 20, [{ queueAge: '1m' }]) })` adds workers up to 20 while a job waits over a minute
 - With 0 as the minimum, no worker runs without jobs. [Controllers](design/machines.md#061-scaling) follow the load
-- `machine('a', ssh({ host: 'a.internal' }), { site: 'vienna' })` names the building or rack that fails as a whole. Copies spread over sites
+- `machine('a', ssh('a.internal'), { site: 'vienna' })` names the building or rack that fails as a whole. Copies spread over sites
 - `machinePool('burst', capacity, 3)` lets the controller order up to 3 such servers while the others lack room, and give them back afterwards
 - `spend` limits what the servers of a pool cost together
 - `recovery: 'manual'` leaves every step for a [lost machine](design/machines.md#07-loss) to you
@@ -321,7 +321,7 @@ Operation names determine the input and result types. SDKs and MCP write them wi
 
 `zirbana images` shows why each image of the backend is still in its registry, and [removes](design/builds.md#041-retention) what no release, rollback, open job or saved plan needs with `--apply`.
 
-For `exec`, `connect` and `logs`, a completed call can report a command failure. Inspect `result.exitCode`, `result.signal` and `result.interruption`. Each captured stream has a `value` with the full text or its `first` and `last` parts and a count of `omittedBytes`. Use `engine.start(args, { stdio: 'inherit' })` for interactive commands and `logs --follow` in a terminal.
+For `exec`, `connect` and `logs`, a completed call can report a command failure. Inspect `result.exitCode`, `result.signal` and `result.interruption`. Each captured stream is the full text, or its `first` and `last` parts with a count of `omittedBytes`. Use `engine.start(args, { stdio: 'inherit' })` for interactive commands and `logs --follow` in a terminal.
 
 ### [05.1]-[DEPLOYMENTS]
 
@@ -340,7 +340,7 @@ In SDKs and MCP, set `submission: 'detach'` or `submission: 'handoff'`. `apply` 
 - `--json` writes the report to standard output, with every event after `--after`
 - Failed or cancelled runs can show `end: null`. [Follow the same run later](design/releases.md#03-interruption) for missing events
 - `--progress json` streams events to standard error. To reconnect, pass the last processed `runEvent` sequence as `--after`
-- [TypeScript](../sdks/typescript/zirbana/README.md#041-runs) can recover a follow request from `OperationError.follow`
+- [TypeScript](../sdks/typescript/zirbana/README.md#041-runs) can recover a follow request from `EngineError.follow`
 
 Closing the CLI or a separate follower leaves the worker running. Disconnecting MCP during its original attached `apply` requests cancellation. To request a stop yourself, run `zirbana run cancel "$id" production`. A supplier can still finish a dispatched request.
 

@@ -7,10 +7,10 @@ use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
-use nonempty_collections::{NEBTreeMap, nebts, nev};
+use nonempty_collections::nev;
 use rstest::rstest;
 use zirbana_reachability::networks::{Attachment, Carrier, Host, Interface, Network, NetworkIdentity, Peer, Topology};
-use zirbana_reachability::paths::{Admission, Binding, Caller, Encryption, Listener, Namespace, Path, Port, Server, Transport, Trust, Unanswered, Unreachable, select};
+use zirbana_reachability::paths::{Binding, Caller, Encryption, Endpoint, Listener, Namespace, Path, Server, Transport, Trust, Unanswered, Unreachable, select};
 use zirbana_reachability::rules::Source;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -71,10 +71,7 @@ const fn range([first, second, third, fourth]: [u8; 4], length: u8) -> IpNet { I
 fn via(gateway: &'static str, to: IpNet, interface: Interface<&'static str>) -> Interface<&'static str> { Interface { routes: [(to, gateway)].into(), ..interface } }
 fn on(device: &str, interface: Interface<&'static str>) -> Interface<&'static str> { Interface { device: Some(device.to_owned()), ..interface } }
 
-fn host(id: &'static str, interfaces: impl Into<Vec<Interface<&'static str>>>) -> Host<&'static str> {
-    let interfaces = interfaces.into();
-    Host { id, addresses: interfaces.iter().filter_map(|interface| interface.attachment.address).collect(), interfaces, .. }
-}
+fn host(id: &'static str, interfaces: impl Into<Vec<Interface<&'static str>>>) -> Host<&'static str> { Host { id, interfaces: interfaces.into(), .. } }
 
 fn behind_a_hub(forwards: bool, to: IpNet) -> Vec<Host<&'static str>> {
     let hub = [OFFICE.member(1), OFFICE.at([10, 20, 2, 1], 24)].map(|interface| Interface { forwards, ..interface });
@@ -88,8 +85,8 @@ fn opening(range: IpNet, interface: Option<&str>, address: [u8; 4]) -> (SocketAd
 // --- [PROGRAMS]
 
 fn listener(binding: Binding<&'static str>, transport: Transport) -> Listener<&'static str> {
-    let hostname = Some(url::Host::Domain("db".to_owned()));
-    Listener { binding, ports: NEBTreeMap::new("postgres".to_owned(), Port { transport, hostname, number: Some(PORT) }) }
+    let endpoint = Endpoint { transport, host: Some(url::Host::Domain("db".to_owned())), port: Some(PORT), .. };
+    Listener::new(binding, BTreeMap::from([("postgres".to_owned(), endpoint)]))
 }
 
 fn plain(interface: &Interface<&'static str>, admits: Option<BTreeSet<IpNet>>) -> Listener<&'static str> { listener(Binding::Address { address: interface.attachment, admits }, Transport::Plain) }
@@ -173,10 +170,10 @@ fn the_encrypted_way_comes_first_and_opens_the_device_it_arrives_on() -> Result<
     let listeners = server(vec![plain(&office, Some([ELSEWHERE].into())), plain(&mesh, None)]);
     let topology = Topology::new([host("server", [office, mesh]), host("client", [OFFICE.member(9), MESH.member(9)])]);
     let paths = topology.paths(&container("client"), &listeners)?;
-    let got = paths.iter().map(|path| (path.encryption(), path.admission.clone(), path.openings().collect::<Vec<_>>())).collect::<Vec<_>>();
+    let got = paths.iter().map(|path| (path.encryption(), path.is_admitted, path.openings().collect::<Vec<_>>())).collect::<Vec<_>>();
     let want = [
-        (Encryption::Mesh, Admission::Open, vec![opening(range([100, 64, 0, 9], 32), Some("tailscale0"), [100, 64, 0, 4])]),
-        (Encryption::None, Admission::Ranges(nebts![range([10, 20, 0, 9], 32)]), vec![opening(range([10, 20, 0, 9], 32), None, [10, 20, 0, 4])]),
+        (Encryption::Mesh, true, vec![opening(range([100, 64, 0, 9], 32), Some("tailscale0"), [100, 64, 0, 4])]),
+        (Encryption::None, false, vec![opening(range([10, 20, 0, 9], 32), None, [10, 20, 0, 4])]),
     ];
     assert_eq!(got, want);
     Ok(())
@@ -191,8 +188,8 @@ fn what_the_ways_of_a_caller_open_admits_each_of_them_and_no_other_caller() -> R
     };
     let topology = Topology::new([host("server", own.clone()), host("client", [9, 10].map(|number| OFFICE.member(number))), host("stranger", [OFFICE.member(11)])]);
     let openings = topology.paths(&container("client"), &serving(&BTreeSet::new()))?.iter().flat_map(Path::openings).collect::<BTreeSet<_>>();
-    let admissions = |caller| topology.paths(&container(caller), &serving(&openings)).map(|paths| paths.into_iter().map(|path| path.admission).collect::<Vec<_>>());
-    assert_eq!([admissions("client")?, admissions("stranger")?], [vec![Admission::Open; 4], vec![Admission::Ranges(nebts![range([10, 20, 0, 11], 32)]); 2]]);
+    let admissions = |caller| topology.paths(&container(caller), &serving(&openings)).map(|paths| paths.into_iter().map(|path| path.is_admitted).collect::<Vec<_>>());
+    assert_eq!([admissions("client")?, admissions("stranger")?], [vec![true; 4], vec![false; 2]]);
     Ok(())
 }
 
@@ -215,59 +212,57 @@ fn between_two_meshes_the_first_one_of_the_caller_wins_once_the_server_has_an_ad
 }
 
 #[rstest]
-#[case::container_the_server_lets_in(Namespace::Container, &["shop"], Some((Carrier::Bridge, Admission::Open)))]
-#[case::container_of_another_project(Namespace::Container, &["blog"], Some((Carrier::Bridge, Admission::Project)))]
-#[case::program_on_the_host(Namespace::Host, &[], Some((Carrier::Loopback, Admission::Open)))]
-#[case::pod(Namespace::Pod { range: PODS }, &["shop"], Some((Carrier::Own, Admission::Ranges(nebts![PODS]))))]
+#[case::container_the_server_lets_in(Namespace::Container, &["shop"], Some((Carrier::Bridge, true)))]
+#[case::container_of_another_project(Namespace::Container, &["blog"], Some((Carrier::Bridge, false)))]
+#[case::program_on_the_host(Namespace::Host, &[], Some((Carrier::Loopback, true)))]
+#[case::pod(Namespace::Pod { range: PODS }, &["shop"], Some((Carrier::Own, false)))]
 #[case::pod_in_another_family_than_its_host(Namespace::Pod { range: PODS }, &["shop"], None, OFFICE.at(IPV6, 64))]
 fn programs_of_one_machine_meet_there(
     #[case] namespace: Namespace,
     #[case] projects: &[&'static str],
-    #[case] want: Option<(Carrier, Admission)>,
+    #[case] want: Option<(Carrier, bool)>,
     #[case(default(OFFICE.member(4)))] own: Interface<&'static str>,
 ) {
     let bridge = listener(Binding::Bridge { projects: projects.iter().copied().collect() }, Transport::Plain);
     let listeners = server(vec![listener(Binding::Loopback, Transport::Plain), bridge, plain(&own, Some([ELSEWHERE].into()))]);
     let paths = Topology::new([host("server", [own])]).paths(&caller("server", namespace), &listeners);
-    assert_eq!(paths.ok().map(|paths| (paths.first().route.carrier.clone(), paths.first().admission.clone())), want);
+    assert_eq!(paths.ok().map(|paths| (paths.first().route.carrier.clone(), paths.first().is_admitted)), want);
 }
 
 #[rstest]
-#[case::at_the_address_they_share(
-    &[OFFICE], Some([ELSEWHERE].into()),
-    &[[(Encryption::Local, Admission::Ranges(nebts![PODS])), (Encryption::None, Admission::Ranges(nebts![range([10, 20, 0, 9], 32)]))]]
-)]
-#[case::over_their_mesh(
-    &[OFFICE, MESH], None,
-    &[[(Encryption::Local, Admission::Open), (Encryption::Mesh, Admission::Open)], [(Encryption::Local, Admission::Open), (Encryption::None, Admission::Open)]]
-)]
-fn nodes_of_a_cluster_dial_a_server_on_one_of_them(#[case] networks: &[Declared], #[case] admits: Option<BTreeSet<IpNet>>, #[case] want: &[[(Encryption, Admission); 2]]) -> Result<(), Unreachable> {
+#[case::at_the_address_they_share(&[OFFICE], Some([ELSEWHERE].into()), &[[(Encryption::Local, false), (Encryption::None, false)]])]
+#[case::over_their_mesh(&[OFFICE, MESH], None, &[[(Encryption::Local, true), (Encryption::Mesh, true)], [(Encryption::Local, true), (Encryption::None, true)]])]
+fn nodes_of_a_cluster_dial_a_server_on_one_of_them(#[case] networks: &[Declared], #[case] admits: Option<BTreeSet<IpNet>>, #[case] want: &[[(Encryption, bool); 2]]) -> Result<(), Unreachable> {
     let node = |id, number| host(id, networks.iter().map(|network| network.member(number)).collect::<Vec<_>>());
     let (own, other) = (node("server", 4), node("client", 9));
     let bridge = listener(Binding::Bridge { projects: ["shop"].into() }, Transport::Plain);
     let listeners = server(own.interfaces.iter().map(|interface| plain(interface, admits.clone())).chain([bridge]).collect());
     let callers = nev![caller("server", Namespace::Pod { range: PODS }), caller("client", Namespace::Pod { range: PODS })];
     let common = Topology::new([own, other]).common_paths(&callers, &listeners)?;
-    let got = common.iter().map(|paths| paths.iter().map(|path| (path.encryption(), path.admission.clone())).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let got = common.iter().map(|paths| paths.iter().map(|path| (path.encryption(), path.is_admitted)).collect::<Vec<_>>()).collect::<Vec<_>>();
     assert_eq!(got, want);
     Ok(())
 }
 
 #[rstest]
-#[case::everybody(None, Some(BTreeSet::new()), &[Admission::Open])]
-#[case::listed_egress(Some([EGRESS].into()), Some([range([203, 0, 113, 7], 32)].into()), &[Admission::Open])]
-#[case::one_family_of_two(Some([EGRESS].into()), Some([range([203, 0, 113, 7], 32), SIX].into()), &[Admission::Open, Admission::Ranges(nebts![SIX])])]
+#[case::everybody(None, Some(BTreeSet::new()), &[(true, Some(Vec::new()))])]
+#[case::listed_egress(Some([EGRESS].into()), Some([range([203, 0, 113, 7], 32)].into()), &[(true, Some(vec![range([203, 0, 113, 7], 32)]))])]
+#[case::one_family_of_two(Some([EGRESS].into()), Some([range([203, 0, 113, 7], 32), SIX].into()), &[(true, Some(vec![range([203, 0, 113, 7], 32)])), (false, Some(vec![SIX]))])]
 #[case::one_address_beside_the_list(
-    Some([EGRESS].into()), Some([range([203, 0, 113, 7], 32), range([198, 51, 100, 7], 32)].into()),
-    &[Admission::Ranges(nebts![range([203, 0, 113, 7], 32), range([198, 51, 100, 7], 32)])]
+    Some([EGRESS].into()), Some([range([198, 51, 100, 7], 32), range([203, 0, 113, 7], 32)].into()),
+    &[(false, Some(vec![range([198, 51, 100, 7], 32), range([203, 0, 113, 7], 32)]))]
 )]
-#[case::range_wider_than_the_list(Some([EGRESS].into()), Some([range([203, 0, 113, 0], 23)].into()), &[Admission::Ranges(nebts![range([203, 0, 113, 0], 23)])])]
-#[case::egress_nobody_reported(Some([EGRESS].into()), None, &[Admission::Unreported])]
-#[case::no_public_address(Some([EGRESS].into()), Some(BTreeSet::new()), &[Admission::Private])]
-fn a_supplier_names_the_addresses_it_has_yet_to_admit(#[case] admits: Option<BTreeSet<IpNet>>, #[case] egress: Option<BTreeSet<IpNet>>, #[case] want: &[Admission]) -> Result<(), Unreachable> {
+#[case::range_wider_than_the_list(Some([EGRESS].into()), Some([range([203, 0, 112, 0], 23)].into()), &[(false, Some(vec![range([203, 0, 112, 0], 23)]))])]
+#[case::egress_nobody_reported(Some([EGRESS].into()), None, &[(false, None)])]
+#[case::no_public_address(Some([EGRESS].into()), Some(BTreeSet::new()), &[(false, Some(Vec::new()))])]
+fn a_supplier_names_the_addresses_it_has_yet_to_admit(
+    #[case] admits: Option<BTreeSet<IpNet>>,
+    #[case] egress: Option<BTreeSet<IpNet>>,
+    #[case] want: &[(bool, Option<Vec<IpNet>>)],
+) -> Result<(), Unreachable> {
     let hosted = Server { host: None, listeners: vec![listener(Binding::Internet { admits }, Transport::Tls(Trust::Public))] };
     let paths = Topology::new([Host { id: "client", egress, .. }]).paths(&container("client"), &hosted)?;
-    assert_eq!(paths.into_iter().map(|path| path.admission).collect::<Vec<_>>(), want);
+    assert_eq!(paths.into_iter().map(|path| (path.is_admitted, path.route.from.map(Vec::from_iter))).collect::<Vec<_>>(), want);
     Ok(())
 }
 

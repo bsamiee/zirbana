@@ -35,9 +35,9 @@ pub(crate) fn case_names<'reserved>(reserved: impl IntoIterator<Item = &'reserve
 
 pub(crate) fn is_identifier(key: &str) -> bool { key.starts_with(|first: char| first.is_ascii_alphabetic()) && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') }
 
-pub(crate) fn unreserved(name: String, reserved: &str) -> String {
+pub(crate) fn unreserved(name: String, reserved: &str, escaped: fn(&str) -> String) -> String {
     match name {
-        name if reserved.split(' ').any(|word| word == name) => format!("{name}_"),
+        name if reserved.split(' ').any(|word| word == name) => escaped(&name),
         name if name.starts_with(char::is_alphabetic) => name,
         name => format!("_{name}"),
     }

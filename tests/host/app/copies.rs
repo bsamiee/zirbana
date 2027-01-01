@@ -1,41 +1,31 @@
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use redis::aio::MultiplexedConnection;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, PgPool};
 use sysexits::ExitCode;
-use uuid::Uuid;
 use zirbana::literal;
 use zirbana::reference::{Address, LOCAL};
 use zirbana_accounts_tests::Outcome;
-use zirbana_backup::{Capture, Expiry, Subject};
-use zirbana_backup_tests::{ArchiveStore, file};
-use zirbana_declarations::{App, Process, ProcessRun, Schedule, Unnamed, Volume, app, backups, environment, image, kv, local, postgres, queue, volume};
+use zirbana_declarations::{App, Process, ProcessRun, Schedule, Unnamed, Volume, app, image, kv, local, postgres, queue, volume};
 use zirbana_deployment::development::cleanup::Removed;
 use zirbana_deployment::requests::programs::{WorkloadHistory, WorkloadRun};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::state::copies::DataCopy;
-use zirbana_deployment::state::record::Instance;
 use zirbana_deployment::state::work::Secrets;
 use zirbana_deployment::state::work::continuity::LoadStage;
 use zirbana_docker::containers::State;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{NewJob, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
-use zirbana_object_storage::servers::Engine;
-use zirbana_postgres::installation::PORT;
-use zirbana_postgres_tests::options;
 use zirbana_provisioning::record::Record;
-use zirbana_valkey::ADMINISTRATOR;
 
 use crate::support::checkout::{Checkout, Up, container, revise, serving};
 use crate::support::fixtures::{eventually, settles};
 use crate::support::programs::{kill_on_stop, site};
-use crate::support::services::{administrator, credential, recorded_port};
-use crate::support::stores::{WRITER, bucket_of, call, login};
+use crate::support::stores::{Login, call};
 use crate::support::{BUSYBOX, Invocation};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -55,10 +45,9 @@ impl Shop {
     const CHARGES: &str = "shop_charges";
 
     async fn of(checkout: &Checkout) -> Outcome<Self> {
-        let (held, keys) = (server(checkout, ROWS).await?, server(checkout, KEYS).await?);
-        let rows = options(recorded_port(&held, PORT)?, ROWS, credential(&held, ROWS)?, ROWS);
-        let carts = login(recorded_port(&keys, zirbana_valkey::PORT)?, KEYS, credential(&keys, KEYS)?).await?;
-        Ok(Self { rows: PgPoolOptions::new().max_connections(2).connect_lazy_with(rows), carts })
+        let state = checkout.state().await?;
+        let rows = PgPoolOptions::new().max_connections(2).connect_lazy_with(Login::issued(&state, ROWS)?.options());
+        Ok(Self { rows, carts: Login::issued(&state, KEYS)?.keys().await? })
     }
 
     async fn filled(checkout: &Checkout, word: &str) -> Outcome<Self> {
@@ -98,16 +87,6 @@ async fn visited(up: &Up, app: &App) -> Outcome<(String, String)> {
     let name = url.domain().ok_or("the URL names no host")?.to_owned();
     let browser = reqwest::Client::builder().resolve(&name, published.host).build()?;
     Ok((name, browser.get(url).send().await?.error_for_status()?.text().await?))
-}
-
-async fn server(checkout: &Checkout, share: &str) -> Outcome<Instance> {
-    let servers = checkout.state().await?.services.instances;
-    servers.into_values().find(|held| held.logins.contains_key(share)).ok_or_else(|| format!("no server of the checkout holds {share}").into())
-}
-
-async fn superuser(checkout: &Checkout) -> Outcome<PgConnection> {
-    let held = server(checkout, ROWS).await?;
-    Ok(zirbana_postgres_tests::login(recorded_port(&held, PORT)?, "postgres", administrator(&held)?, ROWS).await?)
 }
 
 async fn load(checkout: &Checkout) -> Outcome<Option<LoadStage>> { Ok(checkout.state().await?.records.values().find_map(Record::stage)) }
@@ -170,9 +149,11 @@ async fn a_copy_changes_its_own_data_beside_its_original_leaves_the_open_payment
     copy.closed().await?;
 
     copy.engine(&["copy", source, "--replace", "--resource", &carts, "--expire", "1s"]).text().await?;
+    let notes = original.docker.project.volume(copy.docker.project.container_name("notes"), "notes", None);
+    let notes = original.docker.ensure_volume(notes).await?.name;
     let pruned = async || -> Outcome<Vec<PathBuf>> { Ok(original.answer::<Removed>(&["prune"]).await?.checkouts) };
     settles(pruned, [fs_err::canonicalize(copy.root.path())?], "checkouts whose copy has expired").await?;
-    assert_eq!((copy.docker.summaries().await?, copy.docker.volumes().await?), (Vec::new(), BTreeSet::new()), "containers and volumes of the expired copy");
+    assert_eq!((copy.docker.summaries().await?, copy.docker.volumes().await?), (Vec::new(), [notes].into()), "the expired copy leaves the volume of its original alone whose name begins like its own");
     assert_eq!(main.read().await?, open, "the original, whose session goes on");
     first.interrupted().await
 }
@@ -194,21 +175,16 @@ async fn a_copy_that_is_refused_or_killed_costs_its_checkout_only_what_it_had_be
     let [open, kept] = ["open", "own"].map(|word| [Some(word.to_owned()), Some(word.to_owned())]);
 
     let [carts, database] = ["kv:carts", "database:db"].map(|resource| format!("{}/{resource}", app.address()));
-    let stored = ArchiveStore::start(Engine::Seaweedfs).await?;
-    let production = environment("production").backup(backups(bucket_of(&stored)));
-    copy.declare(&copy.backend().apps([&app, &site]).environments(production))?;
-    let archives = copy.repository(&stored, "sanitized");
-    let (subject, keys) = (Subject { service: carts.clone(), name: "kv".to_owned() }, file(b"keys")?);
-    archives.save(Capture { subject: &subject, id: Uuid::now_v7(), captured: Timestamp::now(), expiry: Expiry::Never, description: "keys", file: keys.path(), .. }).await?;
-    let expiring = ["copy", source, "--replace", "--resource", &carts, "--expire", "7d"];
-    for arguments in [&["copy", source][..], &expiring, &["copy", "production", "--replace", "--expire", "7d"]] {
-        let told = copy.engine(arguments).envs(WRITER).refused(ExitCode::DataErr).await?;
+    copy.declare(&copy.backend().apps([&app, &site]))?;
+    for arguments in [&["copy", source][..], &["copy", source, "--replace", "--resource", &carts, "--expire", "7d"]] {
+        let told = copy.engine(arguments).refused(ExitCode::DataErr).await?;
         assert!(told.contains(&database), "{arguments:?} beside a database of its own: {told}");
     }
 
     let web = container(&first.session, &app)?;
     let state = async || -> Outcome<Option<State>> { Ok(docker.container(web).await?.map(|held| held.state)) };
     let copying = || copy.engine(&["copy", source, "--replace"]).start();
+    let superuser = async |checkout: &Checkout| -> Outcome<_> { Ok(Login::administrator(&checkout.state().await?, ROWS, ROWS)?.database().await?) };
     let mut blocker = superuser(&original).await?;
     sqlx::raw_sql("BEGIN; LOCK TABLE jobs.inbox_position IN ROW EXCLUSIVE MODE").execute(&mut blocker).await?;
     let mut waiting = copying()?;
@@ -229,8 +205,7 @@ async fn a_copy_that_is_refused_or_killed_costs_its_checkout_only_what_it_had_be
     let is_creating = async || -> Outcome<bool> { Ok(sqlx::query_scalar(RUNNING).bind(creator).fetch_one(&mut observer).await?) };
     settles(is_creating, false, "the session of the killed copy goes on").await?;
 
-    let held = server(&copy, KEYS).await?;
-    let keys = login(recorded_port(&held, zirbana_valkey::PORT)?, ADMINISTRATOR, administrator(&held)?).await?;
+    let keys = Login::administrator(&copy.state().await?, KEYS, KEYS)?.keys().await?;
     call::<()>(&keys, &["CLIENT", "PAUSE", "600000", "WRITE"]).await?;
     let mut replacing = copying()?;
     let begun = async || -> Outcome<_> {

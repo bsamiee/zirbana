@@ -3,16 +3,15 @@ use serde::Serialize;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub host: Health = Health::Unreported,
     pub guest: Health = Health::Unreported,
     pub disks: Health = Health::Unreported,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<Event>> = None,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Health {
     #[default]
@@ -20,30 +19,22 @@ pub enum Health {
     Undetermined,
     Healthy,
     Impaired {
-        #[schemars(with = "Option<String>")]
         since: Option<Timestamp>,
         reason: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub kind: EventKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String> = None,
-    #[schemars(with = "Option<String>")]
     pub starts: Option<Timestamp> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
     pub starts_by: Option<Timestamp> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
     pub ends: Option<Timestamp> = None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "lowercase")]
 pub enum EventKind {

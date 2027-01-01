@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use futures::future::OptionFuture;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, empty};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Split, empty};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use zirbana_filesystem::locks::{Access, LockFile};
@@ -87,13 +87,13 @@ impl Machine {
             let limit = limit.map_or_default(|limit| limit.as_secs().max(1).to_string());
             let command = iter::chain(wrapper.into_iter().map(|word| word.as_ref().to_owned()), shell(SERVE).args([limit])).collect::<Vec<_>>();
             let mut process = self.hold(command).await?;
-            let mut replies = BufReader::new(&mut process.stdout);
-            let outcome = match replies.read_u8().await {
-                Ok(0) => {
+            let mut fields = BufReader::new(&mut process.stdout).split(0);
+            let outcome = match fields.next_segment().await {
+                Ok(Some(greeting)) if greeting.is_empty() => {
                     let (requests, received) = mpsc::channel(1);
                     tokio::select! {
                         biased;
-                        () = relay(&mut replies, &mut process.stdin, received, interval) => None,
+                        _ = relay(&mut fields, &mut process.stdin, received, interval) => None,
                         outcome = Box::pin(work(ShellSession { machine: self.clone(), requests })) => Some(outcome),
                     }
                 }
@@ -108,34 +108,22 @@ impl Machine {
     }
 }
 
-async fn relay(replies: &mut (impl AsyncBufRead + Unpin), signs: &mut (impl AsyncWrite + Unpin), mut requests: mpsc::Receiver<Request>, interval: Option<Duration>) {
+async fn relay(fields: &mut Split<BufReader<impl AsyncRead + Unpin>>, signs: &mut (impl AsyncWrite + Unpin), mut requests: mpsc::Receiver<Request>, interval: Option<Duration>) -> io::Result<!> {
     loop {
-        let sent = tokio::select! {
+        let request = tokio::select! {
             biased;
-            _ = replies.fill_buf() => break,
-            Some(Request { words, reply }) = requests.recv() => exchange(replies, signs, &words).await.map(|output| drop(reply.send(output))),
-            Some(()) = OptionFuture::from(interval.map(sleep)) => send(signs, b".").await,
+            _ = fields.next_segment() => return Err(ErrorKind::BrokenPipe.into()),
+            Some(request) = requests.recv() => Some(request),
+            Some(()) = OptionFuture::from(interval.map(sleep)) => None,
         };
-        if sent.is_err() {
-            break;
+        let sign = request.as_ref().map_or_else(|| b".".to_vec(), |Request { words, .. }| [format!("x{}\n", words.len()).as_bytes(), words.as_slice()].concat());
+        signs.write_all(&sign).await?;
+        signs.flush().await?;
+        if let Some(Request { reply, .. }) = request {
+            let mut field = async || fields.next_segment().await?.ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof));
+            let (stdout, status, stderr) = (field().await?, field().await?, field().await?);
+            let status = str::from_utf8(&status).ok().and_then(|status| status.parse().ok()).ok_or(ErrorKind::InvalidData)?;
+            drop(reply.send(CommandOutput { status: ExitStatus::Exited(status), stdout, stderr }));
         }
     }
-}
-
-async fn exchange(replies: &mut (impl AsyncBufRead + Unpin), signs: &mut (impl AsyncWrite + Unpin), words: &[u8]) -> io::Result<CommandOutput> {
-    send(signs, &[format!("x{}\n", words.len()).as_bytes(), words].concat()).await?;
-    let mut field = async || {
-        let mut text = Vec::new();
-        replies.read_until(0, &mut text).await?;
-        text.pop_if(|end| *end == 0).ok_or(ErrorKind::UnexpectedEof)?;
-        Ok::<_, io::Error>(text)
-    };
-    let (stdout, status, stderr) = (field().await?, field().await?, field().await?);
-    let status = str::from_utf8(&status).ok().and_then(|status| status.parse().ok()).ok_or(ErrorKind::InvalidData)?;
-    Ok(CommandOutput { status: ExitStatus::Exited(status), stdout, stderr })
-}
-
-async fn send(signs: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
-    signs.write_all(bytes).await?;
-    signs.flush().await
 }

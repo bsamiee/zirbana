@@ -7,7 +7,7 @@ use proptest::{option, property_test, sample::select};
 use rstest::rstest;
 use zirbana::hosting::{self, ServiceKind};
 use zirbana::reference::{Address, Renames};
-use zirbana_declarations::{App, AppResourcesValue, Backend, Binding, Instance, ResourceKind, Unnamed};
+use zirbana_declarations::{App, Backend, Binding, Instance, Request, ResourceKind, Unnamed};
 use zirbana_declarations::{app, aws, backend, bucket, cache, instance, local, node, override_, postgres, queue, receive, stream};
 use zirbana_placement::PlanError;
 use zirbana_placement::placement::Intent;
@@ -36,10 +36,10 @@ fn recorded(intent: &Intent, renames: &Renames) -> NativeNames {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn requesting(name: &str, key: &str, request: impl Into<AppResourcesValue>) -> App { app(name, node(name)).resources(key, request) }
+fn requesting(name: &str, key: &str, request: impl Into<Request>) -> App { app(name, node(name)).resources(key, request) }
 fn shared(kind: ResourceKind) -> Instance { instance(kind, "shared") }
 
-fn bound(kind: ResourceKind, request: fn() -> AppResourcesValue, bindings: [Binding; 2]) -> Backend {
+fn bound(kind: ResourceKind, request: fn() -> Request, bindings: [Binding; 2]) -> Backend {
     let apps = ["blog", "shop"].map(|name| requesting(name, "it", request()));
     let bindings = iter::zip(&apps, bindings).map(|(app, binding)| override_(app).resources("it", binding));
     studio(production(["web"]).instances(shared(kind)).overrides(bindings)).apps(&apps)
@@ -49,7 +49,7 @@ fn uploading(name: &str, key: &str) -> Backend { studio(production(["web"]).host
 
 fn drawn() -> impl Strategy<Value = Backend> {
     let keys = select(vec!["db", "api_db", "db_owner"]);
-    let requests = select(vec![AppResourcesValue::from(postgres()), postgres().into(), stream().into(), bucket(Unnamed).into(), cache().into()]);
+    let requests = select(vec![Request::from(postgres()), postgres().into(), stream().into(), bucket(Unnamed).into(), cache().into()]);
     let requested = || btree_map(keys.clone(), requests.clone(), 1..=3);
     (requested(), requested(), option::of(select(vec![ResourceKind::Postgres, ResourceKind::Bucket]))).prop_map(|(shop, api, kind)| {
         let apps = [("shop", shop), ("shop-api", api)].map(|(name, requests)| requests.into_iter().fold(app(name, node(name)), |app, (key, request)| app.resources(key, request)));
@@ -163,8 +163,8 @@ fn recovery_finds_every_declared_reader_of_the_same_object_on_the_same_server() 
     ];
     let fleet = Fleet::new(&studio(production(["web"]).instances(instances).overrides(overrides)).apps([shop, api, desk, blog, archive]))?;
     let dependencies = Intent::named(&fleet.view(), &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
-    let readers = dependencies.readers().map(|(owner, reader)| (owner.to_string(), reader.to_string())).sorted_unstable().collect_vec();
-    let want = [("app:shop/bucket:files", "app:api/bucket:files"), ("app:shop/database:db", "app:api/database:db"), ("app:shop/database:db", "app:desk/database:db")];
-    assert_eq!(readers, want.map(|(owner, reader)| (owner.to_owned(), reader.to_owned())));
+    let users = |owner: &str| Ok::<_, Failure>(dependencies.consumers(&owner.parse()?).into_iter().map(ToString::to_string).collect_vec());
+    assert_eq!(users("app:shop/database:db")?, ["app:api/process:web", "app:desk/process:web", "app:shop/process:web"]);
+    assert_eq!(users("app:shop/bucket:files")?, ["app:api/process:web", "app:shop/process:web"]);
     Ok(())
 }

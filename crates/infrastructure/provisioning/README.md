@@ -38,7 +38,7 @@ use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{ObjectReference, ProviderError, Supplier};
 use zirbana_compute::disks::{self, Disk};
 use zirbana_provisioning::desired::{Desired, ObservedState};
-use zirbana_provisioning::errors::{ChangeError, Failure, StepError};
+use zirbana_provisioning::errors::{ChangeError, StepError};
 use zirbana_provisioning::execution::{Run, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph, waiting};
 use zirbana_provisioning::outputs::Outputs;
@@ -55,6 +55,7 @@ impl Resources for Shop {
     type Work = Work;
     type Outputs = Output;
     type Supplied = ObjectReference;
+    type Error = Failed;
 
     fn supplied(outputs: &Outputs<Self>) -> Option<ObjectReference> { if let Output::Disk(disk) = &outputs.values { Some(disk.clone()) } else { None } }
 }
@@ -77,7 +78,7 @@ enum Failed {
     #[error(transparent)]
     Change(#[from] ChangeError<String>),
     #[error(transparent)]
-    Supplier(#[from] Failure<String, ProviderError>),
+    Supplier(#[from] ProviderError),
     #[error(transparent)]
     File(#[from] std::io::Error),
     #[error("{failure}, and could not be undone: {cleanup}")]
@@ -112,11 +113,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Ok(claim.release().await?);
     }
 
-    let run: Run<'_, Shop, Failed> = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
+    let run = Run { stop: CancellationToken::new(), records: Some(&claim), .. };
     let execution = graph.execute(&run, async |step| match &step.change.work {
         Work::Disk { bytes } => {
             let order = disks::Request { bytes: *bytes, kind: None, snapshot: None };
-            let (disk, _) = step.obtain(disks, &Origin::Create, None, async |step| Ok(step.create(disks, order).await?)).await?;
+            let disk = match step.obtain(disks, &Origin::Create, None).await? {
+                Some((disk, _)) => disk,
+                None => step.create(disks, order).await?.0,
+            };
             Ok(Outputs::new(Output::Disk(disk)))
         }
         Work::Inventory { file } => {
@@ -174,18 +178,19 @@ Feature `suppliers` adds the calls of `Step` that order at a supplier, and `stat
 
 Name your types once, in an `impl Resources`. `Change`, `Graph`, `Record`, `Run`, `Step` and all others take that one parameter.
 
-| [INDEX] | [TYPE]     | [CONTENTS]                                                            | [DEFAULT] |
-| :-----: | :--------- | :-------------------------------------------------------------------- | :-------- |
-|  [01]   | `Address`  | Name of an object, one per graph and state                            | None      |
-|  [02]   | `Scope`    | Account or host that a limit counts for                               | `String`  |
-|  [03]   | `Work`     | What a change does. Plans print it, and records compare it            | None      |
-|  [04]   | `Observed` | What the plan saw of an object, compared again before the first order | `()`      |
-|  [05]   | `Receipt`  | What an open request keeps, such as the stage of a procedure          | `()`      |
-|  [06]   | `Outputs`  | What a finished change says about its object                          | `()`      |
-|  [07]   | `Secrets`  | Passwords and keys, which `Request::redacted` drops                   | `()`      |
-|  [08]   | `Supplied` | What a change gets from a producer in its `inputs`                    | `()`      |
+| [INDEX] | [TYPE]     | [CONTENTS]                                                            | [DEFAULT]                     |
+| :-----: | :--------- | :-------------------------------------------------------------------- | :---------------------------- |
+|  [01]   | `Address`  | Name of an object, one per graph and state                            | None                          |
+|  [02]   | `Scope`    | Account or host that a limit counts for                               | `String`                      |
+|  [03]   | `Work`     | What a change does. Plans print it, and records compare it            | None                          |
+|  [04]   | `Observed` | What the plan saw of an object, compared again before the first order | `()`                          |
+|  [05]   | `Receipt`  | What an open request keeps, such as the stage of a procedure          | `()`                          |
+|  [06]   | `Outputs`  | What a finished change says about its object                          | `()`                          |
+|  [07]   | `Secrets`  | Passwords and keys, which `Request::redacted` drops                   | `()`                          |
+|  [08]   | `Supplied` | What a change gets from a producer in its `inputs`                    | `()`                          |
+|  [09]   | `Error`    | What a step fails with                                                | `Failure<Address, io::Error>` |
 
-- Records decode each of them, so they are owned and have `Clone`, `Debug`, `PartialEq`, `Serialize` and `Deserialize`
+- Records decode each of them but `Error`, so they are owned and have `Clone`, `Debug`, `PartialEq`, `Serialize` and `Deserialize`
 - `Outputs` and `Secrets` also have `Default`
 - Programs with more than one kind of object take an enum for each type, with a case per kind
 - Implement `resources::Resource` for the work of each kind, with the types of the receipt, outputs and secrets it has
@@ -258,14 +263,13 @@ Your closure for `execute` does the work, and runs from its beginning after an i
 - Return `Outputs::new(values)`, or `Outputs::of::<Disk>(values)` with [kinds](#021-types)
 - Add `with_secrets(secrets)` for what plans and events must hide
 - `step.input(&address)` returns what a producer in `inputs` supplies, or `Fault::Unsupplied` without that input or when its outputs supply nothing
-- `Step::earlier` reads all outputs of any change this one waits for, with their secrets, and records nothing of them
-- `Reading`, which `earlier` returns, has the outputs, `Failed`, `Pending`, or `Unknown` for an address this change does not wait for
-- `Step::incomplete` names failed or withheld predecessors in `after`
+- `Step::earlier` lends the outcome of any change this one waits for: its outputs with their secrets, or its [`Unfinished`](#024-results) state
+- Nothing of that outcome is recorded with this change
 - `step.refused(fault)` is the error of a step that cannot go on, with its address and its request
 - Parts that their whole settled can finish even if another part fails later, and unsettled ones run once the whole succeeded
-- `Step` has `create`, `adopt`, `release`, `change` and `remove` for any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md)
+- `Step` has `create`, `release`, `change` and `remove` for any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md)
 - `Step::obtain` takes the object a declaration means, by its `Origin`:
-  - `Create` keeps the current object or one an earlier order left usable, and calls your closure for a new one
+  - `Create` keeps the current object or one an earlier order left usable. `None` says that there is none, and that `Step::create` has to order it
   - `Adopt` marks the object with that ID as ours
   - `Existing` reads the object with that ID, and takes our mark off when we managed it before
 - Objects leave `abandoned` for the request that takes them, and go back if that one is refused too
@@ -278,7 +282,7 @@ Your closure for `execute` does the work, and runs from its beginning after an i
 - After a lost reply, the same run looks for the object. A change that it does not show goes out again after a pause
 - `Step::create` orders again only while the idempotency in `Supplier::guarantees` allows it
 - Rejection of a repeat order leaves the first request open. The supplier may have accepted it
-- `create`, `adopt` and `obtain` return the object with its reference, which holds the owner
+- `create` and `obtain` return the object with its reference, which holds the owner
 - `Step::has_created` tells whether this request sent an order for an object of a kind, and so whether an object it finds can be its own
 - Put that reference into the outputs of an object, as `obtain` returns it above. Later changes prove with it that the object is yours
 - Before another effect that cannot bear a repetition, call `step.submit(receipt)`. The next run reads it in `step.request.receipt`
@@ -302,9 +306,9 @@ When a step could not save its last change, it sends nothing more and does not c
 |  [01]   | `Withheld(needs)` | Another change it needs did not succeed. Without needs, the run stopped or drained |
 |  [02]   | `Failed(error)`   | Its step returned this error, also when it waits for an approval                   |
 
-`failures` and `withheld` go through one state each, with the address of every change. `StepError::pending` says what a failure waits for: an answer (`Awaiting`), the supplier (`Underway`, `Unobserved`) or another run (`Expired`). An error without an answer there ended. `StepError::awaited` gives the reason of a failure that waits for an answer.
+`failures` goes through the changes that failed, with the address and the error of each. `StepError::pending` says what a failure waits for: an answer (`Awaiting`), the supplier (`Underway`, `Unobserved`) or another run (`Expired`, with the reason of the wait that took the rest of its time). An error without an answer there ended. `StepError::awaited` gives the reason of a failure that waits for an answer.
 
-Your error type implements `StepError`:
+Your error type takes a `ChangeError` and, when its steps order at a supplier, a `ProviderError`. It implements `StepError`:
 - `with_cleanup` joins the error of an undo to the failure that caused it
 - `pending` answers with the `Pending` that `find_source` finds. A change whose error says `Stopped` counts as withheld
 - Write `pending` yourself too for an error that gathers others, and answer with the greatest
@@ -317,7 +321,7 @@ Removed records stay, so that a repeated plan does not remove again. Those with 
 
 ## [03]-[PROCEDURES]
 
-In a procedure, a restart goes on where the last run ended, and a failure undoes the steps before it. Write each step as a case of an enum. The request keeps that stage as its receipt, saved before the command of the stage begins.
+In a procedure, a restart goes on where the last run ended, and a failure undoes the steps before it. Write each step as a case of an enum that implements `procedure::Stage`. The request keeps that stage as its receipt, saved before the command of the stage begins.
 
 This program moves a file to another disk while readers open it through a link. It waits for somebody to approve the copy. Until then, `withdraw` undoes the move. It needs no suppliers, so the dependencies on accounts and compute are left out:
 
@@ -326,7 +330,6 @@ This program moves a file to another disk while readers open it through a link. 
 
 use std::error::{Error, Report};
 use std::io;
-use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -339,8 +342,8 @@ use zirbana_provisioning::errors::{Failure, Fault};
 use zirbana_provisioning::execution::Run;
 use zirbana_provisioning::graph::{Action, Change, Reason};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::procedure::{Cause, Next, Undo, Until};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::procedure::{self, Cause, Next, Undo, Until};
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_provisioning::resources::Resources;
 use zirbana_state::{Claim, Files, Holder, Partition, Scope};
 
@@ -369,8 +372,8 @@ enum Stage {
     Discarding { reason: String },
 }
 
-impl Stage {
-    fn undo(self, cause: Cause<'_, Failure<String, io::Error>>) -> Undo<Self> {
+impl procedure::Stage<Archive> for Stage {
+    fn undo(self, _: &Request<Archive>, cause: Cause<'_, Failure<String, io::Error>>) -> Undo<Self> {
         let reason = match cause {
             Cause::Failed(failure) => Report::new(failure).to_string(),
             Cause::Withdrawn(withdrawal) => withdrawal.to_string(),
@@ -381,7 +384,9 @@ impl Stage {
             Self::Discarding { .. } => Undo::Stage(self),
         }
     }
+}
 
+impl Stage {
     fn approve(self) -> Result<Self, Fault> {
         match self {
             Self::Reviewing { .. } => Ok(Self::Reviewing { is_approved: true }),
@@ -414,40 +419,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut record = claim.state().get(&address).cloned().unwrap_or_default();
     match (arguments.next().as_deref(), arguments.next()) {
         (Some("approve"), _) => record.revise(Stage::approve)?,
-        (Some("withdraw"), reason) => record.withdraw(reason.unwrap_or_else(|| "nobody needs it".to_owned()), Stage::undo)?,
+        (Some("withdraw"), reason) => record.withdraw::<Stage>(reason.unwrap_or_else(|| "nobody needs it".to_owned()))?,
         _ => (),
     }
     claim.set(address.clone(), Some(record)).await?;
 
     let work = Move { from: "orders.csv".into(), to: "/mnt/archive/orders.csv".into(), link: "current.csv".into() };
     let change = Change { address, action: Action::Run, reason: Reason::Requested, work, .. };
-    let run: Run<'_, Archive, Failure<String, io::Error>> = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), patience: Some(Duration::ZERO), records: Some(&claim), .. };
+    let run = Run { stop: CancellationToken::new(), patience: Some(Duration::ZERO), records: Some(&claim), .. };
     let moving = change.perform(&run, async |step| {
         let Move { from, to, link } = &step.change.work;
-        let moving = step.proceed(
-            Stage::Copying,
-            async |step, stage| match stage {
-                Stage::Copying => {
-                    step.perform(fs::copy(from, to)).await?.map_err(Failure::Effect)?;
-                    Ok(Next::Stage(Stage::Reviewing { is_approved: false }))
-                }
-                Stage::Reviewing { is_approved: false } => Ok(Next::Wait { stage, until: Until::Action, reason: "waits for an approval".to_owned() }),
-                Stage::Reviewing { is_approved: true } => Ok(Next::Stage(Stage::Linking)),
-                Stage::Linking => {
-                    step.perform(link_to(to, link)).await?.map_err(Failure::Effect)?;
-                    Ok(Next::Stage(Stage::Removing))
-                }
-                Stage::Removing => {
-                    step.perform(remove(from)).await?.map_err(Failure::Effect)?;
-                    Ok(Next::Complete(()))
-                }
-                Stage::Discarding { reason } => {
-                    step.perform(remove(to)).await?.map_err(Failure::Effect)?;
-                    Ok(Next::Undone { reason })
-                }
-            },
-            Stage::undo,
-        );
+        let moving = step.proceed(Stage::Copying, async |step, stage| match stage {
+            Stage::Copying => {
+                step.perform(fs::copy(from, to)).await?.map_err(Failure::Effect)?;
+                Ok(Next::Stage(Stage::Reviewing { is_approved: false }))
+            }
+            Stage::Reviewing { is_approved: false } => Ok(Next::Wait { stage, until: Until::Action, reason: "waits for an approval".to_owned() }),
+            Stage::Reviewing { is_approved: true } => Ok(Next::Stage(Stage::Linking)),
+            Stage::Linking => {
+                step.perform(link_to(to, link)).await?.map_err(Failure::Effect)?;
+                Ok(Next::Stage(Stage::Removing))
+            }
+            Stage::Removing => {
+                step.perform(remove(from)).await?.map_err(Failure::Effect)?;
+                Ok(Next::Complete(()))
+            }
+            Stage::Discarding { reason } => {
+                step.perform(remove(to)).await?.map_err(Failure::Effect)?;
+                Ok(Next::Undone { reason })
+            }
+        });
         moving.await.map(|()| Outputs::default())
     });
     let moved = moving.await;
@@ -492,7 +493,7 @@ After a kill, the next run goes on from the saved stage. After a withdrawal, it 
 
 ### [03.2]-[UNDO]
 
-`Stage::undo` answers for the stage that failed or was withdrawn, with an `Undo`:
+Implement `procedure::Stage` for your enum. Its `undo` answers for the stage that failed or was withdrawn, with an `Undo`. It reads the open request, and without one of your own every stage is `Irreversible`:
 
 | [INDEX] | [ANSWER]       | [EFFECT]                                                                                           |
 | :-----: | :------------- | :------------------------------------------------------------------------------------------------- |
@@ -537,7 +538,7 @@ Decisions come from outside, under a claim and without a graph:
 
 ## [04]-[LIMITS_AND_STOP]
 
-- `Run::limit` bounds concurrent work in each `scope`, such as an account. Override individual scopes in `Run::limits`
+- `Run::limit` bounds concurrent work in each `scope`, such as an account, and is 1 by default. Override individual scopes in `Run::limits`
 - Before calling your closure, the graph checks cancellation and the deadline
 - When you set `Run::records`, the graph calls `Ledger::admit_change` even for changes with `recorded: false`
 - For recorded supplier changes, `Ledger::write` saves the intent and confirms ownership before dispatch
@@ -574,13 +575,13 @@ Decisions come from outside, under a claim and without a graph:
 
 ## [05]-[REPEATED_GRAPHS]
 
-Programs that run a new graph after each edit, such as a development session, keep a `History` in memory. `History::resume` turns each change that an earlier run completed with the same work into `Keep`. It also returns the refusals that still hold, by address. After the run, give `History::record` the work of each change and the execution.
+Programs that run a new graph after each edit, such as a development session, keep a `History` in memory. `History::resume` turns each change that an earlier run completed with the same work into `Keep`. It also returns the refusals that still hold, by address. After the run, give its execution to `History::record`.
 
 - Completed changes run again when their work differs or their record still wants a change
 - They also run again with any change in their `inputs`, `dependencies` or `after`. Wholes run again with any of their parts
 - `references` repeat nothing, as a changed value also changes the work of the change that reads it
 - Refusals hold until the work or one of those earlier changes differs. Return the refusal from your closure in place of another attempt
-- `is_lasting` selects the failures `record` keeps as refusals. Other failures run again
+- `lasting` gives what `record` keeps of a failure as its refusal. Failures for which it gives `None` run again
 - Withheld changes run again if they were due, and count as completed if they were not. Changes that wait for an answer always run again
 - `is_repeated` names changes that run each time without repeating those that need them, such as observing a host
 - Call `History::retain` to drop addresses your program no longer declares. An object declared again would otherwise count as completed
@@ -588,7 +589,7 @@ Programs that run a new graph after each edit, such as a development session, ke
 
 ## [06]-[REVIEWED_PLANS]
 
-Graphs serialize. To let a person review one, save it with a release ID and [the basis of the state](../state/README.md#07-reviewed_plans), then release the claim. Before execution, claim again and call `claim.require_basis(&basis, |address, record| graph.carries(release, address, record))`. Set `Run::release` to that ID on every attempt. This accepts recorded progress from the same reviewed change and release.
+Graphs serialize. To let a person review one, save it with a release ID and [a fingerprint of each record](../state/README.md#07-reviewed_plans), then release the claim. Before execution, claim again and compare the fingerprints. Somebody else changed a record that differs, unless `record.last().is_some_and(|last| last.release == Some(release))`, which is what earlier attempts recorded. Set `Run::release` to that ID on every attempt, and use it for this graph alone.
 
 Put what you reviewed of an object in `Change::observed`, as your type `Observed`. Before sending the first mutation, the step compares its fields with the live object and returns `Stale` on a difference. `Resources::native_fields` selects the fields that the supplier knows too. By default, it takes all of them. For example, if a server is already off, the comparison still runs before resizing it. An order that needs no mutation can finish without sending one. On retry, the recorded order identifies work the supplier may already have done.
 
@@ -615,10 +616,7 @@ Put what you reviewed of an object in `Change::observed`, as your type `Observed
 ```rust
 #![feature(default_field_values)]
 
-use std::num::NonZero;
-
 use tokio_util::sync::CancellationToken;
-use zirbana_provisioning::errors::StepError;
 use zirbana_provisioning::execution::{Execution, Finding, Run, Step};
 use zirbana_provisioning::graph::Graph;
 use zirbana_provisioning::outputs::Outputs;
@@ -626,13 +624,13 @@ use zirbana_provisioning::record::Record;
 use zirbana_provisioning::resources::Resources;
 use zirbana_state::Claim;
 
-pub async fn settle<R: Resources, E: StepError<R::Address>>(
+pub async fn settle<R: Resources>(
     graph: Graph<R>,
     claim: &Claim<R::Address, Record<R>>,
     finding: Finding,
-    apply: impl AsyncFn(&mut Step<'_, R, E>) -> Result<Outputs<R>, E>,
-) -> Execution<R, E> {
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles: Some(finding), .. };
+    apply: impl AsyncFn(&mut Step<'_, R>) -> Result<Outputs<R>, R::Error>,
+) -> Execution<R> {
+    let run = Run { stop: CancellationToken::new(), records: Some(claim), settles: Some(finding), .. };
     graph.execute(&run, apply).await
 }
 ```

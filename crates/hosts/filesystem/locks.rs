@@ -1,6 +1,6 @@
 #[cfg(feature = "tokio")]
 use core::time::Duration;
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -42,9 +42,13 @@ impl LockFile {
     pub fn is_locked(&self) -> io::Result<bool> { existing(Self::existing(&self.path).try_lock(Access::Shared)).map(|lock| matches!(lock, Some(None))) }
 
     pub fn try_lock(&self, access: Access) -> io::Result<Option<Lock>> {
-        match self.attempt(access) {
+        let locked = self.acquire(access, |file| match access {
+            Access::Shared => Ok(file.try_lock_shared()?),
+            Access::Exclusive => Ok(file.try_lock()?),
+        });
+        match locked {
             Err(taken) if taken.kind() == ErrorKind::WouldBlock => Ok(None),
-            attempt => attempt.map(Some),
+            locked => locked.map(Some),
         }
     }
 
@@ -59,36 +63,24 @@ impl LockFile {
     pub async fn lock_async(self, access: Access) -> io::Result<Lock> {
         let attempt = || {
             let file = self.clone();
-            blocking(move || file.attempt(access))
+            blocking(move || file.try_lock(access)?.ok_or_else(|| ErrorKind::WouldBlock.into()))
         };
         let backoff = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().with_jitter();
         attempt.retry(backoff).when(|taken| taken.kind() == ErrorKind::WouldBlock).await
     }
 
-    fn attempt(&self, access: Access) -> io::Result<Lock> {
-        self.acquire(access, |file| {
-            let locked = match access {
-                Access::Shared => file.try_lock_shared(),
-                Access::Exclusive => file.try_lock(),
-            };
-            locked.map_err(|refused| {
-                let source = io::Error::from(refused);
-                io::Error::new(source.kind(), format!("could not lock `{}`: {source}", self.path.display()))
-            })
-        })
-    }
-
-    fn acquire(&self, access: Access, flock: impl Fn(&fs_err::File) -> io::Result<()>) -> io::Result<Lock> {
+    fn acquire(&self, access: Access, flock: impl Fn(&File) -> io::Result<()>) -> io::Result<Lock> {
         let identity = |metadata: Metadata| (metadata.dev(), metadata.ino());
         loop {
             let lock = Lock { file: (self.open)(&self.path, access)? };
-            let locked = flock(&lock.file).and_then(|()| {
+            let locked = flock(lock.file.file()).and_then(|()| {
                 let current = existing(fs_err::metadata(&self.path))?.map(identity);
                 Ok(current == Some(identity(lock.file.metadata()?)))
             });
             match locked {
                 Ok(true) => break Ok(lock),
-                Err(refused) if !matches!(refused.kind(), ErrorKind::Interrupted | ErrorKind::StaleNetworkFileHandle) => break Err(refused),
+                Err(refused) if !matches!(refused.kind(), ErrorKind::Interrupted | ErrorKind::StaleNetworkFileHandle) =>
+                    break Err(io::Error::new(refused.kind(), format!("could not lock `{}`: {refused}", self.path.display()))),
                 Ok(_) | Err(_) => {}
             }
         }

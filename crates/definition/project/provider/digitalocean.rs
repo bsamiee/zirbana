@@ -1,7 +1,7 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a record that takes no option")]
 
 use crate::names::VariableName;
-use crate::provider::{Admission, AssetOption, Attachment, BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName};
+use crate::provider::{Admission, AssetOption, LaunchTerms, Offering, ProviderAccount, ProviderName};
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,14 +21,9 @@ pub struct Droplet {
 
 impl Droplet {
     pub(crate) fn offering(&self) -> Offering<'_> {
-        let launch = self.launch.as_ref().map(|launch| LaunchTerms {
-            lacks: self.region.is_none().then_some("a DigitalOcean region"),
-            login: Login::Unprivileged,
-            attachment: launch.subnet.as_deref().or(launch.vpc.as_deref()).map_or(Attachment::Default, Attachment::Network),
-            ..
-        });
+        let launch = self.launch.as_ref().map(|launch| LaunchTerms { network: launch.subnet.as_deref().or(launch.vpc.as_deref()), .. });
         let scope = ProviderAccount::Digitalocean.scope(self.credential.as_ref(), self.region.as_deref());
-        Offering { scope, launch, boot: BootDiskOption::Nothing, options: &[AssetOption::Ipv6], .. }
+        Offering { scope, launch, options: &[AssetOption::Ipv6], .. }
     }
 }
 

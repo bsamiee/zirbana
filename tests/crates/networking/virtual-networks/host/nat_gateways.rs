@@ -54,8 +54,8 @@ impl Regional {
             Err(_) => held.vpc_id() == network.as_deref().ok() && held.availability_zone() == zone.as_deref().ok(),
         };
         let login = AccessKey { id: "testing", secret: "testing", session_token: None };
-        let config = aws::connect(aws::Credential::Key(login), Some(REGION)).await.into_builder().endpoint_url(&self.address).build();
-        let subnets = Client::new(&config).describe_subnets().send().await?;
+        let account = aws::Account::connect(aws::Credential::Key(login), Some(REGION)).await;
+        let subnets = Client::new(&account.config().to_builder().endpoint_url(&self.address).build()).describe_subnets().send().await?;
         let held = subnets.subnets().iter().find(is_there).ok_or_else(|| format!("no subnet holds a gateway of {form}"))?;
         (held.availability_zone() != Some(CONSTRAINED_ZONE)).ok_or(NOT_AVAILABLE)?;
         let subnet = held.subnet_id().ok_or("the subnet has no ID")?.to_owned();
@@ -161,7 +161,7 @@ fn a_network_without_a_public_subnet_reaches_out_and_takes_ipv6_ranges_across_a_
         let https = IngressRule { protocol: Protocol::Tcp(443.into()), source: "::/0".parse()? };
         let network = NetworkSpec { ipv6: true, ..opening(&spec("10.20.0.0/16", &[])?, &[https]) };
         let shop = ranges.iter().try_fold(network, |shop, range| with_subnet(&shop, range, subnet.clone()))?;
-        let declared = topology(networks, [("shop", shop)])?;
+        let declared = topology(networks, [("shop", shop)]);
         let left = async |(): &()| {
             let observed = declared.observe(declared.keys()).await?;
             let numbers = observed.values().filter_map(|found| found.observed.try_as_subnet_ref()).flat_map(|held| &held.prefixes).filter(|range| range.addr().is_ipv6()).collect_vec();
@@ -197,7 +197,7 @@ fn a_gateway_on_a_stated_address_is_made_again_after_its_removal() -> Outcome {
     on_aws(Regional::new()?, async |_, client, networks| {
         let (private, (allocation, stated)) = ("10.20.1.0/24", reserved(client).await?);
         let shop = opening(&spec("10.20.0.0/16", &[])?, &[]);
-        let declared = |nat| Outcome::Ok(topology(networks, [("shop", with_subnet(&shop, private, SubnetSpec { nat, ..in_zone(ZONE) })?)])?);
+        let declared = |nat| Outcome::Ok(topology(networks, [("shop", with_subnet(&shop, private, SubnetSpec { nat, ..in_zone(ZONE) })?)]));
         let (outward, without) = (declared(Some(NatSpec { addresses: BTreeSet::from([stated]), ..NatSpec::default() }))?, declared(None)?);
         outward.reconcile(None, WITHIN).await?;
         without.reconcile(Some(&outward), WITHIN).await?;
@@ -216,7 +216,7 @@ fn a_subnet_in_a_constrained_zone_reaches_out_through_a_gateway_in_another_one()
         let shop = with_subnet(&opening(&spec("10.20.0.0/16", &[])?, &[]), public, in_zone(ZONE))?;
         let behind = |uplink| {
             let nat = Some(NatSpec { uplink, ..NatSpec::default() });
-            Outcome::Ok(topology(networks, [("shop", with_subnet(&shop, private, SubnetSpec { nat, ..in_zone(CONSTRAINED_ZONE) })?)])?)
+            Outcome::Ok(topology(networks, [("shop", with_subnet(&shop, private, SubnetSpec { nat, ..in_zone(CONSTRAINED_ZONE) })?)]))
         };
         let regional = behind(None)?;
         for fault in [Fault::LostReply, Fault::LostRequest] {

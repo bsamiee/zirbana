@@ -18,10 +18,10 @@ use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Record, State};
 use zirbana_provisioning::resources::Resources;
 use zirbana_virtual_networks::parts::Provenance;
-use zirbana_virtual_networks::resources::{ExplicitRoutes, Network, NetworkCapabilities};
+use zirbana_virtual_networks::resources::{ExplicitRoutes, IngressRule, Network, NetworkCapabilities};
 use zirbana_virtual_networks::topology::{Goal, NatSpec, NetworkSpec, Observed, Origin, Part, ResourceKey, SubnetSpec, Topology};
 
-use super::fixtures::{AZURE, Account, DIGITALOCEAN, GOOGLE, WITHIN, key, opening, spec, topology, with_subnet};
+use super::fixtures::{AZURE, Account, DIGITALOCEAN, GOOGLE, WITHIN, key, opening, rule, spec, topology, with_subnet};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,6 +44,7 @@ struct Parts;
 
 impl Resources for Parts {
     type Address = ResourceKey;
+    type Error = Failure<ResourceKey, ProviderError>;
     type Outputs = Option<ObjectReference>;
     type Work = ();
 }
@@ -61,12 +62,12 @@ pub(crate) async fn advance(topology: &Topology, goal: Goal, records: &Records) 
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(records), .. };
     let provenances = Mutex::new(BTreeMap::new());
     let execution = graph.execute(&run, async |step| {
-        let rejected = || known.get(&step.change.address)?.current.as_ref()?.object().cloned();
-        let current = step.record.outputs().and_then(|outputs| outputs.values.clone()).or_else(rejected);
+        let unfinished = || known.get(&step.change.address)?.current.as_ref()?.object().cloned();
+        let current = step.record.outputs().and_then(|outputs| outputs.values.clone()).or_else(unfinished);
         let key = &step.change.address;
         let (object, provenance) = topology.settle(step, goal, slice::from_ref(key), current.as_ref()).await?.unzip();
         provenances.lock().extend(provenance.map(|provenance| (key.clone(), provenance)));
-        Ok::<_, Failure<ResourceKey, ProviderError>>(Outputs::new(object))
+        Ok(Outputs::new(object))
     });
     let unfinished = execution.await.unfinished.into_iter().next();
     unfinished.map_or(Ok(()), |(key, reason)| Err(format!("{key}: {reason:?}")))?;
@@ -120,6 +121,25 @@ fn a_gateway_in_another_subnet_waits_for_the_way_out_of_that_subnet() -> Outcome
     Ok(())
 }
 
+#[test]
+fn a_network_differs_from_its_record_by_what_somebody_changed_and_by_nothing_that_is_declared_anew() -> Outcome {
+    AZURE.opened(async |world| {
+        let (shop, web, ssh) = (world.shop()?, rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.7/32")?);
+        let admitting = |rules: &[IngressRule]| world.declare("shop", Some(opening(&shop, rules)));
+        let (built, next) = (admitting(&[web, ssh])?, admitting(&[web, ssh, rule(5432, "198.51.100.0/24")?])?);
+        let recorded = next.with_parts(built.keys_of("shop").filter_map(|key| built.part(&key).map(|part| (key, part))));
+        let differing = |declared: &Topology, observed: &Observed| {
+            let compared = declared.compare(declared.keys_of("shop"), observed).filter(|(.., comparison)| !comparison.differences.is_empty());
+            compared.map(|(key, ..)| key.part).collect_vec()
+        };
+        let observed = built.reconcile(None, WITHIN).await?;
+        assert_eq!((differing(&next, &observed), differing(&recorded, &observed)), (vec![Part::Firewall], Vec::new()), "a port that is declared anew is a change and no drift");
+        let narrowed = admitting(&[web])?.reconcile(Some(&built), WITHIN).await?;
+        assert_eq!(differing(&recorded, &narrowed), [Part::Firewall], "a port that somebody closed");
+        Ok(())
+    })
+}
+
 #[rstest]
 #[case::at_azure(AZURE, "")]
 #[case::at_digitalocean(DIGITALOCEAN, "vpcs/")]
@@ -149,7 +169,7 @@ fn an_adoption_that_is_taken_back_leaves_the_network_without_a_mark(#[case] end:
         let [lost, owner] = [7, 8].map(Uuid::from_u128);
         let id = bought::<Network>(&*world.networks, &spec("10.20.0.0/16", &[])?, lost).await?.identity.id;
         let adopted = NetworkSpec { owner, origin: Origin::Adopt { id: id.clone(), mark: Some(lost) }, ..spec("10.20.0.0/16", &[])? };
-        let (declared, records) = (topology(&world.networks, [("shop", adopted)])?, Records::default());
+        let (declared, records) = (topology(&world.networks, [("shop", adopted)]), Records::default());
         let marks = async || {
             let found = declared.observe(declared.keys()).await?.remove(&key(Part::Network)).ok_or("the network is gone")?;
             Outcome::Ok((found.owning_request().filter(|owner| !owner.is_nil()), found.identity.id))
@@ -166,12 +186,13 @@ fn an_adoption_that_is_taken_back_leaves_the_network_without_a_mark(#[case] end:
 #[test]
 fn an_adopted_network_whose_supplier_keeps_no_marks_is_left_as_it_is_and_leaves_with_a_removal() -> Outcome {
     DIGITALOCEAN.opened(async |world| {
-        let network = NetworkSpec { origin: Origin::Adopt { id: "other".to_owned(), mark: None }, ..spec("10.10.10.0/24", &[])? };
-        let adopted = topology(&world.networks, [("shop", network)])?;
+        let from = |origin| Outcome::Ok(topology(&world.networks, [("shop", NetworkSpec { origin, ..spec("10.10.10.0/24", &[])? })]));
+        let (adopted, borrowed) = (from(Origin::Adopt { id: "other".to_owned(), mark: None })?, from(Origin::Existing("other".to_owned()))?);
         let observed = adopted.reconcile(None, WITHIN).await?;
         let owners = observed.values().map(|found| found.owner.clone()).collect_vec();
         assert_eq!((owners, world.internet.written()), (vec![None], 0), "adoption by native ID leaves the supplier's mark alone");
         assert_eq!(Topology::default().removals(&adopted, &Observed::default()).await?, observed, "the recorded adoption permits removal");
+        assert_eq!(Topology::default().removals(&borrowed, &Observed::default()).await?, Observed::default(), "a network that is only used never leaves");
         Ok(())
     })
 }

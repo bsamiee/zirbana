@@ -1,4 +1,4 @@
-#![feature(array_try_map, default_field_values, error_reporter, impl_restriction, io_error_more, iter_next_chunk)]
+#![feature(array_try_map, default_field_values, error_reporter, impl_restriction, io_error_more)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

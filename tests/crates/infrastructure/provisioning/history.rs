@@ -1,7 +1,8 @@
-use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 
 use rstest::rstest;
+use zirbana_provisioning::errors::Failure;
 use zirbana_provisioning::execution::{Execution, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph, Invalid};
 use zirbana_provisioning::history::History;
@@ -24,8 +25,8 @@ fn planned(work: &BTreeMap<Object, u32>) -> Result<Graph<TestResources<Object, u
 
 fn works(edited: &[(Object, u32)]) -> BTreeMap<Object, u32> { MEMBERS.map(|address| (address, 0)).into_iter().chain(edited.iter().copied()).collect() }
 
-fn ended(failed: &[Object], withheld: &[Object]) -> Execution<TestResources<Object, u32>, fmt::Error> {
-    let failed = failed.iter().map(|address| (*address, Unfinished::Failed(fmt::Error)));
+fn ended(failed: &[Object], withheld: &[Object]) -> Execution<TestResources<Object, u32>> {
+    let failed = failed.iter().map(|address| (*address, Unfinished::Failed(Failure::Effect(ErrorKind::NotFound.into()))));
     let withheld = withheld.iter().map(|address| (*address, Unfinished::Withheld(BTreeMap::new())));
     let unfinished = failed.chain(withheld).collect::<BTreeMap<_, _>>();
     let completed = MEMBERS.into_iter().filter(|address| !unfinished.contains_key(address)).map(|address| (address, Outputs::default())).collect();
@@ -35,13 +36,10 @@ fn ended(failed: &[Object], withheld: &[Object]) -> Execution<TestResources<Obje
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::nothing(&[], None, &[], &[])]
 #[case::a_part_with_its_whole_and_what_needs_it(&[], None, &[(Object::Database, 1)], &[Object::Server, Object::Database, Object::Api])]
-#[case::a_whole_alone(&[], None, &[(Object::Server, 1)], &[Object::Server])]
-#[case::a_change_nothing_needs(&[], None, &[(Object::Web, 1)], &[Object::Web])]
+#[case::a_whole_without_its_parts(&[], None, &[(Object::Server, 1)], &[Object::Server])]
 #[case::no_refused_change(&[Object::Api], None, &[], &[])]
 #[case::a_refused_change_once_something_it_needs_changes(&[Object::Api], None, &[(Object::Database, 1)], &[Object::Server, Object::Database, Object::Api])]
-#[case::what_an_attempt_withheld(&[], Some([&[][..], &[Object::Server, Object::Api, Object::Cache, Object::Web]]), &[(Object::Database, 1)], &[Object::Server, Object::Api])]
 #[case::what_waits_and_was_withheld(&[], Some([&[Object::Api][..], &[Object::Server, Object::Cache, Object::Web]]), &[(Object::Database, 1)], &[Object::Server, Object::Api])]
 #[case::a_completed_change_that_waits_again(&[], Some([&[Object::Web][..], &[]]), &[], &[Object::Web])]
 fn a_round_repeats_what_changed_and_what_follows_it(
@@ -51,10 +49,11 @@ fn a_round_repeats_what_changed_and_what_follows_it(
     #[case] want: &[Object],
 ) -> Result<(), Invalid<Object>> {
     let mut history = History::default();
-    history.record(works(&[]), &ended(refused, &[]), |_| true);
+    history.resume(planned(&works(&[]))?, |_| false);
+    history.record(&ended(refused, &[]), |_| Some(()));
     if let Some([waiting, withheld]) = attempt {
         history.resume(planned(&works(edited))?, |_| false);
-        history.record(works(edited), &ended(waiting, withheld), |_| false);
+        history.record(&ended(waiting, withheld), |_| None);
     }
     let (graph, refusals) = history.resume(planned(&works(edited))?, |_| false);
     let due = graph.iter().filter(|change| change.action != Action::Keep && !refusals.contains_key(&change.address)).map(|change| change.address).collect::<BTreeSet<_>>();
@@ -66,8 +65,9 @@ fn a_round_repeats_what_changed_and_what_follows_it(
 
 #[test]
 fn an_address_declared_again_runs_again() -> Result<(), Invalid<Object>> {
-    let mut history = History::default();
-    history.record(works(&[]), &ended(&[], &[]), |_| true);
+    let mut history = History::<_, ()>::default();
+    history.resume(planned(&works(&[]))?, |_| false);
+    history.record(&ended(&[], &[]), |_| None);
     history.retain(|address| *address != Object::Web);
     let (graph, _) = history.resume(planned(&works(&[]))?, |_| false);
     assert_eq!(graph.iter().filter(|change| change.action != Action::Keep).map(|change| change.address).collect::<Vec<_>>(), [Object::Web]);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Globalization;
@@ -13,31 +14,24 @@ namespace Zirbana;
 
 // --- [COMMANDS]
 
-public abstract record JobCommand
+public record JobCommand
 {
-    private protected JobCommand()
-    {
-    }
+    private protected JobCommand(Protocol.Operation operation = default) => Operation = operation;
 
-    public static JobCommand Sleep(TimeSpan duration) => new SleepCommand(duration);
+    internal Protocol.Operation Operation { get; }
+
+    public static JobCommand Sleep(TimeSpan duration) => new(new Protocol.OperationSleep { Sleep = new() { Duration = duration } });
 
     public static SignalWait<TSignal> Wait<TSignal>(string name, TimeSpan timeout) => new(name, timeout);
 
-    internal abstract Task<Outcome?> ExecuteAsync(JobAttempt attempt);
-}
-
-internal sealed record SleepCommand(TimeSpan Duration) : JobCommand
-{
-    internal override async Task<Outcome?> ExecuteAsync(JobAttempt attempt)
+    internal virtual void Resume(JsonElement answer, JsonSerializerOptions json)
     {
-        await attempt.SuspendAsync(new Protocol.OperationSleep { Sleep = new() { Duration = Duration } }, static over => over).ConfigureAwait(false);
-        return null;
     }
 }
 
 public sealed record SignalWait<TSignal> : JobCommand
 {
-    internal SignalWait(string name, TimeSpan timeout) => (Name, Timeout) = (name, timeout);
+    internal SignalWait(string name, TimeSpan timeout) : base(new Protocol.OperationWait { Wait = new() { Name = name, Timeout = timeout } }) => (Name, Timeout) = (name, timeout);
 
     public string Name { get; }
 
@@ -51,11 +45,8 @@ public sealed record SignalWait<TSignal> : JobCommand
 
     public override string ToString() => $"wait for {Name} within {Timeout}";
 
-    internal override async Task<Outcome?> ExecuteAsync(JobAttempt attempt)
-    {
-        Result = await attempt.SuspendAsync(new Protocol.OperationWait { Wait = new() { Name = Name, Timeout = Timeout } }, attempt.ReadSignal<TSignal>).ConfigureAwait(false);
-        return null;
-    }
+    internal override void Resume(JsonElement answer, JsonSerializerOptions json) =>
+        Result = answer.ValueKind is JsonValueKind.Object ? new SignalResult<TSignal>.Signal(Payloads.Read<TSignal>(answer.GetProperty("signal"u8), json)) : new SignalResult<TSignal>.Timeout();
 }
 
 public closed record SignalResult<TSignal>
@@ -80,8 +71,6 @@ public closed record Outcome : JobCommand
     public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new Postponement(delay, reason);
 
     public static Outcome Failed(string? reason = null) => new Rejection(reason);
-
-    internal override Task<Outcome?> ExecuteAsync(JobAttempt attempt) => Task.FromResult<Outcome?>(this);
 
     internal Protocol.Outcome Settle() => this switch
     {
@@ -159,7 +148,8 @@ public sealed record Job<TMessage>(
     {
         await foreach (JobCommand command in commands.ConfigureAwait(false))
         {
-            if (await command.ExecuteAsync(Workflow).ConfigureAwait(false) is { } outcome) return outcome;
+            if (command is Outcome outcome) return outcome;
+            await Workflow.SuspendAsync(command).ConfigureAwait(false);
         }
 
         return Outcome.Completed;
@@ -172,9 +162,9 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
 
     private static readonly ActivitySource Activities = new("Zirbana");
 
-    private readonly Lock _gate = new();
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource<Protocol.Answer>> _pending = [];
 
-    private readonly Dictionary<uint, TaskCompletionSource<Protocol.Answer>> _pending = [];
+    private readonly CountdownEvent _calls = new(1);
 
     private readonly TaskCompletionSource _idle = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -184,21 +174,13 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
 
     private readonly AsyncLocal<uint?> _enclosing = new();
 
-    private CancellationReason? _reason;
+    private CancellationReason _reason;
 
     private Exception? _failure;
 
     private uint _requests;
 
-    private int _calls = 1;
-
-    internal CancellationReason? Cancellation
-    {
-        get
-        {
-            lock (_gate) return _reason;
-        }
-    }
+    internal CancellationReason? Cancellation => _cancellation.IsCancellationRequested ? _reason : null;
 
     // --- [DELIVERY]
 
@@ -245,27 +227,20 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
 
     internal void Cancel(CancellationReason reason)
     {
-        lock (_gate)
-        {
-            _reason ??= reason;
-            _ = _cancellation.CancelAsync();
-        }
+        if (_cancellation.IsCancellationRequested) return;
+        _reason = reason;
+        _ = _cancellation.CancelAsync();
     }
 
     internal void Revoke(CancellationReason reason)
     {
-        lock (_gate)
-        {
-            Cancel(reason);
-            _ = _lease.CancelAsync();
-            foreach (TaskCompletionSource<Protocol.Answer> waiting in _pending.Values) waiting.TrySetCanceled(_cancellation.Token);
-            _pending.Clear();
-        }
+        Cancel(reason);
+        _ = _lease.CancelAsync();
     }
 
-    internal void Answer(uint request, Protocol.Answer value) => Take(request)?.TrySetResult(value);
+    internal void Answer(uint request, Protocol.Answer value) => _pending.GetValueOrDefault(request)?.TrySetResult(value);
 
-    internal void Refuse(uint request, string reason) => Take(request)?.TrySetException(new EngineException(reason, _failure));
+    internal void Refuse(uint request, string reason) => _pending.GetValueOrDefault(request)?.TrySetException(new EngineException(reason, _failure));
 
     private Job<TMessage> Open<TMessage>(TMessage payload) =>
         new(delivered.Id, (int)delivered.Attempt, Instant(delivered.Enqueued), delivered.Headers, payload, delivered.Position, delivered.Deadline is { } deadline ? Instant(deadline) : null) { Delivery = this };
@@ -332,11 +307,11 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
 
     // --- [SUSPENSION]
 
-    internal Task<TResult> SuspendAsync<TResult>(Protocol.Operation operation, Func<JsonElement, TResult> read) =>
-        CallAsync(async request => read(Recorded(await OpenAsync(request, operation).ConfigureAwait(false))));
-
-    internal SignalResult<TSignal> ReadSignal<TSignal>(JsonElement answer) =>
-        answer.ValueKind is JsonValueKind.Object ? new SignalResult<TSignal>.Signal(Payloads.Read<TSignal>(answer.GetProperty("signal"u8), json)) : new SignalResult<TSignal>.Timeout();
+    internal Task SuspendAsync(JobCommand pause) => CallAsync(async request =>
+    {
+        pause.Resume(Recorded(await OpenAsync(request, pause.Operation).ConfigureAwait(false)), json);
+        return Nothing;
+    });
 
     // --- [TRANSACTIONS]
 
@@ -374,7 +349,7 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
             await transaction.CommitAsync(lease).ConfigureAwait(false);
             return null;
         }
-        catch (Exception lost) when ((State(lost) ?? "08")[..2] is "08" or "57" or "58" or "XX")
+        catch (Exception lost)
         {
             return lost;
         }
@@ -415,7 +390,8 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
 
     private async Task<TResult> CallAsync<TResult>(Func<uint, Task<TResult>> run)
     {
-        uint request = Enter();
+        if (!_calls.TryAddCount()) throw new InvalidOperationException($"Job {delivered.Id} already ended");
+        uint request = Interlocked.Increment(ref _requests);
         try
         {
             TResult result = await run(request).ConfigureAwait(false);
@@ -424,7 +400,7 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
         }
         catch (Exception error)
         {
-            lock (_gate) _failure ??= error;
+            Interlocked.CompareExchange(ref _failure, error, null);
             Send(new Protocol.RequestEnd { End = new() { Delivery = delivered.Delivery, Request = request, Failure = new() { Reason = Describe(error), Code = State(error) } } });
             throw;
         }
@@ -440,44 +416,19 @@ internal sealed class JobAttempt(Protocol.Envelope delivered, JsonSerializerOpti
 
     private Task<Protocol.Answer> AskAsync(uint request, Protocol.Action action)
     {
-        lock (_gate)
-        {
-            if (_lease.IsCancellationRequested) return Task.FromCanceled<Protocol.Answer>(_cancellation.Token);
-            TaskCompletionSource<Protocol.Answer> waiting = _pending[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            requests.TryWrite(new Protocol.RequestCall { Call = new() { Delivery = delivered.Delivery, Request = request, Action = action } });
-            return waiting.Task;
-        }
-    }
-
-    private TaskCompletionSource<Protocol.Answer>? Take(uint request)
-    {
-        lock (_gate) return _pending.Remove(request, out TaskCompletionSource<Protocol.Answer>? waiting) ? waiting : null;
+        TaskCompletionSource<Protocol.Answer> waiting = _pending[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Send(new Protocol.RequestCall { Call = new() { Delivery = delivered.Delivery, Request = request, Action = action } });
+        return waiting.Task.WaitAsync(_lease.Token);
     }
 
     private void Send(Protocol.Request request)
     {
-        lock (_gate)
-        {
-            if (!_lease.IsCancellationRequested) requests.TryWrite(request);
-        }
-    }
-
-    private uint Enter()
-    {
-        lock (_gate)
-        {
-            if (_calls == 0) throw new InvalidOperationException($"Job {delivered.Id} already ended");
-            _calls++;
-            return ++_requests;
-        }
+        if (!_lease.IsCancellationRequested) requests.TryWrite(request);
     }
 
     private void Leave()
     {
-        lock (_gate)
-        {
-            if (--_calls == 0) _idle.SetResult();
-        }
+        if (_calls.Signal()) _idle.SetResult();
     }
 
     private static JsonElement Recorded(Protocol.Answer answer) =>

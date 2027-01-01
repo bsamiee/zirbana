@@ -5,8 +5,8 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_with::{TryFromInto, serde_as};
 
-use super::routes::{Endpoint, Protocol, Routes};
-use super::{Host, Proxy, RouteError, poll_until};
+use super::routes::{Endpoint, Protocol};
+use super::{Host, Proxy, RouteError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,24 +92,5 @@ impl<H: Host> Proxy<H> {
         }
         let answers = self.host.check(&requests).await?.into_iter().chain(iter::repeat(Err("the host of the proxy gave no answer about it".to_owned())));
         Ok(iter::zip(requests, answers).collect())
-    }
-
-    pub(super) async fn wait_healthy(&self, routes: &[&Routes], within: Duration) -> Result<(), RouteError> {
-        let observe = async || {
-            let loaded = self.loaded().await?;
-            let named = routes.iter().flat_map(|routes| routes.iter()).flat_map(|(name, route)| route.requests().map(move |request| (name, request)));
-            let reported = named.filter_map(|(name, request)| {
-                let status = loaded.status(name, &request.endpoint);
-                (status != Some("UP")).then(|| (request, Err(format!("Traefik reports it as {}", status.unwrap_or("not loaded")))))
-            });
-            let reported = reported.collect::<BTreeMap<_, _>>();
-            if !reported.is_empty() {
-                return Ok(reported);
-            }
-            let answers = self.ask(routes.iter().flat_map(|routes| routes.requests())).await?;
-            Ok::<_, RouteError>(answers.into_iter().filter(|(request, answer)| routes.iter().any(|routes| !routes.accepts(request, answer))).collect())
-        };
-        let unready = poll_until(within, observe, BTreeMap::is_empty).await?;
-        unready.is_empty().ok_or(RouteError::Unready(unready))
     }
 }

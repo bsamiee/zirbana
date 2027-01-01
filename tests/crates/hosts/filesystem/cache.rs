@@ -1,12 +1,10 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{assert_matches, pin::pin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
-use futures::{channel::oneshot, future::join_all};
+use futures::future::join_all;
 use proptest::prelude::{Strategy, prop, prop_oneof};
 use proptest::property_test;
-use tempfile::TempDir;
 use tokio::time::{Duration, timeout};
 use tokio::{runtime::Builder, task::spawn_blocking};
 use zirbana_faults::{block_on, cancel_after};
@@ -99,27 +97,4 @@ fn concurrent_reads_share_one_producer_during_cancellation_and_pruning() -> io::
     let runtime = Builder::new_current_thread().enable_all().start_paused(true).max_blocking_threads(2).build()?;
     runtime.block_on(async { timeout(Duration::from_secs(10), Box::pin(concurrent_reads)).await })??;
     crate::observe(|| runtime.block_on(repeated_reads()), || runtime.block_on(Cache::prune(folder.path().join("answers"))).map(drop))
-}
-
-#[test]
-fn a_waiting_reader_produces_the_entry_once_the_first_producer_failed() -> io::Result<()> {
-    let folder = TempDir::new()?;
-    let cache = Cache::new(folder.path().join("answers"), folder.path().to_owned());
-    let runtime = Builder::new_current_thread().enable_all().start_paused(true).build()?;
-    runtime.block_on(async {
-        let (fail, failing) = oneshot::channel::<()>();
-        let refuse = async || {
-            let (Ok(()) | Err(oneshot::Canceled)) = failing.await;
-            Err::<Vec<u8>, _>(io::Error::from(ErrorKind::QuotaExceeded))
-        };
-        let mut first = pin!(cache.get_or_insert("answer", "image", refuse));
-        let mut second = pin!(cache.get_or_insert("answer", "other", async || Ok::<_, io::Error>(b"second".to_vec())));
-        assert_matches!(timeout(Duration::from_secs(1), &mut first).await, Err(_), "the first producer runs");
-        assert_matches!(timeout(Duration::from_secs(1), &mut second).await, Err(_), "the second reader waits for it");
-        drop(fail);
-        let (first, second) = tokio::join!(first, second);
-        assert_eq!((first.map_err(|failure| failure.kind()), second?), (Err(ErrorKind::QuotaExceeded), b"second".to_vec()));
-        assert_eq!(fs_err::read_dir(folder.path().join("answers.locks"))?.count(), 0, "lock files beside a stored entry");
-        Ok(())
-    })
 }

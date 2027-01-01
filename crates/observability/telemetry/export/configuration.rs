@@ -1,5 +1,4 @@
-use core::{error::Error, iter, time::Duration};
-use std::collections::hash_map::Entry;
+use core::{cell::OnceCell, error::Error, iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 
@@ -19,25 +18,24 @@ pub const VARIABLE_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Settings(BTreeMap<String, OsString>);
+pub(super) struct Settings([BTreeMap<String, OsString>; 2]);
 
 impl Settings {
     pub(super) fn new(destinations: &Destinations, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        let is_replaced = |name: &str| destinations.base.is_some() && [Setting::Endpoint, Setting::Protocol].iter().any(|setting| name.ends_with(&setting.to_string()));
-        let stated = environment.into_iter().filter(|(_, value)| !value.is_empty()).filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
-        let inherited = stated.filter(|(name, _)| name.starts_with(VARIABLE_PREFIX) && !is_replaced(name));
-        Self(inherited.chain(destinations.addresses().map(|(name, value)| (name, value.into()))).collect())
+        let declared = destinations.addresses().map(|(name, value)| (name, value.into()));
+        let inherited = environment.into_iter().filter(|(_, value)| !value.is_empty()).filter_map(|(name, value)| Some((name.into_string().ok()?, value)));
+        Self([declared.collect(), inherited.collect()])
     }
 
-    fn find(&self, signal: Signal, setting: Setting) -> Option<(String, &OsString)> {
-        let mut names = [Some(signal), None].map(|signal| setting.variable(signal)).into_iter();
-        names.find_map(|name| self.0.get(&name).map(|value| (name, value)))
+    fn find(&self, signal: Signal, setting: Setting) -> Option<(&String, &OsString)> {
+        let names = [Some(signal), None].map(|signal| setting.variable(signal));
+        self.0.iter().find_map(|variables| names.iter().find_map(|name| variables.get_key_value(name)))
     }
 
     fn read<T>(&self, signal: Signal, setting: Setting, parse: impl FnOnce(Option<&str>) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<T, DeliveryError> {
         let (name, value) = self.find(signal, setting).unzip();
         let text = value.map(|value| value.to_str().ok_or("the value is not Unicode")).transpose();
-        text.map_err(Into::into).and_then(parse).map_err(|source| DeliveryError::Setting { name: name.unwrap_or_else(|| setting.variable(None)), source })
+        text.map_err(Into::into).and_then(parse).map_err(|source| DeliveryError::Setting { name: name.cloned().unwrap_or_else(|| setting.variable(None)), source })
     }
 
     fn endpoint(&self, signal: Signal, protocol: Protocol) -> Result<Url, DeliveryError> {
@@ -50,7 +48,8 @@ impl Settings {
             };
             matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| unsupported(endpoint.scheme())).map(|()| endpoint)
         })?;
-        if protocol == Protocol::Grpc || !self.0.contains_key(&Setting::Endpoint.variable(Some(signal))) {
+        let is_whole = self.find(signal, Setting::Endpoint).is_some_and(|(name, _)| *name == Setting::Endpoint.variable(Some(signal)));
+        if protocol == Protocol::Grpc || !is_whole {
             endpoint.set_path(&format!("{}{}", endpoint.path().trim_end_matches('/'), protocol.path(signal)));
         }
         Ok(endpoint)
@@ -112,14 +111,12 @@ impl Destinations {
 }
 
 impl Route {
-    pub(super) fn new(signal: Signal, destinations: &Destinations, settings: &Settings, clients: &mut HashMap<(bool, String, [Option<OsString>; 3]), Client>) -> Result<Self, DeliveryError> {
+    pub(super) fn new(signal: Signal, destinations: &Destinations, settings: &Settings, clients: &mut HashMap<(bool, String, [Option<OsString>; 3]), OnceCell<Client>>) -> Result<Self, DeliveryError> {
         let protocol = settings.read(signal, Setting::Protocol, |text| text.map_or(Ok(Protocol::default()), |text| text.parse().map_err(|_| unsupported(text))))?;
         let endpoint = settings.endpoint(signal, protocol)?;
         let files = [Setting::Certificate, Setting::ClientCertificate, Setting::ClientKey].map(|setting| settings.find(signal, setting).map(|(_, file)| file.clone()));
-        let client = match clients.entry((protocol == Protocol::Grpc, endpoint.origin().ascii_serialization(), files)) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => entry.insert(connect(signal, settings, protocol, &endpoint)?).clone(),
-        };
+        let shared = clients.entry((protocol == Protocol::Grpc, endpoint.origin().ascii_serialization(), files)).or_default();
+        let client = shared.get_or_try_init(|| connect(signal, settings, protocol, &endpoint))?.clone();
         let is_compressed = settings.read(signal, Setting::Compression, |text| match text.map(str::to_ascii_lowercase).as_deref() {
             None | Some("none") => Ok(false),
             Some("gzip") => Ok(true),

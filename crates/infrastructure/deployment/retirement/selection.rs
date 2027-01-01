@@ -10,22 +10,20 @@ use zirbana::route::Visibility;
 use zirbana::{daemon::HostDuty, environment::Environment, errors::grouped, names::Name};
 use zirbana_placement::placement::Intent;
 use zirbana_provisioning::record::Record;
-use zirbana_state::Scope;
 
-use super::hosts::Departure;
-use super::report::{Effect, Forgotten, Outcome, Reason, ServerRemoval, Settlement, Target};
-use super::services::holds_data;
-use super::volumes::Hosts;
+use super::data::{Hosts, holds_data};
+use super::report::{Effect, Forgotten, Outcome, Reason, Settlement, Target};
 use super::workloads::Runtime;
 use super::{objects, refusal};
 use crate::changes::Protections;
-use crate::continuity::recovery::{Retention, retaining};
+use crate::continuity::recovery::Retention;
 use crate::grants::{borrowers, yielding_borrowers};
 use crate::host::each;
 use crate::network::ingress::{declares, dns, edge};
 use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::state::grants::StayingPrograms;
+use crate::state::record::Instance;
 use crate::state::release::Contents;
 use crate::state::work::filesystems::DiskExport;
 use crate::state::work::networks::NetworkPart;
@@ -39,7 +37,9 @@ pub(super) struct Inputs<'run> {
     pub(super) operator: &'run Operator<'run>,
     pub(super) recorded: Environment,
     pub(super) placed: Option<Intent>,
-    pub(super) departing: BTreeMap<Name, Departure>,
+    pub(super) emptied: BTreeSet<Name> = BTreeSet::new(),
+    pub(super) forgotten: BTreeSet<Name> = BTreeSet::new(),
+    pub(super) leaving: BTreeSet<Name> = BTreeSet::new(),
     pub(super) retiring: BTreeMap<Address, &'run Retirement>,
     pub(super) kept: StayingPrograms,
     pub(super) yielding: BTreeMap<Address, BTreeSet<EnvironmentAddress>>,
@@ -59,39 +59,40 @@ impl<'run> Inputs<'run> {
         let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment { id: named.id.clone(), .. });
         let unapplied = named.clusters.iter().filter(|cluster| recorded.clusters.iter().all(|known| known.id != cluster.id)).cloned().collect::<Vec<_>>();
         let recorded = Environment { clusters: [recorded.clusters.clone(), unapplied].concat(), preview: named.preview, ..recorded };
-        let observing = operator.run.bounded(async || {
-            let grants = operator.grants(Some(&state)).await;
-            Ok::<_, DeploymentError>(grants.observed(&state, &grants.recorded(&state, Scope::everything())).await?)
+        let lent = operator.observed_grants(&state).await?;
+        let borrowed = borrowers(&lent);
+        let kept = state.staying(&borrowed, |owner| !placed.as_ref().is_some_and(|placed| declares(placed, owner)));
+        let objects = borrowed.into_iter().map(|(object, users)| (object.clone(), Reason::Granted { object: Box::new(object), users })).collect::<BTreeMap<_, _>>();
+        let programs = kept.programs.iter().filter_map(|(owner, used)| Some((owner.clone(), objects.get(used.first()?)?.clone()))).collect::<BTreeMap<_, _>>();
+        let released = programs.keys().filter_map(|owner| state.work_of::<Contents>(&owner.child(Segment::Release))).flat_map(|contents| &contents.routes);
+        let routes = released.chain(&recorded.routes).filter(|route| route.visibility() == Visibility::Public).filter_map(|route| {
+            let reason = programs.get(&route.target.declared()?.owner())?;
+            Some((Segment::Route(recorded.hostname(route).ok()??).into(), reason.clone()))
         });
-        let lent = observing.await?.grants;
+        let routes = routes.collect::<Vec<_>>();
+
         let inputs = Self {
             operator,
             recorded,
             placed,
-            departing: BTreeMap::new(),
             retiring: named.retire_machines.iter().map(|request| (Address::from(&request.machine), request)).collect(),
-            kept: StayingPrograms::default(),
+            kept,
             yielding: yielding_borrowers(&lent),
-            granted: BTreeMap::new(),
-            retained: retaining(&state),
+            granted: chain!(objects, programs, routes).collect(),
+            retained: state.retentions(),
             stated: Protections::from(&operator.view),
             state,
+            ..
         };
-        let borrowed = borrowers(&lent);
-        let kept = inputs.state.staying(&borrowed, |owner| !inputs.declares(owner));
-        let granted = inputs.granted(borrowed, &kept);
-        let inputs = Self { kept, granted, ..inputs };
-        let departing = Survey { inputs: &inputs, state: &inputs.state, selection }.departures()?;
-        Ok(Self { departing, ..inputs })
+        let (emptied, forgotten) = Survey { inputs: &inputs, state: &inputs.state, selection }.departures()?;
+        let leaving = chain!(&emptied, &forgotten, inputs.retiring.values().map(|request| request.machine.name())).cloned().collect();
+        Ok(Self { emptied, forgotten, leaving, ..inputs })
     }
 
     pub(super) fn as_recorded(&self) -> Operator<'_> { self.operator.with_environment(&self.recorded) }
     pub(super) fn serving(&self) -> Option<Reason> { self.granted.iter().find(|(address, _)| address.kind() == Kind::Route).map(|(_, reason)| reason.clone()) }
-    pub(super) fn empties(&self, machine: &Name) -> bool { self.departing.get(machine) == Some(&Departure::Emptied) }
-    pub(super) fn forgets(&self, machine: &Name) -> bool { self.departing.get(machine) == Some(&Departure::Forgotten) }
-    pub(super) fn has_left(&self, machine: &Name) -> bool { !self.empties(machine) && self.operator.environment.machines.find(machine).is_none() }
-    pub(super) fn emptied_machines(&self) -> impl Iterator<Item = &Machine> { self.recorded.machines.iter().filter(|machine| self.empties(machine.id.name())) }
-    pub(super) fn leaving(&self) -> BTreeSet<Name> { self.departing.keys().chain(self.retiring.values().map(|request| request.machine.name())).cloned().collect() }
+    pub(super) fn has_left(&self, machine: &Name) -> bool { !self.emptied.contains(machine) && self.operator.environment.machines.find(machine).is_none() }
+    pub(super) fn emptied_machines(&self) -> impl Iterator<Item = &Machine> { self.recorded.machines.iter().filter(|machine| self.emptied.contains(machine.id.name())) }
     pub(super) fn retires_order(&self, state: &Snapshot, owner: &Address) -> bool { self.retiring.contains_key(owner) && state.lone_order(owner).is_some() }
 
     pub(super) fn declares(&self, address: &Address) -> bool {
@@ -102,26 +103,18 @@ impl<'run> Inputs<'run> {
     }
 
     pub(super) fn selected(&self, selection: RemovalSelection) -> RemovalSelection {
-        selection.filter_map(|address| match address.order() {
-            Some((owner, _)) => (!self.retires_order(&self.state, &owner)).then_some(address),
-            None if self.retires_order(&self.state, &address) => Some(address),
-            None => Some(objects::order_at(&self.state, &address).unwrap_or(address)),
+        let state = &self.state;
+        let is_order_of = |held: &Address, owner: &Address| held.order().is_some_and(|(parent, _)| parent == *owner);
+        let removed = |owner: &Address| state.records.iter().find(|(held, record)| record.removed().is_some() && is_order_of(held, owner)).map(|(held, _)| held.clone());
+        selection.filter_map(|address| match (address.order(), state.lone_order(&address)) {
+            (Some((owner, _)), _) => (!self.retires_order(state, &owner)).then_some(address),
+            (None, Some(order)) if !self.retiring.contains_key(&address) => Some(address.child(Segment::Order(order.id))),
+            (None, None) if state.record(&address).is_none() => Some(removed(&address).unwrap_or(address)),
+            (None, _) => Some(address),
         })
     }
 
-    fn is_forgotten(&self, address: &Address) -> bool { matches!(address.segments(), [Segment::Machine(machine)] if self.forgets(machine)) }
-
-    fn granted(&self, borrowers: BTreeMap<Address, BTreeSet<EnvironmentAddress>>, kept: &StayingPrograms) -> BTreeMap<Address, Reason> {
-        let objects = borrowers.into_iter().map(|(object, users)| (object.clone(), Reason::Granted { object: Box::new(object), users })).collect::<BTreeMap<_, _>>();
-        let programs = kept.programs.iter().filter_map(|(owner, used)| Some((owner.clone(), objects.get(used.first()?)?.clone()))).collect::<BTreeMap<_, _>>();
-        let released = programs.keys().filter_map(|owner| self.state.work_of::<Contents>(&owner.child(Segment::Release))).flat_map(|contents| &contents.routes);
-        let routes = released.chain(&self.recorded.routes).filter(|route| route.visibility == Visibility::Public).filter_map(|route| {
-            let reason = programs.get(&route.target.declared()?.owner())?;
-            Some((Segment::Route(self.recorded.hostname(route).ok()??).into(), reason.clone()))
-        });
-        let routes = routes.collect::<Vec<_>>();
-        chain!(objects, programs, routes).collect()
-    }
+    fn is_forgotten(&self, address: &Address) -> bool { matches!(address.segments(), [Segment::Machine(machine)] if self.forgotten.contains(machine)) }
 }
 
 #[derive(Clone, Copy, derive_more::Deref)]
@@ -133,21 +126,19 @@ pub(super) struct Survey<'run> {
 }
 
 impl Survey<'_> {
-    pub(super) fn clears(&self, machine: &Name) -> bool { self.selection.is_whole() || self.empties(machine) }
+    pub(super) fn clears(&self, machine: &Name) -> bool { self.selection.is_whole() || self.emptied.contains(machine) }
     pub(super) fn is_disposable(&self) -> bool { self.inputs.operator.environment.preview }
     pub(super) fn is_chosen(&self, target: &Address) -> bool { self.selection.data().is_some_and(|data| data.contains(target)) }
 
     pub(super) fn holds(&self, address: &Address) -> bool {
         let state = self.state;
-        if let Some((owner, order)) = address.order() {
-            return objects::failed(state, &owner, order).is_some();
+        let is_recorded = || state.record(address).is_some_and(|record| record.removed().is_none() && !record.is_vacant());
+        match (address.order(), address.segments()) {
+            (Some((owner, order)), _) => objects::failed(state, &owner, order).is_some(),
+            (None, [Segment::Machine(machine)]) => state.hosts.contains_key(machine) || is_recorded(),
+            (None, [Segment::Route(host)]) => state.names().any(|(named, _)| named == host) || is_recorded(),
+            (None, _) => self.server(address).is_some() || state.volumes.selected(address).next().is_some() || is_recorded(),
         }
-        let is_known = match address.segments() {
-            [Segment::Machine(machine)] => state.hosts.contains_key(machine),
-            [Segment::Route(host)] => state.names().any(|(named, _)| named == host),
-            _ => self.server(address).is_some() || state.volumes.selected(address).next().is_some(),
-        };
-        is_known || state.record(address).is_some_and(|record| record.removed().is_none() && !record.is_vacant())
     }
 
     pub(super) fn protection(&self, address: &Address) -> Option<Reason> {
@@ -155,27 +146,19 @@ impl Survey<'_> {
             return None;
         }
         let state = self.state;
-        let release = match address.segments() {
-            [app @ Segment::App(_), Segment::Process(_), ..] => Some(Address::from(app.clone()).child(Segment::Release)),
-            _ => None,
-        };
-        let servers = state.services.instances.iter().filter(|(name, held)| held.address(name).contains(address));
-        let shares = servers.flat_map(|(_, held)| &held.ownership).flat_map(|held| held.shares.values());
+        let release = matches!(address.segments(), [Segment::App(_), Segment::Process(_), ..]).then(|| Address::from(address.root().clone()).child(Segment::Release));
+        let shares = state.services.servers().filter(|server| server.address().contains(address)).flat_map(|server| server.instance.shares()).map(|(_, owner)| owner);
         let home = state.services.home(address).map(|(name, _)| state.services.address(name));
-        let disposed = iter::once(address).chain(shares).chain(&home).collect::<Vec<_>>();
+        let disposed = chain!([address], shares, &home, &release).collect::<Vec<_>>();
         let hosted = state.volumes.at(address).into_iter().flat_map(|volume| state.services.occupants(volume.name())).collect::<BTreeSet<_>>();
         let is_disposed = |held: &&Address| disposed.iter().copied().chain(&hosted).any(|part| held.contains(part) || part.contains(held));
-        let on_machine = |object: &Address| match address.segments() {
-            [Segment::Machine(name)] => state.services.home(object).is_some_and(|(server, _)| state.writes_on(server, Some(name))),
-            _ => false,
-        };
+        let on_machine = |object: &Address| matches!(address.segments(), [Segment::Machine(name)] if state.services.home(object).is_some_and(|(server, _)| state.writes_on(server, Some(name))));
         let attached = state.outputs::<Attachment>(&address.child(Segment::Attachment)).filter(|_| address.kind() == Kind::Address).map(|attached| Address::from(&attached.machine));
         if let Some((_, reason)) = self.granted.iter().find(|(held, _)| is_disposed(held) || on_machine(held) || attached.as_ref() == Some(*held)) {
             return Some(reason.clone());
         }
         let is_lifted = |held: &Address| self.stated.of(held) == Some(false) && self.is_abandoned(held);
-        let mounted_protection = state.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).filter(is_disposed);
-        let recorded = state.protections(release.as_ref().unwrap_or(address)).chain(mounted_protection).find(|held| !is_lifted(held));
+        let recorded = state.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).filter(is_disposed).find(|held| !is_lifted(held));
         let protected = recorded.or_else(|| self.stated.protected().find(is_disposed)).map(|held| Reason::Protected(held.clone()));
         protected.or_else(|| self.retained.iter().find(|(held, _)| is_disposed(held)).map(|(held, retention)| Reason::Restoring(Box::new(held.clone()), *retention)))
     }
@@ -183,16 +166,17 @@ impl Survey<'_> {
     pub(super) async fn discover(&self) -> Result<Discovery, DeploymentError> {
         let ((machines, services, read), retired, ordered, programs) = tokio::join!(self.reach(), self.retired(), Box::pin(self.orders()), self.programs());
         let (forgotten, unread) = split(read);
-        let left = objects::without(self.state, ordered.iter().filter(|(_, order)| order.is_ok()).map(|(address, _)| address));
+        let mut left = self.state.clone();
+        ordered.iter().filter(|(_, order)| order.is_ok()).filter_map(|(address, _)| address.order()).for_each(|(owner, order)| left.forget_order(&owner, order));
         let survey = Survey { state: &left, ..*self };
         let (mut leaving, kept) = split(survey.workloads(&machines, unread.iter().any(Outcome::blocks_retirement)));
         let (programs, running) = split(programs);
         leaving.extend(programs);
         let lost = survey.lost(&running);
         let running = running.into_iter().filter(|outcome| !outcome.target.resource().is_some_and(|address| lost.contains_key(address))).collect::<Vec<_>>();
-        let absent = retired.iter().filter(|(_, judged)| matches!(judged, Ok(Effect::Server(ServerRemoval { allocation: None, .. })))).filter_map(|(address, _)| address.on_machine().0);
-        let absent = absent.chain(self.departing.keys().filter(|machine| self.forgets(machine))).cloned().collect();
-        let hosts = Hosts { machines: &machines, absent: &absent, leaving: &leaving };
+        let absent = retired.iter().filter(|(_, judged)| matches!(judged, Ok(Effect::Object(None)))).filter_map(|(address, _)| address.on_machine().0);
+        let absent = absent.chain(&self.forgotten).cloned().collect();
+        let hosts = Hosts { machines: &machines, services: &services, absent: &absent, leaving: &leaving };
         let (withdrawn, objects, namespaces) = tokio::join!(survey.withdrawn(), Box::pin(survey.objects(hosts, &lost)), survey.namespaces(&running));
         let (objects, retained) = objects?;
         let gone = self.selection.data().into_iter().flatten().filter(|address| objects::was_removed(self.state, address) && !self.is_forgotten(address));
@@ -200,33 +184,27 @@ impl Survey<'_> {
         let (found, failed) = split(chain!(withdrawn, retired, ordered, namespaces));
 
         let routed = dns::routed_resources(survey.state, |route| !found.contains_key(route));
-        let (pending, objects): (Vec<_>, BTreeMap<_, _>) = objects.into_iter().partition_map(|(address, effect)| {
-            if routed.contains(&address) { Either::Left(Outcome::kept(address, Reason::Unnamed("a route still awaits DNS withdrawal".to_owned()))) } else { Either::Right((address, effect)) }
-        });
-        let emptied = survey.emptied(&objects);
-        let kept = kept.into_iter().filter(|outcome| match &outcome.target {
-            Target::Volume { machine, name } => emptied.get(machine.name()).is_none_or(|removed| !removed.contains(name.as_str())),
-            Target::Resource(_) | Target::Container { .. } | Target::Network { .. } | Target::Program { .. } => true,
-        });
+        let erased = survey.erased(&objects);
+        let is_erased = |target: &Target| matches!(target, Target::Volume { machine, name } if erased.get(machine.name()).is_some_and(|removed| removed.contains(name.as_str())));
+        let kept = kept.into_iter().filter(|outcome| !is_erased(&outcome.target));
         let running = running.into_iter().filter(|outcome| !retained.contains(outcome)).collect::<Vec<_>>();
-        let outcomes = chain!(unread, failed, gone, kept, running, retained, pending).collect::<Vec<_>>();
-        let units = match self.selection {
-            RemovalSelection::Obsolete { .. } => Vec::new(),
-            RemovalSelection::Workloads if outcomes.iter().any(Outcome::blocks_retirement) => vec![Segment::Daemons],
-            RemovalSelection::Workloads => vec![Segment::Daemons, HostDuty::Backup.into()],
-        };
-        let supervised = machines.keys().cartesian_product(units).map(|(machine, unit)| (Address::from(StepKind::Machine(machine)).child(unit), Effect::Units));
-        let (emptying, standing) = split(survey.emptying(&services, hosts, &outcomes, &emptied).await);
-        let outcomes = chain!(outcomes, standing, survey.allocations(&machines, &emptied)).collect::<Vec<_>>();
+        let outcomes = chain!(unread, failed, gone, kept, running, retained).collect::<Vec<_>>();
+        let units = iter::once(Segment::Daemons).chain((!outcomes.iter().any(Outcome::blocks_retirement)).then(|| HostDuty::Backup.into())).collect::<Vec<_>>();
+        let supervised = machines.keys().filter(|_| self.selection.is_whole()).cartesian_product(units).map(|(machine, unit)| (Address::from(StepKind::Machine(machine)).child(unit), Effect::Units));
+        let (emptying, standing) = split(survey.emptying(hosts, &outcomes, &erased).await);
+        let outcomes = chain!(outcomes, standing, survey.allocations(&machines, &erased)).collect::<Vec<_>>();
 
         let staying = outcomes.iter().filter(|outcome| matches!(outcome.settlement, Settlement::Kept(_) | Settlement::Unavailable(_)));
         let staying = staying.filter_map(|outcome| outcome.target.resource()).collect::<BTreeSet<_>>();
-        let (crossed, resources): (Vec<_>, Vec<_>) =
-            chain!(found, forgotten, supervised, objects, emptying).partition_map(|(address, effect)| match self.crossed(&address, |machine| staying.contains(&Address::from(machine))) {
-                Some(reason) => Either::Left(Outcome::kept(address, reason)),
-                None => Either::Right((Target::from(address), effect)),
-            });
-        let outcomes = chain!(outcomes, crossed, survey.archived()).collect();
+        let held_back = |address: &Address| {
+            let pending = routed.contains(address).then(|| Reason::Unnamed("a route still awaits DNS withdrawal".to_owned()));
+            pending.or_else(|| self.crossed(address, |machine| staying.contains(&Address::from(StepKind::Machine(machine)))))
+        };
+        let (held, resources): (Vec<_>, Vec<_>) = chain!(found, forgotten, supervised, objects, emptying).partition_map(|(address, effect)| match held_back(&address) {
+            Some(reason) => Either::Left(Outcome::kept(address, reason)),
+            None => Either::Right((Target::from(address), effect)),
+        });
+        let outcomes = chain!(outcomes, held, survey.archived()).collect();
         leaving.extend(resources);
         Ok(Discovery { machines, removals: leaving, outcomes })
     }
@@ -239,7 +217,7 @@ impl Survey<'_> {
         policies.map(|policy| Outcome::kept(Address::from(Segment::Backup), Reason::Archived { store: policy.store.to_string().into(), prefix: prefix.clone() })).collect()
     }
 
-    fn emptied<'held>(&'held self, objects: &'held BTreeMap<Address, Effect>) -> BTreeMap<&'held Name, BTreeSet<&'held str>> {
+    fn erased<'held>(&'held self, objects: &'held BTreeMap<Address, Effect>) -> BTreeMap<&'held Name, BTreeSet<&'held str>> {
         let state = self.state;
         let servers = state.services.instances.iter().filter(|(name, held)| {
             let address = held.address(name);
@@ -248,7 +226,7 @@ impl Survey<'_> {
         });
         let implicit = servers.flat_map(|(name, _)| state.service_volumes(name)).filter_map(|volume| Some((volume.machine()?, volume)));
         let selected = objects.values().filter_map(|effect| if let Effect::Storage { deleted, .. } = effect { Some(deleted) } else { None });
-        let selected = selected.flatten().flat_map(|(on, volumes)| volumes.iter().map(move |volume| (on, volume)));
+        let selected = selected.flatten().filter_map(|(on, volumes)| Some((on.try_as_machine_ref()?.name(), volumes))).flat_map(|(on, volumes)| volumes.iter().map(move |volume| (on, volume)));
         grouped(implicit.chain(selected).map(|(on, volume)| (on, [volume.name()])))
     }
 
@@ -264,7 +242,7 @@ impl Survey<'_> {
         let placed = state.stored().map(|(name, _)| name).dedup().flat_map(|name| {
             let (address, held) = (state.services.address(name), state.services.instances.get(name));
             let has_left = state.loses_data(name, |volume| volume.machine().is_some_and(|on| self.has_left(on)));
-            let shares = held.filter(|_| has_left).and_then(|held| held.ownership.as_deref()).into_iter().flat_map(|held| held.shares.values().cloned());
+            let shares = held.filter(|_| has_left).into_iter().flat_map(Instance::shares).map(|(_, owner)| owner.clone());
             shares.chain((has_left || !self.declares(&address)).then(|| address.child(Segment::Runtime)))
         });
         let storage = data.iter().filter(|address| state.volumes.selected(address).next().is_some()).collect::<Vec<_>>();
@@ -276,63 +254,57 @@ impl Survey<'_> {
         let is_left = |name: &Name, on: &Name| (self.has_left(on) || !self.declares(&state.services.address(name))) && !state.writes_on(name, Some(on));
         let copies = state.service_copies().filter(|(copy, name, on)| data.contains(copy) || is_left(name, on)).map(|(copy, ..)| copy);
         let lost_with = lost.iter().flat_map(|(cluster, held)| held.iter().chain([cluster])).cloned().collect::<BTreeSet<_>>();
-        let undeclared = chain!(undeclared, placed.filter(|named| data.contains(named)), storage, copies).filter(|address| !lost_with.contains(address)).collect::<BTreeSet<_>>();
-        let is_default = |address: &&Address| state.outputs::<NetworkPart>(address).is_some_and(|supplied| supplied.details.default);
-        let defaults = undeclared.iter().filter(is_default).cloned().collect::<BTreeSet<_>>();
+        let undeclared = chain!(undeclared, placed.filter(|named| data.contains(named)), storage, copies).filter(|address| !lost_with.contains(address));
+        let is_default = |address: &Address| state.outputs::<NetworkPart>(address).is_some_and(|supplied| supplied.details.default);
+        let (defaults, undeclared): (BTreeSet<_>, BTreeSet<_>) = undeclared.partition(is_default);
 
-        let default = |target: &Address| defaults.contains(target).then(|| Reason::Stated("the default subnet belongs to its network".to_owned()));
-        let refused = undeclared.iter().filter_map(|target| Some((target, default(target).or_else(|| self.refusal(target))?))).collect::<BTreeMap<_, _>>();
-        let open = undeclared.iter().filter(|target| !refused.contains_key(target)).cloned().collect();
-        let reading = each(self.free(open, &defaults), self.operator.run.parallel, async |target| {
-            let effect = DeploymentError::contained(self.effect(hosts, &target).await)?;
+        let judged = undeclared.into_iter().map(|target| (target.clone(), self.refusal(&target).map_or(Ok(()), |reason| Err(Settlement::Kept(reason)))));
+        let reading = each(self.unneeded(judged.collect(), &defaults), self.operator.run.parallel, async |(target, judged)| {
+            let effect = match judged {
+                Ok(()) => DeploymentError::contained(self.effect(hosts, &target).await)?.map_err(Settlement::from),
+                Err(kept) => Err(kept),
+            };
             Ok::<_, DeploymentError>((target, effect))
         });
-        let read = reading.await.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
-        let leaving = self.free(read.iter().filter(|(_, effect)| effect.is_ok()).map(|(target, _)| target.clone()).collect(), &defaults);
-        let gone = chain!(&leaving, &defaults, self.retiring.keys()).cloned().collect::<BTreeSet<_>>();
-        let goes_along = |target: &Address| defaults.contains(target) && leaving.iter().any(|network| network.contains(target));
-        let outcomes = undeclared.difference(&leaving).filter(|&target| !goes_along(target)).filter_map(|target| {
-            let needed = || Some(needed_by(&self.consumer(target, &(&gone | &BTreeSet::from([target.clone()])))?));
-            let unread = || Some(Settlement::from(read.get(target)?.as_ref().err()?.clone()));
-            let settlement = refused.get(target).cloned().or_else(needed).map(Settlement::from).or_else(unread)?;
-            Some(Outcome { target: target.clone().into(), settlement })
+        let (mut effects, mut outcomes) = split(self.unneeded(reading.await.into_iter().collect::<Result<_, _>>()?, &defaults));
+        let defaults = defaults.into_iter().filter(|subnet| !effects.keys().any(|network| network.contains(subnet)));
+        outcomes.extend(defaults.map(|subnet| Outcome::kept(subnet, Reason::Stated("the default subnet belongs to its network".to_owned()))));
+
+        let answer = |address: &Address| outcomes.iter().find(|outcome| outcome.target.resource() == Some(address)).map(|outcome| &outcome.settlement);
+        let unretained = || Reason::Unretained(outcomes.iter().filter_map(|outcome| outcome.target.resource()).cloned().collect());
+        let unanswered = data.iter().filter_map(|address| match answer(address) {
+            Some(Settlement::Unavailable(_) | Settlement::Kept(Reason::Unnamed(_))) => None,
+            Some(Settlement::Kept(reason)) => Some(DeploymentError::from(reason.clone()).at(address.clone())),
+            _ if effects.contains_key(address) || covered.contains(address) || lost_with.contains(address) => None,
+            _ => Some(DeploymentError::from(unretained()).at(address.clone())),
         });
-        let outcomes = outcomes.collect::<Vec<_>>();
-        let answered = outcomes.iter().filter(|outcome| matches!(outcome.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Unnamed(_))));
-        let answered = chain!(answered.filter_map(|outcome| outcome.target.resource()), &leaving, &covered, &lost_with).cloned().collect::<BTreeSet<_>>();
-        let kept = outcomes.iter().filter_map(|outcome| if let Settlement::Kept(reason) = &outcome.settlement { Some((outcome.target.resource()?, reason)) } else { None }).collect::<BTreeMap<_, _>>();
-        let unretained = || Reason::Stated(format!("only retained data can be selected for deletion. Retained resources include {}", outcomes.iter().map(|outcome| &outcome.target).format(", ")));
-        let unanswered = data.difference(&answered).map(|address| DeploymentError::from(kept.get(address).map_or_else(unretained, |&reason| reason.clone())).at(address.clone()));
         DeploymentError::all(unanswered)?;
-        let forgotten = lost.iter().map(|(cluster, held)| (cluster.clone(), Effect::Forgotten(Forgotten::Cluster(held.clone()))));
-        let effects = read.into_iter().filter(|(target, _)| leaving.contains(target)).filter_map(|(target, effect)| Some((target, effect.ok()?)));
-        Ok((effects.chain(forgotten).collect(), outcomes))
+        effects.extend(lost.iter().map(|(cluster, held)| (cluster.clone(), Effect::Forgotten(Forgotten::Cluster(held.clone())))));
+        Ok((effects, outcomes))
     }
 
-    fn free(&self, targets: BTreeSet<Address>, beside: &BTreeSet<Address>) -> BTreeSet<Address> {
-        let free = |targets: &BTreeSet<Address>| {
-            let leaving = chain!(targets, beside, self.retiring.keys()).cloned().collect();
-            let free = targets.iter().filter(|target| self.consumer(target, &leaving).is_none()).cloned().collect::<BTreeSet<_>>();
-            (free.len() < targets.len()).then_some(free)
-        };
-        iter::successors(Some(targets), free).last().unwrap_or_default()
+    fn unneeded<T>(&self, mut judged: BTreeMap<Address, Result<T, Settlement>>, beside: &BTreeSet<Address>) -> BTreeMap<Address, Result<T, Settlement>> {
+        let leaving = judged.iter().filter(|(_, judged)| judged.is_ok()).map(|(target, _)| target);
+        let gone = chain!(leaving.clone(), beside, self.retiring.keys()).cloned().collect();
+        let needed = leaving.filter_map(|target| Some((target.clone(), Err(Settlement::Kept(Reason::NeededBy(self.consumer(target, &gone)?)))))).collect::<Vec<_>>();
+        if needed.is_empty() {
+            return judged;
+        }
+        judged.extend(needed);
+        self.unneeded(judged, beside)
     }
 
     fn consumer(&self, target: &Address, leaving: &BTreeSet<Address>) -> Option<Address> {
-        let mut consumers = self.state.consumers(target, leaving);
+        let is_outlived = matches!(target.kind(), Kind::Volume | Kind::Cluster);
         let is_kept = |user: &Address| self.declares(user) || self.protection(user).is_some() || user.parent().is_some_and(|parent| parent.kind() == Kind::Instance && self.declares(&parent));
-        let consumer = match target.kind() {
-            Kind::Volume | Kind::Cluster => consumers.find(is_kept),
-            _ => consumers.next(),
-        };
-        consumer.filter(|_| !self.is_abandoned(target))
+        self.state.consumers(target, leaving).find(|user| !is_outlived || is_kept(user)).filter(|_| !self.is_abandoned(target))
     }
 
     fn refusal(&self, target: &Address) -> Option<Reason> {
         let state = self.state;
         if let Some((_, name, on)) = state.service_copies().find(|(copy, ..)| copy == target) {
             let whole = state.services.address(name).child(Segment::Runtime);
-            return state.writes_on(name, Some(on)).then(|| Reason::Stated(format!("it writes. Let another server take over first, or name `{whole}` to delete the instance")));
+            return state.writes_on(name, Some(on)).then_some(Reason::Writes(whole));
         }
         let is_confirmed =
             target.kind() == Kind::Cluster || self.server(target).is_some() || state.record(target).is_some_and(|record| record.current.is_some()) || state.volumes.selected(target).next().is_some();
@@ -358,20 +330,17 @@ impl Survey<'_> {
         }
         let server = self.server(target);
         let is_data = server.is_some() || holds_data(state, target);
-        let asking = (server.is_none() && (is_named || !is_data)).then(|| Box::pin(self.unnamed(target)));
-        let looking = async {
-            match &server {
-                Some(server) => server.describe(target, hosts.machines).await,
-                None => Box::pin(self.look(target)).await,
-            }
+        let found = match &server {
+            Some(server) => server.describe(target, hosts.machines).await?,
+            None => Box::pin(self.look(target)).await?,
         };
-        let (unnamed, found) = tokio::join!(OptionFuture::from(asking), looking);
-        let unnamed = match DeploymentError::contained(unnamed.transpose())? {
+        let asking = (server.is_none() && (is_named || !is_data) && found != Effect::Object(None)).then(|| Box::pin(self.unnamed(target)));
+        let unnamed = match DeploymentError::contained(OptionFuture::from(asking).await.transpose())? {
             Err(error) if is_data => Some(format!("nobody can tell what else it holds: {error}")),
             answered => answered?.flatten(),
         };
         unnamed.map_or(Ok(()), |reason| Err(DeploymentError::from(Reason::Unnamed(reason))))?;
-        match found? {
+        match found {
             Effect::Object(Some(object)) if is_data && !is_named => Err(Reason::Stated(format!("it holds data ({object}). Name `{target}` to delete it")).into()),
             Effect::Forgotten(Forgotten::Machine(machine)) if !is_named => Err(Reason::Stated(format!("its data was on {machine}, which left the definition. Name `{target}` to forget it")).into()),
             effect => Ok(effect),
@@ -398,7 +367,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
         [Segment::Network(left), Segment::Peering(right)] => network(left).zip(network(right)).is_some_and(|(first, second)| first.is_peered_with(second)),
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => named.asset(address).is_some(),
         [Segment::SharedFilesystem(name)] | [Segment::SharedFilesystem(name), Segment::Subnet(_)] => state.outputs::<DiskExport>(address).is_some() || named.shared_filesystems.find(name).is_some(),
-        [Segment::Zone(_)] => dns::declared(named).any(|(zone, ..)| zone == *address),
+        [Segment::Zone(_)] => dns::declared(named).contains_key(address),
         [Segment::Services, Segment::Backup, ..] => named.backup.as_ref().is_some_and(|policy| policy.branches.is_some()),
         [Segment::Cluster(name)] => named.clusters.find(name).is_some(),
         [Segment::Zone(_), Segment::Tunnel] => edge::tunnels(named).contains_key(address),
@@ -419,9 +388,17 @@ pub(super) fn split<T: Into<Target> + Ord>(judged: impl IntoIterator<Item = (T, 
     })
 }
 
-pub(super) fn needed_by(consumer: &Address) -> Reason { Reason::Stated(format!("{consumer} needs it")) }
-
 impl RemovalSelection {
+    pub(super) const fn data(&self) -> Option<&BTreeSet<Address>> { if let Self::Obsolete { delete } = self { Some(delete) } else { None } }
+    pub(super) const fn is_whole(&self) -> bool { self.data().is_none() }
+
+    pub(super) fn filter_map(self, named: impl Fn(Address) -> Option<Address>) -> Self {
+        match self {
+            Self::Obsolete { delete } => Self::Obsolete { delete: delete.into_iter().filter_map(named).collect() },
+            Self::Workloads => Self::Workloads,
+        }
+    }
+
     fn require_open(&self, named: &Environment) -> Result<(), DeploymentError> {
         let Environment { machines, clusters, retire_machines, routes, daemons, .. } = named;
         match self {

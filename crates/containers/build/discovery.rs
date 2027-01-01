@@ -16,7 +16,7 @@ use crate::source::{SourceError, WorkingTree};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub content: Content,
-    pub entry: Option<NEVec<String>>,
+    pub entry: Option<NEVec<String>> = None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -45,7 +45,7 @@ fn candidate(working: &WorkingTree, files: &BTreeMap<String, Vec<u8>>, path: &st
     (is_selected && !is_superseded).then_some(())?;
     match (working.refusal(place), found) {
         (Some(reason), _) => Some(Err(EcosystemError::malformed(path)(reason))),
-        (None, Either::Left(content)) => Some(Ok(Candidate { content, entry: None })),
+        (None, Either::Left(content)) => Some(Ok(Candidate { content, .. })),
         (None, Either::Right(language)) => language.discover(path, files).map(|found| found.map(|(application, entry)| Candidate { content: Content::Application(application), entry })).transpose(),
     }
 }

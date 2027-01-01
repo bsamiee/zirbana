@@ -21,30 +21,12 @@ use crate::source::worktree::Worktree;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(super) enum Content {
-    File { file: File, stat: Stat },
-    Folder(ObjectId),
-    Absent,
-    Refused(Refusal),
-}
-
-impl Content {
-    pub(super) const fn entry(self) -> Option<File> {
-        match self {
-            Self::File { file, .. } => Some(file),
-            Self::Folder(id) => Some(File { kind: EntryKind::Tree, id }),
-            Self::Absent | Self::Refused(_) => None,
-        }
-    }
-
-    pub(super) const fn reading(self) -> Option<(Stat, ObjectId)> { if let Self::File { file, stat } = self { Some((stat, file.id)) } else { None } }
-    pub(super) const fn refusal(self) -> Option<Refusal> { if let Self::Refused(refusal) = self { Some(refusal) } else { None } }
-}
+pub(super) type Content = Result<Option<(File, Stat)>, Refusal>;
 
 pub(super) struct WorktreeFile {
     pub(super) path: PathBuf,
     pub(super) tracked: Option<File>,
+    pub(super) absent: Content = Ok(None),
 }
 
 pub(super) struct Reader<'worktree> {
@@ -57,13 +39,17 @@ pub(super) struct Reader<'worktree> {
     filter: Outcome,
 }
 
-impl<'worktree> Reader<'worktree> {
+impl Reader<'_> {
     pub(super) fn each<T: Sync, R: Send>(repository: &Repository, worktree: &Worktree, items: &[T], read: impl Fn(&mut Reader<'_>, &T) -> R + Sync) -> Result<Vec<R>, SourceError> {
         const SMALLEST_CHUNK: usize = 16;
         let (shared, chunks) = (repository.clone().into_sync(), items.chunks(items.len().div_ceil(gix::parallel::num_threads(None)).max(SMALLEST_CHUNK)));
         let read_chunk = |chunk: &[T]| {
-            let repository = shared.to_thread_local();
-            let mut reader = Reader::new(&repository, worktree)?;
+            let repository = &shared.to_thread_local();
+            let attributes = || repository.attributes_only(&worktree.index, Source::WorktreeThenIdMapping);
+            let (pipeline, attributes) = (Pipeline::new(repository, attributes()?.detach())?, attributes()?);
+            let filter = attributes.selected_attribute_matches(["filter"]);
+            let supported = repository.filesystem_options()?;
+            let mut reader = Reader { repository, worktree, has_symlinks: supported.symlink, has_executable_bit: supported.executable_bit, pipeline, attributes, filter };
             Ok::<_, SourceError>(chunk.iter().map(|item| read(&mut reader, item)).collect::<Vec<_>>())
         };
         thread::scope(|scope| {
@@ -72,9 +58,9 @@ impl<'worktree> Reader<'worktree> {
         })
     }
 
-    pub(super) fn read(&mut self, WorktreeFile { path, tracked }: &WorktreeFile, unchanged: impl FnOnce(&Stat) -> Option<ObjectId>) -> Result<Content, SourceError> {
+    pub(super) fn read(&mut self, WorktreeFile { path, tracked, absent }: &WorktreeFile, unchanged: impl FnOnce(&Stat) -> Option<ObjectId>) -> Result<Content, SourceError> {
         let (place, name) = (self.worktree.folder.join(path), self.worktree.prefix.join(path));
-        let Some(metadata) = existing(Metadata::from_path_no_follow(&place))? else { return Ok(Content::Absent) };
+        let Some(metadata) = existing(Metadata::from_path_no_follow(&place))? else { return Ok(*absent) };
         let stat = Stat::from_fs(&metadata).map_err(io::Error::other)?;
         let unchanged = unchanged(&stat);
         let id = match unchanged {
@@ -82,36 +68,20 @@ impl<'worktree> Reader<'worktree> {
             None => self.pipeline.worktree_file_to_object(name.as_os_str().as_bytes().as_bstr(), &self.worktree.index)?.map(|(id, ..)| id),
             Some(_) => unchanged,
         };
-        let Some(file) = id.zip(self.kind(*tracked, &metadata)).map(|(id, kind)| File { kind, id }) else { return Ok(Content::Absent) };
-        let refusal = match unchanged {
-            Some(_) => None,
-            None => self.refusal(path, file)?,
-        };
-        Ok(refusal.map_or(Content::File { file, stat }, Content::Refused))
+        let Some(file) = id.zip(self.kind(*tracked, &metadata)).map(|(id, kind)| File { kind, id }) else { return Ok(*absent) };
+        let refusal = unchanged.map_or_else(|| self.refusal(path, file), |_| Ok(None))?;
+        Ok(refusal.map_or(Ok(Some((file, stat))), Err))
     }
 
     pub(super) fn refusal(&mut self, path: &Path, File { kind, id }: File) -> Result<Option<Refusal>, SourceError> {
         const POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1\n";
         const POINTER_LIMIT: u64 = 1024;
-        let is_pointer = match kind {
-            EntryKind::Commit | EntryKind::Tree => return Ok(None),
-            EntryKind::Link => false,
-            EntryKind::Blob | EntryKind::BlobExecutable =>
-                self.is_large(&self.worktree.prefix.join(path))?
-                    && self.repository.try_find_header(id)?.is_some_and(|header| header.size() < POINTER_LIMIT)
-                    && self.repository.find_object(id)?.data.starts_with(POINTER),
-        };
-        let is_fetched = self.repository.objects.exists_without_refresh(&id);
-        Ok(is_pointer.then_some(Refusal::LfsPointer).or_else(|| (!is_fetched).then_some(Refusal::Unfetched)))
-    }
-
-    fn new(repository: &'worktree Repository, worktree: &'worktree Worktree) -> Result<Self, SourceError> {
-        let attributes = || repository.attributes_only(&worktree.index, Source::WorktreeThenIdMapping);
-        let pipeline = Pipeline::new(repository, attributes()?.detach())?;
-        let attributes = attributes()?;
-        let filter = attributes.selected_attribute_matches(["filter"]);
-        let supported = repository.filesystem_options()?;
-        Ok(Self { repository, worktree, has_symlinks: supported.symlink, has_executable_bit: supported.executable_bit, pipeline, attributes, filter })
+        let is_pointer = matches!(kind, EntryKind::Blob | EntryKind::BlobExecutable)
+            && self.is_large(&self.worktree.prefix.join(path))?
+            && self.repository.try_find_header(id)?.is_some_and(|header| header.size() < POINTER_LIMIT)
+            && self.repository.find_object(id)?.data.starts_with(POINTER);
+        let is_unfetched = !matches!(kind, EntryKind::Commit | EntryKind::Tree) && !self.repository.objects.exists_without_refresh(&id);
+        Ok(is_pointer.then_some(Refusal::LfsPointer).or_else(|| is_unfetched.then_some(Refusal::Unfetched)))
     }
 
     fn kind(&self, tracked: Option<File>, metadata: &Metadata) -> Option<EntryKind> {

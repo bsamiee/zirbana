@@ -56,7 +56,7 @@ impl ContainerSpec {
 
     pub(super) fn settings(&self) -> Result<impl Iterator<Item = (String, Value)>, DockerError> {
         let (host, config) = (self.body.host_config.as_ref(), ContainerCreateBody { image: None, labels: None, host_config: None, networking_config: None, ..self.request() });
-        let limits = object(&host.map(limits))?;
+        let limits = object(&host.map(limits).transpose()?)?;
         let host = object(&host)?.into_iter().filter(move |(field, _)| !limits.contains_key(field)).map(|(field, value)| (format!("HostConfig.{field}"), value));
         let config = object(&config)?.into_iter().map(|(field, value)| (format!("Config.{field}"), value));
         Ok(config.chain(host).chain([("Image".to_owned(), Value::String(self.image.digest.to_string()))]))
@@ -76,12 +76,7 @@ pub(crate) fn differing(namespace: &Namespace, stated: &HashMap<String, String>,
     stated.keys().chain(held.keys()).unique().filter(|field| stated.get(*field) != held.get(*field)).cloned().collect()
 }
 
-pub(crate) fn object(settings: &impl Serialize) -> Result<Map<String, Value>, DockerError> {
-    match serde_json::to_value(settings)? {
-        Value::Object(fields) => Ok(fields),
-        _ => Ok(Map::new()),
-    }
-}
+pub(crate) fn object(settings: &impl Serialize) -> Result<Map<String, Value>, DockerError> { Ok(serde_json::to_value(settings)?.as_object().cloned().unwrap_or_default()) }
 
 // --- [LIMITS]
 
@@ -95,34 +90,13 @@ fn is_empty_setting(value: &Value) -> bool {
     }
 }
 
-fn limits(host: &HostConfig) -> ContainerUpdateBody {
-    let host = host.clone();
-    let RestartPolicy { name, maximum_retry_count } = host.restart_policy.unwrap_or_default();
-    ContainerUpdateBody {
-        blkio_device_read_bps: host.blkio_device_read_bps,
-        blkio_device_read_iops: host.blkio_device_read_iops,
-        blkio_device_write_bps: host.blkio_device_write_bps,
-        blkio_device_write_iops: host.blkio_device_write_iops,
-        blkio_weight: host.blkio_weight,
-        blkio_weight_device: host.blkio_weight_device,
-        cpu_period: host.cpu_period,
-        cpu_quota: host.cpu_quota,
-        cpu_realtime_period: host.cpu_realtime_period,
-        cpu_realtime_runtime: host.cpu_realtime_runtime,
-        cpu_shares: host.cpu_shares,
-        cpuset_cpus: host.cpuset_cpus,
-        cpuset_mems: host.cpuset_mems,
-        memory: host.memory,
-        memory_reservation: host.memory_reservation,
-        memory_swap: host.memory_swap,
-        nano_cpus: host.nano_cpus,
-        pids_limit: host.pids_limit.filter(|&limit| limit > 0).or(Some(-1)),
-        restart_policy: Some(RestartPolicy {
-            name: name.filter(|name| *name != RestartPolicyNameEnum::EMPTY).or(Some(RestartPolicyNameEnum::NO)),
-            maximum_retry_count: maximum_retry_count.or(Some(0)),
-        }),
-        ..ContainerUpdateBody::default()
-    }
+fn limits(host: &HostConfig) -> Result<ContainerUpdateBody, DockerError> {
+    let mut limits = decode::<ContainerUpdateBody>("limits of a container", &serde_json::to_vec(host)?)?;
+    (limits.cgroup_parent, limits.devices, limits.device_cgroup_rules, limits.device_requests, limits.ulimits, limits.init) = Default::default();
+    (limits.cpu_count, limits.cpu_percent, limits.io_maximum_bandwidth, limits.io_maximum_iops, limits.memory_swappiness, limits.oom_kill_disable) = Default::default();
+    let RestartPolicy { name, maximum_retry_count } = limits.restart_policy.unwrap_or_default();
+    let restart_policy = RestartPolicy { name: name.filter(|name| *name != RestartPolicyNameEnum::EMPTY).or(Some(RestartPolicyNameEnum::NO)), maximum_retry_count: maximum_retry_count.or(Some(0)) };
+    Ok(ContainerUpdateBody { pids_limit: limits.pids_limit.filter(|&limit| limit > 0).or(Some(-1)), restart_policy: Some(restart_policy), ..limits })
 }
 
 fn limit_changes(wanted: &HostConfig, current: &HostConfig) -> Result<(Vec<String>, Option<ContainerUpdateBody>), DockerError> {
@@ -131,8 +105,8 @@ fn limit_changes(wanted: &HostConfig, current: &HostConfig) -> Result<(Vec<Strin
         Some(UNLIMITED) => UNLIMITED,
         _ => limit.saturating_mul(2),
     });
-    let stated = ContainerUpdateBody { memory_swap: wanted.memory_swap.filter(|&limit| limit != 0).or(default), ..limits(wanted) };
-    let [stated, live] = [object(&stated)?, object(&limits(current))?].map(|limits| limits.into_iter().filter(|(_, limit)| !is_empty_setting(limit)).collect::<Map<_, _>>());
+    let stated = ContainerUpdateBody { memory_swap: wanted.memory_swap.filter(|&limit| limit != 0).or(default), ..limits(wanted)? };
+    let [stated, live] = [object(&stated)?, object(&limits(current)?)?].map(|limits| limits.into_iter().filter(|(_, limit)| !is_empty_setting(limit)).collect::<Map<_, _>>());
     let changed = stated.keys().chain(live.keys()).unique().filter(|field| stated.get(*field) != live.get(*field));
     let is_ruled = |rules: &Value, device: &Value| rules.as_array().into_iter().flatten().any(|rule| rule["Path"] == device["Path"]);
     let (update, fixed): (Map<_, _>, Vec<_>) = changed.partition_map(|field| match (stated.get(field), live.get(field)) {

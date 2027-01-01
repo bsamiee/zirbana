@@ -11,17 +11,18 @@ zirbana-jobs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" 
 This function installs the tables, sends a job together with an order and handles it. The database has a table `orders` with the columns `id` and `receipt_sent`.
 
 ```rust
+#![feature(default_field_values)]
+
 use std::num::NonZero;
 
 use sqlx::PgPool;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueStorage, Schema};
-use zirbana_jobs::{JobsError, NewJob, Outcome, PositiveDuration, Postgres, WorkerConfig};
+use zirbana_jobs::{JobsError, NewJob, Outcome, Postgres, WorkerConfig};
 
 async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
     let schema = Schema::default();
     schema.install(&mut *pool.acquire().await?).await?;
-    let location = QueueStorage { retention: PositiveDuration::week(), stream: None };
-    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), address: None, senders: Vec::new(), location }).await?;
+    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), location: QueueStorage::default(), .. }).await?;
 
     let mut transaction = pool.begin().await?;
     sqlx::query("INSERT INTO orders (id) VALUES (42)").execute(&mut *transaction).await?;
@@ -33,10 +34,10 @@ async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Resu
         .run(NonZero::<u16>::MIN, shutdown, async |delivery| -> Result<(), Outcome> {
             let order = delivery.envelope().decode::<i32>().map_err(|error| Outcome::Failed { reason: Some(format!("no order at `{}`", error.path())) })?;
             let sent = delivery.complete_in_transaction(async |connection| {
-                sqlx::query("UPDATE orders SET receipt_sent = true WHERE id = $1").bind(order).execute(connection).await.map(drop)
+                sqlx::query("UPDATE orders SET receipt_sent = true WHERE id = $1").bind(order).execute(connection).await?;
+                Ok(())
             });
-            sent.await?;
-            Ok(())
+            sent.await
         })
         .await
 }
@@ -62,7 +63,9 @@ After a lost commit reply in 01 or 02, the worker looks up the commit. `JobsErro
 
 - Handlers return `()`, an `Outcome` or a `Result` with one of them
 - Any error becomes a retry with its text as the reason. `?` turns it into an `Outcome`
-- Effects of a step can fail with an `Outcome` too, such as `Failed` for a refused card. `?` passes it on and ends the job with it
+- Effects of a step or transaction fail with an error of your choice, and the step returns it. `JobsError` has to convert into that type
+- `JobsError`, `Outcome` and `Box<dyn Error>` are such types. An enum of your own needs a case for `JobsError`
+- Return `Outcome::Failed` from an effect for a refused card, and from the handler with `?`. It ends the job
 - Panics are retried. So is a delivery that is dropped without an outcome, except during a drain, which restores its attempt
 - Handlers of one `run` share its task. Use `spawn_blocking` for long computation, and `tokio::join!` for workers of other queues
 
@@ -98,7 +101,7 @@ Under `#[tokio::test(start_paused = true)]` the queue follows the clock of the t
 
 `send_batch` names a queue for each job and sends them all in one statement. Its jobs have one message type. For queues with different messages, drop the type of each job with `NewJob::untyped`.
 
-While a job with the key of `NewJob::with_key` waits or runs, a local send returns its ID and adds nothing. `with_retained_key` extends the claim from completion, failure or cancellation, even after the job record expires. Streams take a `NewRecord`, whose key orders it. It has no delay, deadline or key retention.
+While a job with the key of `NewJob::with_key` waits or runs, a local send returns its ID and adds nothing. `with_retained_key` extends the claim from completion, failure or cancellation, even after the job record expires. It takes its duration as `with_delay` and `with_deadline` do, as a value or an option. Streams take a `NewRecord`, whose key orders it. It has no delay, deadline or key retention.
 
 Workers send the jobs of [schedules](../../../docs/design/jobs-and-streams.md#06-schedules) in `WorkerConfig::schedules`. State a `Schedule` with a `Cron`, parsed from text such as `0 4 * * * [Europe/Vienna]`.
 
@@ -230,8 +233,8 @@ use zirbana_jobs::{Delivery, EffectOutcome, Outcome, PositiveDuration, SignalRes
 
 async fn charge_order(
     mut delivery: Delivery<'_>,
-    lookup: impl for<'receipt> AsyncFnOnce(Uuid, Option<&'receipt str>) -> io::Result<Option<EffectOutcome<String>>>,
-    charge: impl AsyncFnOnce(Uuid) -> io::Result<EffectOutcome<String>>,
+    lookup: impl for<'receipt> AsyncFnOnce(Uuid, Option<&'receipt str>) -> Result<Option<EffectOutcome<String>>, Outcome>,
+    charge: impl AsyncFnOnce(Uuid) -> Result<EffectOutcome<String>, Outcome>,
     mail: impl AsyncFnOnce(Uuid) -> io::Result<()>,
 ) -> Result<(), Outcome> {
     let receipt = delivery.step_external("charge", lookup, charge).await?;
@@ -239,7 +242,7 @@ async fn charge_order(
     match approval {
         SignalResult::Signal(_) => {
             let key = delivery.idempotency_key("mail");
-            Ok(delivery.step("mail", async |_| mail(key).await).await?)
+            delivery.step("mail", async |_| Ok(mail(key).await?)).await
         }
         SignalResult::Timeout => Err(Outcome::Failed { reason: Some("Nobody approved the charge".to_owned()) }),
     }
@@ -250,7 +253,7 @@ async fn charge_order(
 
 Pass the supplied key to the payment service. `step_external` reserves it before dispatch and calls `lookup` after an interrupted call. Return `Applied` with the result and receipt when the service confirms the charge. `Unknown` records any available receipt and leaves the charge for a later lookup. Let `lookup` return `None` only when the supplier confirms it can safely take another request with that key.
 
-Callbacks that fail give their own error back as `StepError::Handler`, as in any other step. They got the key and the last receipt as arguments. `JobsError::ExternalUnknown` carries both when the supplier cannot confirm the result or the worker cannot record it. After either, the next attempt asks `lookup`.
+Callbacks that fail give their own error back, as in any other step. They got the key and the last receipt as arguments. `JobsError::ExternalUnknown` carries both when the supplier cannot confirm the result or the worker cannot record it. After either, the next attempt asks `lookup`.
 
 External steps can run inside other steps. Their lookup and dispatch callbacks cannot start workflow steps. An earlier effect can still succeed after cancellation. The worker skips dispatch when lookup finds the result. While it drains or after the attempt timed out, it returns `JobsError::Undispatched` in place of the dispatch, so the supplier never saw the request.
 
@@ -366,13 +369,14 @@ async fn events<Shutdown: Future<Output = ()>>(
 - `Schema::declare` makes the queues you list the ones of a database, in the transaction you pass. It also installs or updates the schema
 - Queues that left the list retire. `StoredQueue::is_drained` tells when nothing of one is left
 - `StoredQueue::needs_worker` tells which queues need a login with `Schema::WORKER`
-- `Schema::define` creates a queue, or changes its retention and senders. It refuses another kind or database while the queue holds records
+- `Schema::define` creates a queue, or changes its senders and retention, a week by default
+- While a queue holds records, `define` refuses another kind or database for it
 - Senders that never met a receiver turn anywhere with what waits, also to a queue stored in their own database
 - Senders whose queue moved turn to its present home when `receiver` names it as `Installation::receiver` returns it
 - Set `QueueDefinition::address` to the operator's logical address. Standalone queues can omit it
 - `lock_queue_at` resolves the address to the stored queue and holds its definition until the transaction ends
 - `Queue::retire` refuses new sends while workers finish the rest. `define` opens the queue again
-- `Queue::find` reads one queue as it is stored, and `Schema::queues` all of them. Ask what is left before you remove workers, a relay or the schema
+- `Queue::find` reads one queue as it is stored, and `Schema::installed` all of them. Ask before you remove workers, a relay or the schema
 - Workers and relays delete expired records of a stream from the oldest on, beside its readers and an open dump
 - After a vacuum, new records use the space of deleted ones. [Maintenance](../../databases/postgres/README.md#08-maintenance) gives the rest back
 - `StreamStorage::max_bytes` counts payloads and headers. Each record takes more than that on the disk
@@ -443,7 +447,7 @@ Copies of a database still hold the unfinished jobs, unsent messages and identit
 - Where a copy replaces a receiver, its senders hold their messages back until you forget the former destination and define it again
 - Copies made during a move hold the queue where its contents are
 - Consumer groups continue at the end of their stream
-- Schedules send nothing in a copy, also those that a worker adds later. `Schema::start_schedules` turns them on, from their next time
+- Schedules send nothing in a copy, also those that a worker adds later. `Schema::run_schedules` turns them on, from their next time
 - `Statistics::runs_schedules` tells whether schedules run
 - Stream deliveries get other job IDs than in the original, and with them other idempotency keys
 - `fork_statement` returns the same work as SQL for `psql`. Run it as the administrator inside a transaction. Its last statement selects the counts
@@ -500,10 +504,10 @@ Senders keep each acknowledged message for the retention of its queue at the rec
 use core::time::Duration;
 
 use sqlx::PgConnection;
-use zirbana_jobs::postgres::moves::{End, Holdings, Move, MoveError};
+use zirbana_jobs::postgres::moves::{End, Move, MoveError};
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueStorage, Schema};
 
-async fn move_receipts(former: &mut PgConnection, next: &mut PgConnection, shop: &mut PgConnection, receipts: &QueueDefinition<QueueStorage>) -> Result<Holdings, MoveError> {
+async fn move_receipts(former: &mut PgConnection, next: &mut PgConnection, shop: &mut PgConnection, receipts: &QueueDefinition<QueueStorage>) -> Result<(), MoveError> {
     let schema = &Schema::default();
     let (source, target) = (End { name: "archive", connection: former, schema }, End { name: "mail", connection: next, schema });
     let mut moving = Move { source, target, definition: receipts };
@@ -529,7 +533,7 @@ Both databases say where a move is, so any process can call `run` again after an
 
 `Arrival` has the queue at the target, closed for leases until you call `open`. Before that, `redirect` turns a sender and delivers what waits in its outbox, so a signal sent before a deadline still counts. Leave out senders you cannot reach. Their relays follow the queue once they are back. Programs that still send at the source need a relay from there to `destination`, as their messages now wait in its outbox.
 
-`homes::Databases` says what each queue and database needs. Give it a `Reading` of each database with its `Installed`, or, for one that does not answer, the queues you know it stores. Then name the queues your programs use in each. This program has the databases `mail` and `shop`, and moves nothing yet:
+`homes::Databases` says what each queue and database needs. Give it a `Reading` of each database with the contents of its `Installed`, or, for one that does not answer, the queues you know it stores. Then name the queues your programs use in each. This program has the databases `mail` and `shop`, and moves nothing yet:
 
 ```rust
 #![feature(default_field_values)]
@@ -546,8 +550,8 @@ async fn define(shop: &mut PgConnection, mail: &mut PgConnection, receipts: Queu
         ("mail", [QueueDefinition { name: name.clone(), address: address.clone(), senders, location: QueueLocation::Local(location) }]),
         ("shop", [QueueDefinition { name, address, senders: vec!["shop".to_owned()], location: sender }]),
     ];
-    let installed = [("mail", schema.installed(&mut *mail, None).await?), ("shop", schema.installed(&mut *shop, None).await?)];
-    let readings = installed.iter().map(|(database, installed)| (database, Reading { installed: Ok(installed), .. }));
+    let installed = [("mail", schema.installed(&mut *mail).await?), ("shop", schema.installed(&mut *shop).await?)];
+    let readings = installed.iter().map(|(database, installed)| (database, Reading { installed: Ok(installed.contents()), .. }));
     let databases = Databases::new(readings, declared.iter().map(|(database, queues)| (database, queues)));
     schema.declare(mail, None, &databases.definitions(&"mail")).await?;
     schema.declare(shop, None, &databases.definitions(&"shop")).await?;
@@ -579,8 +583,7 @@ Read and define again once `mail` has the schema, as `shop` then learns who rece
 |  [06]   | `Lost`     | `senders` have messages for a database nobody reads | Restore that database, or `forget` at each           |
 |  [07]   | `Orphaned` | Open move lacks its other database                  | Restore that database, or `forget` at the one named  |
 
-- `review` returns the next step or obstacle, holdings, live leases and what a shorter retention or smaller stream deletes
-- `Schema::preview_move` answers the same for one database, before the target has the schema. Ask the `holder` of a `Transfer::Move`
+- `Schema::preview_move` returns holdings, live leases and what a shorter retention or smaller stream deletes. Ask the `holder` of a `Transfer::Move`
 - `obstacle` says why a queue cannot move home. It is empty for an open move to another database, which has to end first
 - `Step::Freeze` closes the queue first. Running handlers renew, settle and record steps
 - `run` waits for them and for standbys as long as its argument allows. Call it again after `MoveError::Blocked`
@@ -608,26 +611,28 @@ Restored receivers get again what they lost, and restored senders repeat nothing
 ```rust
 use std::collections::BTreeMap;
 
-use zirbana_jobs::postgres::restoration::{Participant, RelayProgress, conflicts};
+use zirbana_jobs::postgres::restoration::{RelayProgress, Replacement, conflicts};
 
-fn can_restore(shop: RelayProgress, archive: &RelayProgress, mail: RelayProgress) -> bool {
-    let databases = BTreeMap::from([("shop", Participant::Restored { former: Some(shop), copy: Some(archive) }), ("mail", Participant::Serving(mail))]);
-    conflicts(&databases, &BTreeMap::from([("receipts".to_owned(), "mail")])).is_empty()
+fn can_restore(shop: RelayProgress, archive: RelayProgress, mail: RelayProgress) -> bool {
+    let restored = BTreeMap::from([("shop", Replacement { before: Some(shop), after: Some(archive) })]);
+    conflicts(&restored, &BTreeMap::from([("mail", mail)]), &BTreeMap::from([("receipts", "mail")])).is_empty()
 }
 ```
 
-`conflicts` goes by what senders and receivers remember of each other. It names nothing for an archive from before a queue left this database and came back, nor for one from before a queue arrived here that nobody has sent to since. Restore a database from an archive that is younger than the last move of its queues.
+Leave `before` empty for a database that is lost. An archive that equals its database can still conflict with one that was read later and accepted more since.
+
+`conflicts` goes by what senders and receivers remember of each other. It names nothing for a lost database whose archive is older than the arrival of a queue that nobody has sent to since, nor for a queue that came back from a home it had before the archive too. Restore a database from an archive that is younger than the last move of its queues.
 
 | [INDEX] | [CONFLICT]                       | [MEANING]                                                              |
 | :-----: | :------------------------------- | :--------------------------------------------------------------------- |
 |  [01]   | `Elsewhere`                      | Archive holds a queue that moved to another database since             |
-|  [02]   | `Missing`                        | Archive is older than the arrival of a queue in this database          |
+|  [02]   | `Missing`                        | Archive is older than the last arrival of a queue in this database     |
 |  [03]   | `Lost`                           | Senders deleted messages that the archive lacks                        |
 |  [04]   | `Unrecognized`                   | Archive would send messages again whose receipts are gone              |
 |  [05]   | `Unsent`                         | Receivers accepted the listed numbers, and the archive never sent them |
 |  [06]   | `UnreadReceiver`, `UnreadSender` | No progress was passed for a database that exchanged messages with it  |
 
-`Unsent` tells that app rows are lost while their jobs exist at the receiver. Nothing repeats. To compare a new primary after a failover, pass the progress of the former one as `former` and that of the new one as `copy`. Then `Unsent` lists what the former primary sent and the new one does not know. Relays draw numbers above all a receiver has seen and renumber what was sent before that exchange, so no message takes the number of a lost one.
+`Unsent` tells that app rows are lost while their jobs exist at the receiver. Nothing repeats. To compare a new primary after a failover, pass the progress of the former one as `before` and that of the new one as `after`. Read the new one last, as it goes on sending. Then `Unsent` lists what the former primary sent and the new one does not know. Relays draw numbers above all a receiver has seen and renumber what was sent before that exchange, so no message takes the number of a lost one.
 
 For the messages that never left the former primary, run `Schema::sent_since_statement` there with the transactions the new one lacks. Pass the IDs to `Schema::known_messages` of each database that serves. Those that nobody knows were never received, and their jobs do not run. `Schema::relay_progress_statement` gives the progress of a server that only `psql` reaches, and `null` for a database without the schema.
 
@@ -704,7 +709,7 @@ Open the worker that `source` names in the last argument. Pass one of a `MemoryQ
 `protocol` is a fingerprint of these messages. Print `bindings::protocol()` when you build the client, and store the value in it. Clients with another value are refused before the worker connects.
 
 - `url` is a direct connection. State a transaction pooler as `pool_url` beside it
-- For a stream, add `"group":{"name":…,"from":"start"}` to `source`. `from` is also `"end"` or `{"at":1200}`
+- For a stream, add `"group":{"name":…,"from":"start"}` to `source`. `from` is also `"end"` or a position as text, such as `"1200"`
 - Put the JSON Schema of the messages under `message` of `worker`
 - State the program under `"origin":{"process":…,"release":…}` of `worker` and its copy under `"replica"`, for the statistics
 - Durations are whole microseconds, such as `"600000000us"`

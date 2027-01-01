@@ -112,8 +112,6 @@ pub enum GitHubError {
     Limited { until: Timestamp, source: Box<ProviderError> },
     #[error("the commit belongs to repository {commit}, and the selected one is {selected}")]
     OtherRepository { commit: NonZero<u64>, selected: NonZero<u64> },
-    #[error("no job of {run} has ended a deployment to `{environment}`")]
-    NotEnded { run: Url, environment: String },
     #[error(transparent)]
     Checkout(#[from] CheckoutError),
     #[error("`{0}` of this Actions job is missing or malformed")]
@@ -128,7 +126,7 @@ impl GitHubError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::GitHub(source) => source.kind(),
-            Self::Limited { .. } | Self::NotEnded { .. } => ErrorKind::ResourceBusy,
+            Self::Limited { .. } => ErrorKind::ResourceBusy,
             Self::Checkout(source) => source.kind(),
             Self::Io(source) => source.kind(),
             Self::Git(_) => ErrorKind::Other,
@@ -153,20 +151,12 @@ impl From<ProviderError> for GitHubError {
 pub struct GitHub {
     api: Client,
     repository: Repository,
+    token: Option<SecretString>,
 }
 
 impl GitHub {
-    pub fn client(token: Option<&SecretString>) -> Result<Client, ProviderError> {
-        let address = env::var("GITHUB_API_URL").ok().filter(|address| !address.is_empty());
-        let client = Client::hosted(Provider::Github, address.as_deref().unwrap_or("https://api.github.com"))?;
-        match token {
-            Some(token) => client.authorized("Bearer", token.expose_secret()),
-            None => Ok(client),
-        }
-    }
-
-    pub async fn open(client: Client, name: &RepositoryName) -> Result<Self, GitHubError> { Self::lookup(client, ["repos", &name.owner, &name.name]).await }
-    pub async fn by_id(client: Client, id: NonZero<u64>) -> Result<Self, GitHubError> { Self::lookup(client, ["repositories", &id.to_string()]).await }
+    pub async fn open(token: Option<SecretString>, name: &RepositoryName) -> Result<Self, GitHubError> { Self::connect(token, ["repos", &name.owner, &name.name]).await }
+    pub async fn by_id(token: Option<SecretString>, id: NonZero<u64>) -> Result<Self, GitHubError> { Self::connect(token, ["repositories", &id.to_string()]).await }
 
     pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
     where F: Future<Output = io::Result<()>> + Send + 'static {
@@ -176,14 +166,14 @@ impl GitHub {
     pub const fn id(&self) -> NonZero<u64> { self.repository.id }
     pub fn default_branch(&self) -> &str { &self.repository.default_branch }
 
-    pub async fn checkout(&self, commit: Commit, token: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
+    pub async fn checkout(&self, commit: Commit, scratch: &Path) -> Result<TempDir, GitHubError> {
         let id = self.own(commit)?;
         let url = &self.repository.clone_url;
         let ssh_addresses: &[&str] = match url.host_str() {
             Some("github.com") => &["ssh://git@ssh.github.com:443/"],
             Some(_) | None => &[],
         };
-        Ok(Remote { url, login: token.map(|token| ("x-access-token", token)), ssh_addresses }.checkout(id, scratch).await?)
+        Ok(Remote { url, login: self.token.as_ref().map(|token| ("x-access-token", token)), ssh_addresses }.checkout(id, scratch).await?)
     }
 
     pub async fn head(&self, branch: &str) -> Result<Commit, GitHubError> {
@@ -197,9 +187,9 @@ impl GitHub {
 
     pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { Ok(self.api.get(["pulls", &number.to_string()], &[]).await?) }
 
-    pub async fn merged_pulls(&self, commits: impl IntoIterator<Item = Commit>, branch: &str) -> Result<BTreeSet<NonZero<u64>>, GitHubError> {
+    pub async fn merged_pulls(&self, head: Commit, earlier: &[Commit], branch: &str) -> Result<BTreeSet<NonZero<u64>>, GitHubError> {
         const LOOKUPS: usize = 100;
-        let mut open = commits.into_iter().map(|commit| self.own(commit)).collect::<Result<Vec<_>, _>>()?;
+        let mut open = earlier.iter().filter(|commit| **commit != head).chain([&head]).map(|commit| self.own(*commit)).collect::<Result<Vec<_>, _>>()?;
         let mut pulls = BTreeSet::new();
         for _ in 0..LOOKUPS {
             let Some(sha) = open.pop() else { break };
@@ -223,10 +213,15 @@ impl GitHub {
         Ok(reported.is_none_or(|reported| reported.conclusion.is_some()))
     }
 
-    async fn lookup<'path>(client: Client, path: impl IntoIterator<Item = &'path str>) -> Result<Self, GitHubError> {
-        let api = api::connect(client);
+    async fn connect<'path>(token: Option<SecretString>, path: impl IntoIterator<Item = &'path str>) -> Result<Self, GitHubError> {
+        let address = env::var("GITHUB_API_URL").ok().filter(|address| !address.is_empty());
+        let client = Client::hosted(Provider::Github, address.as_deref().unwrap_or("https://api.github.com"))?;
+        let api = api::connect(match &token {
+            Some(token) => client.authorized("Bearer", token.expose_secret())?,
+            None => client,
+        });
         let repository = api.get::<Repository>(path, &[]).await?;
-        Ok(Self { api: api.at(["repositories", &repository.id.to_string()])?, repository })
+        Ok(Self { api: api.at(["repositories", &repository.id.to_string()])?, repository, token })
     }
 
     fn own(&self, Commit { repository: commit, id }: Commit) -> Result<ObjectId, GitHubError> {

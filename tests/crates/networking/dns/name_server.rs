@@ -47,6 +47,7 @@ impl NameServer {
     }
 
     pub fn forget(&self, apex: &str) -> io::Result<()> { self.revise(|state| state.zones.retain(|held, _| held != apex)) }
+
     pub fn impair(&self, symptom: Symptom) -> io::Result<Impairment<'_>> { self.revise(|state| state.symptom = Some(symptom)).map(|()| Impairment(self)) }
 
     pub(crate) fn wait_running(&self) -> io::Result<()> { self.state.lock().container.wait("CoreDNS-") }

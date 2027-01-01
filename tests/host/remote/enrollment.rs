@@ -1,4 +1,5 @@
 use core::assert_matches;
+use core::iter;
 use std::io;
 use std::path::Path;
 
@@ -7,7 +8,7 @@ use sysexits::ExitCode;
 use zirbana::literal;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Upkeep, environment};
-use zirbana_deployment::controller::update::Request;
+use zirbana_deployment::controller::installation::Request;
 use zirbana_deployment::controller::{ControllerReport, Status};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_filesystem::digest;
@@ -68,24 +69,22 @@ async fn an_engine_that_fails_replaces_nothing_a_good_one_goes_to_the_leader_las
     let returned = installed(&shop)?;
     assert_eq!(returned.each_ref().map(|(_, engine)| engine), engines.each_ref(), "the former engine works again after an installation whose service did not start");
 
-    let requested = |status: &Status, on: &Machine| status.machines.get(on.name())?.requested.clone();
-    let are_updated = |status: &Status, former: &[(String, String); 2]| {
-        let has_moved = installed(&shop).is_ok_and(|installed| installed.iter().zip(former).all(|((moved, _), (before, _))| moved > before));
-        has_moved && shop.machines.iter().all(|machine| requested(status, machine) == Some(Request::Fulfilled))
-    };
+    let is_updated = |status: &Status| status.leader.is_some() && status.machines.values().all(|machine| machine.requested == Some(Request::Fulfilled));
     shop.declare(&shop.backend().timeout("9m").environments(shop.production()))?;
     let next = shop.path("next");
     let present = leader.exec(&["sh", "-c", "echo $0", &EngineHome::System.path(Location::Engine { version: "*" }).display().to_string()])?;
     engine_running(&next, &format!("exec {} \"$@\"", present.trim()))?;
     shop.engine(UPDATE).env(ASSETS, &next).text().await?;
-    shop.controllers_until(|status| are_updated(status, &returned) && status.leader.is_some()).await?;
+    shop.controllers_until(is_updated).await?;
     let updated = installed(&shop)?;
     assert_matches!(&updated, [(led, one), (stood_by, other)] if stood_by < led && !engines.contains(one) && !engines.contains(other), "{updated:?}");
 
     shop.declare(&shop.backend().timeout("8m").environments(shop.production()))?;
     let answer: Status = shop.engine(INSTALL).env(ASSETS, &next).answer().await?;
-    assert_matches!((requested(&answer, standby), requested(&answer, leader)), (Some(Request::Fulfilled), Some(Request::Open { .. })), "{answer:?}");
-    shop.controllers_until(|status| are_updated(status, &updated)).await?;
+    let requested = [standby, leader].map(|machine| answer.machines.get(machine.name()).and_then(|machine| machine.requested.as_ref()));
+    assert_matches!(requested, [Some(Request::Fulfilled), Some(Request::Open { .. })], "{answer:?}");
+    let have_moved = || installed(&shop).is_ok_and(|present| iter::zip(present, &updated).all(|((moved, _), (before, _))| moved > *before));
+    shop.controllers_until(|status| is_updated(status) && have_moved()).await?;
     Ok(())
 }
 

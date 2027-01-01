@@ -16,12 +16,6 @@ use crate::{collections::grouped, supervision::Period};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Schedule {
-    pub timing: Timing,
-    pub within: Duration,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Timing {
     Calendar {
         patterns: NEVec<Cron>,

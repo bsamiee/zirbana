@@ -1,6 +1,7 @@
 import inspect
 from typing import assert_type
 import httpx2
+from pytest import raises
 from app_resources.clients.frameworks import Cash, CreateChatStreamTooManyRequestsError, FindLinesNotFoundError, FrameworksClient
 from gateway import Server, streamed
 
@@ -16,12 +17,9 @@ def an_operation_states_over_its_path_what_a_call_takes() -> None:
     path = "/v2/lines/a%2Fb?tag=a&tag=b&id=1,2&filter=%7B%22article%22%3A%22pen%22%7D"
     assert (server.request.method, server.sent[0]) == ("QUERY", path)
     assert [server.request.headers[name] for name in ("trace", "cookie", "accept")] == ["t", "session=x=y", "application/json, application/problem+json"]
-    try:
+    with raises(FindLinesNotFoundError) as missing:
         server.client.find_lines(id="a", trace="t")
-    except FindLinesNotFoundError as failure:
-        assert failure.body.get("title") == "none"
-    else:
-        raise AssertionError
+    assert missing.value.body.get("title") == "none"
 
 
 def an_answer_counts_by_its_status_before_its_content() -> None:
@@ -79,12 +77,9 @@ def a_stream_beside_a_whole_answer_is_a_call_of_its_own() -> None:
     server = Server(FrameworksClient, httpx2.Response(200, json=7), streamed('data: {"delta":"a"}\n\n'), httpx2.Response(429))
     assert (assert_type(server.client.create_chat(), int), server.request.headers["accept"]) == (7, "application/json")
     assert ([event.data.get("delta") for event in server.client.create_chat_stream()], server.request.headers["accept"]) == (["a"], "text/event-stream")
-    try:
+    with raises(CreateChatStreamTooManyRequestsError) as later:
         next(server.client.create_chat_stream())
-    except CreateChatStreamTooManyRequestsError as failure:
-        assert_type(failure.body, None)
-    else:
-        raise AssertionError
+    assert_type(later.value.body, None)
 
 
 def misuse(orders: FrameworksClient) -> None:

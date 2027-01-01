@@ -41,7 +41,7 @@ shop = app(
     env={"DATABASE_URL": db.pool_url},
     processes={"web": {"entry": ["python", "-m", "shop"], "port": 8080}},
 )
-host = machine("web", ssh(host="203.0.113.7"))
+host = machine("web", ssh("203.0.113.7"))
 
 project = backend("studio", shop, environment("production", host))
 ```
@@ -193,8 +193,7 @@ Jobs run at least once, and attempts of one job can overlap. Pass `job.id` to a 
 - `lost` means that another worker took the lease
 - `job.deadline` is the instant of the deadline, or `None`
 - What a handler records and returns within `grace_period` after its timeout still counts
-- Workers in a named environment tell the engine their process, release and copy
-- `ZIRBANA_PROCESS`, `ZIRBANA_RELEASE` and `ZIRBANA_REPLICA` hold these values
+- In a named environment, workers are known by their process, release and copy, from variables such as `ZIRBANA_RELEASE`
 - Durations are sent as whole microseconds. `timedelta()` is a wait of zero, and `None` leaves the option to the engine
 - `slots` counts handlers. Requests that one handler makes at once share its slot, so limit them yourself
 - `job.enqueued` is the time the job arrived, also on a later attempt. Compare it with an age limit to skip stale jobs
@@ -204,7 +203,7 @@ Jobs run at least once, and attempts of one job can overlap. Pass `job.id` to a 
 
 By default, the first SIGTERM drains workers and restores the default signal action. If your program or its web server handles the signal, that handler is called as well and stays. Outside the main thread, or to choose the moment yourself, pass an `asyncio.Event` as `shutdown` to `work` or `subscribe` and set it to drain.
 
-Draining stops new leases and gives active handlers `grace_period` to finish (eight seconds by default). The drain itself cancels them only after that. For a longer wait use `sleep` or `wait`, which suspend the job and let the worker go. Cancelling the worker task requests a drain. Cancelling it again kills the engine. The worker still waits for handler cleanup before raising `CancelledError`. A handler that suppresses cancellation can delay shutdown indefinitely and overlap a retry.
+Draining stops new leases and gives active handlers `grace_period` to finish (eight seconds by default). The drain itself cancels them only after that. For a longer wait use `sleep` or `wait`, which suspend the job and let the worker go. Cancelling the worker task requests a drain. Cancelling it again kills the engine. The worker still waits for handler cleanup before raising `CancelledError`. If the engine ends by itself, `work` raises an `EngineError` from `zirbana.engine` after that cleanup, whose `status` says [what helps](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results), such as 75 for another try. A handler that suppresses cancellation can delay shutdown indefinitely and overlap a retry.
 
 ### [02.2]-[WORKFLOWS]
 
@@ -215,14 +214,12 @@ Record work as steps. Ordinary steps can run side by side and call other steps. 
 ```python
 async def handle(job: Job[ReceiptsMessage]) -> None:
     price, printed = await asyncio.gather(
-        job.step("quote", lambda _: quote(job.payload), decode=read_price),
-        job.step("label", lambda _: label(job.payload), decode=read_label),
+        job.step("quote", lambda: quote(job.payload), decode=read_price),
+        job.step("label", lambda: label(job.payload), decode=read_label),
     )
     await job.sleep(timedelta(hours=1))
-    await job.step("mail", lambda _: mail(price, printed, job.idempotency_key("mail")))
+    await job.step("mail", lambda: mail(price, printed, job.idempotency_key("mail")))
 ```
-
-Step effects are called with `Steps`, on which they take steps of their own. `Steps` has the fields of the job without `sleep`, `wait` and `complete_in_transaction`, so a type checker finds a pause inside a step in a function such as `async def pack(steps: Steps[ReceiptsMessage])`.
 
 `job.idempotency_key(name)` gives the same key anywhere in this job, including inside nested steps and across retries. Give each distinct request a distinct name.
 
@@ -244,7 +241,7 @@ from psycopg import AsyncConnection
 from shop.app_resources import get_db, get_receipts
 from shop.app_resources.messages import ReceiptsMessage
 from shop.payments import charge_order, find_charge
-from zirbana.jobs import Job, Steps, work
+from zirbana.jobs import Job, work
 from zirbana.operations import JsonValue
 
 
@@ -259,7 +256,7 @@ def payment_id(value: JsonValue) -> str:
 async def handle(job: Job[ReceiptsMessage]) -> None:
     order = job.payload["order"]
 
-    async def reserve(_: Steps[ReceiptsMessage], transaction: AsyncConnection) -> None:
+    async def reserve(transaction: AsyncConnection) -> None:
         await transaction.execute("UPDATE orders SET reserved = true WHERE id = %s", (order,))
 
     async with await AsyncConnection.connect(get_db().pool_url) as connection:
@@ -421,7 +418,7 @@ class Shop:
 def test_an_order_waits_for_its_receipt() -> None:
     with fixture(Shop) as shop, psycopg.connect(shop.db.pool_url) as connection:
         connection.execute("INSERT INTO orders (id) VALUES ('a')")
-        assert send(connection, shop.receipts, {"order": "a"}).id
+        assert send(connection, shop.receipts, {"order": "a"})
 ```
 
 | [INDEX] | [SOURCE]                      | [FIXTURE]                                                        |
@@ -432,7 +429,7 @@ def test_an_order_waits_for_its_receipt() -> None:
 |  [04]   | `fixtures.app`                | App that runs, with `resources` and the addresses in `processes` |
 |  [05]   | `postgres(…)`, `bucket(…)`, … | Connection to what a builder describes, for tests of a library   |
 
-Write `async with` in an async test. Tests run at once, in threads, tasks and processes. They share servers and see their own data alone. When a timeout ends the wait, the lease is released as soon as it is there. Open clients after the fixture, so they close before their services go. On a new computer, the first fixture starts Docker and downloads the images of its servers, which can take minutes.
+Write `async with` in an async test. Tests run at once, in threads, tasks and processes. They share servers and see their own data alone. When a timeout ends the wait, what was leased until then goes back. Open clients after the fixture, so they close before their services go. On a new computer, the first fixture starts Docker and downloads the images of its servers, which can take minutes.
 
 With pytest, make it a fixture of the runner. `scope="module"` gives all tests of a file one database.
 
@@ -474,8 +471,9 @@ with fixture(fixtures.db, instance="own") as (db, server):
 - Await them in an `async with` statement
 - `FixtureError` names what the engine refused, and its `data` is the path of an invalid field
 - `failure_class` is `unavailable`, `retry`, `refused`, `forbidden` or `defect`
+- `EngineError` from `zirbana.engine` says that the engine of the fixture ended, and what it leased goes back
 - Tests that start outside the project pass `engine=Engine(directory="/srv/studio")`
-- `Engine(environment={"STRIPE_KEY": "sk_test"})` sets a variable for a leased app, which otherwise has those of your first fixture
+- `Engine(environment={"STRIPE_KEY": "sk_test"})` sets a variable for a leased app, which otherwise has those your test has when it begins
 - [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) states what fixtures contain and cannot test
 
 ## [05]-[COMMANDS]
@@ -488,7 +486,7 @@ Start a deployment and follow its receipt. If the follow reply is lost, this exa
 
 ```python
 import asyncio
-from zirbana.engine import Engine, OperationError
+from zirbana.engine import Engine, EngineError
 from zirbana.operations import APPLY, RUN_FOLLOW
 
 
@@ -501,7 +499,7 @@ async def main() -> None:
         run = started["result"]["value"]
         try:
             followed = await engine.invoke(RUN_FOLLOW, {"id": run["id"], "environment": run["environment"]}, on_progress=print)
-        except OperationError as error:
+        except EngineError as error:
             if error.follow is None:
                 raise
             followed = await engine.invoke(RUN_FOLLOW, error.follow, on_progress=print)
@@ -526,9 +524,9 @@ To read the remaining events of a finished run, pass `cursor` as `after` while `
 
 Live progress can extend beyond the report page. Return an awaitable from `on_progress` for asynchronous work. The SDK awaits each callback before advancing `after` to the `runEvent` sequence. Save that sequence with `id` and `environment` when processing the event.
 
-Events the SDK does not know arrive as the engine sent them. If an event is unreadable, later ones still arrive, and `OperationError.follow` stays before it. The SDK still returns a complete final reply. If a callback raises or you cancel the await, the exception propagates. Reconnect from the position you saved.
+Events the SDK does not know arrive as the engine sent them. If an event is unreadable, later ones still arrive, and `EngineError.follow` stays before it. The SDK still returns a complete final reply. If a callback raises or you cancel the await, the exception propagates. Reconnect from the position you saved.
 
-When `RUN_FOLLOW`, `RUN_CANCEL` or `RUN_RESUME` loses its reply, `OperationError.follow` keeps the original position or the last processed one. Pass it to `RUN_FOLLOW`. On `APPLY`, `on_progress` lets the SDK capture the run ID and environment from a `run` event. If the receipt is lost, use `OperationError.follow` when available. Resubmitting can start another run.
+When `RUN_FOLLOW`, `RUN_CANCEL` or `RUN_RESUME` loses its reply, `EngineError.follow` keeps the original position or the last processed one. Pass it to `RUN_FOLLOW`. On `APPLY`, `on_progress` lets the SDK capture the run ID and environment from a `run` event. If the receipt is lost, use `EngineError.follow` when available. Resubmitting can start another run.
 
 ### [05.2]-[DEAD_LETTERS]
 

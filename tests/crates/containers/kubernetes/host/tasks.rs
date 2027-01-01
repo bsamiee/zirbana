@@ -10,10 +10,11 @@ use kube::api::DeleteParams;
 use nonempty_collections::nev;
 use rstest::rstest;
 use tokio::time::Instant;
+use zirbana_faults::Fault;
 use zirbana_kubernetes::program::{File, Login, Program};
 use zirbana_kubernetes::tasks::{Dispatch, Exit, ExitCause, Outcome, Progress};
 use zirbana_kubernetes::{KubernetesError, Obstacle};
-use zirbana_kubernetes_tests::{SharedCluster, before_first_change, cut_after, deadline, eventually, project, wait_for, wait_ready};
+use zirbana_kubernetes_tests::{SharedCluster, behind, deadline, eventually, project, wait_for, wait_ready};
 
 use crate::host::{TASK, WAITS_FOR_WORD, begin, give_word, prepare, remove, supervise};
 
@@ -96,7 +97,7 @@ async fn a_waiting_task_takes_a_changed_login_and_starts_for_whoever_holds_the_l
     let former = prepare(&namespace, &program(b"former")).await?;
     let task = prepare(&namespace, &program(b"rotated")).await?;
     assert_eq!(supervise(&former, None, Dispatch::Start).await?, Outcome::Unknown);
-    assert_matches!(supervise(&cut_after(&namespace, 0).task(task.attempt.clone()), None, Dispatch::Start).await, Err(KubernetesError::Fenced(_)));
+    assert_matches!(supervise(&behind(&namespace, &Fault::Unreachable.at(0)).task(task.attempt.clone()), None, Dispatch::Start).await, Err(KubernetesError::Fenced(_)));
     assert_eq!(task.progress().await?, Progress::Prepared);
 
     assert_matches!(supervise(&task, None, Dispatch::Start).await?, Outcome::Exited { exit: Exit { status: 0, cause: None }, .. });
@@ -148,11 +149,12 @@ async fn a_start_and_a_withdrawal_between_two_requests_of_each_other_agree(#[cas
         }
         Dispatch::Retire => Ok(supervise(&task, None, first).await.map(drop)?),
     };
-    let (late, decided) = before_first_change(&namespace, async |late| supervise(&late.task(task.attempt.clone()), None, second).await, deciding).await;
+    let point = Fault::DelayedRequest.at(0);
+    let (late, decided) = point.preempt(supervise(&behind(&namespace, &point).task(task.attempt.clone()), None, second), deciding()).await;
     decided?;
-    let late = late?;
-    assert_eq!(supervise(&task, None, second).await?, late);
-    assert_matches!((first, late), (Dispatch::Retire, Outcome::Retired) | (Dispatch::Start, Outcome::Exited { exit: Exit { status: 0, cause: None }, .. }));
+    let late = late.transpose()?;
+    assert_eq!(Some(supervise(&task, None, second).await?), late);
+    assert_matches!((first, late), (Dispatch::Retire, Some(Outcome::Retired)) | (Dispatch::Start, Some(Outcome::Exited { exit: Exit { status: 0, cause: None }, .. })));
     Ok(())
 }
 
@@ -161,7 +163,7 @@ async fn a_start_and_a_withdrawal_between_two_requests_of_each_other_agree(#[cas
 #[tokio::test]
 async fn a_task_that_somebody_removes_right_before_its_start_never_runs() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (shared, namespace) = SharedCluster::with_namespace("removal").await?;
-    let neighbor = namespace.cluster.namespace(&namespace.name, project("billing")?);
+    let neighbor = namespace.cluster.namespace(&namespace.name, project("billing"));
     let program = shared.program("echo ran");
 
     let deleted = prepare(&namespace, &program).await?;

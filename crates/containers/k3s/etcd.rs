@@ -10,7 +10,7 @@ use kube::api::{Patch, PatchParams};
 use serde::Deserialize;
 use tokio::time::Instant;
 use zirbana_kubernetes::{Cluster, KubernetesError};
-use zirbana_machine::{Machine, MachineError};
+use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Check;
 
 use crate::configuration::NodeName;
@@ -32,11 +32,8 @@ pub(crate) async fn members(cluster: &Cluster) -> Result<Vec<EtcdMember>, K3sErr
 pub(crate) async fn is_ready(server: &Machine, loopback: IpAddr) -> bool {
     const METRICS: NonZero<u16> = const { NonZero::new(2381).unwrap() };
     const LIMIT: Duration = Duration::from_secs(5);
-    let connect = async |port: NonZero<u16>| {
-        let address = SocketAddr::new(loopback, port.get());
-        Ok::<_, MachineError>((address, server.connect(address).await?))
-    };
-    Check::Http { port: METRICS, path: "/readyz".to_owned() }.ask(Instant::now() + LIMIT, connect, async |_| Ok(())).await.is_ok()
+    let check = Check::Http { port: METRICS, path: "/readyz".to_owned() };
+    check.ask(Some(loopback), Instant::now() + LIMIT, |address: SocketAddr| server.connect(address), async |_| Ok(())).await.is_ok()
 }
 
 pub(crate) async fn remove(cluster: &Cluster, node: &NodeName, EtcdMember { name, address, .. }: &EtcdMember) -> Result<(), K3sError> {

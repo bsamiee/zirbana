@@ -48,7 +48,7 @@ impl Host for Interruptible {
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { self.call(self.container.read(path)).await }
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { self.call(self.container.write(files)).await }
     async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> { self.call(self.container.restart_with(files)).await }
-    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { self.call(self.container.get(url)).await }
+    async fn get(&self, urls: &[String]) -> Result<Vec<u8>, RouteError> { self.call(self.container.get(urls)).await }
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> { self.call(self.container.check(requests)).await }
     async fn log(&self) -> Result<Vec<u8>, RouteError> { self.call(self.container.log()).await }
 }

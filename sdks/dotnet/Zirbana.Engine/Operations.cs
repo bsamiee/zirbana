@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Zirbana.Operations;
 
@@ -52,29 +53,44 @@ public sealed class WordConverter<TWord> : JsonConverter<TWord> where TWord : IW
     public override void WriteAsPropertyName(Utf8JsonWriter writer, TWord value, JsonSerializerOptions options) => writer.WritePropertyName(value.Word);
 }
 
-public sealed class CaseClassifier<T> : JsonTypeClassifierFactory<T>
+public sealed class CaseClassifier : JsonTypeClassifierFactory
 {
+    public override bool CanClassify(JsonTypeClassifierContext context) => true;
+
     public override JsonTypeClassifier CreateJsonClassifier(JsonTypeClassifierContext context, JsonSerializerOptions options)
     {
-        string tag = context.TypeDiscriminatorPropertyName!;
-        Dictionary<string, Type> cases = context.DerivedTypes.Where(static derived => derived.TypeDiscriminator is string)
-            .ToDictionary(static derived => (string)derived.TypeDiscriminator!, static derived => derived.DerivedType, StringComparer.Ordinal);
-        Type unrecognized = context.DerivedTypes.Single(static derived => derived.TypeDiscriminator is null).DerivedType;
+        Func<JsonElement, Type?> select = context.TypeDiscriminatorPropertyName is { } tag
+            ? value => context.DerivedTypes.FirstOrDefault(known => IsTagged(value, tag, known)).DerivedType
+            : value => context.UnionCases.FirstOrDefault(known => Admits(known.CaseType, value, options))?.CaseType;
         return (ref Utf8JsonReader reader) =>
         {
             using JsonDocument document = JsonDocument.ParseValue(ref reader);
-            return document.RootElement.TryGetProperty(tag, out JsonElement word) && word.ValueKind == JsonValueKind.String ? cases.GetValueOrDefault(word.GetString()!, unrecognized) : unrecognized;
+            return select(document.RootElement);
         };
     }
-}
 
-public abstract class AlternativeClassifier<T> : JsonTypeClassifierFactory<T>
-{
-    protected abstract Type? Select(JsonElement value);
-
-    public override JsonTypeClassifier CreateJsonClassifier(JsonTypeClassifierContext context, JsonSerializerOptions options) => (ref Utf8JsonReader reader) =>
+    private static bool Admits(Type type, JsonElement value, JsonSerializerOptions options)
     {
-        using JsonDocument document = JsonDocument.ParseValue(ref reader);
-        return Select(document.RootElement);
-    };
+        JsonTypeInfo contract = options.GetTypeInfo(Nullable.GetUnderlyingType(type) ?? type);
+        return (contract.Kind, value.ValueKind) switch
+        {
+            _ when contract.Type == typeof(JsonElement) => true,
+            (JsonTypeInfoKind.Union, _) => contract.UnionCases.Any(known => Admits(known.CaseType, value, options)),
+            (JsonTypeInfoKind.Enumerable, JsonValueKind.Array) or (JsonTypeInfoKind.Dictionary, JsonValueKind.Object) => true,
+            (JsonTypeInfoKind.Object, JsonValueKind.Object) when contract.PolymorphismOptions is { } tagged => tagged.DerivedTypes.Any(known => IsTagged(value, tagged.TypeDiscriminatorPropertyName, known)),
+            (JsonTypeInfoKind.Object, JsonValueKind.Object) => contract.Properties.All(property => !property.IsRequired || value.TryGetProperty(property.Name, out JsonElement part)
+                && (Admits(property.PropertyType, part, options) || (part.ValueKind is JsonValueKind.Null && property.IsSetNullable))),
+            (JsonTypeInfoKind.None, JsonValueKind.True or JsonValueKind.False) => contract.Type == typeof(bool),
+            (JsonTypeInfoKind.None, JsonValueKind.Number) => contract.Type == typeof(double)
+                || (contract.Type.IsPrimitive && contract.Type != typeof(bool) && (value.TryGetInt64(out _) || value.TryGetUInt64(out _))),
+            (JsonTypeInfoKind.None, JsonValueKind.String) when contract.Type.IsEnum => Enum.GetValuesAsUnderlyingType(contract.Type).Cast<object>()
+                .Any(word => value.ValueEquals(JsonSerializer.SerializeToElement(Enum.ToObject(contract.Type, word), contract).GetString())),
+            (JsonTypeInfoKind.None, JsonValueKind.Array or JsonValueKind.String) => !contract.Type.IsPrimitive
+                && (value.ValueKind is JsonValueKind.Array) == (contract.Type is { IsClass: true, IsAbstract: false } && contract.Type != typeof(string)),
+            _ => false,
+        };
+    }
+
+    private static bool IsTagged(JsonElement value, string tag, JsonDerivedType known)
+        => known.TypeDiscriminator is not string word || (value.TryGetProperty(tag, out JsonElement stated) && stated.ValueKind is JsonValueKind.String && stated.ValueEquals(word));
 }

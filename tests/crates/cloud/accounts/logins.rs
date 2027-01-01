@@ -1,21 +1,14 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{assert_matches, future::ready, iter, iter::repeat_n, time::Duration};
-use std::{env, ffi::OsString, io, os::unix::fs::PermissionsExt, sync::Arc, time::SystemTime};
+use core::iter;
+use std::{env, ffi::OsString, io, os::unix::fs::PermissionsExt, sync::Arc};
 
-use aws_credential_types::{Credentials, credential_fn::provide_credentials_fn, provider::SharedCredentialsProvider};
 use futures::future::join;
-use jiff::Timestamp;
-use object_store::ObjectStoreExt;
 use rstest::rstest;
 use serde_json::{Value, json};
 use temp_env::with_vars;
 use tempfile::TempDir;
-use zirbana_accounts::object_store::{Bucket, Service};
-use zirbana_accounts::{Provider, ProviderError, aws, aws_sdk, aws_sdk::AccessKey, azure, fail_fast, google};
+use zirbana_accounts::{Provider, ProviderError, aws, aws_sdk, azure, fail_fast, google};
 use zirbana_accounts_tests::{Answers, Loss, Outcome, online};
 use zirbana_faults::{Failpoint, Fault};
-
-use crate::fixtures::{answer, serve};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -54,17 +47,11 @@ impl Computer {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn aws_credentials() -> Result<(), ProviderError> {
-    let config = aws::connect(aws::Credential::Environment, Some("us-west-2")).await;
-    aws_sdk::credentials(Provider::Aws, &config).await.map(drop)
-}
-
+async fn aws_credentials() -> Result<(), ProviderError> { aws_sdk::credentials(Provider::Aws, aws::Account::connect(aws::Credential::Environment, Some("us-west-2")).await.config()).await.map(drop) }
 async fn azure_token() -> Result<(), ProviderError> { azure::Client::connect(azure::Credential::Environment, None)?.token(STORAGE).await.map(drop) }
 async fn google_token() -> Result<(), ProviderError> { google::Client::connect(google::Credential::ApplicationDefault)?.token().await.map(drop) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-// --- [CREDENTIALS]
 
 #[rstest]
 #[case::an_sso_session_that_is_gone(Failpoint::off(), aws_credentials, Some(Provider::Aws))]
@@ -113,32 +100,4 @@ fn the_azure_cli_is_asked_once(#[case] answer: &str, #[case] work: impl AsyncFn(
     computer.uses(|| online(Answers(|_| None), async |_| work(&azure::Client::connect(azure::Credential::Environment, None)?).await))?;
     assert_eq!(computer.scopes()?, want);
     Ok(())
-}
-
-// --- [BUCKETS]
-
-#[rstest]
-#[case::that_ends_in_minutes(Some(Duration::from_mins(4)), 2)]
-#[case::that_ends_in_an_hour(Some(Duration::from_hours(1)), 1)]
-#[case::that_lasts(None, 1)]
-#[tokio::test]
-async fn an_s3_bucket_renews_a_credential_shortly_before_its_end(#[case] lifetime: Option<Duration>, #[case] want: usize) -> Outcome {
-    let (server, all_answered) = serve(repeat_n(answer("404 Not Found", ""), 2))?;
-    let endpoint = format!("http://{}", server.url([])?.authority());
-    let key = AccessKey { id: "testing", secret: "testing", session_token: None };
-    let ending = lifetime.map(|left| SystemTime::try_from(Timestamp::now() + left)).transpose()?;
-    let issued = Arc::new(AtomicUsize::new(0));
-    let issuing = Arc::clone(&issued);
-    let issuer = provide_credentials_fn(move || {
-        issuing.fetch_add(1, Ordering::Relaxed);
-        ready(Ok(Credentials::new("testing", "testing", Some("session".to_owned()), ending, "cases")))
-    });
-    let config = key.config(&endpoint, "us-east-1").credentials_provider(SharedCredentialsProvider::new(issuer)).build();
-    let bucket = Bucket { service: Service::S3 { region: "us-east-1".to_owned(), config: config.into() }, ..Bucket::s3(Provider::S3Compatible, &endpoint, "us-east-1", key, "media") };
-    let store = bucket.object_store(None)?;
-    for _ in 0..2 {
-        assert_matches!(store.get(&"report".into()).await, Err(object_store::Error::NotFound { .. }));
-    }
-    assert_eq!(issued.load(Ordering::Relaxed), want);
-    all_answered()
 }

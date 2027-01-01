@@ -11,12 +11,9 @@ use gix::diff::tree;
 use gix::diff::tree::recorder::Change;
 use gix::filter::plumbing::{Pipeline, pipeline};
 use gix::hash::Kind;
-use gix::index::State;
-use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::object::tree::{EntryKind, EntryMode};
 use gix::prelude::FindExt;
 use gix::progress::Discard;
-use gix::traverse::tree::depthfirst;
 use gix::traverse::tree::recorder::Entry;
 use gix::validate::path::component;
 use gix::worktree::state::checkout;
@@ -124,12 +121,7 @@ fn options() -> gix::open::Options { gix::open::Options::default().config_overri
 
 // --- [TREES]
 
-pub(crate) fn entries(repository: &Repository, tree: ObjectId) -> Result<Vec<Entry>, SourceError> {
-    let mut recorder = gix::traverse::tree::Recorder::default();
-    depthfirst(tree, depthfirst::State::default(), repository, &mut recorder)?;
-    Ok(recorder.records)
-}
-
+pub(crate) fn entries(repository: &Repository, tree: ObjectId) -> Result<Vec<Entry>, SourceError> { Ok(repository.find_tree(tree)?.traverse().breadthfirst.files()?) }
 pub(crate) fn permissions(kind: EntryKind) -> u32 { u32::from(EntryMode::from(kind).value()) & 0o777 }
 
 pub(crate) fn find(repository: &Repository, tree: ObjectId, path: &Path) -> Result<Option<File>, SourceError> {
@@ -176,23 +168,8 @@ pub(super) fn difference(repository: &Repository, from: ObjectId, to: ObjectId) 
     Ok(changes.collect())
 }
 
-// --- [INDEXES]
-
-pub(super) fn index_tree(repository: &Repository, index: &State) -> Result<ObjectId, SourceError> {
-    if let Some(cached) = index.tree().filter(|cached| cached.num_entries.is_some()) {
-        return Ok(cached.id);
-    }
-    let staged = index.entries().iter().filter(|entry| entry.stage() == Stage::Unconflicted && !entry.flags.contains(Flags::INTENT_TO_ADD));
-    let files = staged.filter_map(|entry| Some((path_from_bytes(entry.path(index)), Some(File::indexed(entry)?))));
-    edit_tree(repository, ObjectId::empty_tree(repository.object_hash()), files)
-}
-
-pub(super) fn populate<'files>(repository: &Repository, files: impl IntoIterator<Item = (&'files PathBuf, &'files File)>, folder: &Path) -> Result<(State, BTreeMap<PathBuf, Refusal>), SourceError> {
-    let mut index = State::new(repository.object_hash());
-    files.into_iter().for_each(|(path, File { kind, id })| {
-        index.dangerously_push_entry(Stat::default(), *id, Flags::empty(), Mode::from(EntryMode::from(*kind)), path.as_os_str().as_bytes().as_bstr());
-    });
-    index.sort_entries();
+pub(super) fn populate(repository: &Repository, tree: ObjectId, folder: &Path) -> Result<(gix::index::File, BTreeMap<PathBuf, Refusal>), SourceError> {
+    let mut index = repository.index_from_tree(&tree)?;
     let options = checkout::Options {
         validate: component::Options { protect_windows: false, ..component::Options::default() },
         destination_is_initially_empty: true,

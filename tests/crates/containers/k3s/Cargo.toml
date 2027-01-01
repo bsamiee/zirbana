@@ -32,7 +32,6 @@ futures.workspace = true
 itertools.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
-kube.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

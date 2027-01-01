@@ -1,5 +1,5 @@
 use core::{fmt::Debug, iter, slice, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -10,7 +10,7 @@ use proptest::{prop_oneof, property_test, test_runner::Config};
 use rstest::rstest;
 use zirbana_faults::block_on;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{Alert, AlertIdentity, AlertState, DeliveryState, Notification, Occurrence, Peers, Receiver, Severity};
+use zirbana_monitoring::alerts::{Alert, AlertIdentity, AlertState, DeliveryState, Evaluation, Notification, Occurrence, Peers, Receiver, Severity};
 use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity};
 use zirbana_monitoring::storage::StoreError;
 use zirbana_telemetry::storage::{BatchFilter, Query};
@@ -61,13 +61,13 @@ impl History {
                 *began = (state != AlertState::Clear).then(|| began.unwrap_or(at(now)));
                 Alert { severity, since: began.filter(|_| self.arrangement == Arrangement::Together), ..alert("depth", name, state) }
             });
-            let evaluated = evaluation("depth", alerts);
+            let evaluated = evaluation(WEB, now, "depth", alerts);
             let exchange = async |place: usize, (monitor, receiver, _): &(Monitor<'_>, Receiver, i64)| {
                 let receivers = if place == 0 { slice::from_ref(receiver) } else { &[] };
                 monitor.store.exchange(&Peers { receivers, wait, ..site.peers() }, at(now)).await
             };
             if self.arrangement == Arrangement::Forwarded {
-                prober.store.forward(WEB, &evaluated, at(now)).await?;
+                prober.store.forward(&evaluated).await?;
                 prober.store.exchange(&Peers { definitions: &[], ..site.peers() }, at(now)).await?;
                 for (place, monitor) in living.iter().copied().enumerate() {
                     exchange(place, monitor).await?;
@@ -75,7 +75,7 @@ impl History {
             } else {
                 let judging = if self.arrangement == Arrangement::InTurn { 1 } else { living.len() };
                 for (monitor, receiver, skew) in living.iter().take(judging) {
-                    monitor.store.observe(WEB, &evaluated, at(now + skew), slice::from_ref(receiver)).await?;
+                    monitor.store.observe(&Evaluation { through: at(now + skew), ..evaluated.clone() }, slice::from_ref(receiver)).await?;
                 }
             }
             if let Some((monitor, ..)) = living.first().filter(|_| self.silenced.0 == step && step < self.lost) {
@@ -83,7 +83,7 @@ impl History {
             }
             site.inbox.state().answer = if (self.lost.saturating_sub(self.busy)..self.lost).contains(&step) { Answer::Later } else { Answer::Taken };
             for (monitor, receiver, _) in living.iter().rev() {
-                monitor.store.deliver_to(SHOP, slice::from_ref(receiver), at(now)).await?;
+                monitor.store.deliver_to(SHOP, receiver, at(now)).await?;
             }
             told.extend(site.inbox.notifications().into_iter().map(|sent| (now, sent)));
             if let [first, second] = living[..] {
@@ -163,12 +163,12 @@ fn two_monitors_tell_what_one_alone_would_have_told_and_know_the_same_in_any_ord
         let (one, all) = (Site::open(Transport::Webhook).await?, Site::open(Transport::Webhook).await?);
         let (rebuilt, whole) = (one.monitor("rebuilt"), all.monitor("whole"));
         for batch in order.iter().filter(|_| !states.is_empty()).map(|index| index.get(&states)) {
-            one.telemetry.record(batch, at(20_000), None, &[]).await?;
+            one.telemetry.record(batch, at(20_000), None).await?;
             rebuilt.store.exchange(&one.peers(), at(20_000)).await?;
         }
         for (site, monitor) in [(&one, &rebuilt), (&all, &whole)] {
             for batch in &states {
-                site.telemetry.record(batch, at(20_000), None, &[]).await?;
+                site.telemetry.record(batch, at(20_000), None).await?;
             }
             monitor.store.exchange(&site.peers(), at(20_000)).await?;
         }
@@ -219,12 +219,12 @@ async fn a_monitor_that_takes_over_knows_which_series_fell_silent() -> Result<()
     let (site, elsewhere, hour) = (Site::open(Transport::Webhook).await?, Site::open(Transport::Webhook).await?, 3_600);
     let (lost, next, silent) = (site.monitor("lost"), site.monitor("next"), [metric("silent=absent:6h", "jobs")?]);
     gauge(&site.telemetry, 1, &[(hour, 3)]).await?;
-    let (seen, _) = lost.store.evaluate_metrics(WEB, &silent, &site.telemetry, at(hour)).await?;
-    lost.store.observe(WEB, &seen, at(hour), &[]).await?;
+    let (seen, _) = lost.store.evaluate_metrics(WEB, &silent, &site.telemetry, BTreeSet::new(), at(hour)).await?;
+    lost.store.observe(&seen, &[]).await?;
     for monitor in [&lost, &next] {
         monitor.store.exchange(&site.peers(), at(2 * hour)).await?;
     }
-    let (missing, _) = next.store.evaluate_metrics(WEB, &silent, &elsewhere.telemetry, at(9 * hour)).await?;
+    let (missing, _) = next.store.evaluate_metrics(WEB, &silent, &elsewhere.telemetry, BTreeSet::new(), at(9 * hour)).await?;
     assert_eq!(missing.alerts.iter().map(|alert| (alert.state, alert.since)).collect::<Vec<_>>(), [(AlertState::Firing, Some(at(hour)))]);
     Ok(())
 }
@@ -255,7 +255,8 @@ fn each_location_has_the_checks_of_all_and_prefers_its_own_also_after_it_lost_it
             let checks = recorded.iter().map(|(measured, check)| (check.started, (*measured == place, check.requests, check.failed, *check)));
             let expected = checks.into_grouping_map().max_by_key(|_, (is_own, requests, failed, _)| (*is_own, *requests, *failed)).into_iter().sorted_by_key(|(started, _)| *started);
             let expected = expected.map(|(_, (is_own, .., check))| CheckResult { is_imported: !is_own, ..check }).collect::<Vec<_>>();
-            assert_eq!(store.results(probe, at(0)..at(end)).await?, expected, "at {}", probe.location);
+            let latest = expected.last().map(|check| check.started);
+            assert_eq!((store.latest_check(probe).await?, store.results(probe, at(0)..at(end)).await?), (latest, expected), "at {}", probe.location);
         }
         let days = recorded.iter().map(|(place, check)| (place, check.started.as_second().div_euclid(24 * HOUR))).unique().count();
         let logs = Query::from(BatchFilter { signal: Some(Signal::Logs), ..BatchFilter::default() });

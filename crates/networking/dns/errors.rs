@@ -24,8 +24,8 @@ pub enum DnsError {
     Unsupported { key: RecordKey, reason: Unsupported, source: Option<Box<ProviderError>> },
     #[error("the name servers of {zone} do not answer as published yet{}", fmt::from_fn(|lines| unproven.iter().try_for_each(|proof| write!(lines, "\n{proof}"))))]
     Unconfirmed { zone: String, unproven: Vec<Propagation>, source: Option<Box<Self>> },
-    #[error("the provider made a part of the changes ({}), and another one failed: {source}", completed.iter().format(", "))]
-    Partial { completed: Vec<RecordKey>, source: Box<Self> },
+    #[error("the provider made a part of the changes, and another one failed: {source}")]
+    Partial { source: Box<Self> },
     #[error("{key} differs between both copies. The source holds {}, the destination {}. Give both the same", content(copies.source.as_ref()), content(copies.destination.as_ref()))]
     Diverged { key: RecordKey, copies: Box<Copies<Option<Content>>> },
     #[error("{zone} cannot move to its other provider as it is:{}", fmt::from_fn(|lines| reasons.iter().try_for_each(|reason| write!(lines, "\n{reason}"))))]
@@ -58,7 +58,7 @@ impl DnsError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Provider(source) => source.kind(),
-            Self::Partial { source, .. } | Self::Missing { source, .. } => source.kind(),
+            Self::Partial { source } | Self::Missing { source, .. } => source.kind(),
             Self::Protocol { .. } => ErrorKind::Other,
             Self::Unmovable { reasons, .. } if reasons.iter().all(|reason| matches!(reason.kind(), ErrorKind::ResourceBusy | ErrorKind::TimedOut)) => ErrorKind::TimedOut,
             Self::Refused { .. } | Self::Unsupported { .. } | Self::Diverged { .. } | Self::Unmovable { .. } => ErrorKind::InvalidInput,
@@ -72,7 +72,7 @@ impl DnsError {
     fn provider_error(&self) -> Option<&ProviderError> {
         match self {
             Self::Provider(source) => Some(source),
-            Self::Partial { source, .. } | Self::Missing { source, .. } | Self::Unconfirmed { source: Some(source), .. } => source.provider_error(),
+            Self::Partial { source } | Self::Missing { source, .. } | Self::Unconfirmed { source: Some(source), .. } => source.provider_error(),
             Self::Unsupported { source, .. } => source.as_deref(),
             Self::Protocol { .. } | Self::Refused { .. } | Self::Unconfirmed { source: None, .. } | Self::Diverged { .. } | Self::Unmovable { .. } | Self::Undelegated { .. } | Self::Held { .. } =>
                 None,
@@ -82,9 +82,4 @@ impl DnsError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn content(held: Option<&Content>) -> impl fmt::Display {
-    fmt::from_fn(move |text| match held {
-        Some(content) => write!(text, "{content}"),
-        None => text.write_str("nothing"),
-    })
-}
+fn content(held: Option<&Content>) -> String { held.map_or_else(|| "nothing".to_owned(), ToString::to_string) }

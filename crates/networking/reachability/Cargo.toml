@@ -22,8 +22,9 @@ path = "../../../tests/crates/networking/reachability/paths.rs"
 derive_more.workspace = true
 ipnet = { workspace = true, features = ["schemars1", "serde"] }
 itertools.workspace = true
-nonempty-collections = { workspace = true, features = ["serde"] }
+nonempty-collections.workspace = true
 schemars.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_with.workspace = true
 thiserror.workspace = true

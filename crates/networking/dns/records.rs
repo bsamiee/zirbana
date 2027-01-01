@@ -2,7 +2,6 @@ use core::{fmt, net::IpAddr, num::NonZero, str::FromStr, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use hickory_resolver::proto::rr::rdata::HTTPS;
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
@@ -16,10 +15,13 @@ pub(crate) mod presentation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Ttl {
+    #[display("automatic TTL")]
     Automatic,
+    #[display("behind the proxy")]
     Proxied,
+    #[display("TTL {_0}")]
     Seconds(u32),
 }
 
@@ -72,7 +74,8 @@ impl FromStr for RecordKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[display("{} ({ttl})", self.zone_values().format(", "))]
 #[serde(try_from = "RecordSetFields", into = "RecordSetFields")]
 #[schemars(with = "RecordSetFields")]
 pub struct RecordSet {
@@ -121,7 +124,6 @@ impl RecordSet {
     pub fn zone_values(&self) -> impl Iterator<Item = String> { self.values.iter().map(|value| PresentationFormat::ZONE.write(value)) }
     pub fn by_value<'set>(sets: impl IntoIterator<Item = &'set Self>) -> BTreeMap<String, Ttl> { sets.into_iter().flat_map(|set| set.zone_values().map(|value| (value, set.ttl))).collect() }
 
-    pub(crate) fn seconds(&self) -> Result<u32, DnsError> { self.ttl.seconds().ok_or_else(|| DnsError::refused(&self.key, "the provider needs its TTL in seconds")) }
     pub(crate) fn rows(&self) -> impl Iterator<Item = (Ttl, &RData)> { self.values.iter().map(|value| (self.ttl, value)) }
 
     pub(crate) fn is_part_of<'set>(&self, sets: impl IntoIterator<Item = &'set Self>) -> bool {
@@ -145,23 +147,6 @@ impl RecordSet {
     pub(crate) fn unified<'set>(parts: impl IntoIterator<Item = &'set Self>) -> Option<Self> {
         let join = |merged: Self, next: Self| Self { key: merged.key, ttl: merged.ttl.min(next.ttl), values: merged.values.into_iter().chain(next.values).collect() };
         parts.into_iter().map(Self::with_explicit_ttl).reduce(join)
-    }
-
-    pub(crate) fn by_ttl<'set>(parts: impl IntoIterator<Item = &'set Self>) -> Vec<Self> {
-        let parts = parts.into_iter().sorted_by_key(|part| part.ttl).collect_vec();
-        let equal = parts.chunk_by(|one, other| one.ttl == other.ttl);
-        equal.filter_map(|equal| equal.first()?.with_values(equal.iter().flat_map(|part| &part.values).cloned().collect())).collect()
-    }
-}
-
-impl fmt::Display for RecordSet {
-    fn fmt(&self, text: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(text, "{}", self.zone_values().format(", "))?;
-        match self.ttl {
-            Ttl::Automatic => Ok(()),
-            Ttl::Proxied => text.write_str(" behind the proxy"),
-            Ttl::Seconds(seconds) => write!(text, " (TTL {seconds})"),
-        }
     }
 }
 
@@ -187,12 +172,7 @@ impl TryFrom<RecordSetFields> for RecordSet {
     type Error = DnsError;
 
     fn try_from(RecordSetFields { name, kind, ttl, proxied, values }: RecordSetFields) -> Result<Self, DnsError> {
-        let ttl = match ttl {
-            Some(_) if proxied => return Err(DnsError::refused(format_args!("{name} {kind}"), "the provider chooses the TTL of a proxied record set")),
-            Some(seconds) => Ttl::Seconds(seconds),
-            None if proxied => Ttl::Proxied,
-            None => Ttl::Automatic,
-        };
+        let ttl = if proxied { Ttl::Proxied } else { ttl.map_or(Ttl::Automatic, Ttl::Seconds) };
         Self::parse(&name, &kind, ttl, values.iter().map(String::as_str))
     }
 }
@@ -214,8 +194,11 @@ pub(crate) fn canonical(name: &Name, mut value: RData) -> Result<RData, DnsError
 }
 
 fn record_type(text: &str) -> Result<RecordType, DnsError> {
-    const ADDITIONAL_TYPES: [(&str, u16); 4] = [("IPSECKEY", 45), ("LOC", 29), ("SPF", 99), ("URI", 256)];
     let text = text.to_ascii_uppercase();
-    let number = ADDITIONAL_TYPES.iter().find(|(name, _)| *name == text).map(|(_, number)| *number).or_else(|| text.strip_prefix("TYPE")?.parse().ok());
+    let number = text.strip_prefix("TYPE").and_then(|number| number.parse::<u16>().ok());
     number.map_or_else(|| text.parse().map_err(DnsError::protocol("read the record type")), |number| Ok(RecordType::from(number)))
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use hickory_resolver::proto::rr::{Name, RData, RecordType};

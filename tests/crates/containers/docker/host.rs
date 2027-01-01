@@ -1,7 +1,7 @@
-use core::{error::Error, fmt::Debug, mem::DropGuard, net::Ipv4Addr, num::NonZero, slice, time::Duration};
+use core::{error::Error, mem::DropGuard, net::Ipv4Addr, num::NonZero, slice, time::Duration};
 use std::{io, path::Path, sync::Arc};
 
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortMap, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, RestartPolicy, RestartPolicyNameEnum};
 use jiff::Timestamp;
 use nonempty_collections::nev;
 use tar::{Builder, EntryType, Header};
@@ -19,7 +19,6 @@ use zirbana_docker::projects::plan::Step;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Owner, Project, ProjectClient, Resource};
 use zirbana_docker_tests::{Call, Interception, Object, engine_socket, intercepted, own};
 use zirbana_faults::{Failpoint, Fault, sweep};
-use zirbana_terminal::process::Process;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -75,14 +74,14 @@ impl Shop {
     // --- [DECLARATIONS]
 
     fn echoing(&self, name: &str) -> ContainerSpec {
-        let body = ContainerCreateBody { entrypoint: Some(words(["nc", "-lk", "-p", &PORT.to_string(), "-e", "cat"])), stop_timeout: Some(0), ..ContainerCreateBody::default() };
+        let body = ContainerCreateBody { entrypoint: Some(["nc", "-lk", "-p", &PORT.to_string(), "-e", "cat"].map(str::to_owned).into()), stop_timeout: Some(0), ..ContainerCreateBody::default() };
         let project = &self.project;
         ContainerSpec { identity: name.to_owned(), name: project.container_name(name), owner: project.owner.clone(), image: IMAGES.curl.clone(), body: body.into(), drain: Duration::ZERO, .. }
     }
 
     fn program(&self, name: &str, script: &str, host: HostConfig) -> ContainerSpec {
         let mut program = on(self.echoing(name), host);
-        program.body.entrypoint = Some(words(shell(script)));
+        program.body.entrypoint = Some(shell(script).map(str::to_owned).into());
         program
     }
 
@@ -113,12 +112,6 @@ impl Shop {
         let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port(container).await?)).await?;
         echoed(&mut client).await?;
         Ok(client)
-    }
-
-    async fn printing(&self, container: &str, script: &str) -> Outcome<Process<DockerError>> {
-        let mut running = self.commands(container).open(shell(script)).await?;
-        timeout(ENDING, running.read_u8()).await??;
-        Ok(running)
     }
 
     async fn removed(&self, container: &str) -> Outcome<()> { Ok(timeout(4 * ENDING, self.wait_removed(container)).await??) }
@@ -156,19 +149,7 @@ impl Cut {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [CHECKS]
-
-async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Outcome<()>) -> Outcome<()> {
-    sweep(fault, 4, async |point| Box::pin(trial(point)).await).await.map_err(|broken| broken.to_string().into())
-}
-
-fn refusal<T: Debug>(answer: Result<T, DockerError>) -> Outcome<DockerError> {
-    match answer {
-        Err(DockerError::Independent(failures)) => Err(format!("one refusal was expected: {failures:?}").into()),
-        Err(refusal) => Ok(refusal),
-        Ok(done) => Err(format!("a refusal was expected: {done:?}").into()),
-    }
-}
+async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Outcome<()>) -> Outcome<()> { Ok(sweep(fault, 4, async |point| Box::pin(trial(point)).await).await?) }
 
 async fn echoed(client: &mut TcpStream) -> io::Result<()> {
     client.write_all(ORDERS).await?;
@@ -179,11 +160,13 @@ async fn echoed(client: &mut TcpStream) -> io::Result<()> {
 
 // --- [SETTINGS]
 
-fn words<const COUNT: usize>(command: [&str; COUNT]) -> Vec<String> { command.map(str::to_owned).into() }
-fn published(port: Option<u16>) -> PortMap { publish([PublishedPort::tcp(PORT, Ipv4Addr::LOCALHOST.into(), port.and_then(NonZero::new))]) }
-fn restarting(name: RestartPolicyNameEnum) -> RestartPolicy { RestartPolicy { name: Some(name), ..RestartPolicy::default() } }
+fn restarting(name: RestartPolicyNameEnum) -> HostConfig { HostConfig { restart_policy: Some(RestartPolicy { name: Some(name), ..RestartPolicy::default() }), ..HostConfig::default() } }
 fn check(script: &str) -> Check { Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]) }
 const fn shell(script: &str) -> [&str; 3] { ["sh", "-c", script] }
+
+fn publishing(port: Option<u16>) -> HostConfig {
+    HostConfig { port_bindings: Some(publish([PublishedPort::tcp(PORT, Ipv4Addr::LOCALHOST.into(), port.and_then(NonZero::new))])), ..HostConfig::default() }
+}
 
 fn on(mut spec: ContainerSpec, host: HostConfig) -> ContainerSpec {
     spec.body.host_config = Some(host);

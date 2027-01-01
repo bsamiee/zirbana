@@ -22,8 +22,7 @@ mod routing;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const SCHEMA: SchemaObjects<'static> =
-    SchemaObjects { name: "wal_positions", declaration: include_str!("replication/wal_positions.sql"), rows: "", privileges: Privileges::PublicRoutines, .. };
+pub(crate) const SCHEMA: SchemaObjects<'static> = SchemaObjects { name: "wal_positions", declaration: include_str!("replication/wal_positions.sql"), privileges: Privileges::PublicRoutines, .. };
 
 pub(crate) const SWITCHOVER: i64 = i64::from_be_bytes(*b"failover");
 pub(crate) const UNARCHIVED: &str = "unarchived_wal";
@@ -114,8 +113,7 @@ pub struct RecoveryPoint {
 }
 
 impl Sample for RecoveryPoint {
-    const QUERY: &'static str =
-        concat!("SELECT json_build_object('time', statement_timestamp(), 'archived_through', CASE WHEN NOT pg_is_in_recovery() THEN (", include_str!("replication/archived_through.sql"), ") END)");
+    const QUERY: &'static str = include_str!("replication/archiving.sql");
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -164,6 +162,6 @@ pub use self::members::{Member, Role, Standby};
 pub(crate) use self::membership::{AUTHORITY, expose};
 pub use self::membership::{Address, Membership};
 pub use self::modes::{DataDirectory, Mode, Verdict};
-pub use self::quorum::{Nonvoter, Policy, Quorum};
+pub use self::quorum::{Policy, Quorum};
 pub use self::reads::{Isolation, Unreached};
 pub use self::routing::{Activity, BootTime, Reading, Routing};

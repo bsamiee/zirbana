@@ -83,9 +83,7 @@ impl Path<'_> {
 impl Project {
     pub async fn insert<T: Kind<Self>, N: Native>(&self, request: &T::Request<'_>, owner: Uuid, body: N) -> Result<Submission, ProviderError>
     where Self: Natives<T::Native> {
-        let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
-        let operation = body.insert(self, N::path(self, &self.location, &id)?).await?;
-        Ok(Submission::new(id, operation))
+        Natives::<N>::submit(self, (), T::id(self, request, owner)?, owner, body).await
     }
 
     pub async fn revise<N: Native, T: Sync, Sent>(&self, found: &Observation<T>, change: impl Fn(N) -> Sent + Send + Sync) -> Result<Operation, ProviderError>
@@ -97,6 +95,8 @@ impl Project {
 }
 
 impl<N: Native> Natives<N> for Project {
+    type Order = N;
+
     fn guarantees((): ()) -> Guarantees { Guarantees { ownership: N::OWNERSHIP, idempotency: Idempotency::Name } }
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { N::list(self, None) }
 
@@ -109,6 +109,12 @@ impl<N: Native> Natives<N> for Project {
     }
 
     fn id(&self, (): (), owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(NAME_PREFIX, owner))) }
+
+    async fn submit(&self, (): (), id: Option<String>, owner: Uuid, body: N) -> Result<Submission, ProviderError> {
+        let path = N::path(self, &self.location, id.as_deref().ok_or_else(|| PROVIDER.uncreatable(owner))?)?;
+        let operation = body.insert(self, path).await?;
+        Ok(Submission { id, operation })
+    }
 
     async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         let path = N::at(self, found)?;

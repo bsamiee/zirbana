@@ -6,7 +6,6 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 use zirbana::reference::{Address, Id, Kind, Producer, Segment};
-use zirbana_docker::containers::Exit;
 
 use super::builds::{Artifact, Build};
 use super::environment::{Attempt, Inputs, Lease};
@@ -23,7 +22,7 @@ pub(super) enum Event {
     Read(Result<Arc<Revision>, DeploymentError>),
     Built(Artifact, Build),
     Attempted(Box<Attempt>),
-    Container(ContainerChange),
+    Container { component: Address, container: String, current: Current },
     Substituted(BTreeSet<Address>),
     Progress(Progress),
     Recorded(Progress),
@@ -35,19 +34,7 @@ pub(super) enum Command {
     Follow(Arc<Lease>),
     Build { revision: Arc<Revision>, artifact: Artifact, build: Build },
     Attempt { basis: Arc<Basis>, earlier: Box<Attempt> },
-    Discard(Arc<Revision>),
-}
-
-pub(super) struct ContainerChange {
-    pub(super) component: Address,
-    pub(super) container: String,
-    pub(super) state: ContainerState,
-}
-
-pub(super) enum ContainerState {
-    Running(Serving),
-    Exited { exit: Exit, output: Vec<String>, at: Timestamp },
-    Removed,
+    Discard(Arc<Lease>),
 }
 
 pub(super) struct Basis {
@@ -63,9 +50,8 @@ pub(super) struct State {
     pub(super) revision: Option<Arc<Revision>>,
     reading: Option<Result<(), DeploymentError>>,
     builds: BTreeMap<Artifact, Build>,
-    attempt: Box<Attempt>,
+    attempt: Option<Box<Attempt>>,
     basis: Option<Arc<Basis>>,
-    running: Option<Arc<Basis>>,
     substituted: BTreeSet<Address>,
     due: BTreeSet<Address>,
     now: Timestamp,
@@ -73,13 +59,13 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(directory: Option<PathBuf>) -> Self { Self { directory, ..Self::default() } }
+    pub(super) fn new(directory: Option<PathBuf>) -> Self { Self { directory, attempt: Some(Box::default()), ..Self::default() } }
 
     pub(super) fn step(&mut self, events: Vec<Event>, now: Timestamp) -> Result<Vec<Command>, DeploymentError> {
         self.now = now;
         events.into_iter().try_for_each(|event| self.receive(event))?;
         self.attempt();
-        let is_idle = self.reading.is_some() && self.running.is_none() && self.builds.values().all(|build| build.outcome.is_some());
+        let is_idle = self.reading.is_some() && self.attempt.is_some() && self.builds.values().all(|build| build.outcome.is_some());
         if is_idle && !self.session.settled {
             self.report(Progress::Settled);
         }
@@ -91,13 +77,14 @@ impl State {
             return Ok(());
         }
         let unread = self.reading.clone().and_then(Result::err);
-        let attempted = mem::take(&mut self.attempt.outcome).into_errors();
+        let attempted = self.attempt.as_mut().map_or_default(|attempt| mem::take(&mut attempt.outcome)).into_errors();
         DeploymentError::all(unread.into_iter().chain(attempted).chain(self.builds.values().filter_map(Build::refusal).cloned()))
     }
 
-    pub(super) fn end(self) -> (Box<Attempt>, Option<Arc<Basis>>) {
+    pub(super) fn end(&mut self) -> Option<Box<Attempt>> {
         self.builds.values().for_each(|build| build.superseded.cancel());
-        (self.attempt, self.running)
+        self.basis.iter().for_each(|basis| basis.inputs.supersede(|_, _| true));
+        self.attempt.take()
     }
 
     fn receive(&mut self, event: Event) -> Result<(), DeploymentError> {
@@ -122,7 +109,7 @@ impl State {
             }
             Event::Built(artifact, build) => self.built(&artifact, build),
             Event::Attempted(attempt) => self.attempted(attempt),
-            Event::Container(change) => self.observe(change),
+            Event::Container { component, container, current } => self.observe(component, &container, current),
             Event::Substituted(programs) => {
                 self.due.extend(&self.substituted - &programs);
                 self.substituted = programs;
@@ -169,7 +156,7 @@ impl State {
         self.commands.extend(begun.map(|(artifact, build)| Command::Build { revision: Arc::clone(revision), artifact: artifact.clone(), build: build.clone() }));
         self.builds.extend(due.iter().cloned());
         changed.into_iter().for_each(|app| self.report_builds(app));
-        self.basis.take_if(|_| self.attempt.outcome.errors().any(|failure| failure.class().is_transient()));
+        self.basis.take_if(|_| self.attempt.as_ref().is_some_and(|attempt| attempt.outcome.errors().any(|failure| failure.class().is_transient())));
     }
 
     fn report_builds(&mut self, app: &Id<{ Kind::App }>) {
@@ -203,23 +190,20 @@ impl State {
             Some((artifact.clone(), Build { source, superseded: CancellationToken::new(), ..build.clone() }))
         });
         let builds = builds.collect::<BTreeMap<_, _>>();
-        if let Some(Basis { revision: earlier, inputs }) = self.running.as_deref() {
+        if let Some(Basis { revision: earlier, inputs }) = self.basis.as_deref() {
             let is_redeclared = revision.redeclares(earlier);
             let is_superseded = |artifact: &Artifact, former: &Build| is_redeclared || former.outcome.is_some() && builds.get(artifact).is_some_and(|build| build.image().is_some() && build != former);
-            if is_redeclared || inputs.builds.iter().any(|(artifact, former)| is_superseded(artifact, former)) {
-                inputs.supersede(is_superseded);
+            let mut ended = builds.iter().filter(|(_, build)| build.outcome.is_some());
+            match &self.attempt {
+                None if is_redeclared || inputs.builds.iter().any(|(artifact, former)| is_superseded(artifact, former)) => inputs.supersede(is_superseded),
+                Some(_) if self.due.is_empty() && !is_redeclared && ended.all(|(artifact, build)| inputs.builds.get(artifact) == Some(build)) => return,
+                None | Some(_) => (),
             }
-            return;
         }
-        let mut ended = builds.iter().filter(|(_, build)| build.outcome.is_some());
-        let is_current = |Basis { revision: earlier, inputs }: &Basis| !revision.redeclares(earlier) && ended.all(|(artifact, build)| inputs.builds.get(artifact) == Some(build));
-        if self.due.is_empty() && self.basis.as_deref().is_some_and(is_current) {
-            return;
-        }
+        let Some(mut earlier) = self.attempt.take() else { return };
         let inputs = Inputs { files: Arc::clone(&revision.files), builds, superseded: CancellationToken::new() };
         let basis = Arc::new(Basis { revision: Arc::clone(&revision), inputs });
-        self.running = Some(Arc::clone(&basis));
-        let mut earlier = mem::take(&mut self.attempt);
+        self.basis = Some(Arc::clone(&basis));
         let exited = self.session.components.iter().filter(|(_, component)| matches!(component.current, Current::Exited { .. })).map(|(address, _)| address.clone());
         let again = exited.chain(mem::take(&mut self.due)).collect::<BTreeSet<_>>();
         earlier.history.retain(|address| revision.declared.declares(address) && !again.iter().any(|component| component.contains(address)));
@@ -228,7 +212,7 @@ impl State {
 
     fn attempted(&mut self, attempt: Box<Attempt>) {
         attempt.outcome.failures.iter().for_each(|failure| self.fail(failure));
-        self.basis = self.running.take().filter(|basis| !basis.inputs.superseded.is_cancelled());
+        self.basis.take_if(|basis| basis.inputs.superseded.is_cancelled());
         if let Some(Basis { revision, .. }) = self.basis.clone().filter(|_| attempt.outcome.failures.is_empty()).as_deref() {
             let declares = |address: &Address| revision.declared.declares(address);
             let is_removed = |address: &Address| remover(address, declares).is_some_and(|step| attempt.history.completed(&step).is_some());
@@ -236,31 +220,30 @@ impl State {
             let gone = undeclared.filter(|(address, component)| !matches!(component.current, Current::Serving(_)) || is_removed(address)).map(|(address, _)| address.clone()).collect::<Vec<_>>();
             gone.iter().for_each(|address| self.leave(address));
             let is_whole = revision.declared.is_whole() && !self.builds.is_empty() && self.builds.values().all(|build| build.image().is_some());
-            self.commands.extend(is_whole.then(|| Command::Discard(Arc::clone(revision))));
+            self.commands.extend(revision.declared.lease.clone().filter(|_| is_whole).map(Command::Discard));
         }
-        self.attempt = attempt;
+        self.attempt = Some(attempt);
     }
 
-    fn observe(&mut self, ContainerChange { component: address, container, state }: ContainerChange) {
+    fn observe(&mut self, address: Address, container: &str, current: Current) {
         let Some(component) = self.session.components.get(&address).filter(|component| !component.update.as_ref().is_some_and(|update| update.phase.is_working())) else { return };
         let is_unchanged = |serving: &Serving| {
-            serving.container.as_ref() != Some(&container) || matches!(&state, ContainerState::Running(next) if (&next.container, next.restarts) == (&serving.container, serving.restarts))
+            serving.container.as_deref() != Some(container) || matches!(&current, Current::Serving(next) if (&next.container, next.restarts) == (&serving.container, serving.restarts))
         };
-        let (source, was_down) = match (&component.current, &state) {
+        let (source, was_down) = match (&component.current, &current) {
             (Current::Serving(serving), _) if !is_unchanged(serving) => (serving.source.clone(), false),
-            (Current::Exited { source, .. }, ContainerState::Running(_) | ContainerState::Removed) => (source.clone(), true),
+            (Current::Exited { source, .. }, Current::Serving(_) | Current::Absent) => (source.clone(), true),
             (Current::Absent | Current::Serving(_) | Current::External(_) | Current::Exited { .. } | Current::Completed { .. }, _) => return,
         };
-        match state {
+        match current {
             _ if !self.revision.as_ref().is_some_and(|revision| revision.declared.declares(&address)) => self.leave(&address),
-            ContainerState::Running(serving) if matches!(address.kind(), Kind::Process | Kind::Container) => {
+            Current::Serving(serving) if matches!(address.kind(), Kind::Process | Kind::Container) => {
                 self.due.extend((was_down && serving.restarts == 0).then(|| address.clone()));
                 self.replace(&address, Current::Serving(Serving { source, ..serving }));
             }
-            ContainerState::Exited { exit: Exit { status, cause }, output, at } => {
-                self.replace(&address, Current::Exited { source, status: Some(status), cause: cause.map(|cause| cause.to_string()), output, at });
-            }
-            ContainerState::Running(_) | ContainerState::Removed => _ = self.due.insert(address),
+            Current::Exited { status, cause, output, at, .. } => self.replace(&address, Current::Exited { source, status, cause, output, at }),
+            Current::Serving(_) | Current::Absent => _ = self.due.insert(address),
+            Current::External(_) | Current::Completed { .. } => (),
         }
     }
 }

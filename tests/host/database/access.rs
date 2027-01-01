@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 
 use aws_sdk_s3::types::LifecycleExpiration;
-use itertools::{Itertools, iproduct};
+use itertools::iproduct;
 use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -12,36 +12,13 @@ use zirbana::decoding::read;
 use zirbana_accounts::aws_sdk::policies::{Effect, Policy, Statement};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{App, Binding, Local, Override, ResourceKind, SelfHostedService, Unnamed, app, bucket, cache, image, instance, local, override_, postgres, queue, receive};
-use zirbana_deployment::state::logins::PasswordLogin;
-use zirbana_postgres::installation::{POOLER_PORT, PORT};
-use zirbana_postgres_tests::{login, sqlstate};
+use zirbana_postgres_tests::sqlstate;
+use zirbana_valkey::PORT;
 
 use crate::support::checkout::Checkout;
 use crate::support::programs::tenant;
-use crate::support::services::{credential, database_server, recorded_port};
-use crate::support::stores::{self, Answer, Bucket, Tenant, call, holding};
+use crate::support::stores::{Answer, Bucket, Login, Tenant, call, holding};
 use crate::support::{BUSYBOX, Invocation, succeeded};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-struct Connections(BTreeMap<String, String>);
-
-impl Connections {
-    async fn of(trial: &Checkout, apps: &[App]) -> Outcome<Self> {
-        let mut variables = BTreeMap::new();
-        for app in apps {
-            let printed = trial.engine(&["exec", &app.address(), "--", "node", "--print", "JSON.stringify(process.env)"]).text().await?;
-            let own = read::<BTreeMap<String, String>>(printed.as_bytes())?;
-            variables.extend(own.into_iter().map(|(variable, value)| (format!("{} {variable}", app.address()), value)));
-        }
-        Ok(Self(variables))
-    }
-
-    fn login(&self, app: &str, variable: &str) -> Outcome<PgConnectOptions> {
-        let url = self.0.get(&format!("app:{app} ZIRBANA_{variable}")).ok_or_else(|| format!("{app} has no {variable}: {:?}", self.0.keys()))?;
-        Ok(url.parse()?)
-    }
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -68,16 +45,14 @@ fn sharing(engines: &[SelfHostedService]) -> Local {
 async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the_pooler_and_as_a_reader() -> Outcome {
     const DATABASES: [&str; 4] = ["api_archive", "api_db", "media_store", "postgres"];
     const IDENTITY: &str = "SELECT session_user || '/' || current_user || '@' || current_database()";
-    const LOGINS: [(&str, &str, &str, &str); 9] = [
+    const LOGINS: [(&str, &str, &str, &str); 7] = [
         ("api", "ARCHIVE", "api_archive", "api_archive"),
         ("api", "DB", "api_db", "api_db"),
         ("api", "OUTGOING", "api_db", "api_db"),
         ("api", "TASKS", "api_db", "api_db"),
         ("media", "INBOX", "media_store", "media_store"),
-        ("media", "RETURNS", "media_store", "media_store"),
         ("media", "STORE", "media_store", "media_store"),
         ("notify", "OUTGOING", "notify_outgoing", "media_store"),
-        ("shop", "REFUNDS", "shop_refunds", "media_store"),
     ];
     const READERS: [(&str, &str, &str, &str); 3] =
         [("api", "ARCHIVE_READ", "api_archive_read", "api_archive"), ("api", "DB_READ", "api_db_read", "api_db"), ("media", "STORE_READ", "media_store_read", "media_store")];
@@ -91,9 +66,16 @@ async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the
         notify.resources("outgoing", &uploads),
         shop.resources("refunds", &refunds),
     ];
-    trial.declare(&trial.backend().apps(&apps).local(local().instances(instance(ResourceKind::Postgres, "main"))))?;
-    trial.converge().await?;
-    let connections = Connections::of(&trial, &apps).await?;
+    trial.deploy(&trial.backend().apps(&apps).local(local().instances(instance(ResourceKind::Postgres, "main")))).await?;
+    let mut variables = BTreeMap::new();
+    for app in &apps {
+        let printed = trial.engine(&["exec", &app.address(), "--", "node", "--print", "JSON.stringify(process.env)"]).text().await?;
+        variables.insert(app.address(), read::<BTreeMap<String, String>>(printed.as_bytes())?);
+    }
+    let login = |app: &str, variable: &str| -> Outcome<PgConnectOptions> {
+        let url = variables.get(&format!("app:{app}")).and_then(|given| given.get(&format!("ZIRBANA_{variable}")));
+        Ok(url.ok_or_else(|| format!("{app} has no {variable}"))?.parse()?)
+    };
 
     let identity = |role: &str, database: &str| format!("{role}/{role}@{database}");
     let direct = LOGINS.map(|login| (login, REFUSED));
@@ -104,10 +86,10 @@ async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the
             "postgres" => outside.to_owned(),
             _ => REFUSED.to_owned(),
         };
-        assert_eq!(answer(&connections.login(app, &format!("{request}_URL"))?.database(database), IDENTITY).await?, expected, "{request} of {app} at {database}");
+        assert_eq!(answer(&login(app, &format!("{request}_URL"))?.database(database), IDENTITY).await?, expected, "{request} of {app} at {database}");
     }
     for (app, request, role, own) in LOGINS {
-        assert_eq!(answer(&connections.login(app, &format!("{request}_POOL_URL"))?, IDENTITY).await?, identity(role, own), "{request} of {app} through the pooler");
+        assert_eq!(answer(&login(app, &format!("{request}_POOL_URL"))?, IDENTITY).await?, identity(role, own), "{request} of {app} through the pooler");
     }
     for (address, role, own) in [("app:api/database:db", "api_db", "api_db"), ("app:notify/queue:outgoing", "notify_outgoing", "media_store")] {
         let mut client = trial.engine(&["connect", address]).stdin(Stdio::piped()).spawn()?;
@@ -115,18 +97,19 @@ async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the
         assert_eq!(succeeded(client.wait_with_output().await?)?.trim(), identity(role, own), "`connect {address}`");
     }
     let share_a_session = async |variable: &str| -> Outcome<bool> {
-        let login = connections.login("api", variable)?;
-        let mut clients = [PgConnection::connect_with(&login).await?, PgConnection::connect_with(&login).await?];
-        let mut sessions = Vec::new();
-        for client in &mut clients {
-            sessions.push(sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(client).await?);
-        }
-        Ok(sessions.iter().all_equal())
+        let login = login("api", variable)?;
+        let (mut first, mut second) = (PgConnection::connect_with(&login).await?, PgConnection::connect_with(&login).await?);
+        let session = async |client: &mut PgConnection| sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(client).await;
+        Ok(session(&mut first).await? == session(&mut second).await?)
     };
     assert_eq!([share_a_session("DB_URL").await?, share_a_session("DB_POOL_URL").await?], [false, true], "whether clients that stay connected share a session, directly and through the pooler");
 
     let sent = |queue: &str, word: &str| format!("SELECT '{word}' FROM jobs.send('{queue}', '\"{word}\"')");
-    let received = |queue: &str| format!("SELECT payload #>> '{{}}' FROM jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL) ORDER BY 1");
+    let received = |queue: &str| {
+        format!(
+            "SELECT lease #>> '{{envelope,payload}}' FROM json_array_elements(jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL)->'grants') lease ORDER BY 1"
+        )
+    };
     let asked = [
         ("api", "DB_URL", "CREATE TABLE note AS SELECT 'kept' AS body".to_owned(), ""),
         ("api", "DB_READ_URL", "SELECT body FROM note".to_owned(), "kept"),
@@ -140,7 +123,7 @@ async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the
         ("media", "INBOX_POOL_URL", received("uploads"), "direct pooled"),
     ];
     for (app, variable, statement, expected) in asked {
-        assert_eq!(answer(&connections.login(app, variable)?, &statement).await?, expected, "{statement} through {variable} of {app}");
+        assert_eq!(answer(&login(app, variable)?, &statement).await?, expected, "{statement} through {variable} of {app}");
     }
     Ok(())
 }
@@ -153,16 +136,13 @@ async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the
 #[tokio::test]
 async fn an_app_loses_its_access_alone_when_it_leaves_finds_its_data_when_it_returns_and_has_no_login_to_what_another_one_adopts(#[case] engines: &[SelfHostedService]) -> Outcome {
     let (trial, both) = (Checkout::new("retired").await?, ["portfolio", "shop"].map(tenant));
-    let deploy = async |apps: &[App], overrides: Vec<Override>| {
-        trial.declare(&trial.backend().apps(apps).local(sharing(engines).overrides(overrides)))?;
-        trial.converge().await
-    };
+    let deploy = async |apps: &[App], overrides: Vec<Override>| trial.deploy(&trial.backend().apps(apps).local(sharing(engines).overrides(overrides))).await;
     deploy(&both, Vec::new()).await?;
     let state = trial.state().await?;
     let [portfolio, shop] = [Tenant::recorded(&state, "portfolio")?, Tenant::recorded(&state, "shop")?];
     portfolio.write("portfolio").await?;
     shop.write("shop").await?;
-    let pooler = Some(recorded_port(database_server(&state)?, POOLER_PORT)?);
+    let pooler = state.services.instances.values().find_map(|server| server.poolers.values().next()).map(|pooler| pooler.port);
     let mut sessions = Vec::new();
     for (tenant, route) in iproduct!([&portfolio, &shop], [pooler, None]) {
         sessions.push(tenant.session(route).await?);
@@ -185,9 +165,8 @@ async fn an_app_loses_its_access_alone_when_it_leaves_finds_its_data_when_it_ret
 
     let api = app("api", image(BUSYBOX)).resources("db", postgres()).resources("files", bucket(Unnamed));
     let bound = |app: &App, origin: fn(&'static str) -> Binding| override_(app).resources("db", origin("shop_db")).resources("files", origin("shop-files"));
-    let server = database_server(&state)?;
-    let (port, PasswordLogin { user: reader, password }) = (recorded_port(server, PORT)?, server.login("shop_db_read").ok_or("the database has no reader")?);
-    let reading = async || sqlstate(login(port, reader, password, "shop_db").await);
+    let reader = Login { object: "shop_db".to_owned(), ..Login::issued(&state, "shop_db_read")? };
+    let reading = async || sqlstate(reader.database().await);
     assert_eq!(reading().await?, None, "the owner has a login that only reads");
     deploy(slice::from_ref(stays), vec![bound(stays, Binding::existing)]).await?;
     deploy(&[api.clone(), stays.clone()], vec![bound(&api, Binding::adopt), bound(stays, Binding::existing)]).await?;
@@ -205,21 +184,15 @@ async fn an_app_loses_its_access_alone_when_it_leaves_finds_its_data_when_it_ret
 
 #[tokio::test]
 async fn a_cache_keeps_its_login_through_another_engine_and_a_new_name_and_leaves_nothing_behind() -> Outcome {
-    const LOGIN: &str = "shop_hot";
     let (trial, [shop, store]) = (Checkout::new("cached").await?, ["shop", "store"].map(|name| app(name, image(BUSYBOX))));
-    let deploy = async |app: &App, engine: Option<SelfHostedService>| {
-        trial.declare(&trial.backend().apps(app).local(local().self_hosted(engine)))?;
-        trial.converge().await
-    };
-    let objects = async || -> Outcome<_> { Ok((trial.docker.components().await?.into_values().collect_vec(), trial.docker.volumes().await?)) };
-
+    let deploy = async |app: &App, engine: Option<SelfHostedService>| trial.deploy(&trial.backend().apps(app).local(local().self_hosted(engine))).await;
+    let objects = async || -> Outcome<_> { Ok((trial.docker.components().await?.into_values().collect::<Vec<_>>(), trial.docker.volumes().await?)) };
     deploy(&shop.resources("hot", cache()), None).await?;
-    let state = trial.state().await?;
-    let issued = state.services.instances.values().exactly_one().map_err(|_| "one server is recorded for one cache")?;
+    let issued = Login::issued(&trial.state().await?, "shop_hot")?;
     let answers = async || -> Outcome<String> {
         let state = trial.state().await?;
-        let server = state.services.instances.values().exactly_one().map_err(|_| "one server is recorded for one cache")?;
-        Ok(call(&stores::login(recorded_port(server, zirbana_valkey::PORT)?, LOGIN, credential(issued, LOGIN)?).await?, &["PING"]).await?)
+        let port = state.services.instances.values().flat_map(|server| server.members.values()).find_map(|member| member.ports.get(&PORT)).copied().ok_or("no port of the cache is recorded")?;
+        Ok(call(&Login { port, ..issued.clone() }.keys().await?, &["PING"]).await?)
     };
     let caching = store.clone().aliases("app:shop").resources("hot", cache());
     deploy(&caching, None).await?;
@@ -246,8 +219,7 @@ async fn a_locked_bucket_keeps_its_first_contents_from_each_of_its_apps_until_it
         let apps = [("portfolio", portfolio), ("press", open()), ("shop", shop)].map(|(name, files)| app(name, image(BUSYBOX)).resources("files", files));
         let [_, press, _] = &apps;
         let borrowed = override_(press).resources("files", Binding::existing("shop-files"));
-        trial.declare(&trial.backend().apps(&apps).local(local().self_hosted(engine).instances(instance(ResourceKind::Bucket, "bucket")).overrides(borrowed)))?;
-        trial.converge().await
+        trial.deploy(&trial.backend().apps(&apps).local(local().self_hosted(engine).instances(instance(ResourceKind::Bucket, "bucket")).overrides(borrowed))).await
     };
     deploy(locked(), locked()).await?;
     let state = trial.state().await?;

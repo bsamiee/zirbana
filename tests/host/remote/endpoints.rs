@@ -2,7 +2,7 @@ use sysexits::ExitCode;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Binding, ExternalEndpoint, ExternalEndpointFields, Partitioning, Process, ProcessRun, SchemaAuthority, Structure, override_, postgres, secret};
-use zirbana_deployment::plan::notes::Note;
+use zirbana_deployment::notes::Note;
 use zirbana_docker_tests::engine_socket;
 use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres_tests::OwnServer;

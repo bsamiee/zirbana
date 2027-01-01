@@ -61,8 +61,6 @@ axum = { workspace = true, features = ["http2", "tokio"] }
 http-body-util.workspace = true
 rcgen.workspace = true
 rstest.workspace = true
-rustls-pki-types.workspace = true
-rustls-webpki.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true, features = ["router", "server"] }

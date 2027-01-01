@@ -1,26 +1,27 @@
 use core::num::NonZero;
-use core::str::FromStr;
 
 use bytesize::ByteSize;
 use jiff::{SignedDuration, Span, SpanRelativeTo};
 use rust_decimal::Decimal;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
+use serde::{Deserialize, Serialize};
 use zirbana_service_manager::supervision::Period;
 
 use crate::errors::InvalidValue;
+use crate::names::parsed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! thousandths {
     ($($(#[$attribute:meta])* $name:ident($range:expr, $expected:literal);)+) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
         $(#[$attribute])*
         #[schemars(with = "f64", extend("multipleOf" = 0.001))]
-        #[serde(try_from = "f64")]
+        #[serde(try_from = "f64", into = "f64")]
         #[display("{}", f64::from(*self))]
         pub struct $name(NonZero<u32>);
+
+        crate::Rewrite! { $name }
 
         impl $name {
             pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| $range.contains(&count.get())).map(Self) }
@@ -40,13 +41,6 @@ macro_rules! thousandths {
         impl From<$name> for f64 {
             fn from(value: $name) -> Self { Self::from(value.0.get()) / 1000.0 }
         }
-
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let thousandths = self.0.get();
-                if thousandths.is_multiple_of(1000) { serializer.serialize_u32(thousandths / 1000) } else { serializer.serialize_f64((*self).into()) }
-            }
-        }
     )+};
 }
 
@@ -61,9 +55,8 @@ impl From<NonZero<u16>> for Cpus {
     fn from(whole: NonZero<u16>) -> Self { Self(NonZero::<u32>::from(whole).saturating_mul(const { NonZero::new(1000).unwrap() })) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
+#[parsed(named Self::EXPECTED, Copy, PartialOrd, Ord, derive_more::AsRef, derive_more::Display)]
 #[schemars(description = "Time above zero, such as `30s`, `1h 30m` or `2d`, or in ISO 8601 such as `PT30S`. Units run from weeks to microseconds. A day is 24 hours.")]
-#[schemars(with = "String")]
 #[display("{_0:#}")]
 pub struct Duration(SignedDuration);
 
@@ -73,18 +66,11 @@ impl Duration {
     pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
     pub const fn seconds(self) -> i64 { self.0.as_secs().saturating_add((self.0.subsec_nanos() > 0) as i64) }
 
+    fn read(text: &str) -> Option<Self> { text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).ok().and_then(Self::held) }
+
     fn held(length: SignedDuration) -> Option<Self> {
         let is_readable = Span::try_from(length).is_ok();
         (is_readable && length.is_positive() && length.subsec_nanos() % 1_000 == 0).then_some(Self(length))
-    }
-}
-
-impl FromStr for Duration {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let length = text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours()));
-        length.ok().and_then(Self::held).ok_or_else(|| InvalidValue::new(Self::EXPECTED, text))
     }
 }
 
@@ -100,62 +86,51 @@ impl From<Duration> for core::time::Duration {
     fn from(value: Duration) -> Self { value.0.unsigned_abs() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[parsed(
+    named "a time between runs that a day or a week repeats, so that no restart moves it: whole minutes that divide a day, such as `15m` or `6h`, or whole hours that divide a week, such as `7d`",
+    Copy, PartialOrd, Ord, derive_more::Display
+)]
 #[schemars(description = "Time between two runs that every day or every week repeats, so that no restart moves it. Accepts whole minutes that divide a day, such as `15m` and `6h`, \
     and whole hours that divide a week, such as `7d`.")]
-#[schemars(with = "String")]
 #[display("{}", Duration::from(*self))]
 pub struct Interval(pub Period);
+
+impl Interval {
+    fn read(text: &str) -> Option<Self> {
+        let length = text.parse::<Duration>().ok()?;
+        let interval = Self(Period::from_mins(u16::try_from(length.0.as_mins()).ok()?)?);
+        (Duration::from(interval) == length).then_some(interval)
+    }
+}
 
 impl From<Interval> for Duration {
     fn from(Interval(period): Interval) -> Self { Self(SignedDuration::from_mins(period.minutes().into())) }
 }
 
-impl FromStr for Interval {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        const EXPECTED: &str =
-            "a time between runs that a day or a week repeats, so that no restart moves it: whole minutes that divide a day, such as `15m` or `6h`, or whole hours that divide a week, such as `7d`";
-        let length = text.parse::<Duration>().ok();
-        let interval = length.and_then(|Duration(length)| u16::try_from(length.as_mins()).ok()).and_then(Period::from_mins).map(Self);
-        interval.filter(|&interval| length == Some(interval.into())).ok_or_else(|| InvalidValue::new(EXPECTED, text))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[parsed(named "a whole number of days from 1 to 65535, such as `30d`", Copy, PartialOrd, Ord, derive_more::Display)]
 #[schemars(description = "Whole days from 1 to 65535, such as `30d`. A day is 24 hours, so `720h` and `P30D` state the same.")]
-#[schemars(with = "String")]
 #[display("{_0}d")]
 pub struct Days(pub NonZero<u16>);
+
+impl Days {
+    fn read(text: &str) -> Option<Self> {
+        let length = text.parse::<Duration>().ok()?;
+        let days = Self(NonZero::new(u16::try_from(length.0.as_hours() / 24).ok()?)?);
+        (Duration::from(days) == length).then_some(days)
+    }
+}
 
 impl From<Days> for Duration {
     fn from(Days(count): Days) -> Self { Self(SignedDuration::from_hours(24 * i64::from(count.get()))) }
 }
 
-impl FromStr for Days {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let refused = || InvalidValue::new("a whole number of days from 1 to 65535, such as `30d`", text);
-        let Duration(length) = text.parse().map_err(|_| refused())?;
-        let days = length.as_hours() / 24;
-        let count = u16::try_from(days).ok().filter(|_| length == SignedDuration::from_hours(days * 24));
-        count.and_then(NonZero::new).map(Self).ok_or_else(refused)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From)]
+#[parsed(named "a size above zero and below 8 EiB, such as `50 MB` or `8GiB`", Copy, PartialOrd, Ord, Hash, derive_more::From, derive_more::Display)]
 #[schemars(description = "Bytes above zero and below 8 EiB, as a plain count or with an SI or IEC unit such as `50 MB` or `8GiB`.")]
-#[schemars(with = "String")]
 pub struct Size(pub NonZero<u64>);
 
-impl FromStr for Size {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let refused = || InvalidValue::new("a size above zero and below 8 EiB, such as `50 MB` or `8GiB`", text);
-        let ByteSize(bytes) = text.parse().map_err(|_| refused())?;
-        NonZero::new(bytes).filter(|bytes| i64::try_from(bytes.get()).is_ok()).map(Self).ok_or_else(refused)
+impl Size {
+    fn read(text: &str) -> Option<Self> {
+        let ByteSize(bytes) = text.parse().ok()?;
+        NonZero::new(bytes).filter(|bytes| i64::try_from(bytes.get()).is_ok()).map(Self)
     }
 }

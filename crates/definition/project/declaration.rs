@@ -9,15 +9,15 @@ use crate::cluster::Cluster;
 use crate::container::Container;
 use crate::daemon::Daemon;
 use crate::environment::Environment;
-use crate::errors::{Refusal, Site, Subject, grouped};
+use crate::errors::{Refusal, Site, grouped};
 use crate::filesystem::SharedFilesystem;
 use crate::hosting::Instance;
 use crate::machine::assets::{Disk, DiskSnapshot, Image, ReservedAddress};
 use crate::machine::{Machine, MachinePool};
 use crate::names::Name;
 use crate::network::Vpc;
-use crate::reference::{Address, Id, Kind, LOCAL, Origin, Renames, ResourceOptions};
-use crate::values::View;
+use crate::reference::{Address, Id, Kind, LOCAL, Origin, Renames, ResourceOptions, Segment};
+use crate::view::View;
 use crate::volume::Volume;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -49,9 +49,9 @@ pub trait Lookup<T> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{within} declares no `{missing}`{}", beside(*kind, missing, declared))]
+#[error("`{within}` declares no `{missing}`{}", beside(*kind, missing, declared))]
 pub struct Undeclared {
-    pub within: Subject,
+    pub within: Address,
     pub kind: Kind,
     pub missing: String,
     pub declared: Vec<Name>,
@@ -101,7 +101,7 @@ impl<'document> View<'document> {
 
     pub fn declarations(&self) -> Vec<Declaration<'document>> {
         let is_run = |held: &Declaration<'_>| self.find::<App>(&held.address).is_none_or(|app| self.runs(app));
-        let here = Declaration::from((Site::from(Subject::Backend).key(LOCAL), &self.document.local.environment));
+        let here = Declaration::from((Site::from(Segment::Backend).key(LOCAL), &self.document.local.environment));
         let parts = iter::chain(self.apps().flat_map(App::declarations), self.environment.parts());
         iter::once(here).chain(self.listed().filter(is_run)).chain(parts).collect()
     }
@@ -136,7 +136,7 @@ impl<T: Listed> Lookup<T> for [T] {
     fn require(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&T, Undeclared> {
         self.find(id).ok_or_else(|| {
             let missing = id.declared_name().map_or_else(|| id.to_string(), |name| format!("{}:{name}", T::KIND));
-            Undeclared { within: Subject::Backend, kind: T::KIND, missing, declared: self.iter().map(|row| row.name().clone()).collect() }
+            Undeclared { within: Segment::Backend.into(), kind: T::KIND, missing, declared: self.iter().map(|row| row.name().clone()).collect() }
         })
     }
 }
@@ -150,6 +150,11 @@ macro_rules! declared {
     (@fact origin) => { fn origin(&self) -> &Origin { &self.origin } };
     (@check environment $view:tt $type:ty) => { $view.rows::<$type>().flat_map(move |(at, row)| row.check(&at, $view)) };
     (@check $holder:ident $view:tt $type:ty) => { iter::empty() };
+    (@retain document $($rest:tt)*) => {};
+    (@retain $holder:ident $environment:tt $former:ident $stays:ident $list:ident) => {
+        let left = $former.$list.iter().filter(|row| $stays(&row.own_address()) && $environment.$list.find(row.name()).is_none()).cloned().collect::<Vec<_>>();
+        $environment.$list.extend(left);
+    };
     ($($holder:ident { $($list:ident: $type:ident $(<$($param:ident),+>)? as $kind:ident [$($fact:ident)*] $({ $($own:tt)* })?),+ $(,)? })+) => {
         $($(
             impl $(<$($param),+>)? Listed for $type $(<$($param),+>)? {
@@ -175,6 +180,13 @@ macro_rules! declared {
             pub(crate) fn check_rows(&self) -> impl Iterator<Item = Refusal> { iter::empty()$($(.chain(declared!(@check $holder self $type)))+)+ }
 
             fn listed(&self) -> impl Iterator<Item = Declaration<'document>> { iter::empty()$($(.chain(self.rows::<$type>().map(Declaration::from)))+)+ }
+        }
+
+        impl Environment {
+            pub fn retaining(mut self, former: &Self, stays: impl Fn(&Address) -> bool) -> Self {
+                $($(declared! { @retain $holder self former stays $list })+)+
+                self
+            }
         }
     };
 }
@@ -231,7 +243,7 @@ pub(crate) fn renamed(declarations: &[Declaration<'_>]) -> (Renames, Vec<Refusal
     (renames, refusals)
 }
 
-fn backend(_: &View<'_>) -> Site { Site::from(Subject::Backend) }
+fn backend(_: &View<'_>) -> Site { Site::from(Segment::Backend) }
 
 fn beside(kind: Kind, missing: &str, declared: &[Name]) -> impl fmt::Display {
     fmt::from_fn(move |out| {

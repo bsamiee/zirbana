@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use nonempty_collections::NEBTreeSet;
+use zirbana::View;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind};
-use zirbana::values::View;
 use zirbana::{environment::Environment, errors::grouped};
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::inventory::{Availability, Evidence, Limits, Workload};
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::{Schedule, SearchLimits};
-use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Hosting, Instance, NativeNames};
 use zirbana_placement::{PlanError, dependencies::Relation};
 use zirbana_reachability::networks::{Attachment, Host, Interface, Network};
@@ -43,16 +43,12 @@ pub fn deployed(placement: &Placement, observed: Evidence) -> Evidence {
     Evidence { workloads, ..observed }
 }
 
-pub fn scheduled(document: &Document, environment: &Environment, change: Change, evidence: Evidence) -> Result<Schedule, PlanError> {
+pub fn scheduled(document: &Document, environment: &Environment, chosen: Option<NEBTreeSet<Address>>, evidence: Evidence) -> Result<Schedule, PlanError> {
     let view = View::new(document, environment);
-    Ok(Intent::named(&view, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&view, change, evidence))
+    Ok(Intent::named(&view, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&view, chosen, evidence))
 }
 
-pub fn changed(document: &Document, environment: &Environment, change: Change, evidence: Evidence) -> Result<Placement, PlanError> {
-    scheduled(document, environment, change, evidence)?.solve(SearchLimits::default())
-}
-
-pub fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, PlanError> { changed(document, environment, Change::default(), evidence) }
+pub fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, PlanError> { scheduled(document, environment, None, evidence)?.solve(SearchLimits::default()) }
 
 fn hosts(environment: &Environment) -> Vec<Host<Address>> {
     let supplied = environment.shared_filesystems.iter().filter(|filesystem| filesystem.source.provider_scope().is_some()).map(|filesystem| Address::from(&filesystem.id));
@@ -70,9 +66,5 @@ fn hosts(environment: &Environment) -> Vec<Host<Address>> {
             })
         })
     });
-    let hosts = grouped::<_, _, Vec<_>>(interfaces).into_iter().map(|(id, interfaces)| {
-        let addresses = interfaces.iter().filter_map(|interface| interface.attachment.address).collect();
-        Host { id, addresses, interfaces, .. }
-    });
-    hosts.collect()
+    grouped::<_, _, Vec<_>>(interfaces).into_iter().map(|(id, interfaces)| Host { id, interfaces, .. }).collect()
 }

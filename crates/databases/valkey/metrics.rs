@@ -1,16 +1,15 @@
 use jiff::Timestamp;
-use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
 use zirbana_telemetry::metrics::Instrument::{self, Counter, Gauge, UpDownCounter};
-use zirbana_telemetry::metrics::{Observation, metrics, number};
+use zirbana_telemetry::metrics::{metrics, with_attributes};
 
 use crate::ServerSample;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServerSample {
-    pub fn metrics(&self) -> impl Iterator<Item = Metric> {
+    pub fn metrics(&self) -> Vec<Metric> {
         const READINGS: &[(&str, &str, Instrument, &str)] = &[
             ("redis.clients.connected", "{client}", UpDownCounter, "connected_clients"),
             ("redis.clients.blocked", "{client}", UpDownCounter, "blocked_clients"),
@@ -34,12 +33,8 @@ impl ServerSample {
         ];
         let reading = |field: &str| self.info.get(field)?.number();
         let started = reading("uptime_in_seconds").and_then(|uptime| Timestamp::from_second(self.time.as_second().checked_sub_unsigned(uptime)?).ok());
-        let observation = Observation { time: self.time, start: started };
-        let server = observation.points([], READINGS.iter().map(|&(name, unit, instrument, field)| (name, unit, instrument, reading(field).map(number))));
-        let databases = self.databases.iter().flat_map(|(id, database)| {
-            let namespace = KeyValue::new(DB_NAMESPACE, id.to_string());
-            observation.points([namespace], [("redis.db.keys", "{key}", Gauge, Some(number(database.keys)))])
-        });
-        metrics(server.chain(databases)).into_iter()
+        let server = READINGS.iter().map(|&(name, unit, instrument, field)| instrument.integer(name, unit, reading(field)));
+        let databases = self.databases.iter().flat_map(|(id, counts)| with_attributes([(DB_NAMESPACE, id.to_string())], [Gauge.integer("redis.db.keys", "{key}", counts.get("keys").copied())]));
+        metrics(self.time, started, server.chain(databases))
     }
 }

@@ -15,7 +15,7 @@ use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Kind, Obse
 
 use super::{NAME, Networks, named};
 use crate::resources::{Egress, Integrity, Ipv6Access, Ipv6Ranges, NatGateway, Network, NetworkCapabilities, NetworkRanges, Occupant, Peering, PeeringRequest, Reach, Subnet, SubnetRequest};
-use crate::topology::NetworkSpec;
+use crate::topology::{NetworkSpec, Part};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -34,6 +34,12 @@ impl Networks for Project {
         let machines = machines.and_then(async |native| Ok(Occupant::Machine(native.observation(Condition::Ready, ())?.identity)));
         let gateways = Supplier::<NatGateway>::list(self).try_filter(|found| ready(found.observed.placements.iter().any(|place| place.subnet.as_deref() == Some(subnet))));
         machines.chain(gateways.map_ok(|found| Occupant::NatGateway(found.identity.id))).try_collect().await
+    }
+
+    fn refusals(&self, spec: &NetworkSpec) -> Vec<(Part, Refusal)> {
+        let leads_inward = |(to, via): (&IpNet, &Option<String>)| via.is_some() && spec.subnets.keys().any(|range| range.contains(to));
+        let inward = spec.subnets.iter().filter(|(_, subnet)| subnet.routes.iter().any(leads_inward));
+        inward.map(|(range, _)| (Part::RouteTable(*range), Refusal::Invalid("a static route cannot lead into a subnet of its network"))).collect()
     }
 }
 
@@ -67,19 +73,13 @@ impl Kind<Project> for Network {
 
     fn capabilities() -> NetworkCapabilities {
         const INTERNAL_IPV6: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xFD20, 0, 0, 0, 0, 0, 0, 0)), 20);
-        let (ipv6, egress) = (Some(Ipv6Ranges::Internal { within: INTERNAL_IPV6 }), Egress { reaches_subnets: false, .. });
-        NetworkCapabilities { ranges: NetworkRanges::OfSubnets, ipv6, admits: Reach::Nothing, egress, .. }
+        let ipv6 = Some(Ipv6Ranges::Internal { within: INTERNAL_IPV6 });
+        NetworkCapabilities { ranges: NetworkRanges::OfSubnets, ipv6, admits: Reach::Nothing, egress: Egress { routes_into_subnets: false, .. }, .. }
     }
 
     fn observe(_: &Project, native: model::Network, (): &()) -> Result<Observation<Self>, ProviderError> {
         let prefixes = native.internal_ipv_6_range.iter().map(|range| range.parse()).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
         native.observation(Condition::Ready, Self { prefixes, ..Self::default() })
-    }
-
-    fn check(_: &Project, spec: &&NetworkSpec) -> Result<(), ProviderError> {
-        let mut routes = spec.subnets.values().flat_map(|subnet| &subnet.routes).filter(|(_, via)| via.is_some());
-        let inward = routes.find(|(destination, _)| spec.subnets.keys().any(|range| range.contains(*destination)));
-        inward.map_or(Ok(()), |(range, _)| Err(PROVIDER.refuse(format_args!("the route to {range}"), Refusal::Invalid("a static route cannot lead into a subnet of its network"))))
     }
 
     async fn create(project: &Project, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

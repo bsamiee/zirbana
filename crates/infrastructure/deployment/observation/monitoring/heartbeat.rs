@@ -4,7 +4,6 @@ use std::path::Path;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use opentelemetry::KeyValue;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,31 +15,30 @@ use zirbana_accounts::Status;
 use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_filesystem::{existing, replace};
 use zirbana_provisioning::record::Waiting;
-use zirbana_telemetry::metrics::{Instrument, Observation, metrics, number};
-use zirbana_telemetry::signals::resource_metrics;
+use zirbana_telemetry::metrics::{Instrument::Gauge, metrics, with_attributes};
 use zirbana_telemetry::storage::{Query, SeriesFilter};
 use zirbana_telemetry::{Batch, ServiceIdentity};
 
 use super::Evaluator;
-use super::evaluation::{Absence, Silence};
+use super::evaluation::Absence;
 use super::roles::Work;
 use crate::errors::both;
 use crate::observation::before;
 use crate::operator::Context;
 use crate::state::Snapshot;
-use crate::state::controllers::{Duty, Failure, Session, UnmetDemand, has_enrollment, observe_enrollment};
+use crate::state::controllers::{Session, enrolled, observe_enrollment};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Default, Serialize, Deserialize)]
-pub(super) struct Leader {
-    session: Option<Session>,
-    former: Option<Uuid>,
-    through: Timestamp,
-    waiting: BTreeMap<Name, Waiting>,
-    reached: BTreeSet<Name>,
-    off: BTreeMap<Name, Timestamp>,
+pub(crate) struct Leader {
+    pub(super) session: Option<Session>,
+    pub(super) former: Option<Uuid>,
+    pub(super) through: Timestamp,
+    pub(super) waiting: BTreeMap<Name, Waiting>,
+    pub(super) reached: BTreeSet<Name>,
+    pub(super) off: BTreeMap<Name, Timestamp>,
 }
 
 impl Leader {
@@ -65,7 +63,11 @@ impl Leader {
 
     pub(super) fn told(self, session: Option<Session>) -> Self { Self { session, former: self.session.map(|held| held.id).or(self.former), ..self } }
 
-    fn reported(&self, session: Session) -> Option<Session> { Some(session).filter(|session| self.session.is_some() || self.former != Some(session.id)) }
+    fn followed(self, next: Self, hosts: &BTreeSet<Name>) -> Self {
+        let session = next.session.filter(|session| self.session.is_some() || self.former != Some(session.id));
+        let returned = self.off.into_iter().filter(|(machine, _)| hosts.contains(machine));
+        Self { session, former: self.former, off: returned.chain(next.off).collect(), ..next }
+    }
 
     // --- [MACHINES]
 
@@ -74,45 +76,21 @@ impl Leader {
     pub(super) fn absence<'monitor>(&self, machine: &'monitor Name, latest: Option<Timestamp>, fresh: Timestamp, period: Duration) -> Option<Absence<'monitor>> {
         let off = self.off.get(machine).copied();
         let is_off = off.is_some_and(|at| at == self.through && latest <= Some(at));
-        let rule = if self.reached.contains(machine) { DefaultAlert::CollectionLate } else { DefaultAlert::MachineSilent };
-        let silence = (!is_off).then(|| Silence { rule, since: latest.max(off), latest, period, recovery: self.waiting.get(machine).cloned() });
-        (is_off || latest.is_none_or(|at| at < fresh)).then_some(Absence { machine, silence })
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct ControllerHealth {
-    pub session: Session,
-    pub through: Timestamp,
-    pub failures: BTreeMap<Duty, Failure>,
-    pub unmet: BTreeMap<Address, UnmetDemand>,
-    pub waiting: BTreeMap<Name, Waiting>,
-}
-
-impl ControllerHealth {
-    pub(super) async fn record(self, monitor: &Evaluator<'_>, reached: BTreeSet<Name>, off: BTreeSet<Name>) -> Result<(), DeploymentError> {
-        let Self { session, through, failures, waiting, .. } = self;
-        let collected = monitor.measured().map_or_default(|(_, measurements)| measurements.hosts.clone());
-        let revising = Leader::revise(&monitor.settings.database, move |former| {
-            let session = former.reported(session);
-            let returned = former.off.into_iter().filter(|(machine, _)| collected.contains(machine));
-            let off = returned.chain(off.into_iter().map(|machine| (machine, through))).collect();
-            Leader { session, former: former.former, through, waiting, reached, off }
-        });
-        revising.await?;
-        monitor.report(leader(session.id), through, failures.is_empty()).await
+        let silent = if self.reached.contains(machine) { DefaultAlert::CollectionLate } else { DefaultAlert::MachineSilent };
+        let is_absent = is_off || latest.is_none_or(|at| at < fresh);
+        is_absent.then(|| Absence { machine, rule: (!is_off).then_some(silent), since: latest.max(off), latest, period, recovery: self.waiting.get(machine).cloned() })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn moved(context: &Context<'_>, main: &zirbana_state::Partition, preview: bool) -> Result<(), DeploymentError> {
-    if !has_enrollment(main).await? {
+    if enrolled(main).await?.is_none() {
         return Ok(());
     }
-    let holder = context.host.claimant("refresh controller heartbeat after moving state");
+    let holder = context.run.claimant("refresh controller heartbeat after moving state");
     let scope = zirbana_state::Scope::default().reading([crate::state::environment_address()]);
-    let refreshing = main.claim::<Address, Snapshot>(scope, &holder).during(async |claim| {
+    let refreshing = main.claim::<Address, Snapshot>(scope, &holder).await?.during(async |claim| {
         let mut state = Snapshot::from(claim.found());
         state.declared.iter_mut().for_each(|named| named.preview = preview);
         let Some(operator) = state.declared.as_deref().map(|named| context.recorded(named)) else { return Ok(()) };
@@ -135,17 +113,19 @@ impl Evaluator<'_> {
     const METRIC: &str = "monitoring.success";
     const WORKER: &str = "monitoring.worker";
 
+    pub(super) async fn follow_leader(&self, next: Leader, is_healthy: bool) -> Result<(), DeploymentError> {
+        let (session, through, hosts) = (next.session, next.through, self.measured().map_or_default(|(_, measurements)| measurements.hosts.clone()));
+        Leader::revise(&self.settings.database, move |former| former.followed(next, &hosts)).await?;
+        let Some(session) = session else { return Ok(()) };
+        self.report(leader(session.id), through, is_healthy).await
+    }
+
     pub(super) fn reporting(&self) -> ServiceIdentity { ServiceIdentity { name: Some(HostDuty::Monitor.to_string()), ..self.settings.origin() } }
 
     pub(super) async fn report(&self, worker: impl Display, through: Timestamp, succeeded: bool) -> Result<(), DeploymentError> {
-        let reading = (Self::METRIC, "1", Instrument::Gauge, Some(number(succeeded.into())));
-        let points = Observation { time: through, start: None }.points([KeyValue::new(Self::WORKER, worker.to_string())], [reading]);
-        self.publish(&resource_metrics(self.reporting().attributes(), metrics(points)).into(), through).await
-    }
-
-    pub(super) async fn publish(&self, batch: &Batch, at: Timestamp) -> Result<(), DeploymentError> {
-        let peers = self.settings.peers().collect::<Vec<_>>();
-        Ok(self.observations.record(batch, at, None, &peers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>()).await.map(drop)?)
+        let measured = with_attributes([(Self::WORKER, worker.to_string())], [Gauge.integer(Self::METRIC, "1", u64::from(succeeded))]);
+        let batch = Batch::new(self.reporting().attributes(), metrics(through, None, measured));
+        Ok(self.observations.record(&batch, through, None).await.map(drop)?)
     }
 
     pub(super) async fn ping(&self, Heartbeat { endpoint, .. }: &Heartbeat, client: &Client, started: Timestamp) -> Result<(), DeploymentError> {

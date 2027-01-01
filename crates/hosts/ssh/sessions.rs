@@ -3,12 +3,11 @@ use std::ffi::{OsStr, OsString};
 use std::{io, sync::Arc};
 
 use nix::sys::signal::Signal;
-use russh::client::{Config, Msg};
+use russh::client::Msg;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Pty, Sig};
 use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize};
 use tokio::io::{AsyncRead, sink};
 use tokio::{runtime::Handle, sync::OwnedSemaphorePermit, time::timeout};
-use tokio_util::io::simplex;
 use zirbana_terminal::console::{Console, OutputStream};
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, is_closed, line};
 use zirbana_terminal::{TerminalError, capture::Capture, raw_mode::Terminal};
@@ -84,11 +83,6 @@ impl Session {
         SshError::NoExitStatus { host: transport.host.to_string(), command: program.to_string(), reason, stderr: String::from_utf8_lossy(stderr.trim_ascii_end()).into_owned(), source }
     }
 
-    fn spawn_cleanup(self) {
-        let (tasks, runtime) = (self.client.0.session_cleanup.clone(), self.runtime.clone());
-        drop(tasks.spawn_on(self.close(), &runtime));
-    }
-
     async fn close(mut self) {
         const TERMINATION_GRACE: Duration = Duration::from_secs(5);
         let limit = self.client.config().timeout.saturating_add(TERMINATION_GRACE);
@@ -159,7 +153,10 @@ impl Client {
         let opening = self.0.session_cleanup.spawn(async move {
             let (read, write) = client.open_channel(None).await?.split();
             let session = Session { read, write: Arc::new(write), is_running: false, client, runtime: Handle::current(), _slot: slot };
-            let cleanup: fn(Session) = Session::spawn_cleanup;
+            let cleanup: fn(Session) = |session| {
+                let (tasks, runtime) = (session.client.0.session_cleanup.clone(), session.runtime.clone());
+                drop(tasks.spawn_on(session.close(), &runtime));
+            };
             Ok::<_, SshError>(DropGuard::new(session, cleanup))
         });
         opening.await.map_err(io::Error::from)?
@@ -169,8 +166,7 @@ impl Client {
 async fn launch(mut session: DropGuard<Session, fn(Session)>, program: Program) -> Result<Process<SshError>, SshError> {
     session.start(&program).await?;
     let (command, input, transport) = (program.to_string(), session.write.make_writer(), session.client.0.transport.clone());
-    let (sink, output) = simplex::new(Config::default().maximum_packet_size as usize);
-    let ending = async move {
+    let receiving = async move |sink| {
         let mut stderr = Capture::default();
         let relayed = session.relay(&mut Console::new(sink, &mut stderr)).await?;
         match relayed {
@@ -178,7 +174,7 @@ async fn launch(mut session: DropGuard<Session, fn(Session)>, program: Program) 
             Err(reason) => Err(session.failure(&program, reason, &Vec::<u8>::from(stderr.finish()))),
         }
     };
-    Ok(Process::new(command, input, output, ending, move |source| SshError::Command { host: transport.host.to_string(), source }))
+    Ok(Process::new(command, input, receiving, move |source| SshError::Command { host: transport.host.to_string(), source }))
 }
 
 // --- [TERMINALS]
@@ -216,7 +212,7 @@ pub(crate) async fn relay(read: &mut ChannelReadHalf, console: &mut Console<'_>)
                 status = signalled(signal_name);
             }
             Some(ChannelMsg::Eof) => {
-                console.stdout = None;
+                console.stdout = Box::new(sink());
                 is_drained = true;
             }
             Some(ChannelMsg::Failure) => break Ok(Err(NoExitStatus::Refused)),

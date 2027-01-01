@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use secrecy::ExposeSecret;
 use sysexits::ExitCode;
-use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{ResourceKind, Visibility, instance, kv, route};
-use zirbana_deployment::changes::comparison::{Field, Reading};
+use zirbana_declarations::{Exposure, ResourceKind, instance, kv, route};
+use zirbana_deployment::changes::observation::{Field, Reading};
 use zirbana_deployment::inspection::Recovery;
 use zirbana_deployment::plan::drift;
+use zirbana_docker::containers::events::Action;
 use zirbana_docker_tests::{Call, Outage};
 use zirbana_faults::{Fault, Pause};
 use zirbana_valkey::ADMINISTRATOR;
@@ -18,7 +18,7 @@ use crate::support::Invocation;
 use crate::support::deployment::{APPLY, Deployment, HOST};
 use crate::support::fixtures::eventually;
 use crate::support::programs::{idle_container, idle_daemon, site, unrouted};
-use crate::support::services::administrator;
+use crate::support::stores::Login;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -43,7 +43,7 @@ async fn what_a_hand_changed_is_reported_and_put_right_and_a_power_loss_changes_
     shop.deploy(&within("east")).await?;
 
     let (state, store, agent) = (shop.state().await?, web.copy("instance:store").await?, shop.unit("agent"));
-    let login = format!("REDISCLI_AUTH={}", administrator(state.services.instances.get(&literal!(Name, "store")).ok_or("no key-value server is recorded")?)?.expose_secret());
+    let login = format!("REDISCLI_AUTH={}", Login::administrator(&state, "web_keys", "")?.password.expose_secret());
     let client = ["docker", "exec", "--env", login.as_str(), store.as_str(), "valkey-cli", "-e", "--raw", "--user", ADMINISTRATOR, "CONFIG"];
     let configure = |words: &[&str]| web.exec(&[&client[..], words].concat());
     let limit = configure(&["GET", "maxmemory"])?.lines().last().ok_or("the server states no limit")?.parse::<u64>()?;
@@ -81,7 +81,7 @@ async fn a_release_that_was_killed_or_lost_its_docker_is_named_by_a_repair_that_
     let ([web], release) = (&shop.machines, "app:web/release".parse::<Address>()?);
     let serving = |word: &str| {
         let page = site("web", word);
-        let production = shop.with_entrance(web).routes(route(&page).visibility(Visibility::Private)).containers(idle_container("beside").env("VERSION", word));
+        let production = shop.with_entrance(web).routes(route(&page).exposure(Exposure::private())).containers(idle_container("beside").env("VERSION", word));
         shop.backend().apps(&page).environments(production)
     };
     let finish = async |claims: &[&str], version: &str| -> Outcome {
@@ -90,7 +90,7 @@ async fn a_release_that_was_killed_or_lost_its_docker_is_named_by_a_repair_that_
         let ((exit, repaired), changes) = web.changes(shop.engine(&["state", "repair", "production"]).answered::<Recovery>()).await?;
         let unsettled = repaired.resources.iter().filter_map(|(address, settlement)| settlement.is_open().then_some(address)).collect::<Vec<_>>();
         assert_eq!((exit == ExitCode::Ok, repaired.pending.is_some(), unsettled), (false, true, vec![&release]), "the release, and nothing else, is left to the next apply: {repaired:?}");
-        assert!(!changes.iter().any(|event| event.starts_with("create ")), "a repair creates no container: {changes:?}");
+        assert!(!changes.iter().any(|event| event.action == Action::Created), "a repair creates no container: {changes:?}");
         web.served(HOST).await?;
 
         let applied = shop.apply().await?;

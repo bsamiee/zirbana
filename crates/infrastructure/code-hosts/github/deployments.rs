@@ -1,14 +1,13 @@
-use core::{future::ready, num::NonZero, pin::pin};
+use core::{future::ready, num::NonZero};
 
 use futures::{Stream, TryStreamExt, stream};
 use gix::ObjectId;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use serde_with::{As, DefaultOnError, DefaultOnNull, DisplayFromStr, NoneAsEmptyString};
+use serde_with::{As, DefaultOnError, DefaultOnNull, DisplayFromStr, NoneAsEmptyString, skip_serializing_none};
 use url::Url;
 use zirbana_accounts::ProviderError;
 
-use super::actions::Run;
 use super::publications::Attempt;
 use super::{GitHub, GitHubError};
 use crate::checkout::Commit;
@@ -30,15 +29,14 @@ impl Serialize for DeploymentTier {
     }
 }
 
+#[skip_serializing_none]
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Deployment<'deployment> {
     pub environment: &'deployment str,
     pub task: &'deployment str,
     #[serde(flatten)]
     pub tier: Option<DeploymentTier> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<&'deployment str> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<&'deployment Value> = None,
 }
 
@@ -124,7 +122,13 @@ impl GitHub {
         self.publish(attempt, settled, &["deployments", &deployment.to_string(), "statuses"], status).await.map(drop)
     }
 
-    pub fn deployments<'github>(&'github self, environment: &str) -> impl Stream<Item = Result<DeploymentRecord, GitHubError>> + Send + use<'github> { self.records(&[("environment", environment)]) }
+    pub fn deployments<'github>(&'github self, environment: &str) -> impl Stream<Item = Result<DeploymentRecord, GitHubError>> + Send + use<'github> {
+        let records = self.api.rows::<Recorded>(["deployments"], [("environment", environment)]).and_then(async move |Recorded { id, sha, task }| {
+            let status = self.latest_status(id).await?.unwrap_or(DeploymentStatus { state: DeploymentState::Pending, .. });
+            Ok::<_, ProviderError>(DeploymentRecord { id, commit: Commit { repository: self.id(), id: sha }, task, status })
+        });
+        records.map_err(GitHubError::from)
+    }
 
     pub async fn deactivate(&self, environment: &str, replacement: Option<NonZero<u64>>, log: Option<&Url>) -> Result<(), GitHubError> {
         let earlier = self.deployments(environment).try_filter(|record| ready(replacement.is_none_or(|replacement| record.id < replacement)));
@@ -134,31 +138,7 @@ impl GitHub {
         stream::iter(active.into_iter().rev().map(Ok)).try_for_each(|record| self.deployment_status(Attempt::First, record.id, &inactive)).await
     }
 
-    pub async fn reopen_deployment(&self, run: &Run, commit: Commit, environment: &str, description: &str) -> Result<NonZero<u64>, GitHubError> {
-        let sha = self.own(commit)?.to_string();
-        let filters = [("sha", sha.as_str()), ("environment", environment)];
-        let reopened = DeploymentStatus { state: DeploymentState::InProgress, description: description.to_owned(), log: Some(run.url.clone()), .. };
-        let ended = Attempt::Repeated.look_up(async || self.ended_by(run, &filters).await).await?;
-        let id = ended.ok_or_else(|| GitHubError::NotEnded { run: run.url.clone(), environment: environment.to_owned() })?;
-        self.deployment_status(Attempt::First, id, &reopened).await.map(|()| id)
-    }
-
     async fn latest_status(&self, deployment: NonZero<u64>) -> Result<Option<DeploymentStatus>, ProviderError> {
         self.api.rows(["deployments", &deployment.to_string(), "statuses"], []).try_next().await
-    }
-
-    fn records<'github>(&'github self, filters: &[(&str, &str)]) -> impl Stream<Item = Result<DeploymentRecord, GitHubError>> + Send + use<'github> {
-        let recorded = self.api.rows::<Recorded>(["deployments"], filters.iter().copied());
-        let records = recorded.and_then(async move |Recorded { id, sha, task }| {
-            let status = self.latest_status(id).await?.unwrap_or(DeploymentStatus { state: DeploymentState::Pending, .. });
-            Ok::<_, ProviderError>(DeploymentRecord { id, commit: Commit { repository: self.id(), id: sha }, task, status })
-        });
-        records.map_err(GitHubError::from)
-    }
-
-    async fn ended_by(&self, run: &Run, filters: &[(&str, &str)]) -> Result<Option<NonZero<u64>>, GitHubError> {
-        let mut of_run = pin!(self.records(filters).try_filter(|record| ready(record.status.log.as_ref().is_some_and(|log| run.has_logged(log)))));
-        let newest = of_run.try_next().await?;
-        Ok(newest.filter(|DeploymentRecord { status, .. }| status.state.is_final() || status.log.as_ref() == Some(&run.url)).map(|record| record.id))
     }
 }

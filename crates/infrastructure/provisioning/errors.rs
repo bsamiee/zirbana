@@ -26,8 +26,8 @@ pub trait StepError<Address>: Error + From<ChangeError<Address>> {
 pub enum Pending {
     #[error("the run stopped")]
     Stopped,
-    #[error("its time limit passed")]
-    Expired,
+    #[error("its time limit passed{}", .0.as_ref().map_or_else(String::new, |reason| format!(" while it waited: {reason}")))]
+    Expired(Option<String>),
     #[error("{0}")]
     Awaiting(String),
     #[error("nothing shows its result yet")]

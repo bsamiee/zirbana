@@ -5,7 +5,7 @@ import json
 from subprocess import TimeoutExpired
 import sys
 from typing import cast
-from zirbana.engine import Engine, OperationError
+from zirbana.engine import Engine, EngineError
 from zirbana.operations import APPLY, CONFIG, Operation, Progress, RUN_CANCEL, RUN_FOLLOW, RunFollowInput, SuggestedCall
 
 # --- [VALUES] ---------------------------------------------------------------------------
@@ -33,7 +33,7 @@ async def lose[Input, Output](call: Operation[Input, Output], request: Input) ->
 
     try:
         await engine.invoke(call, request, on_progress=note)
-    except OperationError as error:
+    except EngineError as error:
         if error.follow is not None:
             return error.follow
     sys.exit("The run cannot be followed")

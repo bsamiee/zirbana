@@ -1,4 +1,4 @@
-use core::{future::ready, num::NonZero, time::Duration};
+use core::{future::ready, time::Duration};
 use std::collections::BTreeMap;
 
 use aws_sdk_s3::types::{DefaultRetention, EventHoldDuration, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule};
@@ -131,9 +131,13 @@ impl Retention {
 impl ObjectStorage {
     pub async fn has_object_lock(&self, bucket: &str) -> Result<bool, ProviderError> { Ok(self.capabilities.longest_retention_days.is_some() && ObjectLock::read(self, bucket).await?.enabled) }
 
-    pub(super) async fn set_retention(&self, bucket: &str, days: Option<u16>) -> Result<(), ProviderError> {
+    pub(crate) async fn retention(&self, bucket: &str) -> Result<Retention, ProviderError> {
         let (lock, marks) = futures::join!(ObjectLock::read(self, bucket), BTreeMap::<String, String>::read(self, bucket));
-        let current = Retention::read(self.provider, lock?, &marks?)?;
+        Retention::read(self.provider, lock?, &marks?)
+    }
+
+    pub(super) async fn set_retention(&self, bucket: &str, days: Option<u16>) -> Result<(), ProviderError> {
+        let current = self.retention(bucket).await?;
         let next = current.merged(days).map(|next| next.recorded);
         if let Some(next) = next {
             let claim = RetentionRecord { default_days: next.default_days.max(current.owned_days()), ..next };
@@ -141,17 +145,18 @@ impl ObjectStorage {
             let locked = |lock: &ObjectLock| Retention { lock: lock.clone(), recorded: claim }.merged(days).map(|next| next.lock).filter(|next| next != lock);
             revise(self, bucket, |lock| Ok(locked(lock))).await?;
         }
-        let holding = async {
-            let (recorded, held) = self.hold_versions(bucket, days, next.unwrap_or(current.recorded)).await?;
-            self.tag(bucket, &recorded.marks()).await?;
-            held
-        };
-        holding.await.map_err(|error| if next.is_some() { error.unconfirmed() } else { error })
+        let held = self.hold_versions(bucket, days, next.unwrap_or(current.recorded), async |marks| self.tag(bucket, &marks).await).await;
+        held.map_err(|error| if next.is_some() { error.unconfirmed() } else { error })
     }
 
-    pub(super) async fn hold_versions(&self, bucket: &str, days: Option<u16>, recorded: RetentionRecord) -> Result<(RetentionRecord, Result<(), ProviderError>), ProviderError> {
-        const CONCURRENT_HOLDS: NonZero<usize> = NonZero::new(64).unwrap();
-        let Some(days) = days.filter(|days| recorded.version_days < Some(*days)) else { return Ok((recorded, Ok(()))) };
+    pub(super) async fn hold_versions<Marking: Future<Output = Result<(), ProviderError>>>(
+        &self,
+        bucket: &str,
+        days: Option<u16>,
+        recorded: RetentionRecord,
+        mark: impl FnOnce(Vec<(String, Option<String>)>) -> Marking,
+    ) -> Result<(), ProviderError> {
+        let Some(days) = days.filter(|days| recorded.version_days < Some(*days)) else { return mark(recorded.marks()).await };
         let uploads = self.list_uploads(bucket, "").and_then(|upload| {
             let begun = upload.initiated.map(|begun| begun.secs()).zip(upload.key);
             ready(begun.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an unfinished upload of {bucket}"))))
@@ -169,13 +174,9 @@ impl ObjectStorage {
                 retained => retained,
             }
         });
-        holds.try_buffer_unordered(CONCURRENT_HOLDS.get()).try_collect::<()>().await?;
-        Ok(match latest {
-            None => (RetentionRecord { version_days: Some(days), multipart_cutoff: None, ..recorded }, Ok(())),
-            Some((begun, key)) => {
-                let escapes = Refusal::State("an upload of it began before the retention rule and escapes it. Finish or abort the upload first");
-                (RetentionRecord { multipart_cutoff: recorded.multipart_cutoff.or(Some(begun)), ..recorded }, Err(self.provider.refuse(format_args!("{bucket}/{key}"), escapes)))
-            }
-        })
+        holds.try_buffer_unordered(self.limits.concurrency.get()).try_collect::<()>().await?;
+        let Some((begun, key)) = latest else { return mark(RetentionRecord { version_days: Some(days), multipart_cutoff: None, ..recorded }.marks()).await };
+        mark(RetentionRecord { multipart_cutoff: recorded.multipart_cutoff.or(Some(begun)), ..recorded }.marks()).await?;
+        Err(self.provider.refuse(format_args!("{bucket}/{key}"), Refusal::State("an upload of it began before the retention rule and escapes it. Finish or abort the upload first")))
     }
 }

@@ -1,28 +1,26 @@
-use core::time::Duration;
+use core::{mem::discriminant, time::Duration};
 
 use futures::FutureExt;
-use jiff::Timestamp;
 use reqwest::{Method, StatusCode, header::AUTHORIZATION};
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{ObjectReference, Owner, Provider, ProviderError, Refusal, Supplier, digitalocean};
+use zirbana_accounts::{Identity, ObjectReference, Owner, Provider, ProviderError, Refusal, Supplier, digitalocean};
 use zirbana_accounts_tests::{Bytes, Cloud, Loss, Objects, Outcome, Reply, Request, Shelf, online, reply};
 use zirbana_compute::fencing::{Ending, Evidence, Halted, fence};
 use zirbana_compute::machines::{Change, Machine, Power, PowerState};
 
-use crate::accounts::{OWNER, WEB, ZONE, account, found, server, stock_azure};
+use crate::accounts::{OWNER, WEB, ZONE, account, found, stock_azure};
 use crate::incus::silent;
-use crate::machines::without_reason;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_mins(10);
-
-const UNPROVEN: Result<Evidence, Option<Refusal>> = Err(None);
-const ONLY_ITS_DELETION: Result<Evidence, Option<Refusal>> = Err(Some(Refusal::Unsupported("")));
+const UNPROVEN: Result<Evidence, Refusal> = Err(Refusal::State(""));
 
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+fn server(id: &str) -> ObjectReference { ObjectReference::new::<Machine>(Identity { id: id.to_owned(), immutable: "7000".to_owned() }, Some(OWNER)) }
 
 fn powered(objects: &mut Objects, states: &[&str]) {
     objects.publish("instanceView", &json!({ "statuses": states.iter().map(|state| json!({ "code": state })).collect::<Vec<_>>() }));
@@ -72,7 +70,6 @@ fn backed_up() -> impl Cloud + 'static {
     const VPS: &str = "api/vps/v1/virtual-machines/7000";
     let shelf = Shelf::hostinger(|objects| {
         objects.stock(VPS, &json!({ "hostname": format!("{}.internal", Owner::name("vm", OWNER)), "actions_lock": "locked" }));
-        objects.stock(&format!("{VPS}/ongoing-action"), &json!({ "name": "Create backup action", "action": "ct_backup_create", "time": 600 }));
     });
     shelf.interposed(usize::MAX, |shelf, request| {
         let answered = async move {
@@ -82,7 +79,7 @@ fn backed_up() -> impl Cloud + 'static {
             });
             answer
         };
-        request.uri().path().ends_with("/ongoing-action").then(|| answered.boxed())
+        request.uri().path().ends_with("/stop").then(|| answered.boxed())
     })
 }
 
@@ -94,7 +91,7 @@ fn refuse_cut(request: &Request<Bytes>) -> Option<Reply> { request.uri().path().
 #[case::shut_down_by_its_guest(Provider::Azure, azure(&["PowerState/stopped"]), server(WEB), Ok(Evidence::Off), 1)]
 #[case::hibernated(Provider::Azure, azure(&["PowerState/deallocated", "HibernationState/Hibernated"]), server(WEB), Ok(Evidence::Suspended), 0)]
 #[case::gone_from_the_account_it_was_recorded_in(Provider::Azure, Shelf::azure(|_| ()), ObjectReference { account: Some("prod".to_owned()), ..server(WEB) }, Ok(Evidence::Gone), 0)]
-#[case::absent_from_an_account_nobody_recorded(Provider::Azure, Shelf::azure(|_| ()), server(WEB), Err(Some(Refusal::Invalid(""))), 0)]
+#[case::absent_from_an_account_nobody_recorded(Provider::Azure, Shelf::azure(|_| ()), server(WEB), Err(Refusal::Invalid("")), 0)]
 #[case::whose_boot_disk_goes_with_the_power(
     Provider::Azure,
     Shelf::azure(|objects| {
@@ -102,12 +99,12 @@ fn refuse_cut(request: &Request<Bytes>) -> Option<Reply> { request.uri().path().
         powered(objects, &["PowerState/running"]);
     }),
     server(WEB),
-    ONLY_ITS_DELETION,
+    Err(Refusal::Unsupported("")),
     0
 )]
-#[case::of_another_owner(Provider::Azure, azure(&["PowerState/running"]), ObjectReference { owner: Some(Uuid::from_u128(8)), ..server(WEB) }, Err(Some(Refusal::Foreign)), 0)]
+#[case::of_another_owner(Provider::Azure, azure(&["PowerState/running"]), ObjectReference { owner: Some(Uuid::from_u128(8)), ..server(WEB) }, Err(Refusal::Foreign), 0)]
 #[case::renamed_and_off(Provider::Google, google("former", json!({ "status": "TERMINATED" })), server("web"), Ok(Evidence::Off), 0)]
-#[case::renamed_and_started_again(Provider::Google, google("former", json!({})), server("web"), Err(Some(Refusal::Replaced)), 0)]
+#[case::renamed_and_started_again(Provider::Google, google("former", json!({})), server("web"), Err(Refusal::Replaced), 0)]
 #[case::whose_group_starts_it_again(
     Provider::Google,
     google("web", json!({ "metadata": { "items": [{ "key": "created-by", "value": "projects/7/zones/us-central1-a/instanceGroupManagers/web" }] } })),
@@ -123,6 +120,7 @@ fn refuse_cut(request: &Request<Bytes>) -> Option<Reply> { request.uri().path().
     1,
     Ending::Deletion
 )]
+#[case::hibernated_at_ec2(Provider::Aws, ec2(json!({ "stateReason": { "code": "Client.UserInitiatedHibernate" } })), server("7000"), Ok(Evidence::Suspended), 0)]
 #[case::interrupted_by_its_owner(Provider::Aws, ec2(json!({ "instanceLifecycle": "spot" })), server("7000"), Ok(Evidence::Off), 0)]
 #[case::interrupted_until_there_is_capacity(Provider::Aws, ec2(json!({ "instanceLifecycle": "spot", "stateReason": { "code": "Server.SpotInstanceShutdown" } })), server("7000"), UNPROVEN, 0)]
 #[case::of_an_auto_scaling_group(
@@ -148,20 +146,16 @@ fn a_fence_ends_a_server_that_is_ours_and_calls_it_off_by_proof_alone(
     #[case] provider: Provider,
     #[case] cloud: impl Cloud + 'static,
     #[case] server: ObjectReference,
-    #[case] want: Result<Evidence, Option<Refusal>>,
+    #[case] want: Result<Evidence, Refusal>,
     #[case(opt)] written: Option<usize>,
     #[case(default(Ending::Cut))] ending: Ending,
 ) -> Outcome {
     online(cloud, async |internet| {
         let account = account(provider, internet).await?;
-        let evidence = match fence(&*account, &server, ending, Uuid::new_v4(), WITHIN).await {
-            Ok(halted) => Ok(halted.evidence),
-            Err(reason) if !reason.is_final() && matches!(reason.refusal(), Some(Refusal::State(_))) => UNPROVEN,
-            Err(reason) if let Some(refusal) = reason.refusal().filter(|_| reason.is_final()) => Err(Some(without_reason(refusal))),
-            Err(unexplained) => return Err(unexplained.into()),
-        };
-        let sent = internet.written();
-        assert_eq!((evidence, sent), (want, written.unwrap_or(sent)));
+        let fenced = fence(&*account, &server, ending, Uuid::new_v4(), WITHIN).await;
+        let evidence = fenced.as_ref().map(|halted| halted.evidence).map_err(|reason| (reason.refusal().as_ref().map(discriminant), reason.is_final()));
+        let (want, sent) = (want.map_err(|refusal| (Some(discriminant(&refusal)), !matches!(refusal, Refusal::State(_)))), internet.written());
+        assert_eq!((evidence, sent), (want, written.unwrap_or(sent)), "a server that is ours and unproven can still end, and every other refusal is final: {fenced:?}");
         Ok(())
     })
 }
@@ -212,7 +206,7 @@ fn an_instance_is_off_only_where_no_copy_of_it_can_go_on(
     });
     online(shelf, async |internet| {
         let machine = found::<Machine>(&*account(Provider::Incus, internet).await?, "web").await?;
-        assert_eq!((machine.observed.power, Halted::of(&machine, Timestamp::UNIX_EPOCH).map(|halted| halted.evidence)), (PowerState::Stopped, want), "{machine:?}");
+        assert_eq!((machine.observed.power, Halted::of(&machine).map(|halted| halted.evidence)), (PowerState::Stopped, want), "{machine:?}");
         Ok(())
     })
 }
@@ -223,7 +217,7 @@ fn a_suspended_server_of_google_proves_no_more_than_that_and_is_resumed_before_i
         let (account, web) = (account(Provider::Google, internet).await?, server("web"));
         let machines: &dyn Supplier<Machine> = &*account;
         let halted = fence(machines, &web, Ending::Cut, Uuid::new_v4(), WITHIN).await?;
-        let settled = machines.settle(&web, &Change::Power(Power::Off), Uuid::new_v4(), WITHIN).await?;
+        let settled = machines.change(&web, &Change::Power(Power::Off), Uuid::new_v4(), WITHIN).await?;
         assert_eq!((halted.evidence, settled.observed.power, internet.written()), (Evidence::Suspended, PowerState::Stopped, 2), "Google stops no server that is suspended");
         Ok(())
     })

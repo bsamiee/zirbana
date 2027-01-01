@@ -6,6 +6,7 @@ use azure_core::{base64, http::Url};
 use bytesize::GIB;
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join, join_all, join3};
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -14,7 +15,7 @@ use zirbana_accounts::azure::{DeleteOption, InterfaceSettings, NetworkProfile, P
 use zirbana_accounts::{Condition, Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Scope, Status, Submission};
 
 use self::interfaces::{Interfaces, check_interface, network};
-use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
+use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, MachineOrder, Power, PowerState, Request};
 use crate::accounts::{Compute, Suppliers};
 use crate::disks;
 use crate::hardware::azure::{ResourceSku, sku};
@@ -65,7 +66,7 @@ pub enum Image {
 impl Image {
     pub(crate) async fn boot(&self, subscription: &Subscription) -> Result<BootImage, ProviderError> {
         let read = async || {
-            let parts = self.parts(subscription).await?.into_iter().map(|part| (part.plan, part.os_disk_image.or_else(|| part.storage_profile?.disk)));
+            let parts = self.parts(subscription).await?.into_iter().map(|part| (part.plan, part.os_disk_image.or_else(|| part.storage_profile?.os_disk_image)));
             let (plans, disks): (Vec<_>, Vec<_>) = parts.unzip();
             let ImageDisk { bytes, gibibytes, kind } = disks.into_iter().flatten().next().unwrap_or_default();
             let gibibytes = gibibytes.or_else(|| Some(bytes? / GIB));
@@ -115,14 +116,9 @@ pub(crate) struct BootImage {
 struct ImageProperties {
     #[serde(alias = "purchasePlan")]
     plan: Option<Value>,
+    #[serde(alias = "osDisk")]
     os_disk_image: Option<ImageDisk>,
-    storage_profile: Option<ImageStorage>,
-}
-
-#[derive(Deserialize)]
-struct ImageStorage {
-    #[serde(rename = "osDisk", alias = "osDiskImage")]
-    disk: Option<ImageDisk>,
+    storage_profile: Option<Box<Self>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -165,9 +161,7 @@ impl VirtualMachine {
         })
     }
 
-    fn cards(&self) -> impl Iterator<Item = (&str, Option<&InterfaceSettings>)> {
-        self.network_profile.network_interfaces.iter().filter_map(|card| Some((card.id.as_deref()?, card.properties.as_ref())))
-    }
+    fn cards(&self) -> impl Iterator<Item = (&str, &InterfaceSettings)> { self.network_profile.network_interfaces.iter().filter_map(|card| Some((card.id.as_deref()?, &card.properties))) }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -205,7 +199,7 @@ pub(crate) struct InstanceView {
     pub hyper_v_generation: Option<String>,
     #[serde(default)]
     statuses: Vec<InstanceStatus>,
-    vm_agent: Option<Agent>,
+    vm_agent: Option<Box<Self>>,
     maintenance_redeploy_status: Option<Maintenance>,
 }
 
@@ -222,12 +216,6 @@ impl InstanceView {
 struct InstanceStatus {
     code: String,
     message: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Agent {
-    #[serde(default)]
-    statuses: Vec<InstanceStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -307,7 +295,7 @@ impl Kind<Subscription> for Machine {
             Condition::Pending | Condition::Leaving => provisioned,
         };
         let disks = machine.disks().collect();
-        let interfaces = machine.cards().map(|(id, settings)| NetworkInterface { id: id.to_owned(), primary: settings.is_some_and(|settings| settings.primary == Some(true)) }).collect::<Vec<_>>();
+        let interfaces = machine.cards().sorted_by_key(|(_, settings)| settings.primary != Some(true)).map(|(id, _)| id.to_owned()).collect::<Vec<_>>();
         let (public, private) = shared.interfaces.addresses(&interfaces)?;
         let is_ephemeral = machine.storage_profile.os_disk.diff_disk_settings.is_some();
         let HardwareProfile { size, details } = machine.hardware_profile;
@@ -327,65 +315,21 @@ impl Kind<Subscription> for Machine {
         Ok(Observation { name: label.or(observation.name), condition, ..observation })
     }
 
-    fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> {
-        network(request, Owner::NOBODY)?;
-        (!request.order.boot.kind.as_ref().is_some_and(DiskKind::has_rates))
-            .ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Azure creates a boot disk without IOPS or throughput of its own. Leave both out")))?;
-        request.order.size.name(PROVIDER).map(drop)
+    fn check(subscription: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> {
+        order(subscription, request, Owner::NOBODY, None).and(subscription.url(VIRTUAL_MACHINES, request.name)).map(drop)
     }
 
     async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, network) = (request.launch::<Launch>(PROVIDER)?, network(&request, owner)?);
-        let image = match &launch.image {
-            Image::Id(id) => match id.split('/').nth(1).unwrap_or_default().to_ascii_lowercase().as_str() {
-                "communitygalleries" => json!({ "communityGalleryImageId": id }),
-                "sharedgalleries" => json!({ "sharedGalleryImageId": id }),
-                _ => json!({ "id": id }),
-            },
-            Image::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
-        };
-        let security = launch.security.map(|security| match security {
-            Security::Standard => json!({ "securityType": "Standard" }),
-            Security::TrustedLaunch { secure_boot } => json!({ "securityType": "TrustedLaunch", "uefiSettings": { "secureBootEnabled": secure_boot, "vTpmEnabled": true } }),
-        });
-        let (joined, source) = join(check_interface(subscription, launch), launch.image.boot(subscription)).await;
-        joined?;
-        let body = json!({
-            "tags": { (Owner::KEY): owner, "Name": request.name },
-            "zones": subscription.zones(),
-            "plan": source?.plan,
-            "properties": {
-                "hardwareProfile": { "vmSize": request.order.size.name(PROVIDER)? },
-                "networkProfile": network,
-                "securityProfile": security,
-                "storageProfile": {
-                    "imageReference": image,
-                    "osDisk": {
-                        "name": Owner::name("boot", owner),
-                        "createOption": "FromImage",
-                        "deleteOption": "Detach",
-                        "diskSizeGB": request.order.boot.bytes.map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()?,
-                        "managedDisk": request.order.boot.kind.as_ref().map(|kind| json!({ "storageAccountType": kind.name })),
-                    }
-                },
-                "osProfile": {
-                    "computerName": Owner::name("vm", owner),
-                    "adminUsername": request.login.user,
-                    "customData": request.port.map(|port| base64::encode(format!("#!/bin/sh\n{}\n", ssh_port_script(port)))),
-                    "linuxConfiguration": {
-                        "disablePasswordAuthentication": true,
-                        "ssh": { "publicKeys": [{ "path": format!("/home/{}/.ssh/authorized_keys", request.login.user), "keyData": request.login.public }] }
-                    }
-                }
-            }
-        });
-        subscription.put::<Self>(&request, owner, body).await
+        let launch = request.launch::<Launch>(PROVIDER)?;
+        let (joined, image) = join(check_interface(subscription, launch), launch.image.boot(subscription)).await;
+        let order = joined.and(image).and_then(|image| order(subscription, &request, owner, image.plan.as_ref()))?;
+        subscription.put::<Self>(&request, owner, order).await
     }
 
     async fn mark(subscription: &Subscription, machine: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
         let (disks, interfaces) = join(disks::mark(subscription, machine, owner), Interfaces::of(subscription, machine)).await;
         let interfaces = interfaces?;
-        let connected = machine.observed.interfaces.iter().flat_map(|interface| interfaces.marked(&interface.id));
+        let connected = machine.observed.interfaces.iter().flat_map(|interface| interfaces.marked(interface));
         let own = connected.filter(|(.., mark)| machine.owner.as_ref() == Some(mark)).map(|(kind, id, _)| (kind, id));
         let parts = own.chain([(VIRTUAL_MACHINES, machine.identity.id.as_str())]);
         let mark = json!({ (Owner::KEY): owner });
@@ -402,7 +346,7 @@ impl Kind<Subscription> for Machine {
                     (Power::Off, _) => ("powerOff", &[]),
                     (Power::Cut, _) => ("deallocate", &[("forceDeallocate", "true")]),
                 };
-                let sent = subscription.act::<Self>(id, step, query, request, None).await;
+                let sent = subscription.act(VIRTUAL_MACHINES, id, step, query, request, None).await;
                 sent.map_err(|error| match (power, error.status()) {
                     (Power::Cut, Status::Conflict | Status::Locked) => PROVIDER.refuse(id, Refusal::State("Azure cuts no machine while another operation runs on it")),
                     _ => error,
@@ -426,7 +370,7 @@ impl Kind<Subscription> for Machine {
         let (exclusive, interfaces, current) = join3(disks::check_exclusive(subscription, machine, None), Interfaces::of(subscription, machine), with_disks(subscription, machine)).await;
         exclusive?;
         let (interfaces, current) = (interfaces?, current?);
-        let deleted = current.cards().filter(|(_, settings)| settings.is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete)));
+        let deleted = current.cards().filter(|(_, settings)| settings.delete_option == Some(DeleteOption::Delete));
         let foreign = deleted.flat_map(|(card, _)| interfaces.marked(card)).find(|(.., mark)| machine.owner.as_ref() != Some(mark));
         foreign.map_or(Ok(()), |(_, id, _)| Err(PROVIDER.refuse(id, Refusal::Foreign)))
     }
@@ -449,13 +393,61 @@ impl Compute for Subscription {
             (Some("Unavailable"), Some("VM Initiated")) => (Health::Undetermined, Some(impaired())),
             (Some(_), _) => (Health::Undetermined, None),
         };
-        let agent = vm_agent.map(|agent| agent.statuses.iter().any(|status| status.code == "ProvisioningState/succeeded"));
+        let agent = vm_agent.map(|agent| agent.has("ProvisioningState/succeeded"));
         let guest = crash.unwrap_or_else(|| agent.map_or(Health::Unreported, |has_started| if has_started { Health::Healthy } else { Health::Undetermined }));
         let planned = maintenance_redeploy_status.filter(|maintenance| maintenance.starts.is_some());
         let planned = planned.map(|Maintenance { starts, ends, message }| Event { kind: EventKind::Reboot, description: message, starts, ends, .. });
         let degraded = (state.as_deref() == Some("Degraded")).then(|| Event { kind: EventKind::Degradation, description: summary.clone(), starts: since, .. });
         Ok(Report { host, guest, events: Some(planned.into_iter().chain(degraded).collect()), .. })
     }
+}
+
+fn order(subscription: &Subscription, request: &Request<'_>, owner: Uuid, plan: Option<&Value>) -> Result<Value, ProviderError> {
+    const RATES: Refusal = Refusal::Unsupported("Azure creates a boot disk without IOPS or throughput of its own. Leave both out");
+    let (Launch { image, security, .. }, MachineOrder { size, boot, .. }, login) = (request.launch::<Launch>(PROVIDER)?, request.order, request.login);
+    (!boot.kind.as_ref().is_some_and(DiskKind::has_rates)).ok_or_else(|| PROVIDER.refuse(request.name, RATES))?;
+    request.require_unprivileged(PROVIDER)?;
+    let image = match image {
+        Image::Id(id) => match id.split('/').nth(1).unwrap_or_default().to_ascii_lowercase().as_str() {
+            "communitygalleries" => json!({ "communityGalleryImageId": id }),
+            "sharedgalleries" => json!({ "sharedGalleryImageId": id }),
+            _ => json!({ "id": id }),
+        },
+        Image::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
+    };
+    let security = security.map(|security| match security {
+        Security::Standard => json!({ "securityType": "Standard" }),
+        Security::TrustedLaunch { secure_boot } => json!({ "securityType": "TrustedLaunch", "uefiSettings": { "secureBootEnabled": secure_boot, "vTpmEnabled": true } }),
+    });
+    Ok(json!({
+        "tags": { (Owner::KEY): owner, "Name": request.name },
+        "zones": subscription.zones(),
+        "plan": plan,
+        "properties": {
+            "hardwareProfile": { "vmSize": size.name(PROVIDER)? },
+            "networkProfile": network(request, owner)?,
+            "securityProfile": security,
+            "storageProfile": {
+                "imageReference": image,
+                "osDisk": {
+                    "name": Owner::name("boot", owner),
+                    "createOption": "FromImage",
+                    "deleteOption": "Detach",
+                    "diskSizeGB": boot.bytes.map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()?,
+                    "managedDisk": boot.kind.as_ref().map(|kind| json!({ "storageAccountType": kind.name })),
+                }
+            },
+            "osProfile": {
+                "computerName": Owner::name("vm", owner),
+                "adminUsername": login.user,
+                "customData": request.port.map(|port| base64::encode(format!("#!/bin/sh\n{}\n", ssh_port_script(port)))),
+                "linuxConfiguration": {
+                    "disablePasswordAuthentication": true,
+                    "ssh": { "publicKeys": [{ "path": format!("/home/{}/.ssh/authorized_keys", login.user), "keyData": login.public }] }
+                }
+            }
+        }
+    }))
 }
 
 async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {

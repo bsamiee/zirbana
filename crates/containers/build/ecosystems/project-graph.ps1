@@ -93,5 +93,7 @@ $builds = $instances.Where({ $_.GetPropertyValue('TargetFramework') })
     extensions    = @(ConvertTo-RepositoryPath (Get-Folders $builds 'MSBuildProjectExtensionsPath'))
     intermediates = @(ConvertTo-RepositoryPath (Get-Folders $builds 'IntermediateOutputPath'))
     aot           = $entry.GetPropertyValue('PublishAot') -eq 'true'
-    runtime       = @{ folder = $installation; framework = $framework; supported = Test-Path "$installation/shared/Microsoft.NETCore.App/$framework.*" }
+    framework     = $framework
+    installation  = $installation
+    runs          = Test-Path "$installation/shared/Microsoft.NETCore.App/$framework.*"
 } | ConvertTo-Json -Compress

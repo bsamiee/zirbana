@@ -116,7 +116,7 @@ async fn network_membership_includes_created_containers_and_excludes_other_netwo
     let routes = answers.into_iter().fold(Router::new(), |routes, (path, answer)| routes.route(&format!("/{{version}}{path}"), get(async move || Json(answer))));
     let served = daemon(routes)?;
     let observed = served.docker.project(&project, NonZero::<usize>::MIN).observe().await?;
-    let members = observed.networks.iter().flat_map(|network| observed.members(network).map(|(id, _)| id)).collect::<BTreeSet<_>>();
+    let members = observed.networks.iter().flat_map(|network| observed.members(network)).collect::<BTreeSet<_>>();
     assert_eq!(members, BTreeSet::from(["created", "web"]));
     Ok(())
 }

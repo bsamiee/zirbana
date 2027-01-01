@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
-use object_store::{UpdateVersion, path::Path};
+use object_store::{Error, UpdateVersion, path::Path};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ use crate::errors::StateFailure;
 use crate::head::Head;
 use crate::partition::{CLAIMS, Partition};
 use crate::scope::Scope;
-use crate::store::{Since, Store};
+use crate::store::Store;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -78,9 +78,9 @@ impl Partition {
 
     async fn version(&self, scope: &Scope, known: Option<&Version>) -> Result<Version, StateFailure> {
         let (object, known) = (self.head(), known.and_then(|known| known.head.as_ref()));
-        let head = match self.store.read_since(object.path(), known.map(|(version, _)| version)).await? {
-            Since::Unchanged => known.cloned(),
-            Since::Changed(stored) => stored.map(|stored| object.decode(&stored.bytes).map(|head| (stored.version, Arc::new(head)))).transpose()?.filter(|(_, head)| !head.is_removed()),
+        let head = match self.store.read_since(object.path(), known.map(|(version, _)| version)).await {
+            Err(Error::NotModified { .. }) => known.cloned(),
+            stored => stored?.map(|stored| object.decode(&stored.bytes).map(|head| (stored.version, Arc::new(head)))).transpose()?.filter(|(_, head)| !head.is_removed()),
         };
         let claims = head.iter().flat_map(|(_, head)| head.rivals(scope)).map(|(record, _)| record.id).collect::<Vec<_>>();
         let listed = if claims.is_empty() { Vec::new() } else { self.store.list(&self.folder(CLAIMS)).await? };

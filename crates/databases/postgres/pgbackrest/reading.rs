@@ -5,8 +5,9 @@ use futures::future::join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use itertools::{Itertools, chain};
 use jiff::{SignedDuration, Timestamp};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Deserializer;
+use serde_with::{Map, Same, de::DeserializeAsWrap};
 
 use super::archive::{Archive, BackupKind, BaseBackup, Cluster, Segment, Timeline, Writer};
 use super::{ArchiveError, Recovery, Stanza};
@@ -25,9 +26,9 @@ pub struct Reader<'run, Run> {
 }
 
 impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Reader<'_, Run> {
-    pub async fn archive(&self, known: &Archive, writer: Option<Writer>) -> Result<Archive, PostgresError> {
+    pub async fn archive(&self, known: Option<&Archive>, writer: Option<Writer>) -> Result<Archive, PostgresError> {
         let listing = self.clusters().await?.into_iter().map(async |cluster| {
-            let known = known.clusters.iter().find(|known| (known.system, &known.id) == (cluster.system, &cluster.id));
+            let known = known.and_then(|known| known.clusters.iter().find(|known| (known.system, &known.id) == (cluster.system, &cluster.id)));
             Ok::<_, PostgresError>(Cluster { timelines: self.timelines_of(&cluster, known).await?, ..cluster })
         });
         let listed = Archive { clusters: join_all(listing).await.into_iter().collect::<Result<_, _>>()?, writer };
@@ -51,7 +52,7 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
             return Ok(recovery.clone());
         }
         let refused = |reason: fmt::Arguments<'_>| PostgresError::refused(self.stanza, format_args!("no longer has base backup {label}, and {reason}"));
-        let other = target.resolve(&self.archive(&Archive::default(), None).await?).map_err(|unreached| refused(format_args!("{unreached}")))?;
+        let other = target.resolve(&self.archive(None, None).await?).map_err(|unreached| refused(format_args!("{unreached}")))?;
         let is_same_line = (other.timeline(), other.backup().position.system) == (recovery.timeline(), position.system);
         let is_followed = is_same_line.ok_or_else(|| refused(format_args!("another one leads to {target} along timeline {} alone. Resolve the target again", other.timeline())));
         is_followed.map(|()| other)
@@ -117,8 +118,8 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
 
     async fn names(&self, arguments: &[&str]) -> Result<Vec<String>, PostgresError> {
         let listed = self.pgbackrest("repo-ls", &[&["--output=json"], arguments].concat()).await?;
-        let listed = PostgresError::decode::<BTreeMap<String, StoredEntry>>("pgbackrest repo-ls", Deserializer::from_slice(&listed))?;
-        Ok(listed.into_keys().filter_map(|path| Some(path.rsplit('/').next()?.to_owned())).collect())
+        let listed = PostgresError::decode::<DeserializeAsWrap<Vec<(String, IgnoredAny)>, Map<Same, Same>>>("pgbackrest repo-ls", Deserializer::from_slice(&listed))?;
+        Ok(listed.into_inner().iter().filter_map(|(path, _)| Some(path.rsplit('/').next()?.to_owned())).collect())
     }
 
     async fn dated(&self, cluster: &Cluster, writer: Option<Writer>) -> Result<Cluster, PostgresError> {
@@ -159,11 +160,12 @@ zstd --decompress --force --quiet --stdout "$staged/stored" >"$staged/$2"
     }
 
     async fn described(&self, arguments: &[&str]) -> Result<Option<Description>, PostgresError> {
+        const FAILED: u32 = 99;
         let described = self.pgbackrest("info", &[&["--output=json"], arguments].concat()).await?;
         let described = PostgresError::decode::<Vec<Description>>("pgbackrest info", Deserializer::from_slice(&described))?.into_iter().next();
-        let failed = described.iter().flat_map(|described| &described.repo).find(|repository| repository.status.code == Status::FAILED);
-        let failed = failed.map(|repository| ArchiveError::new(self.stanza, "info", None, repository.status.message.clone()));
-        failed.map_or(Ok(described), |failed| Err(failed.into()))
+        let failed = described.iter().flat_map(|described| &described.repo).find(|repository| repository.status.code == FAILED);
+        failed.map_or(Ok(()), |repository| Err(ArchiveError::new(self.stanza, "info", None, repository.status.message.clone())))?;
+        Ok(described)
     }
 }
 
@@ -212,10 +214,6 @@ struct Status {
     message: String,
 }
 
-impl Status {
-    const FAILED: u32 = 99;
-}
-
 #[derive(Deserialize)]
 struct StoredBackup {
     label: String,
@@ -229,7 +227,7 @@ struct StoredBackup {
     #[serde(default)]
     error: bool,
     #[serde(default)]
-    annotation: Annotation,
+    annotation: BTreeMap<String, String>,
     #[serde(default, rename = "database-ref")]
     databases: Vec<NamedObject>,
     tablespace: Option<Vec<NamedObject>>,
@@ -237,8 +235,8 @@ struct StoredBackup {
 
 impl StoredBackup {
     fn of(self, system: u64) -> BaseBackup {
-        let Self { label, kind, archive, lsn, timestamp, info, error, annotation, .. } = self;
-        let settings = annotation.settings.map(|settings| PostgresError::decode::<BTreeMap<String, String>>("settings of a base backup", Deserializer::from_str(&settings))).transpose();
+        let Self { label, kind, archive, lsn, timestamp, info, error, mut annotation, .. } = self;
+        let settings = annotation.remove("settings").map(|settings| PostgresError::decode::<BTreeMap<String, String>>("settings of a base backup", Deserializer::from_str(&settings))).transpose();
         let is_damaged = error || settings.is_err();
         BaseBackup {
             label,
@@ -250,17 +248,11 @@ impl StoredBackup {
             completed: timestamp.stop.0.saturating_add(SignedDuration::from_secs(1)).unwrap_or(Timestamp::MAX),
             bytes: info.size,
             stored_bytes: info.repository.delta,
-            image: annotation.image,
+            image: annotation.remove("image"),
             settings: settings.ok().flatten().unwrap_or_default(),
             is_damaged,
         }
     }
-}
-
-#[derive(Default, Deserialize)]
-struct Annotation {
-    image: Option<String>,
-    settings: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -278,15 +270,6 @@ struct BackupSize {
 #[derive(Deserialize)]
 struct StoredSize {
     delta: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum StoredEntry {
-    File,
-    Link,
-    Path,
-    Special,
 }
 
 #[derive(Clone, Copy, Deserialize)]

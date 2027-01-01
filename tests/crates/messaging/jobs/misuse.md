@@ -47,10 +47,10 @@ async fn remind(mut delivery: Delivery<'_>, paid: impl Future<Output = ()>) -> R
 After a completion in a transaction, the job is over:
 
 ```compile_fail,E0382
-# use zirbana_jobs::{Delivery, StepError};
-async fn receive(mut delivery: Delivery<'_>) -> Result<(), StepError<sqlx::Error>> {
-    delivery.complete_in_transaction(async |_| Ok::<_, sqlx::Error>(())).await?;
-    delivery.step("mail", async |_| Ok::<_, sqlx::Error>(())).await
+# use zirbana_jobs::{Delivery, JobsError};
+async fn receive(mut delivery: Delivery<'_>) -> Result<(), JobsError> {
+    delivery.complete_in_transaction(async |_| Ok::<_, JobsError>(())).await?;
+    delivery.step("mail", async |_| Ok::<_, JobsError>(())).await
 }
 ```
 
@@ -60,8 +60,8 @@ Effects cannot suspend the job around them, as their own result would be lost:
 
 ```compile_fail,E0505
 # use core::time::Duration;
-# use zirbana_jobs::{Delivery, JobsError, StepError};
-async fn charge(mut delivery: Delivery<'_>) -> Result<(), StepError<JobsError>> {
+# use zirbana_jobs::{Delivery, JobsError};
+async fn charge(mut delivery: Delivery<'_>) -> Result<(), JobsError> {
     let charge = delivery.step("charge", async |_| {
         drop(delivery.sleep(Duration::from_secs(1)).await);
         Ok::<_, JobsError>(())
@@ -73,8 +73,8 @@ async fn charge(mut delivery: Delivery<'_>) -> Result<(), StepError<JobsError>> 
 Calls to a supplier cannot start steps:
 
 ```compile_fail,E0499
-# use zirbana_jobs::{Delivery, EffectOutcome, JobsError, StepError};
-async fn charge(mut delivery: Delivery<'_>) -> Result<(), StepError<JobsError>> {
+# use zirbana_jobs::{Delivery, EffectOutcome, JobsError};
+async fn charge(mut delivery: Delivery<'_>) -> Result<(), JobsError> {
     let lookup = async |_, _: Option<&str>| Ok::<_, JobsError>(None);
     let charge = delivery.step_external("charge", lookup, async |_| {
         delivery.step("label", async |_| Ok::<_, JobsError>(())).await?;

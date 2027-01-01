@@ -20,11 +20,6 @@ const UNTAGGED_VARIANT: &str = "    #[serde(untagged)]\n";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Spelled {
-    boxed: String,
-    plain: String,
-}
-
 struct Module<'types> {
     types: &'types Types,
     messages: BTreeSet<&'types str>,
@@ -56,14 +51,18 @@ impl<'types> Module<'types> {
         written.chain(&self.types.roots)
     }
 
-    fn contained(&self, owner: &str, annotation: &Type) -> String {
-        let is_holder = |name: &str| name <= owner && has_path_connecting(&self.contents, name, owner, None);
-        annotation.render(&|shape| spelled(shape, is_holder)).boxed
+    fn contained(&self, owner: &str, content: &Type) -> String {
+        match &content.0 {
+            Shape::Named(name) if name.as_str() <= owner && has_path_connecting(&self.contents, name.as_str(), owner, None) => format!("Box<{name}>"),
+            Shape::Nullable(value) => format!("Option<{}>", self.contained(owner, value)),
+            Shape::Tuple { items, .. } => tuple(items.iter().map(|item| self.contained(owner, item))),
+            _ => annotation(content),
+        }
     }
 
     // --- [DECLARATIONS]
 
-    fn declaration(&self, name: &str, Declaration { description, body, .. }: &'types Declaration) -> Option<String> {
+    fn declaration(&self, name: &str, Declaration { description, body }: &'types Declaration) -> Option<String> {
         let is_variant = self.types.union_of(name).is_some_and(|(_, union)| union.reading == Reading::Key);
         let declared = match body {
             Body::Record { .. } | Body::Words { .. } if is_variant => return None,
@@ -107,7 +106,7 @@ impl<'types> Module<'types> {
         let (head, reader) = match reading {
             Reading::Tag(key) => (format!("{}#[serde(tag = {key:?})]\n", Self::DERIVE), String::new()),
             Reading::Key => return format!("{}pub enum {name} {{\n{}}}\n", Self::DERIVE, self.external(name, cases).into_iter().chain(other).format("")),
-            Reading::Type | Reading::Trial => (format!("{}#[serde(untagged)]\n", Self::DERIVE), String::new()),
+            Reading::Trial => (format!("{}#[serde(untagged)]\n", Self::DERIVE), String::new()),
             Reading::Mark => ("#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n#[serde(untagged)]\n".to_owned(), format!("\n{}", reader(name, iter::zip(cases, &names), *is_open))),
         };
         format!("{head}pub enum {name} {{\n{}}}\n{reader}", variants.chain(other).format(""))
@@ -116,7 +115,7 @@ impl<'types> Module<'types> {
     fn external(&self, name: &str, cases: &[Case]) -> Vec<String> {
         let words = cases.iter().flat_map(|case| match &case.annotation.0 {
             Shape::Word { word, .. } => vec![(&word.text, None, word.description.as_deref())],
-            Shape::Named(declared) => self.types.declarations.get(declared).map_or_default(|Declaration { description, body, .. }| match body {
+            Shape::Named(declared) => self.types.declarations.get(declared).map_or_default(|Declaration { description, body }| match body {
                 Body::Record { fields, .. } => fields.iter().map(|field| (&field.key, Some(&field.annotation), description.as_deref())).collect_vec(),
                 Body::Words { words, .. } => words.iter().map(|word| (&word.text, None, word.description.as_deref())).collect_vec(),
                 Body::Union(_) | Body::Alias(_) | Body::Recursive(_) => Vec::new(),
@@ -205,7 +204,21 @@ fn literal(value: &Value) -> String {
 
 // --- [ANNOTATIONS]
 
-pub fn annotation(annotation: &Type) -> String { annotation.render(&|shape| spelled(shape, |_| false)).plain }
+pub fn annotation(annotation: &Type) -> String {
+    annotation.render(&|shape| match shape {
+        Shape::Any => JSON.to_owned(),
+        Shape::Scalar(scalar) => scalar_name(scalar).to_owned(),
+        Shape::Formatted(_) => "String".to_owned(),
+        Shape::Constants(values) => scalar_name(constant_type(&values)).to_owned(),
+        Shape::Word { name, .. } | Shape::Named(name) => name,
+        Shape::List { item, .. } | Shape::OneOrMany(item) => format!("Vec<{item}>"),
+        Shape::Map { names, values } => format!("std::collections::BTreeMap<{}, {values}>", names.as_deref().unwrap_or("String")),
+        Shape::Tuple { items, .. } => tuple(items),
+        Shape::Nullable(value) => format!("Option<{value}>"),
+        Shape::Applied { name, argument } => format!("{name}<{argument}>"),
+        Shape::Parameter => "T".to_owned(),
+    })
+}
 
 pub(crate) fn scalar_name(scalar: Scalar) -> &'static str {
     match scalar {
@@ -217,26 +230,7 @@ pub(crate) fn scalar_name(scalar: Scalar) -> &'static str {
     }
 }
 
-fn spelled(shape: Shape<Spelled>, is_holder: impl Fn(&str) -> bool) -> Spelled {
-    let alike = |plain: String| Spelled { boxed: plain.clone(), plain };
-    match shape {
-        Shape::Any => alike(JSON.to_owned()),
-        Shape::Scalar(scalar) => alike(scalar_name(scalar).to_owned()),
-        Shape::Formatted(_) => alike("String".to_owned()),
-        Shape::Constants(values) => alike(scalar_name(constant_type(&values)).to_owned()),
-        Shape::Named(name) if is_holder(&name) => Spelled { boxed: format!("Box<{name}>"), plain: name },
-        Shape::Word { name, .. } | Shape::Named(name) => alike(name),
-        Shape::List { item, .. } | Shape::OneOrMany(item) => alike(format!("Vec<{}>", item.plain)),
-        Shape::Map { names, values } => alike(format!("std::collections::BTreeMap<{}, {}>", names.as_deref().unwrap_or("String"), values.plain)),
-        Shape::Tuple { items, .. } => {
-            let [boxed, plain] = [|item: &Spelled| format!("{},", item.boxed), |item: &Spelled| format!("{},", item.plain)].map(|part| format!("({})", items.iter().map(part).join(" ")));
-            Spelled { boxed, plain }
-        }
-        Shape::Nullable(Spelled { boxed, plain }) => Spelled { boxed: format!("Option<{boxed}>"), plain: format!("Option<{plain}>") },
-        Shape::Applied { name, argument } => alike(format!("{name}<{}>", argument.plain)),
-        Shape::Parameter => alike("T".to_owned()),
-    }
-}
+fn tuple(items: impl IntoIterator<Item = String>) -> String { format!("({})", items.into_iter().map(|item| format!("{item},")).join(" ")) }
 
 fn contents(annotation: &Type) -> Vec<&str> {
     match &annotation.0 {

@@ -13,7 +13,7 @@ use zirbana_state::Readers;
 
 use super::{choice, operations};
 use crate::DeploymentError;
-use crate::inspection::{Adoption, Certificates, ClaimRemoval, Decision, History, Inspection, Recovery, Requests, Rewritten};
+use crate::inspection::{Adoption, Certificates, ClaimRemoval, Decision, History, Inspection, Recovery, Rewritten};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -78,7 +78,7 @@ operations! {
     state repair: Change Repair(environment) {
         #[arg(long, help = "Limit recovery to this machine, such as machine:web-1, and its assigned operations")]
         machine: Option<Id<{ Kind::Machine }>>,
-    } = |operator| operator.settle(machine.map_or(Requests::All, Requests::Machine)) => Recovery: Recovery::into_failures,
+    } = |operator| operator.settle(machine.as_ref()) => Recovery: Recovery::into_failures,
         "Settle interrupted operations from their recorded and native evidence";
 
     state settle: Change Settle(environment) {
@@ -86,7 +86,7 @@ operations! {
         request: Uuid,
         #[command(flatten)]
         decision: Decision,
-    } = |operator| operator.settle(Requests::One { request, decision }) => Recovery: Recovery::into_failures, "Decide a request with a lost reply after looking at its supplier";
+    } = |operator| operator.settle_request(request, decision) => Recovery: Recovery::into_failures, "Decide a request with a lost reply after looking at its supplier";
 
     state adopt: Change Adopt(environment) {
         #[arg(help = "The declared machine to adopt, such as machine:web-1")]

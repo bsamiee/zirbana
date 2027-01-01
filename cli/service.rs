@@ -8,8 +8,10 @@ use jiff::SignedDuration;
 use rustix::process::setsid;
 use tokio::signal::unix::SignalKind;
 use uuid::Uuid;
-use zirbana::app::process::{Probed, Ready};
-use zirbana_deployment::controller::{self, worker};
+use zirbana::app::process::Probe;
+use zirbana::decoding::read;
+use zirbana::quantities;
+use zirbana_deployment::controller::{self, duties};
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::definition::target::Target;
 use zirbana_deployment::development::fixtures::holder;
@@ -22,7 +24,7 @@ use zirbana_deployment::requests::releases::Apply;
 use zirbana_deployment::state::checkouts::CheckoutDocker;
 use zirbana_deployment::{Classified, Context, DeploymentError, FailureClass, during};
 use zirbana_jobs::bindings::{ServeError, Source, serve};
-use zirbana_leases::{Refusal, server::report_failure};
+use zirbana_leases::{Refusal, server};
 use zirbana_service_manager::supervision::Stop;
 use zirbana_terminal::program::Runtime;
 use zirbana_terminal::signals::Signals;
@@ -57,8 +59,10 @@ pub(crate) enum ServiceCommand {
     Ready {
         #[arg(help = "The service's name in its manager")]
         name: String,
-        #[arg(help = "The daemon's `keep.ready` as JSON")]
-        ready: Probed<Ready>,
+        #[arg(value_parser = |probe: &str| read::<Probe>(probe.as_bytes()), help = "The daemon's `keep.ready` as JSON")]
+        probe: Probe,
+        #[arg(help = "The daemon's `keep.startTimeout`")]
+        within: quantities::Duration,
     },
     #[command(about = "Do the work of one service the engine installed")]
     Maintain {
@@ -97,22 +101,25 @@ impl ServiceCommand {
         blocked(runtime, async {
             match self {
                 Self::Leases { docker_socket, daemon, grace, idle, reaper } => {
-                    let prepare = || {
+                    let (home, engine);
+                    let prepared = try bikeshed Result<_, DeploymentError> {
                         setsid().map_err(io::Error::from).map_err(during("detach the process from its terminal"))?;
                         raise_file_limit()?;
-                        Ok::<_, DeploymentError>((project.home()?, current_engine()?, Signals::listen([SignalKind::terminate(), SignalKind::hangup()])?))
+                        (home, engine) = (project.home()?, current_engine()?);
+                        let process = SessionProcess::new(&home, &engine, CheckoutDocker { daemon, socket: docker_socket }).map_err(during("find the session process of this home"))?;
+                        (process, Signals::listen([SignalKind::terminate(), SignalKind::hangup()])?)
                     };
-                    let (home, engine, stopped) = prepare().inspect_err(report_startup_failure)?;
-                    let process = SessionProcess::new(&home, &engine, CheckoutDocker { daemon, socket: docker_socket })
-                        .map_err(during("find the session process of this home"))
-                        .inspect_err(report_startup_failure)?;
+                    let (process, stopped) = prepared.inspect_err(|error| {
+                        let reported = server::report(io::stdout(), Err(Refusal::internal(error)));
+                        reported.unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure"));
+                    })?;
                     let reaper = reaper.then_some(Duration::from_secs(10));
                     Box::pin(process.serve(grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(drop))).await?;
                 }
                 Self::Hold => {
                     let _interrupts = Signals::listen([SignalKind::interrupt()])?;
                     let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
-                    Box::pin(holder::serve(&Run::new("hold", project.started), &project.host().await?, streams)).await?;
+                    Box::pin(holder::serve(&Run::new("hold").since(project.started), &project.host().await?, streams)).await?;
                 }
                 Self::Work => {
                     let stopped = Signals::listen([SignalKind::interrupt(), SignalKind::terminate()])?;
@@ -126,10 +133,10 @@ impl ServiceCommand {
                         DeploymentError::reported(class, error)
                     })?;
                 }
-                Self::Ready { name, ready } => wait_ready(&name, &ready).await?,
+                Self::Ready { name, probe, within } => wait_ready(&name, &probe, within.into()).await?,
                 Self::Maintain { duty, settings } => {
                     let mut print = |result: &dyn Display| print_result(format_args!("{result}"));
-                    Box::pin(worker::maintain(&project.run("maintain")?, &duty, &settings, &mut print)).await?;
+                    Box::pin(duties::maintain(&project.run("maintain")?, &duty, &settings, &mut print)).await?;
                 }
                 Self::Controller { configuration, prove: true } => Box::pin(controller::prove(&project.run("controller")?, &project.host().await?, &configuration)).await?,
                 Self::Controller { configuration, prove: false } => {
@@ -159,7 +166,3 @@ impl ServiceCommand {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn raise_file_limit() -> Result<(), DeploymentError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(during("raise the open-file limit")) }
-
-fn report_startup_failure(error: &DeploymentError) {
-    report_failure(io::stdout(), Refusal::internal(error)).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure"));
-}

@@ -5,7 +5,7 @@ use std::{io, path::Path};
 
 use futures::future::join_all;
 use futures::{StreamExt, stream};
-use itertools::{Itertools, chain};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use sqlx::{PgConnection, types::Json};
@@ -13,15 +13,15 @@ use uuid::Uuid;
 use zirbana_registry::PinnedImage;
 
 use super::volume::{Current, DataVolume, data_directory, parent};
-use super::{IsolatedServer, RecoveryEnd, Replay};
+use super::{IsolatedServer, RecoveryEnd};
 use crate::docker::archiving::{Program, Source};
 use crate::docker::containers::{Storage, VOLUME};
-use crate::docker::programs::{OfflineServer, Session};
+use crate::docker::programs::Session;
 use crate::docker::{Configuration, Container, Instance, answering, logins::RestoredLogins};
 use crate::errors::PostgresError;
 use crate::pgbackrest::{Archiving, BackupKind, BaseBackup, Recovery, StanzaLock};
 use crate::roles::ValidLogins;
-use crate::server::{identifier, literal};
+use crate::server::{execute, identifier, literal};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -65,21 +65,21 @@ pub enum SuccessorProgress {
 }
 
 impl SuccessorProgress {
-    pub const fn end(&self) -> Option<RecoveryEnd> {
+    const fn end(&self) -> Option<RecoveryEnd> {
         match self {
             Self::Unfinished => None,
             Self::Recovered { end, .. } | Self::Ready(RecoveredServer { end, .. }) | Self::Serving(RecoveredServer { end, .. }) => Some(*end),
         }
     }
 
-    pub const fn is_serving(&self) -> bool { matches!(self, Self::Serving(_)) }
+    const fn is_serving(&self) -> bool { matches!(self, Self::Serving(_)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessorRecord {
     pub successor: Successor,
-    pub progress: SuccessorProgress,
-    ends_source: bool,
+    pub progress: SuccessorProgress = SuccessorProgress::Unfinished,
+    ends_source: bool = false,
 }
 
 impl SuccessorRecord {
@@ -94,13 +94,12 @@ impl SuccessorRecord {
         let is_running = current.is_some_and(|current| current.is_running);
         let progress = match self.progress.clone() {
             SuccessorProgress::Ready(server) if current.is_some_and(|current| current.directory == self.successor.directory()) => SuccessorProgress::Serving(server),
+            SuccessorProgress::Ready(RecoveredServer { end, .. }) | SuccessorProgress::Recovered { end, .. } if is_running => SuccessorProgress::Recovered { end, logins: None },
             SuccessorProgress::Ready(server) => {
-                let written = session.run("sh", &["-ec", WRITTEN, "sh", &self.successor.former, &self.successor.record_path()], None).await?;
-                let logins = (!is_running).then_some(server.logins.clone());
-                if !is_running && written.is_empty() { SuccessorProgress::Ready(server) } else { SuccessorProgress::Recovered { end: server.end, logins } }
+                let written = session.script(WRITTEN, &[&self.successor.former, &self.successor.record_path()]).await?;
+                if written.is_empty() { SuccessorProgress::Ready(server) } else { SuccessorProgress::Recovered { end: server.end, logins: Some(server.logins) } }
             }
-            SuccessorProgress::Recovered { end, logins } => SuccessorProgress::Recovered { end, logins: logins.filter(|_| !is_running) },
-            progress @ (SuccessorProgress::Unfinished | SuccessorProgress::Serving(_)) => progress,
+            progress @ (SuccessorProgress::Unfinished | SuccessorProgress::Recovered { .. } | SuccessorProgress::Serving(_)) => progress,
         };
         if progress == self.progress { Ok(self) } else { Self { progress, ..self }.keep(session).await }
     }
@@ -116,9 +115,8 @@ struct Observed<'run> {
 impl<'run> Observed<'run> {
     async fn of(volume: &DataVolume, session: Session<'run>, folder: &str) -> Result<Self, PostgresError> {
         const LIST: &str = r#"[ ! -d "$1" ] || find "$1" -mindepth 1 -maxdepth 1 \( -type d -printf '%p\n' -o -name '*.json' -exec cat {} \; \)"#;
-        let listed = session.run("sh", &["-ec", LIST, "sh", folder], None).await?;
+        let listed = session.script(LIST, &[folder]).await?;
         let (current, runs) = (volume.current().await?, volume.runs().await?);
-        let listed = String::from_utf8_lossy(&listed);
         let (records, folders): (Vec<&str>, Vec<&str>) = listed.lines().partition(|line| line.starts_with('{'));
         let settling =
             records.into_iter().map(async |record| PostgresError::decode::<SuccessorRecord>("record of a recovery", Deserializer::from_str(record))?.settle(session, current.as_ref()).await);
@@ -127,7 +125,7 @@ impl<'run> Observed<'run> {
         session.run("rm", &[&["-rf", "--"], &*abandoned].concat(), None).await?;
         let replaced = records.iter().filter(|record| record.progress.is_serving()).map(|record| record.successor.former.as_str());
         let replaced = replaced.filter(|former| !runs.contains_key(*former) && current.as_ref().is_none_or(|current| current.directory != *former));
-        session.run("sh", &chain!(["-ec", RETIRE, "sh"], replaced).collect_vec(), None).await?;
+        session.script(RETIRE, &replaced.collect_vec()).await?;
         Ok(Self { session, current, folders: folders.into_iter().map(str::to_owned).collect(), records })
     }
 
@@ -158,12 +156,12 @@ impl Successor {
     pub const fn recovery(&self) -> &Recovery { &self.recovery }
 
     pub async fn run(&self, server: &Instance<'_>, configuration: &Configuration, logins: &ValidLogins<'_>, lock: &impl StanzaLock) -> Result<RecoveredServer, PostgresError> {
-        let archiving = configuration.archiving.as_ref().ok_or_else(|| self.refused("has no archive to come from"))?;
-        (configuration.storage == Storage::Durable).ok_or_else(|| self.refused("needs a server that keeps its data on a volume"))?;
-        self.stage(server, archiving).await?;
-        let recovered = self.prepare(server, archiving, logins, UnarchivedWal::Refuse).await?;
+        let is_archived = configuration.storage == Storage::Durable && configuration.archiving.is_some();
+        is_archived.ok_or_else(|| self.refused("needs a server that keeps its data on a volume and archives them"))?;
+        self.stage(server, lock.archiving()).await?;
+        let recovered = self.prepare(server, lock.archiving(), logins, UnarchivedWal::Refuse).await?;
         self.install(server, async |successor: &Instance<'_>| successor.run(configuration).await.map(drop)).await?;
-        self.archive(server, archiving, lock).await.map(|()| recovered)
+        self.archive(server, lock).await.map(|()| recovered)
     }
 
     fn record_path(&self) -> String { format!("{}.json", self.directory()) }
@@ -178,22 +176,23 @@ impl Successor {
             }
             self.require_place(&observed, &self.former)?;
             let (session, record) = (observed.session, record.keep(observed.session).await?);
-            let Replay { recovery, postmaster, end } = self.recovery.replay(session, archiving, &self.directory(), &self.former, &[]).await?;
+            let (recovery, postmaster, end) = self.recovery.replay(session, archiving, &self.directory(), &self.former, &[]).await?;
             postmaster.finish(async |session| session.psql(SETTLE, &[]).await).await?;
             let successor = Self { recovery, ..self.clone() };
             SuccessorRecord { successor, progress: SuccessorProgress::Recovered { end, logins: None }, ..record }.keep(session).await.map(|_| end)
         };
-        self.advance(server, staging).await
+        self.advance(server, &self.directory(), staging).await
     }
 
     pub async fn with_recovered<T>(&self, server: &Instance<'_>, work: impl AsyncFnOnce(IsolatedServer<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let directory = self.directory();
         let reading = async |observed: Observed<'_>, SuccessorRecord { successor: Self { recovery, .. }, progress, .. }: SuccessorRecord| {
             (!progress.is_serving()).ok_or_else(|| self.serving())?;
             let end = progress.end().ok_or_else(|| self.unstaged())?;
-            let postmaster = observed.session.serve(&self.directory(), &recovery.backup().settings, &[]).await?;
-            postmaster.finish(async |session| work(IsolatedServer { server: OfflineServer { session }, recovery: &recovery, end: Some(end) }).await).await
+            let postmaster = observed.session.serve(&directory, &recovery.backup().settings, &[]).await?;
+            postmaster.finish(async |session| work(IsolatedServer { session, captured: Some(end.until) }).await).await
         };
-        self.advance(server, reading).await
+        self.advance(server, &directory, reading).await
     }
 
     // --- [PREPARATION]
@@ -212,7 +211,7 @@ impl Successor {
                 None => {
                     self.require_timeline(server, session, archiving, end.timeline).await?;
                     let current = self.current_logins(server).await?;
-                    let logins = self.set_logins(server, session, &record.successor.recovery, logins, current.as_ref()).await?;
+                    let logins = record.successor.set_logins(server, session, logins, current.as_ref()).await?;
                     let (ends_source, progress) = (record.ends_source || current.is_some(), SuccessorProgress::Recovered { end, logins: Some(logins.clone()) });
                     (SuccessorRecord { progress, ends_source, ..record }.keep(session).await?, logins)
                 }
@@ -224,7 +223,7 @@ impl Successor {
             let recovered = RecoveredServer { end, logins };
             SuccessorRecord { progress: SuccessorProgress::Ready(recovered.clone()), ..record }.keep(session).await.map(|_| recovered)
         };
-        self.advance(server, preparing).await
+        self.advance(server, &self.directory(), preparing).await
     }
 
     async fn require_timeline(&self, server: &Instance<'_>, session: Session<'_>, archiving: &Archiving, timeline: u32) -> Result<(), PostgresError> {
@@ -243,17 +242,10 @@ impl Successor {
         }
     }
 
-    async fn set_logins(
-        &self,
-        server: &Instance<'_>,
-        session: Session<'_>,
-        recovery: &Recovery,
-        valid: &ValidLogins<'_>,
-        current: Option<&BTreeMap<String, Login>>,
-    ) -> Result<RecoveredLogins, PostgresError> {
+    async fn set_logins(&self, server: &Instance<'_>, session: Session<'_>, valid: &ValidLogins<'_>, current: Option<&BTreeMap<String, Login>>) -> Result<RecoveredLogins, PostgresError> {
         const CONFIGURATION: &str = r#"for file in postgresql.conf postgresql.auto.conf pg_hba.conf pg_ident.conf; do [ ! -e "$1/$file" ] || cp --archive "$1/$file" "$PGDATA"; done"#;
-        session.run("sh", &["-ec", CONFIGURATION, "sh", &self.former], None).await?;
-        let postmaster = session.serve(&self.directory(), &recovery.backup().settings, &[]).await?;
+        session.script(CONFIGURATION, &[&self.former]).await?;
+        let postmaster = session.serve(&self.directory(), &self.recovery.backup().settings, &[]).await?;
         let setting = async |session: Session<'_>| {
             let RestoredLogins { ended, withheld, unmanaged } = valid.restore(session, server.owner).await?;
             let statements = unmanaged.iter().filter_map(|(role, &can_login)| match current.and_then(|logins| logins.get(role)) {
@@ -269,6 +261,7 @@ impl Successor {
     }
 
     async fn end_source(&self, server: &Instance<'_>, session: Session<'_>, archiving: &Archiving, unarchived: UnarchivedWal) -> Result<(), PostgresError> {
+        const LAST_TRANSACTION: &str = "SELECT pg_current_xact_id() WHERE NOT pg_is_in_recovery()";
         const ENDED: &str = r#"
 [ ! -e "$1/global/pg_control" ] || {
     LC_ALL=C pg_controldata "$1" | awk -F ': +' '$1 == "Database cluster state" { print $2 }'
@@ -276,10 +269,9 @@ impl Successor {
 }
 "#;
         let source = server.container();
-        drop(server.date_end().await);
+        drop(server.with_cluster(server.administrator.database, async |connection| Ok(execute(connection, LAST_TRANSACTION.to_owned()).await?)).await);
         source.docker.stop(&source.primary_name()).await?;
-        let ended = session.run("sh", &["-ec", ENDED, "sh", &self.former], None).await?;
-        let ended = String::from_utf8_lossy(&ended);
+        let ended = session.script(ENDED, &[&self.former]).await?;
         let (state, waiting) = ended.split_once('\n').unwrap_or_default();
         let program = Program::configured(session, archiving, &self.former).await?;
         let pushing = waiting.lines().filter_map(|name| name.strip_suffix(".ready")).map(async |name| {
@@ -304,21 +296,21 @@ impl Successor {
             SuccessorProgress::Ready(_) => self.require_place(&observed, &self.former),
             SuccessorProgress::Serving(_) => self.require_place(&observed, &directory),
         };
-        self.advance(server, admitting).await?;
+        self.advance(server, &directory, admitting).await?;
         serve(&Container { data_directory: &directory, ..server.container() }.server(**server)).await?;
         let confirming = async |_: Observed<'_>, record: SuccessorRecord| record.progress.is_serving().ok_or_else(|| self.refused(format_args!("does not run on its data in `{directory}`")));
-        Ok(self.advance(server, confirming).await?)
+        Ok(self.advance(server, &directory, confirming).await?)
     }
 
-    pub async fn archive(&self, server: &Instance<'_>, archiving: &Archiving, lock: &impl StanzaLock) -> Result<(), PostgresError> {
+    pub async fn archive(&self, server: &Instance<'_>, lock: &impl StanzaLock) -> Result<(), PostgresError> {
         let directory = self.directory();
-        self.advance(server, async |observed, _| observed.is_on(&directory).ok_or_else(|| self.refused("no longer serves"))).await?;
+        self.advance(server, &directory, async |observed, _| observed.is_on(&directory).ok_or_else(|| self.refused("no longer serves"))).await?;
         let successor = Container { data_directory: &directory, ..server.container() }.server(**server);
         let begins_timeline = |backups: &[BaseBackup], source: &Source| {
             let is_followed = backups.iter().any(|backup| (backup.kind, backup.position.timeline) == (BackupKind::Full, source.writer.timeline));
             (!is_followed).then_some(BackupKind::Full)
         };
-        successor.back_up_if(archiving, lock, begins_timeline).await.map(drop)
+        successor.back_up_if(lock, begins_timeline).await.map(drop)
     }
 
     pub async fn undo(&self, server: &Instance<'_>) -> Result<(), PostgresError> {
@@ -333,27 +325,23 @@ impl Successor {
             }
             session.run("rm", &["-f", "--", &self.record_path()], None).await.map(drop)
         };
-        self.advance(server, undoing).await
+        self.advance(server, &directory, undoing).await
     }
 
     // --- [FORMER_DATA]
 
     pub async fn with_former<T>(&self, server: &Instance<'_>, work: impl AsyncFnOnce(IsolatedServer<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         const REVIVE: &str = r#"[ -e "$PGDATA/global/pg_control" ] || mv "$PGDATA/global/pg_control.old" "$PGDATA/global/pg_control""#;
-        let volume = self.volume(server).await?;
-        volume.end_run(&self.former).await?;
-        let admitting = async |observed: Observed<'_>, record: SuccessorRecord| {
+        let reading = async |observed: Observed<'_>, record: SuccessorRecord| {
             self.require_replaced(&observed, &record)?;
-            observed.folders.contains(&self.former).then_some(record.successor.recovery).ok_or_else(|| self.refused("no longer has its former data"))
+            observed.folders.contains(&self.former).ok_or_else(|| self.refused("no longer has its former data"))?;
+            let session = observed.session;
+            session.script(REVIVE, &[]).await?;
+            let postmaster = session.serve(&self.former, &record.successor.recovery.backup().settings, &[]).await?;
+            let worked = postmaster.finish(async |session| work(IsolatedServer { session, .. }).await).await;
+            PostgresError::cleaned(worked, session.script(RETIRE, &[&self.former]).await.map(drop))
         };
-        let recovery = self.advance(server, admitting).await?;
-        let reading = async |session: Session<'_>| {
-            session.run("sh", &["-ec", REVIVE], None).await?;
-            let postmaster = session.serve(&self.former, &recovery.backup().settings, &[]).await?;
-            let worked = postmaster.finish(async |session| work(IsolatedServer { server: OfflineServer { session }, recovery: &recovery, end: None }).await).await;
-            PostgresError::cleaned(worked, session.run("sh", &["-ec", RETIRE, "sh", &self.former], None).await.map(drop))
-        };
-        volume.with_directory(&self.former, reading).await
+        self.advance(server, &self.former, reading).await
     }
 
     pub async fn forget(&self, server: &Instance<'_>) -> Result<(), PostgresError> {
@@ -361,7 +349,7 @@ impl Successor {
             self.require_replaced(&observed, &record)?;
             observed.session.run("rm", &["-rf", "--", &self.former], None).await.map(drop)
         };
-        self.advance(server, forgetting).await
+        self.advance(server, &self.directory(), forgetting).await
     }
 
     fn require_replaced(&self, observed: &Observed<'_>, record: &SuccessorRecord) -> Result<(), PostgresError> {
@@ -382,34 +370,25 @@ impl Successor {
 
     // --- [ADVANCE]
 
-    async fn volume(&self, server: &Instance<'_>) -> Result<DataVolume, PostgresError> {
+    async fn advance<T>(&self, server: &Instance<'_>, directory: &str, change: impl AsyncFnOnce(Observed<'_>, SuccessorRecord) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let container = server.container();
-        DataVolume::of(&container, container.recovery_image(self.recovery.backup()).await?).await?.retained(container.name).await
-    }
-
-    async fn advance<T>(&self, server: &Instance<'_>, change: impl AsyncFnOnce(Observed<'_>, SuccessorRecord) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let (container, directory) = (server.container(), self.directory());
         let primary = container.primary_name();
         container.docker.recover(|name| name == primary).await?;
-        let volume = self.volume(server).await?;
-        volume.end_run(&directory).await?;
+        let volume = DataVolume::of(&container, container.recovery_image(self.recovery.backup()).await?).await?.retained(container.name).await?;
+        volume.end_run(directory).await?;
         let changing = async |session: Session<'_>| {
-            let observed = Observed::of(&volume, session, parent(&directory)).await?;
+            let observed = Observed::of(&volume, session, parent(directory)).await?;
             let record = observed.records.iter().find(|record| record.successor.id == self.id).cloned();
-            change(observed, record.unwrap_or_else(|| SuccessorRecord { successor: self.clone(), progress: SuccessorProgress::Unfinished, ends_source: false })).await
+            change(observed, record.unwrap_or_else(|| SuccessorRecord { successor: self.clone(), .. })).await
         };
-        volume.with_directory(&directory, changing).await
+        volume.with_directory(directory, changing).await
     }
 
     async fn resume_source(&self, server: &Instance<'_>) -> Result<(), PostgresError> {
         let container = server.container();
-        match container.docker.container(&container.primary_name()).await? {
-            Some(source) if !source.is_active() => {
-                container.docker.launch(&source.id).await?;
-                answering(async || server.with_cluster(server.administrator.database, async |_| Ok(())).await).await
-            }
-            Some(_) | None => Ok(()),
-        }
+        let Some(source) = container.docker.container(&container.primary_name()).await? else { return Ok(()) };
+        container.docker.launch(&source.id).await?;
+        answering(async || server.with_cluster(server.administrator.database, async |_| Ok(())).await).await
     }
 }
 
@@ -419,9 +398,6 @@ impl Instance<'_> {
     pub async fn successors(&self, image: &PinnedImage) -> Result<Vec<SuccessorRecord>, PostgresError> {
         let container = self.container();
         let volume = DataVolume::of(&container, container.docker.acquire(image, None).await?.id.to_string()).await?;
-        if !volume.is_retained() {
-            return Ok(Vec::new());
-        }
         let folder = parent(container.data_directory);
         let listing = async |session: Session<'_>| {
             let Observed { folders, records, .. } = Observed::of(&volume, session, folder).await?;

@@ -77,6 +77,11 @@ def iterated[Item](items: AsyncGenerator[Item], /) -> Generator[Item]:
 # --- [CONNECTIONS]
 
 
+def answered(connection: Database, work: Awaitable[object], /) -> object:
+    """Return what work over a blocking connection gives, and hand the other kind to the caller to await."""
+    return finished(work) if isinstance(connection, Connection) else work
+
+
 async def enter(scopes: AsyncExitStack[bool | None], opened: Opened, /) -> object:
     """Enter what a driver opens, and leave it with the others."""
     match opened:
@@ -114,8 +119,7 @@ def settled(connection: Database, statement: Template | None, refusal: str, /) -
     """
     if connection.info.transaction_status in {TransactionStatus.INTRANS, TransactionStatus.INERROR}:
         raise RuntimeError(refusal)
-    answer = _settle(connection, statement)
-    return finished(answer) if isinstance(connection, Connection) else answer
+    return answered(connection, _settle(connection, statement))
 
 
 async def _settle(connection: Database, statement: Template | None, /) -> str:

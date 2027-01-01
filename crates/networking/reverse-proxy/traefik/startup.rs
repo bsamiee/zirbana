@@ -1,5 +1,4 @@
-use core::f64::consts::SQRT_2;
-use core::{iter, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
 use ipnet::IpNet;
@@ -9,11 +8,9 @@ use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
 use zirbana_certificates::ExternalAccountKey;
 
-use super::{Administration, Certificate, CertificateName, Routes};
+use super::{ADMINISTRATION_PORT, Certificate, CertificateName, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [ENTRY_POINTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,23 +115,14 @@ impl EntryPoint<'_> {
 // --- [ORDERS]
 
 #[derive(Debug, Clone, Copy)]
-pub struct Authority<'names> {
-    pub directory: &'names str,
-    pub external_account: Option<&'names ExternalAccountKey> = None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Profile<'names> {
-    pub name: &'names str,
-    pub lifetime: Duration,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub struct Resolver<'names> {
     pub email: &'names str,
     pub http: EntryPoint<'names>,
-    pub authority: Option<Authority<'names>> = None,
-    pub profile: Option<Profile<'names>> = None,
+    pub proof_delay: Duration = Duration::from_secs(2),
+    pub directory: &'names str = "https://acme-v02.api.letsencrypt.org/directory",
+    pub external_account: Option<&'names ExternalAccountKey> = None,
+    pub profile: Option<&'names str> = None,
+    pub lifetime: Option<Duration> = None,
 }
 
 impl Resolver<'_> {
@@ -142,16 +130,13 @@ impl Resolver<'_> {
     pub(super) const STORAGE: &str = "acme.json";
 
     fn arguments(&self, folder: &str) -> impl Iterator<Item = String> {
-        const PROVES_AFTER: Duration = Duration::from_secs(2);
-        let Self { email, http, authority, profile } = *self;
-        let account = [format!("storage={folder}/{}", Self::STORAGE), format!("email={email}")];
-        let proof = [format!("httpChallenge.entryPoint={}", http.name), format!("httpChallenge.delay={}s", PROVES_AFTER.as_secs())];
-        let authority = authority.into_iter().flat_map(|Authority { directory, external_account }| {
-            let binding = external_account.map(|ExternalAccountKey { id, key }| [format!("eab.kid={id}"), format!("eab.hmacEncoded={}", key.expose_secret())]);
-            iter::once(format!("caServer={directory}")).chain(binding.into_iter().flatten())
-        });
-        let profile = profile.into_iter().flat_map(|Profile { name, lifetime }| [format!("profile={name}"), format!("certificatesDuration={}", lifetime.as_secs().div_ceil(60 * 60))]);
-        chain!(account, proof, authority, profile).map(|option| format!("--certificatesResolvers.{}.acme.{option}", Self::NAME))
+        let Self { email, http, proof_delay, directory, external_account, profile, lifetime } = *self;
+        let lifetime = lifetime.unwrap_or_else(|| Duration::from_hours(24 * profile.map_or(90, |_| 6)));
+        let account = [format!("storage={folder}/{}", Self::STORAGE), format!("email={email}"), format!("caServer={directory}")];
+        let proof = [format!("httpChallenge.entryPoint={}", http.name), format!("httpChallenge.delay={}ns", proof_delay.as_nanos())];
+        let binding = external_account.into_iter().flat_map(|ExternalAccountKey { id, key }| [format!("eab.kid={id}"), format!("eab.hmacEncoded={}", key.expose_secret())]);
+        let certificates = profile.map(|profile| format!("profile={profile}")).into_iter().chain([format!("certificatesDuration={}", lifetime.as_secs().div_ceil(60 * 60))]);
+        chain!(account, binding, proof, certificates).map(|option| format!("--certificatesResolvers.{}.acme.{option}", Self::NAME))
     }
 }
 
@@ -173,12 +158,8 @@ impl Metrics<'_> {
     }
 
     fn seconds(self) -> impl Iterator<Item = f64> {
-        const SHORTEST: f64 = 1.0 / 1024.0;
-        const LONGEST: f64 = 64.0;
-        let quarter = SQRT_2.sqrt();
-        let doublings = iter::successors(Some(SHORTEST), |bound| Some(bound * 2.0));
         match self.bounds {
-            [] => Either::Left(doublings.flat_map(move |bound| [1.0, quarter, SQRT_2, SQRT_2 * quarter].map(|step| bound * step)).take_while(|bound| *bound <= LONGEST)),
+            [] => Either::Left((-40..=24).map(|quarter| (f64::from(quarter) / 4.0).exp2())),
             bounds => Either::Right(bounds.iter().sorted_unstable().dedup().map(Duration::as_secs_f64)),
         }
     }
@@ -188,7 +169,7 @@ impl Metrics<'_> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Startup<'names> {
-    pub administration: Administration = Administration { .. },
+    pub administration: NonZero<u16> = ADMINISTRATION_PORT,
     pub directory: &'names str,
     pub entry_points: &'names [EntryPoint<'names>],
     pub ping: Option<u16> = None,
@@ -199,11 +180,13 @@ pub struct Startup<'names> {
 }
 
 impl Startup<'_> {
+    const ADMINISTRATION: &str = "traefik";
+
     pub fn command(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), self.arguments().collect())) }
     pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.management_arguments()).collect())) }
 
     pub fn arguments(&self) -> impl Iterator<Item = String> {
-        let entry_points = self.entry_points().filter(|entry| !entry.name.eq_ignore_ascii_case(Administration::ENTRY_POINT));
+        let entry_points = self.entry_points().filter(|entry| !entry.name.eq_ignore_ascii_case(Self::ADMINISTRATION));
         chain!(
             ["--global.checkNewVersion=false".to_owned(), "--log.format=json".to_owned()],
             [format!("--providers.file.directory={}", self.directory), "--providers.providersThrottleDuration=0s".to_owned()],
@@ -234,9 +217,9 @@ impl Startup<'_> {
 
     fn management_arguments(&self) -> impl Iterator<Item = String> {
         let shutdown = self.management().options();
-        let administration = (Administration::ENTRY_POINT, self.administration.address().to_string());
+        let administration = (Self::ADMINISTRATION, format!("127.0.0.1:{}", self.administration));
         let ping = self.ping.map(|port| ("ping", format!(":{port}")));
-        let answering = ping.as_ref().map_or(Administration::ENTRY_POINT, |(name, _)| *name);
+        let answering = ping.as_ref().map_or(Self::ADMINISTRATION, |(name, _)| *name);
         let entry_points = iter::once(administration).chain(ping).flat_map(move |(name, address)| {
             let options = iter::once(format!("address={address}")).chain(shutdown.clone());
             options.map(move |option| format!("--entryPoints.{name}.{option}"))

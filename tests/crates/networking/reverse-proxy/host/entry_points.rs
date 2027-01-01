@@ -29,7 +29,7 @@ async fn a_backend_believes_the_visitor_that_a_declared_proxy_names_and_nobody_e
     let backend = format!("{address}:8080").parse::<SocketAddr>()?;
     let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [Backend { endpoint: backend.into(), .. }].into(), .. })]);
     let routes = Routes::new([web, balanced, tunnel].map(|entry_point| Route { entry_point: entry_point.into(), http: Some(Http { .. }), revisions: revisions.clone() }))?;
-    proxy.install([("shop", &routes)], WITHIN).await?;
+    proxy.install(&proxy.loaded().await?, [("shop", &routes)], WITHIN).await?;
 
     let received = |port: u16, sent: &str| -> Result<BTreeMap<String, String>, Box<dyn Error>> {
         let headers = proxy.host.exec(&exchange(peer, port, sent))?.lines().filter_map(|line| line.split_once(':')).map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned())).collect();

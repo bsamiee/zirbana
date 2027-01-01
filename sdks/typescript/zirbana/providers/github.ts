@@ -3,8 +3,7 @@
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
 import type * as definition from "#definition";
-import { build } from "#values";
-import type * as values from "#values";
+import * as values from "#values";
 
 /** Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`. */
 export type Cron = string;
@@ -49,17 +48,14 @@ export type DeliveryOptions = {
     readonly runner?: string;
 };
 
-/** GitHub delivery settings. By default, use the Git repository's origin and default branch. */
-export interface Delivery extends values.Declared<"github.delivery"> {}
-
 /**
  * GitHub delivery settings. By default, use the Git repository's origin and default branch.
  *
  * @param production Environment deployed when a revision reaches the production branch.
  */
-function delivery(production: definition.Environment, options?: DeliveryOptions): Delivery;
+function delivery(production: definition.Environment, options?: DeliveryOptions): definition.Delivery;
 function delivery(...stated: unknown[]): unknown {
-    return build({"arguments":["production"],"builder":"github.delivery","kind":"Delivery","tag":"github.delivery"}, stated);
+    return values.build({"arguments":["production"],"builder":"github.delivery","kind":"Delivery","tag":"github.delivery"}, stated);
 }
 
 export const github = { delivery };

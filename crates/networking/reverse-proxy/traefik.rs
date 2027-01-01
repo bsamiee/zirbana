@@ -1,6 +1,5 @@
-use core::net::{Ipv4Addr, SocketAddr};
-use core::{fmt, num::NonZero, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use core::{fmt, iter, num::NonZero, time::Duration};
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 
 use async_trait::async_trait;
@@ -8,8 +7,8 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use http::StatusCode;
 use itertools::Itertools;
 use secrecy::{ExposeSecret, SecretSlice};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Deserializer, Value};
 use tokio::time::{Instant, sleep, timeout};
 #[cfg(feature = "docker")]
 use zirbana_docker::DockerError;
@@ -37,76 +36,66 @@ pub trait Host: Send + Sync {
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError>;
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError>;
     async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError>;
-    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError>;
+    async fn get(&self, urls: &[String]) -> Result<Vec<u8>, RouteError>;
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError>;
     async fn log(&self) -> Result<Vec<u8>, RouteError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Administration {
-    pub port: NonZero<u16> = NonZero::new(8080).unwrap(),
-}
-
-impl Administration {
-    const ENTRY_POINT: &str = "traefik";
-
-    fn address(self) -> SocketAddr { (Ipv4Addr::LOCALHOST, self.port.get()).into() }
-}
+pub const ADMINISTRATION_PORT: NonZero<u16> = NonZero::new(8080).unwrap();
 
 #[derive(Debug, Clone)]
 #[expect(unevaluated_default_field_value, reason = "the default is the same for every host")]
 pub struct Proxy<H> {
     pub host: H,
-    pub administration: Administration = Administration { .. },
+    pub administration: NonZero<u16> = ADMINISTRATION_PORT,
     pub directory: String,
 }
 
 impl<H: Host> Proxy<H> {
-    pub async fn loaded(&self) -> Result<LoadedConfiguration, RouteError> { self.get_json("rawdata").await }
-    pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, RouteError> { poll_until(within, async || self.loaded().await, |_| true).await }
-
-    pub async fn entry_points(&self) -> Result<BTreeSet<String>, RouteError> {
+    pub async fn loaded(&self) -> Result<LoadedConfiguration, RouteError> {
         #[derive(Deserialize)]
         struct Listed {
             name: String,
         }
-        let entry_points = self.get_json::<Vec<Listed>>(&format!("entrypoints?per_page={}", i32::MAX)).await?;
-        Ok(entry_points.into_iter().map(|entry_point| entry_point.name).collect())
+        let listings = ["rawdata", "entrypoints", "certificates"].map(|listing| self.url(&format!("api/{listing}?per_page={}", i32::MAX)));
+        let answers = self.host.get(&listings).await?;
+        let mut answers = Deserializer::from_slice(&answers);
+        let loaded = serde_path_to_error::deserialize::<_, LoadedConfiguration>(&mut answers)?;
+        let entry_points = serde_path_to_error::deserialize::<_, Vec<Listed>>(&mut answers)?;
+        let certificates = serde_path_to_error::deserialize(&mut answers)?;
+        let held = if loaded.orders_certificates() { self.held().await? } else { Vec::new() };
+        Ok(loaded.with_listings(entry_points.into_iter().map(|entry_point| entry_point.name).collect(), certificates, held))
     }
+
+    pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, RouteError> { poll_until(within, async || self.loaded().await, |_| true).await }
 
     pub async fn is_installed(&self, file: &str, routes: &Routes) -> Result<bool, RouteError> {
         let contents = self.host.read(&self.path(file)).await?;
         Ok(contents.as_deref() == routes.file(file).as_ref().map(|file| file.contents.expose_secret()))
     }
 
-    pub async fn install<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
-        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
-        if files.is_empty() {
-            return Ok(());
-        }
-        let loaded = self.answering(within).await?;
-        let unserved = files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes));
-        self.load(&rendered(unserved), within.saturating_sub(started.elapsed())).await
+    pub async fn install<'files>(&self, loaded: &LoadedConfiguration, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
+        self.load(&rendered(files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes))), within).await.map(drop)
     }
 
-    async fn get_json<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, RouteError> { decode(&self.host.get(&format!("http://{}/api/{endpoint}", self.administration.address())).await?) }
-
-    async fn logged_errors(&self, field: &str, matches: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
+    async fn logged_errors(&self, fields: &[(&str, &str)]) -> BTreeMap<String, String> {
         let log = self.host.log().await.unwrap_or_default();
         let errors = log.split(|byte| *byte == b'\n').filter_map(|line| {
             let entry = decode::<Value>(line).ok()?;
             let text = |key: &str| entry.get(key)?.as_str();
-            let value = text(field).filter(|value| text("level") == Some("error") && matches(value))?;
-            Some((value.to_owned(), text("error").or_else(|| text("message")).unwrap_or_default().to_owned()))
+            let is_matching = iter::once(&("level", "error")).chain(fields).all(|(field, prefix)| text(field).is_some_and(|value| value.starts_with(prefix)));
+            let key = fields.first().filter(|_| is_matching).and_then(|(field, _)| text(field))?;
+            Some((key.to_owned(), text("error").or_else(|| text("message")).unwrap_or_default().to_owned()))
         });
         errors.collect()
     }
 
+    fn url(&self, path: &str) -> String { format!("http://127.0.0.1:{}/{path}", self.administration) }
     fn path(&self, file: &str) -> String { format!("{}/{file}.yml", self.directory) }
 
-    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
+    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<Option<LoadedConfiguration>, RouteError> {
         if files.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         self.upload(files, within).await?;
         let is_loaded = |loaded: &LoadedConfiguration| files.iter().all(|(name, file)| loaded.holds(name, file.as_ref()));
@@ -114,11 +103,11 @@ impl<H: Host> Proxy<H> {
         let reasons = if is_loaded(&loaded) {
             files.keys().filter_map(|file| loaded.routes(file)).flat_map(|routes| loaded.issues(routes)).collect()
         } else {
-            let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
+            let rejected = self.logged_errors(&[("providerName", "file")]).await.into_values().next();
             let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
             vec![format!("it keeps its earlier configuration while one file in the folder is invalid: {error}")]
         };
-        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons })
+        reasons.is_empty().then_some(Some(loaded)).ok_or_else(|| RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons })
     }
 
     async fn upload(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
@@ -144,8 +133,6 @@ pub enum RouteError {
     Unloaded { files: Vec<String>, reasons: Vec<String> },
     #[error("no certificate covers {host}{}", listed(reasons))]
     Uncertified { host: String, reasons: Vec<String> },
-    #[error("a name takes its certificate from Traefik's resolver or from a file, and {} would have both", names.iter().format(", "))]
-    Overlapping { names: BTreeSet<SubjectName> },
     #[error("this Traefik was started without a resolver, so it cannot order certificates")]
     ResolverAbsent,
     #[error("the group leaves this proxy out, which may serve the former or the next routes since a switch that was interrupted")]
@@ -162,7 +149,7 @@ pub enum RouteError {
 impl RouteError {
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Path { .. } | Self::Duplicate { .. } | Self::Revision { .. } | Self::Unready(_) | Self::Overlapping { .. } | Self::ResolverAbsent | Self::LeftOut => ErrorKind::InvalidInput,
+            Self::Path { .. } | Self::Duplicate { .. } | Self::Revision { .. } | Self::Unready(_) | Self::ResolverAbsent | Self::LeftOut => ErrorKind::InvalidInput,
             Self::Decode(_) | Self::Unloaded { .. } | Self::Uncertified { .. } => ErrorKind::Other,
             Self::Unanswered { .. } => ErrorKind::TimedOut,
             Self::Host(source) => source.kind(),
@@ -226,7 +213,7 @@ fn unready(backends: &BTreeMap<HealthRequest, Result<StatusCode, String>>) -> im
 
 pub use zirbana_certificates::{Certificate, Domain, SubjectName};
 
-pub use self::certificates::{CertificateName, Certificates, ServedCertificate};
+pub use self::certificates::{CertificateChanges, CertificateName, ServedCertificate};
 pub use self::health::{Check, Expected, HealthRequest, Probe};
 pub use self::routes::{Backend, Endpoint, Http, Listener, Protocol, Revision, Route, Routes};
 pub use self::runtime::LoadedConfiguration;

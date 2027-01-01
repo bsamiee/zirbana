@@ -35,14 +35,14 @@ impl Shop {
         Ok(shop)
     }
 
-    fn tree(&self) -> SourceTree<'_> { SourceTree { root: self.checkout.path(), .. } }
+    fn tree(&self) -> SourceTree<'_> { SourceTree { root: self.checkout.path(), document: &self.document, .. } }
     fn read(&self, file: &str) -> io::Result<String> { fs_err::read_to_string(self.checkout.path().join("shop").join(file)) }
     fn write(&self, file: &str, text: &str) -> io::Result<()> { write(&self.checkout.path().join("shop"), [(file, text)]) }
-    async fn interface(&self) -> Option<Result<Interface, ProjectError>> { self.tree().interfaces(&self.document.apps).await.pop().map(|(_, interface)| interface) }
+    async fn interface(&self) -> Option<Result<Interface, ProjectError>> { self.tree().interfaces(|_| true).await.pop().map(|(_, interface)| interface) }
     async fn digest(&self) -> Result<String, Box<dyn Error>> { Ok(self.interface().await.ok_or("no process is described")??.digest) }
 
     async fn printed(&self, variables: &Variables) -> Result<Option<PathBuf>, ProjectError> {
-        self.tree().refresh_interfaces(&self.document.apps, |_| variables.clone()).await.into_iter().find_map(|(_, printed)| printed.transpose()).transpose()
+        self.tree().refresh_interfaces(|_| Some(variables.clone())).await.into_iter().find_map(|(_, printed)| printed.transpose()).transpose()
     }
 }
 
@@ -107,12 +107,16 @@ async fn callers_are_concerned_by_the_types_in_every_file_and_by_no_comment(
 }
 
 #[rstest]
-#[case::document_of_openapi_2(openapi("openapi.json").into(), ("openapi.json", r#"{ "swagger": "2.0", "paths": {} }"#), "OpenAPI document of version 3. It states `2.0`")]
-#[case::file_without_its_import(grpc("proto").into(), ("proto/stock/stock.proto", STOCK), "stock/item.proto")]
+#[case::document_of_openapi_2(openapi("openapi.json").into(), ("openapi.json", r#"{ "swagger": "2.0", "paths": {} }"#), "openapi.json", "OpenAPI document of version 3. It states `2.0`")]
+#[case::file_without_its_import(grpc("proto").into(), ("proto/stock/stock.proto", STOCK), "proto/stock/stock.proto", "stock/item.proto")]
+#[case::document_that_does_not_exist(openapi("openapi.json").into(), ("README.md", ""), "openapi.json", "does not exist")]
+#[case::document_that_is_no_json(openapi("openapi.json").into(), ("openapi.json", "{"), "openapi.json", "no JSON")]
+#[case::document_that_is_no_yaml(openapi("openapi.yaml").into(), ("openapi.yaml", "{"), "openapi.yaml", "no YAML")]
+#[case::folder_without_a_service(grpc("proto").into(), ("proto/item.proto", "syntax = \"proto3\";\nmessage Item {}\n"), "proto", "`service`")]
 #[tokio::test]
-async fn a_description_nobody_can_read_is_named_with_the_reason(#[case] api: Api, #[case] stated: (&str, &str), #[case] reason: &str) -> Result<(), Box<dyn Error>> {
+async fn a_description_nobody_can_read_is_named_with_the_reason(#[case] api: Api, #[case] stated: (&str, &str), #[case] path: &str, #[case] reason: &str) -> Result<(), Box<dyn Error>> {
     let refused = Shop::new(api, &[stated])?.interface().await;
-    assert_matches!(refused, Some(Err(refused)) if refused.path == PathBuf::from("shop").join(stated.0) && refused.reason.contains(reason));
+    assert_matches!(refused, Some(Err(refused)) if refused.path == PathBuf::from("shop").join(path) && refused.reason.contains(reason));
     Ok(())
 }
 

@@ -50,7 +50,7 @@ time-zones = ["jiff/tzdb-bundle-always"]
 [dependencies]
 backon = { workspace = true, optional = true }
 croner.workspace = true
-derive_more = { workspace = true, features = ["from", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "from", "from_str"] }
 futures = { workspace = true, features = ["std"], optional = true }
 itertools = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde", "tzdb-bundle-platform", "tzdb-zoneinfo"] }

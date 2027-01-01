@@ -1,8 +1,8 @@
 use http::StatusCode;
 use itertools::Itertools;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::{Answered, Call, Objects, at, found, text};
+use super::{Answered, Call, Objects, at, found, merged, text};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -17,9 +17,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
             let lock = |stated: &str, name: &str| call.body.get(stated).unwrap_or_else(|| at(&held, "/fileLockConfiguration/value").get(name).unwrap_or(&Value::Null)).clone();
             let locks = json!({ "isFileLockEnabled": lock("fileLockEnabled", "isFileLockEnabled"), "defaultRetention": lock("defaultRetention", "defaultRetention") });
             let renewed = json!({ "revision": held["revision"].as_u64().unwrap_or_default() + 1, "fileLockConfiguration": { "isClientAuthorizedToRead": true, "value": locks } });
-            let bucket = [&held, &call.body, &renewed].into_iter().filter_map(Value::as_object).flat_map(Map::iter).map(|(field, value)| (field.clone(), value.clone())).collect::<Value>();
-            objects.insert(&format!("buckets/{}", text(&held, "/bucketName")), bucket.clone());
-            Ok(found(&bucket))
+            objects.replace(&format!("buckets/{}", text(&held, "/bucketName")), &merged(call.body.clone(), &renewed)).map(found).ok_or(StatusCode::NOT_FOUND)
         }
         _ => objects.template(operation).map(found).ok_or(StatusCode::NOT_FOUND),
     }

@@ -181,7 +181,13 @@ impl ServiceManager {
             LogSource::Services { ids, login } => {
                 let services = ids.iter().cloned().collect::<BTreeSet<_>>();
                 let is_own = login.is_none() && services.iter().all(|id| id.scope == Scope::User);
-                let matches = self.unit_matches(&services, login.as_deref()).await?;
+                let user = services.iter().find(|id| id.scope == Scope::User).map(|_| self.uid(login.as_deref()));
+                let uid = OptionFuture::from(user).await.transpose()?;
+                let units = services.iter().flat_map(|ServiceId { name, scope }| {
+                    let owner = uid.filter(|_| *scope == Scope::User).map(|uid| format!("_UID={uid}"));
+                    unit_fields(*scope).map(|(field, sender)| iter::once(format!("{field}={name}.service")).chain(owner.clone()).chain(sender.map(str::to_owned)).collect::<Vec<_>>())
+                });
+                let matches = Itertools::intersperse(units, vec!["+".to_owned()]).flatten().collect::<Vec<_>>();
                 (services, if is_own { Privilege::User } else { Privilege::Root }, matches)
             }
         };
@@ -196,16 +202,6 @@ impl ServiceManager {
         let lines = self.machine.with_privilege(privilege).lines(words.chain(matches.iter().map(String::as_str))).await?;
         let mut journal = Journal { machine: self.machine.clone(), services, fields: fields.clone(), saved };
         Ok(lines.map_ok(move |line| stream::iter(journal.read(&line).map(Ok))).try_flatten().boxed())
-    }
-
-    async fn unit_matches(&self, services: &BTreeSet<ServiceId>, login: Option<&str>) -> Result<Vec<String>, ServiceError> {
-        let user = services.iter().find(|id| id.scope == Scope::User).map(|_| self.uid(login));
-        let uid = OptionFuture::from(user).await.transpose()?;
-        let groups = services.iter().flat_map(|ServiceId { name, scope }| {
-            let owner = uid.filter(|_| *scope == Scope::User).map(|uid| format!("_UID={uid}"));
-            unit_fields(*scope).map(|(field, sender)| iter::once(format!("{field}={name}.service")).chain(owner.clone()).chain(sender.map(str::to_owned)).collect::<Vec<_>>())
-        });
-        Ok(Itertools::intersperse(groups, vec!["+".to_owned()]).flatten().collect())
     }
 }
 
@@ -224,9 +220,8 @@ impl ServiceManager {
             Manager::Systemd => return Ok(()),
             Manager::Launchd => self.read_units(scope, prefix).await?,
         };
-        let installed = units.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Journal))).filter_map(|path| path.file_stem()?.to_str());
-        let limits = installed.map(|name| {
-            let id = ServiceId::new(name.to_owned(), scope);
+        let installed = units.keys().filter_map(|path| self.identify(path)).filter(|(id, kind)| id.scope == scope && matches!(kind, FileKind::Plist | FileKind::Journal));
+        let limits = installed.map(|(id, _)| {
             let rotation = match units.get(&self.state_path(&id, "logs")).and_then(Content::bytes) {
                 Some(bytes) => self.machine.decode(&format!("log limits of {id}"), bytes)?,
                 None => Logs::default(),

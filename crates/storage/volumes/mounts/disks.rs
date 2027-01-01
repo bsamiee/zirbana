@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_machine::commands::shell;
@@ -70,10 +71,9 @@ impl DiskFilesystem {
         let program = format!("mkfs.{}", self.format);
         machine.ensure_program(&program, package, within).await?;
         let creating = async {
-            let holders = self.devices(machine).await?.into_iter().map(|holder| holder.path).collect::<Vec<_>>();
-            match holders.iter().find(|holder| **holder != device.path).or(holders.first()) {
-                Some(holder) if *holder == device.path => return Ok(()),
-                Some(holder) => return refused(MountRefusal::Duplicate(holder.clone())),
+            match self.device(machine, path).await? {
+                Some(holder) if holder.path == device.path => return Ok(()),
+                Some(holder) => return refused(MountRefusal::Duplicate(holder.path)),
                 None => (),
             }
             match (BlockDevice::observe(machine).await?.contains(device), machine.exec(shell(SIGNATURES).args([&device.path])).await?.trim_ascii()) {
@@ -99,30 +99,25 @@ impl DiskFilesystem {
         const DEVICES: &str = r#"
             blkid -c /dev/null -t "UUID=$1" -o device | while read -r device; do
                 number=$(mountpoint -x -- "$device") || exit
-                format=$(blkid -p -s TYPE -o value -- "$device")
                 linked=$(test ! "/dev/disk/by-uuid/$1" -ef "$device" || echo linked)
-                printf '%s\0' "$device" "$number" "$format" "$linked"
+                printf '%s\0' "$device" "$number" "$linked"
             done"#;
-        let devices = machine.records::<4>("devices of a filesystem", shell(DEVICES).args([self.uuid.to_string()])).await?.into_iter().map(|[path, number, format, linked]| Device {
+        let devices = machine.records::<3>("devices of a filesystem", shell(DEVICES).args([self.uuid.to_string()])).await?.into_iter().map(|[path, number, linked]| Device {
             path: OsStr::from_bytes(&path).into(),
             number: String::from_utf8_lossy_owned(number),
-            format: String::from_utf8_lossy_owned(format),
             is_linked: !linked.is_empty(),
         });
         Ok(devices.collect())
     }
 
     async fn device(self, machine: &Machine, path: &Path) -> Result<Option<Device>, VolumeError> {
-        match <[Device; 1]>::try_from(self.devices(machine).await?) {
-            Ok([device]) => Ok(Some(device).filter(|device| device.format == self.format.to_string())),
-            Err(devices) => devices.into_iter().last().map_or(Ok(None), |device| Err(refused(machine, path, MountRefusal::Duplicate(device.path)))),
-        }
+        let holder = self.devices(machine).await?.into_iter().at_most_one();
+        holder.map_err(|several| refused(machine, path, MountRefusal::Duplicate(several.last().map_or_default(|device| device.path))))
     }
 }
 
 struct Device {
     path: PathBuf,
     number: String,
-    format: String,
     is_linked: bool,
 }

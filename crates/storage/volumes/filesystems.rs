@@ -61,7 +61,7 @@ pub struct Capabilities {
     pub changeable: &'static [Setting] = &[],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray, strum::VariantNames)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(serialize_all = "camelCase", const_into_str)]
 pub enum Setting {
     Redundancy,
@@ -120,7 +120,6 @@ impl Resource for SharedFilesystem {
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "shared filesystem";
-    const MANAGED: &'static [&'static str] = <Setting as strum::VariantNames>::VARIANTS;
 
     fn review(request: &Request<'_>, provider: Provider, Capabilities { needed, fixed, changeable, .. }: Capabilities) -> Result<(), ProviderError> {
         let stated = json!(request);
@@ -149,10 +148,9 @@ impl Resource for SharedFilesystem {
     }
 
     fn removal(filesystem: &Observation<Self>) -> SyncStatus {
-        match (&filesystem.condition, filesystem.observed.mount_targets) {
-            (Condition::Leaving, _) => SyncStatus::Progressing,
-            (Condition::Ready | Condition::Pending | Condition::Failed(_), 1..) => SyncStatus::Refused(Refusal::State("it still has a mount target")),
-            (Condition::Ready | Condition::Pending | Condition::Failed(_), 0) => SyncStatus::OutOfSync,
+        match filesystem.condition.removal() {
+            SyncStatus::OutOfSync if filesystem.observed.mount_targets > 0 => SyncStatus::Refused(Refusal::State("it still has a mount target")),
+            removal => removal,
         }
     }
 }
@@ -241,7 +239,6 @@ impl Resource for MountTarget {
     type Change<'input> = &'input BTreeSet<String>;
 
     const KIND: &'static str = "mount target";
-    const MANAGED: &'static [&'static str] = &["securityGroups"];
 
     fn compare(target: &Observation<Self>, security_groups: &&BTreeSet<String>, (): ()) -> Comparison {
         let groups = Difference::new("securityGroups", security_groups, &target.observed.security_groups);

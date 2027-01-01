@@ -62,12 +62,8 @@ impl Histogram {
     // --- [ALIGNMENT]
 
     pub fn within(&self, bound: f64) -> RangeInclusive<u64> {
-        let (below, above) = self.totals.split_at(self.totals.partition_point(|(edge, _)| *edge <= bound));
-        let (least, most) = (below.last(), above.first());
-        match least {
-            Some(&(edge, total)) if edge >= bound => total..=total,
-            _ => least.map_or(0, |(_, total)| *total)..=most.map_or(self.count, |(_, total)| *total),
-        }
+        let [(edge, least), (_, most)] = self.bucket(self.totals.partition_point(|(edge, _)| *edge <= bound));
+        least..=if edge >= bound { least } else { most }
     }
 
     pub fn exact(&self, bound: f64) -> Option<u64> {

@@ -29,12 +29,10 @@ pub struct Quota {
 
 impl Quota {
     pub const fn remaining(&self) -> u64 { self.limit.saturating_sub(self.used) }
-    pub const fn is_exceeded(&self) -> bool { self.required > self.remaining() }
+    pub fn is_exceeded(&self) -> bool { self.headroom() == Some(0) }
 
-    pub fn headroom(&self) -> Option<u64> {
-        let slots = self.reservations.iter().map(|slots| u64::from(slots.available)).sum::<u64>();
-        self.remaining().checked_div(self.required).map(|orders| orders.saturating_add(slots))
-    }
+    pub fn slots(&self) -> u64 { self.reservations.iter().map(|slots| u64::from(slots.available)).sum() }
+    pub fn headroom(&self) -> Option<u64> { self.remaining().checked_div(self.required).map(|orders| orders.saturating_add(self.slots())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -82,14 +80,21 @@ pub struct ServiceLimits {
 
 impl ServiceLimits {
     pub fn find(&self, name: &str, required: Option<u64>) -> Option<Result<Quota, ProviderError>> {
-        let (name, limit) = self.limits.iter().find(|(listed, _)| listed.eq_ignore_ascii_case(name))?;
-        Some(self.scope.quota(name, *limit, required, self.observed))
+        let (name, limit) = self.listed(name)?;
+        Some(self.scope.quota(name, limit, required, self.observed))
     }
 
-    pub fn quota(&self, name: &str, required: Option<u64>) -> Result<Quota, ProviderError> { self.find(name, required).unwrap_or_else(|| self.count(name, None, None, required)) }
+    pub fn quota(&self, name: &str, required: Option<u64>) -> Result<Quota, ProviderError> {
+        self.find(name, required).unwrap_or_else(|| self.scope.quota(name, ServiceLimit { value: None, .. }, required, self.observed))
+    }
 
     pub fn count(&self, name: &str, holder: Option<&str>, used: Option<u64>, required: Option<u64>) -> Result<Quota, ProviderError> {
-        let value = self.limits.get(name).and_then(|limit| limit.value);
+        let (name, value) = self.listed(name).map_or((name, None), |(name, limit)| (name, limit.value));
         self.scope.quota(&iter::once(name).chain(holder).join(" "), ServiceLimit { value, used }, required, self.observed)
+    }
+
+    fn listed(&self, name: &str) -> Option<(&str, ServiceLimit)> {
+        let (listed, limit) = self.limits.get_key_value(name).or_else(|| self.limits.iter().find(|(listed, _)| listed.eq_ignore_ascii_case(name)))?;
+        Some((listed, *limit))
     }
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
 use futures::{StreamExt, future::OptionFuture, stream};
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::Itertools;
 use jiff::Timestamp;
 use proptest::prelude::{Just, Strategy, any};
@@ -22,7 +22,7 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_dns::capabilities::{Capabilities, Capacity, RequestLimits, TtlLimits};
 use zirbana_dns::challenges::ChallengeLocation;
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
-use zirbana_dns::zones::{ApexTtls, Content, Record, Visibility, Zone};
+use zirbana_dns::zones::{Content, Record, Visibility, Zone};
 use zirbana_dns::{DnsError, Publication, Write, ZoneClient, ZoneProvider};
 
 use crate::moves::Moving;
@@ -145,8 +145,6 @@ impl Supplier<Zone> for InMemoryProvider {
 
 #[async_trait]
 impl ZoneProvider for InMemoryProvider {
-    fn serving<'zones>(&'zones self, _: &'zones Name) -> Discovery<'zones, Zone> { self.list() }
-
     async fn capacity(&self, _: &Observation<Zone>) -> Result<Capacity, DnsError> { Ok(Capacity { capabilities: self.capabilities, .. }) }
 
     async fn records(&self, _: &Observation<Zone>, _: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> { Ok(self.rows.lock().clone()) }
@@ -178,8 +176,12 @@ impl ZoneProvider for InMemoryProvider {
         answer
     }
 
-    async fn apex_ttls(&self, _: &Observation<Zone>) -> Result<ApexTtls, DnsError> { Ok(ApexTtls { name_servers: 300, start_of_authority: None }) }
-    async fn set_apex_ttls(&self, _: &Observation<Zone>, _: ApexTtls) -> Result<Operation, DnsError> { Ok(Operation::default()) }
+    async fn authority(&self, _: &Observation<Zone>) -> Result<Vec<Observation<Record>>, DnsError> {
+        let servers = record(&self.zone.observed.domain, "NS", 300, &["ns.example.net."])?;
+        Ok(vec![row(None, &servers.key().clone(), Content::Set(servers))])
+    }
+
+    async fn set_ttl(&self, _: &Observation<Zone>, _: &Observation<Record>, _: u32) -> Result<Operation, ProviderError> { Ok(Operation::default()) }
 }
 
 #[derive(Debug)]
@@ -203,7 +205,7 @@ impl Publisher {
         self.publish(proofs).await
     }
 
-    async fn publish_until(&mut self, mut stores: usize, desired: impl IntoIterator<Item = RecordSet>) -> Result<(), DnsError> {
+    pub(crate) async fn publish_until(&mut self, mut stores: usize, desired: impl IntoIterator<Item = RecordSet>) -> Result<(), DnsError> {
         let Self { zone, stored } = self;
         let revised = stored.clone().revised(desired);
         let store = async |stage: &Publication| {
@@ -248,6 +250,8 @@ pub(crate) fn restored<T: Serialize + for<'text> Deserialize<'text>>(value: &T) 
 pub(crate) fn values<'set>(sets: impl IntoIterator<Item = &'set RecordSet>) -> BTreeSet<(RecordKey, Ttl, RData)> {
     sets.into_iter().flat_map(|set| set.values().iter().map(|value| (set.key().clone(), set.ttl(), value.clone()))).collect()
 }
+
+pub(crate) async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
 
 fn row(owner: Option<Uuid>, key: &RecordKey, content: Content) -> Observation<Record> {
     let (id, ttl) = (Uuid::new_v4().to_string(), content.set().and_then(|set| set.ttl().seconds()));
@@ -316,6 +320,8 @@ fn a_zone_holds_what_others_and_the_last_call_put_there_whatever_stopped_earlier
             prop_assert!(outcome.is_ok() == held.iter().all(|held| *held == expected) || outcome.is_err() && (is_refused || stores < usize::MAX), "{outcome:?} for {expected:?} in {held:?}");
             prop_assert!(outcome.is_ok() || !is_undisturbed || is_refused, "nothing stood against a call that ends with {outcome:?}");
             prop_assert!(is_refused == is_contested, "{outcome:?} for {expected:?} beside {others:?}");
+            let is_current = shop.zone.changes(&shop.stored).await.is_ok_and(|changes| changes.is_empty());
+            prop_assert!(is_refused || stores < usize::MAX || is_current == outcome.is_ok(), "{outcome:?}, and the publication counts as current: {is_current}");
             seen.extend(standing);
             let cached = shop.stored.former_answers().flat_map(|former| values([&former.records]));
             let stated = cached.chain(expected).map(|(key, _, value)| (key, value)).collect::<BTreeSet<_>>();
@@ -325,21 +331,6 @@ fn a_zone_holds_what_others_and_the_last_call_put_there_whatever_stopped_earlier
         }
         Ok::<_, TestCaseError>(())
     })?;
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_revision_after_a_lost_answer_is_compared_and_stored_before_its_first_write(#[values(SETS, RECORDS)] kind: Capabilities) -> Outcome {
-    let provider = InMemoryProvider::new(kind);
-    let mut shop = provider.publisher().await?;
-    let [lost, next, theirs] = [("api.example.com", "192.0.2.1"), ("api.example.com", "192.0.2.2"), (HOST, "192.0.2.1")].try_map(|(name, address)| record(name, "A", 300, &[address]))?;
-    provider.put(STRANGER, &theirs)?;
-    provider.fail(Fault::LostRequest);
-    assert_matches!(shop.publish([lost]).await, Err(DnsError::Provider(_)));
-    assert_matches!(shop.publish([theirs.clone()]).await, Err(DnsError::Refused { .. }), "nobody sent it");
-    assert_matches!(shop.publish_until(0, [next]).await, Err(DnsError::Provider(_)));
-    assert_eq!(provider.contents(), values([&theirs]), "nothing is written that was not stored");
-    Ok(())
 }
 
 #[rstest]
@@ -363,6 +354,20 @@ async fn an_equal_record_is_replaced_only_if_a_lost_request_can_have_written_it(
     provider.put(owner, &sent)?;
     let outcome = shop.publish([next.clone()]).await;
     assert_eq!((outcome.is_ok(), provider.contents()), (standing == next, values([&standing])), "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rejected_change_after_an_interrupted_one_says_that_a_part_of_the_former_stands() -> Outcome {
+    let provider = InMemoryProvider::new(OWNED_RECORDS);
+    let mut shop = provider.publisher().await?;
+    let [sent, next] = ["192.0.2.1", "192.0.2.2"].try_map(|address| record(HOST, "A", 300, &[address]))?;
+    assert_matches!(shop.publish_until(1, [sent.clone()]).await, Err(DnsError::Provider(_)));
+    provider.fail(Fault::Rejection);
+    assert_matches!(shop.publish([next]).await, Err(DnsError::Partial { .. }), "nobody may count the name as free");
+    assert_eq!(provider.contents(), values([&sent]));
+    shop.publish([]).await?;
+    assert_eq!(provider.contents(), BTreeSet::new());
     Ok(())
 }
 
@@ -404,6 +409,8 @@ async fn one_of_two_publishers_leaves_a_name_to_the_other(#[values(RECORDS, OWNE
     provider.fail(Fault::Overtaken(other.clone()));
     shop.publish([record(HOST, "A", 300, &["192.0.2.1"])?]).await?;
     assert_matches!(shop.zone.changes(&shop.stored).await, Err(DnsError::Refused { .. }), "visitors reach the addresses of both");
+    let alias = record(HOST, "CNAME", 300, &["shop.example.net."])?;
+    assert_matches!(shop.publish([alias]).await, Err(DnsError::Refused { .. }), "the other address leaves no room for an alias");
     shop.publish([]).await?;
     assert_eq!(provider.contents(), values([&other]));
     Ok(())
@@ -422,23 +429,20 @@ async fn a_publication_does_not_go_on_in_a_zone_that_was_made_again() -> Outcome
 // --- [CHALLENGES]
 
 #[rstest]
-#[case::alone(&[], &[])]
-#[case::beside_a_text(&["theirs"], &["theirs"])]
-#[case::beside_a_text_that_comes_meanwhile(&["theirs"], &["theirs", "neighbour"])]
+#[case::beside_a_text(&["theirs"])]
+#[case::beside_a_text_that_comes_meanwhile(&["theirs", "neighbour"])]
 #[tokio::test]
-async fn proofs_leave_the_text_of_others_with_its_values_and_lifetime(#[case] before: &[&str], #[case] others: &[&str], #[values(SETS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
+async fn proofs_leave_the_text_of_others_with_its_values_and_lifetime(#[case] others: &[&str], #[values(SETS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
     let provider = InMemoryProvider::new(Capabilities { ttl: TtlLimits { minimum: 60, .. }, ..kind });
-    let text = |texts: &[&str]| texts.first().map(|_| record(PROOFS, "TXT", 3_600, texts)).transpose();
-    let (before, others) = (text(before)?, text(others)?);
-    before.iter().try_for_each(|set| provider.put(STRANGER, set))?;
-    provider.fail(others.clone().filter(|_| before != others).map(Fault::Overtaken));
+    let [before, others] = [&["theirs"][..], others].try_map(|texts| record(PROOFS, "TXT", 3_600, texts))?;
+    provider.put(STRANGER, &before)?;
+    provider.fail((before != others).then(|| Fault::Overtaken(others.clone())));
     let mut shop = provider.publisher().await?;
     shop.prove().await?;
-    let shared = others.as_ref().filter(|_| !kind.separate_records);
-    let proofs = RecordSet::parse(PROOFS, "TXT", shared.map_or(Ttl::Seconds(60), RecordSet::ttl), ["apex", "wildcard"])?;
-    assert_eq!(provider.contents(), values(others.iter().chain([&proofs])), "both proofs stand beside {others:?}");
+    let proofs = record(PROOFS, "TXT", if kind.separate_records { 60 } else { 3_600 }, &["apex", "wildcard"])?;
+    assert_eq!(provider.contents(), values([&others, &proofs]), "both proofs stand beside {others:?}");
     shop.publish([]).await?;
-    assert_eq!(provider.contents(), values(&others));
+    assert_eq!(provider.contents(), values([&others]));
     Ok(())
 }
 

@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use uuid::Uuid;
+use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana::reference::{Address, RecordedName};
 use zirbana_provisioning::record::Record;
 
 use super::Snapshot;
-use super::checkouts::BranchedDatabase;
+use super::record::Instance;
 use super::work::continuity::Cleared;
 use super::work::{Work, stored};
 
@@ -37,21 +39,40 @@ pub enum CopySource {
         name: RecordedName,
         archive: Uuid,
     },
-    #[display("archive {archive} of {name}, on a branch of {server}")]
+    #[display("archive {archive} of {name}, on a branch of {server}{}", expires.map_or_default(|expires| format!(" that its supplier ends on {expires}")))]
     Branch {
         name: RecordedName,
         archive: Uuid,
         server: String,
+        #[schemars(with = "Option<String>")]
+        expires: Option<Timestamp>,
     },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Original<'plan> {
+    pub document: &'plan Document,
+    pub environment: &'plan Name,
+    pub schedules: bool,
+    pub expires: Timestamp,
+}
+
+impl Original<'_> {
+    pub(crate) fn copied(self, archive: Uuid, captured: Timestamp) -> CopiedResource {
+        CopiedResource { source: CopySource::Environment { name: self.environment.clone().into(), archive }, captured, cleared: None }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Snapshot {
-    pub(crate) fn branched_databases(&self) -> impl Iterator<Item = (&Address, &BranchedDatabase)> {
-        let copied = self.copy.as_ref().map(|copy| &copy.resources);
-        let is_current = move |owner: &Address| copied.and_then(|copied| copied.get(owner)).is_some_and(|copied| matches!(copied.source, CopySource::Branch { .. }));
-        self.checkout.iter().flat_map(|checkout| &checkout.databases).filter(move |&(owner, _)| is_current(owner))
+    pub(crate) fn is_filled(&self) -> bool { self.awaited.is_empty() && (self.copy.is_some() || self.services.instances.values().any(Instance::keeps_data)) }
+
+    pub(crate) fn branched_databases(&self) -> impl Iterator<Item = (&Address, (&str, &RecordedName), Option<Timestamp>)> {
+        self.copy.iter().flat_map(|copy| &copy.resources).filter_map(move |(owner, copied)| {
+            let CopySource::Branch { name, expires, .. } = &copied.source else { return None };
+            Some((owner, (self.checkout.as_ref()?.databases.get(owner)?.as_str(), name), *expires))
+        })
     }
 
     pub(crate) fn schedules_from(&self) -> Option<Timestamp> { if self.awaited.is_empty() { self.copy.as_ref().map_or(Some(Timestamp::MIN), |copy| copy.schedules) } else { None } }

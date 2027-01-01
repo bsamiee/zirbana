@@ -3,9 +3,6 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{ComputeTarget, Id, Kind};
@@ -15,21 +12,20 @@ use zirbana_placement::placement::Placement;
 use zirbana_volumes::mounts::Mount;
 use zirbana_volumes::{Dataset, Permissions};
 
-use super::records::{Origin, Receipt};
 use super::shared::SharedVolume;
 use super::versions::{Readers, Upload};
-use super::{in_place, permissions, prefix, shared};
+use super::{Origin, Receipt, prefix, shared};
 use crate::DeploymentError;
+use crate::errors::failure::report;
+use crate::notes::Note;
 use crate::operator::{Claimed, Operator};
-use crate::plan::notes::Note;
 use crate::state::Snapshot;
 use crate::state::volumes::{Layout, Move, MoveStage, Place, Published, StoredVolume, VolumeEntry, VolumeKey};
 use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Course {
     #[default]
     Forward,
@@ -37,16 +33,14 @@ pub enum Course {
     Forget,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Transfer {
     pub volume: Id<{ Kind::Volume }>,
     pub from: Id<{ Kind::SharedFilesystem }>,
     pub to: Id<{ Kind::SharedFilesystem }>,
     pub course: Course,
     pub applied: bool,
-    pub copy: Option<Upload>,
+    pub copy: Option<Upload> = None,
     pub readers: Readers,
 }
 
@@ -76,7 +70,7 @@ impl fmt::Display for Transfer {
 
 pub(crate) fn due(placement: &Placement, state: &Snapshot) -> impl Iterator<Item = Note> {
     placement.resources.volumes.iter().filter_map(|volume| {
-        let (current, to) = (in_place(&state.volumes, volume), volume.shared_filesystem()?);
+        let (current, to) = (state.volumes.in_place(volume), volume.shared_filesystem()?);
         let from = current.shared_filesystem().filter(|from| *from != to)?;
         Some(Note::DueMove { volume: (&volume.id).into(), from: from.into(), to: to.into() })
     })
@@ -171,7 +165,7 @@ impl SharedVolume<'_> {
     }
 
     async fn copy(&self, open: &Move) -> Result<Option<Published>, DeploymentError> {
-        let permissions = self.operator.find::<Volume>(self.id).map(permissions::declared).transpose()?.unwrap_or(Permissions { .. });
+        let permissions = self.operator.find::<Volume>(self.id).map(super::permissions).transpose()?.unwrap_or(Permissions { .. });
         let copying = async |machine: &Machine, [near, far]: [&Mount; 2], copy: SharedVolume<'_>| {
             let receipt = Receipt { volume: copy.recorded.volume.clone(), owner: self.id.clone(), archive: copy.recorded.archive.clone(), origin: Origin::Shared };
             let (source, mut target) = (self.open::<Dataset>(machine, near).await?, far.create(machine, copy.directory, &permissions, &receipt).await?);

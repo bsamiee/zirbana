@@ -1,110 +1,108 @@
-create or replace function jobs.record_step(id uuid, delivery uuid, step_id uuid, kind jobs.operation_kind, name text, parent uuid,
-                                            result jsonb, delay interval, receipt text)
-    returns table (recorded jsonb, was_pending boolean, known_receipt text) language plpgsql set lock_timeout = '1s' as $$
+-- --- [TYPES] ---------------------------------------------------------------------------
+
+create type jobs.operation_kind as enum ('step', 'effect', 'sleep', 'wait', 'completion');
+
+create table jobs.workflow_step (
+    job      uuid not null references jobs.job on delete cascade,
+    step     uuid not null,
+    parent   uuid,
+    kind     jobs.operation_kind not null,
+    name     text not null,
+    delivery uuid not null,
+    deadline timestamptz,
+    result   jsonb,
+    receipt  text,
+    primary key (job, step),
+    check ((kind in ('sleep', 'wait')) = (deadline is not null)),
+    check (kind = 'effect' or receipt is null)
+);
+
+create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and result is null;
+create index workflow_step_pending on jobs.workflow_step (job) where kind = 'effect' and result is null;
+create index workflow_step_parent on jobs.workflow_step (job, (coalesce(parent, job)));
+
+create view jobs.pending_effect as select s.* from jobs.workflow_step s where s.kind = 'effect' and s.result is null;
+
+create table jobs.signal (
+    queue      text not null,
+    name       text not null,
+    payload    jsonb not null,
+    sent_at    timestamptz not null,
+    expires_at timestamptz not null,
+    primary key (queue, name)
+);
+
+create index signal_expiry on jobs.signal (expires_at);
+
+-- --- [OPERATIONS] ----------------------------------------------------------------------
+
+create function jobs.open_operation(id uuid, delivery uuid) returns void begin atomic
+    select jobs.refuse('JB001', format('delivery %s of job %s no longer holds its lease', open_operation.delivery, open_operation.id))
+        where not exists (select from jobs.job j where j.id = open_operation.id and j.delivery = open_operation.delivery);
+    select jobs.prepare_write(), set_config('idle_in_transaction_session_timeout', '0', true), set_config('transaction_timeout', '0', true);
+end;
+
+create function jobs.unread_steps(id uuid, delivery uuid, parent uuid) returns boolean language plpgsql stable as $$
+begin
+    return exists (select from jobs.workflow_step s where s.job = unread_steps.id and coalesce(s.parent, s.job) = coalesce(unread_steps.parent, unread_steps.id)
+        and (s.delivery <> unread_steps.delivery or s.result is null));
+end $$;
+
+create function jobs.record_step(id uuid, delivery uuid, step_id uuid, kind jobs.operation_kind, name text, parent uuid, result jsonb, delay interval, receipt text) returns json
+    language plpgsql set lock_timeout = '1s' as $$
+#variable_conflict use_variable
 declare
-    got record;
+    held jobs.job;
     met jobs.workflow_step;
-    clock timestamptz := jobs.now();
+    clock constant timestamptz := jobs.now();
     due timestamptz;
-    undecided boolean;
-    suspends constant boolean := record_step.kind in ('sleep', 'wait');
+    is_signalling boolean;
+    recorded jsonb;
+    known_receipt text;
+    suspends constant boolean := kind in ('sleep', 'wait');
 begin
-    select j.queue, j.settled, j.visible_at, j.finished_at, j.ordering_key into got from jobs.job j where j.id = record_step.id for update;
-    if suspends and got.settled = record_step.delivery and got.finished_at is null then
-        return next;
-        return;
+    select j.* into held from jobs.job j where j.id = id for update;
+    if kind = 'completion' then
+        return case when held.settled = delivery and held.outcome = 'done' then json_object('recorded': null) else json_object('opened': json_object('key': step_id, 'unknown': false)) end;
+    elsif suspends and held.settled = delivery and held.outcome is null then
+        return null;
     end if;
-    perform jobs.open_operation(record_step.id, record_step.delivery);
-    if record_step.parent is not null and not exists (
-        select from jobs.workflow_step p where p.job = record_step.id and p.step = record_step.parent and p.delivery = record_step.delivery
-            and p.kind = 'step' and p.result is null
-    ) then
-        raise exception 'job % has no open parent for step %', record_step.id, record_step.name using errcode = 'JB004';
-    end if;
-    select o.* into met from jobs.workflow_step o where o.job = record_step.id and o.step = record_step.step_id;
-    if met.kind <> record_step.kind
-        or met.job is null and not suspends and exists (
-            select from jobs.pending_effects(record_step.id) p where p.name = record_step.name and p.delivery <> record_step.delivery
-        )
-        or met.result is null and record_step.result is not null and jobs.unread_steps(record_step.id, record_step.delivery, record_step.step_id) then
-        raise exception 'job % cannot resume step % with this workflow', record_step.id, record_step.name using errcode = 'JB004';
-    end if;
-    due := coalesce(met.deadline, clock + record_step.delay);
-    undecided := record_step.kind = 'wait' and not pg_try_advisory_xact_lock_shared(jobs.lock_id('signal', got.queue, record_step.name));
-    recorded := coalesce(met.result, case record_step.kind
-        when 'sleep' then case when due <= clock then 'true'::jsonb end
-        when 'wait' then coalesce((select jsonb_build_object('signal', s.payload) from jobs.signal s where s.queue = got.queue and s.name = record_step.name and s.sent_at <= due),
-                                  case when due <= clock and not undecided then '"timeout"'::jsonb end)
-        else record_step.result end);
-    was_pending := met.job is not null;
-    known_receipt := coalesce(case when met.result is null then record_step.receipt end, met.receipt);
-    if met.job is null then
-        insert into jobs.workflow_step (job, step, parent, kind, name, delivery, deadline, result, receipt)
-            values (record_step.id, record_step.step_id, record_step.parent, record_step.kind, record_step.name, record_step.delivery, due, recorded, known_receipt);
-        update jobs.job j set run_version = j.lease_version where j.id = record_step.id and not j.routed and j.run_version is distinct from j.lease_version;
-    elsif met.delivery <> record_step.delivery or met.result is null and (recorded is not null or met.receipt is distinct from known_receipt) then
-        update jobs.workflow_step o set delivery = record_step.delivery, result = recorded, receipt = known_receipt
-            where o.job = record_step.id and o.step = record_step.step_id;
-    end if;
+    perform jobs.open_operation(id, delivery);
+    select s.* into met from jobs.workflow_step s where s.job = id and s.step = step_id;
+    perform jobs.refuse('JB004', format('job %s cannot resume step %s with this workflow', id, name))
+        where parent is not null and not exists (
+                select from jobs.workflow_step p where p.job = id and p.step = parent and p.delivery = delivery and p.kind = 'step' and p.result is null)
+           or met.kind <> kind
+           or met.job is null and not suspends and exists (select from jobs.pending_effect p where p.job = id and p.name = name and p.delivery <> delivery)
+           or met.result is null and result is not null and jobs.unread_steps(id, delivery, step_id);
+    due := coalesce(met.deadline, clock + delay);
+    is_signalling := kind = 'wait' and not pg_try_advisory_xact_lock_shared(jobs.lock_id('signal', held.queue, name));
+    recorded := coalesce(met.result, result,
+        (select json_object('signal': s.payload returning jsonb) from jobs.signal s where kind = 'wait' and s.queue = held.queue and s.name = name and s.sent_at <= due),
+        case when due <= clock and not is_signalling then case kind when 'sleep' then 'true' else '"timeout"' end::jsonb end);
+    insert into jobs.workflow_step as s (job, step, parent, kind, name, delivery, deadline, result, receipt)
+        values (id, step_id, parent, kind, name, delivery, due, recorded, receipt)
+        on conflict (job, step) do update set delivery = excluded.delivery, result = excluded.result, receipt = coalesce(case when s.result is null then excluded.receipt end, s.receipt)
+        returning s.receipt into known_receipt;
+    update jobs.job j set run_version = j.lease_version where j.id = id and met.job is null and not j.routed and j.run_version is distinct from j.lease_version;
     if recorded is null and suspends then
-        update jobs.job j set attempt = j.attempt - 1, settled = j.delivery, delivery = null, suspended = true, visible_at = jobs.visibility(case when undecided then jobs.now() + interval '1 second' else due end, j.deadline)
-            where j.id = record_step.id returning j.visible_at into due;
-        perform jobs.notify_workers(got.queue) where due < got.visible_at or got.ordering_key is not null;
+        update jobs.job j set attempt = j.attempt - 1, settled = j.delivery, delivery = null, suspended = true,
+                              visible_at = greatest(clock, least(case when is_signalling then clock + interval '1 second' else due end, j.deadline))
+        where j.id = id returning j.visible_at into due;
+        perform jobs.notify_workers(held.queue) where due < held.visible_at or held.ordering_key is not null;
+        return null;
     end if;
-    return next;
+    return case when recorded is null then json_object('opened': json_object('key': step_id, 'unknown': met.job is not null, 'receipt': known_receipt))
+                else json_object('recorded': recorded returning json) end;
 end $$;
 
-create or replace function jobs.finish_step(id uuid, delivery uuid, step_id uuid, result jsonb) returns jsonb language plpgsql as $$
-declare
-    recorded jsonb := coalesce(finish_step.result, 'null'::jsonb);
-begin
-    perform from jobs.job j where j.id = finish_step.id for update;
-    perform jobs.open_operation(finish_step.id, finish_step.delivery);
-    if jobs.unread_steps(finish_step.id, finish_step.delivery, finish_step.step_id) then
-        raise exception 'delivery % did not read all children of step %', finish_step.delivery, finish_step.step_id using errcode = 'JB004';
-    end if;
-    update jobs.workflow_step o set result = recorded
-        where o.job = finish_step.id and o.delivery = finish_step.delivery and o.step = finish_step.step_id
-          and o.kind = 'step' and o.result is null;
-    if not found then
-        raise exception 'delivery % no longer owns unrecorded step %', finish_step.delivery, finish_step.step_id using errcode = 'JB004';
-    end if;
-    return recorded;
-end $$;
-
-create or replace function jobs.unread_steps(id uuid, delivery uuid, parent uuid) returns boolean language sql stable as $$
-    select exists (select from jobs.workflow_step o where o.job = unread_steps.id and coalesce(o.parent, o.job) = coalesce(unread_steps.parent, unread_steps.id)
-        and (o.delivery <> unread_steps.delivery or o.result is null))
-$$;
-
-create or replace function jobs.deliver_signal(queue text, name text, payload jsonb, transit interval default '0') returns int language sql as $$
-    select pg_advisory_xact_lock(jobs.lock_id('signal', deliver_signal.queue, deliver_signal.name));
-    with delivered as (
-        insert into jobs.signal (queue, name, payload, sent_at, expires_at)
-            select q.name, deliver_signal.name, deliver_signal.payload, sent.at, sent.at + q.retention
-            from jobs.queue q cross join (select jobs.now() - deliver_signal.transit as at) sent where q.name = deliver_signal.queue
-            on conflict do nothing returning queue, name, sent_at
-    ), waiting as (
-        select j.id from delivered d join jobs.workflow_step o on o.name = d.name and o.kind = 'wait' and o.result is null and o.deadline >= d.sent_at join jobs.job j on j.id = o.job
-            where j.queue = d.queue and j.outcome is null and j.delivery is null and j.visible_at > d.sent_at order by j.id for update of j
-    ), woken as (
-        update jobs.job j set visible_at = jobs.now() from waiting w where j.id = w.id returning jobs.notify_workers(j.queue)
+create function jobs.finish_step(id uuid, delivery uuid, step_id uuid, result jsonb) returns void begin atomic
+    select from jobs.job j where j.id = finish_step.id for update;
+    select jobs.open_operation(finish_step.id, finish_step.delivery);
+    select jobs.refuse('JB004', format('delivery %s did not read all children of step %s', finish_step.delivery, step_id)) where jobs.unread_steps(finish_step.id, finish_step.delivery, step_id);
+    with finished as (
+        update jobs.workflow_step s set result = coalesce(finish_step.result, 'null')
+            where s.job = finish_step.id and s.delivery = finish_step.delivery and s.step = step_id and s.kind = 'step' and s.result is null returning s.step
     )
-    select count(*)::int from woken
-$$;
-
-create or replace function jobs.signal(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
-declare
-    named jobs.queue := jobs.authorize_send(signal.queue);
-begin
-    if named.stream then
-        raise exception 'stream % takes no signal', signal.queue using errcode = 'JB003';
-    end if;
-    if named.stored then
-        return jobs.deliver_signal(signal.queue, signal.name, signal.payload::jsonb);
-    end if;
-    insert into jobs.outbox (id, queue, message, signal, digest)
-        select n.id, signal.queue, signal.payload, signal.name, jobs.digest(signal.queue, n.id, signal.name, null, null, signal.payload, '{}') from (select uuidv7() as id) n;
-    perform jobs.notify_relay(signal.queue);
-    return 0;
-end $$;
+    select jobs.refuse('JB004', format('delivery %s no longer owns unrecorded step %s', finish_step.delivery, step_id)) where not exists (select from finished);
+end;

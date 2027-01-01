@@ -7,13 +7,12 @@ use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
-use crate::app::App;
 use crate::decoding::entries;
 use crate::errors::{InvalidValue, Refusal, Site};
-use crate::names::{Key, text};
+use crate::names::text;
 use crate::provider::ProviderName;
 use crate::reference::EnvironmentAddress;
-use crate::resource::connection::{Attributes, Interface, Location, Property};
+use crate::resource::connection::{Attributes, Connection, Interface, Location, Property};
 use crate::schema::{record, words};
 use crate::values::{Content, Expression, Source};
 
@@ -85,7 +84,7 @@ pub(crate) struct EndpointField<'document> {
 impl<'document> EndpointField<'document> {
     pub(crate) fn text<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
         let trusted = self.authority.as_ref().map(|authority| match authority.text(read)? {
-            Some(_) => read(&authority.certificate.at, &Source::Authority(authority.app, authority.key)),
+            Some(_) => read(&authority.certificate.at, &Source::Authority(authority.connection)),
             None => Ok(None),
         });
         match (self.property, trusted.transpose()?.flatten()) {
@@ -126,8 +125,7 @@ impl fmt::Display for EndpointField<'_> {
 
 #[derive(Debug, Clone)]
 pub struct EndpointAuthority<'document> {
-    pub app: &'document App,
-    pub key: &'document Key,
+    pub connection: Connection<'document>,
     pub certificate: Content<'document>,
 }
 

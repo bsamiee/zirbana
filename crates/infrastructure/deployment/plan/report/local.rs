@@ -47,7 +47,7 @@ impl Effect {
                 });
                 adjusting.collect()
             }
-            Change::RemoveContainer(_) | Change::RemoveNetwork { .. } | Change::RemoveVolume(_) => vec![effect(HostAction::Remove, interruption(step.interruption))],
+            Change::RemoveContainer(_) | Change::RemoveNetwork { .. } => vec![effect(HostAction::Remove, interruption(step.interruption))],
         };
         step.settles.iter().map(|_| effect(HostAction::Settle, interruption(step.interruption))).chain(changed).collect()
     }

@@ -10,7 +10,7 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::task::yield_now;
 use tokio::time::timeout;
-use tokio_util::io::{StreamReader, simplex};
+use tokio_util::io::{StreamReader, simplex::Sender};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::{CommandError, ExitStatus, Process, line, with_group};
 
@@ -36,10 +36,10 @@ pub(super) fn shell(script: &str) -> Command {
 
 #[tokio::test]
 async fn a_dropped_process_has_ended_its_work_once_the_drop_returns() {
-    let (work, (_, stdout)) = (Arc::new(()), simplex::new(1));
+    let work = Arc::new(());
     let held = work.clone();
-    let ended = pending().inspect(move |_| drop(held));
-    let process = Process::<io::Error>::new("held".to_owned(), sink(), stdout, ended, io::Error::other);
+    let receiving = async move |_| pending().inspect(move |_| drop(held)).await;
+    let process = Process::<io::Error>::new("held".to_owned(), sink(), receiving, io::Error::other);
     yield_now().await;
     drop(process);
     assert_eq!(Arc::strong_count(&work), 1, "an owner that waits for the cleanup of its commands finds none begun");
@@ -72,13 +72,13 @@ async fn a_failed_command_is_a_failure_at_the_end_of_its_stream_and_a_status_bes
 #[tokio::test]
 async fn a_reader_hears_a_program_that_answers_while_another_task_writes_to_it() -> Result<(), Box<dyn Error>> {
     let (started, ready) = oneshot::channel();
-    let ((mut reply, output), (answer, answered)) = (simplex::new(1), oneshot::channel::<u8>());
-    let ending = async move {
+    let (answer, answered) = oneshot::channel::<u8>();
+    let receiving = async move |mut reply: Sender| {
         started.send(()).map_err(|()| io::ErrorKind::BrokenPipe)?;
         reply.write_u8(answered.await.map_err(io::Error::other)?).await?;
         Ok((ExitStatus::Exited(0), Capture::default()))
     };
-    let (mut read, mut write) = split(Process::new("bridge".to_owned(), sink(), output, ending, io::Error::other));
+    let (mut read, mut write) = split(Process::new("bridge".to_owned(), sink(), receiving, io::Error::other));
     let reading = tokio::spawn(async move { read.read_u8().await });
     timeout(DEADLINE, ready).await??;
     write.write_all(b"question").await?;

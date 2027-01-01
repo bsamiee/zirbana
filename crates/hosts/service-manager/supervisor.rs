@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 use crate::errors::ServiceError;
+use crate::service::ServiceId;
 use crate::status::ServiceStatus;
 use crate::supervision::{ServiceReload, Signal};
 
@@ -13,7 +14,7 @@ use crate::supervision::{ServiceReload, Signal};
 
 #[async_trait]
 pub(crate) trait Supervisor: Send + Sync {
-    async fn services(&self, prefix: &str) -> Result<BTreeMap<String, ServiceStatus>, ServiceError>;
+    async fn services(&self, prefix: &str) -> Result<BTreeMap<ServiceId, ServiceStatus>, ServiceError>;
     async fn observe(&self, name: &str) -> Result<ServiceStatus, ServiceError>;
     async fn processes(&self, name: &str) -> Result<BTreeSet<u32>, ServiceError> { Ok(self.observe(name).await?.process.pid().map(NonZero::get).into_iter().collect()) }
     async fn ended(&self, _: &str) { pending().await }
@@ -28,8 +29,7 @@ pub(crate) trait Supervisor: Send + Sync {
         }
     }
 
-    async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> { Ok(None) }
-    async fn release(&self) -> Result<Option<u32>, ServiceError> { Ok(None) }
+    async fn capabilities(&self) -> Result<(Option<u64>, Option<u32>), ServiceError> { Ok((None, None)) }
     async fn reload_units(&self) -> Result<(), ServiceError> { Ok(()) }
 
     async fn reload(&self, name: &str, reload: &ServiceReload, within: Duration) -> Result<(), ServiceError>;

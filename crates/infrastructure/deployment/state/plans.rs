@@ -1,53 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oci_spec::image::Digest;
-use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
 use uuid::Uuid;
-use zirbana::app::source::ImageDigest;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana::registry::ImageRepository;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Holder, Partition, Scope};
 
-use super::release::BuildInputs;
 use super::releases::Progress;
 use super::work::Infrastructure;
 use super::{Basis, Snapshot};
 use crate::DeploymentError;
+use crate::errors::failure::report;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PlannedImage {
     pub repository: ImageRepository,
     #[schemars(with = "String")]
     pub capture: Digest,
     #[schemars(with = "Option<String>")]
-    pub image: Option<Digest>,
+    pub image: Option<Digest> = None,
 }
 
-impl PlannedImage {
-    pub(crate) fn copied(ImageDigest { reference, digest }: &ImageDigest, BuildInputs { capture, .. }: &BuildInputs) -> Option<Self> {
-        let repository = format!("{}/{}", reference.registry(), reference.repository()).parse().ok()?;
-        Some(Self { repository, capture: capture.clone(), image: Some(digest.clone()) })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[report(Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SavedPlan {
     pub saved: Holder,
     pub revision: Revision,
     pub(crate) fingerprint: Fingerprint,
     pub(crate) basis: Basis,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub images: BTreeMap<Name, PlannedImage>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub releases: BTreeSet<Uuid>,
+    pub images: BTreeMap<Name, PlannedImage> = BTreeMap::new(),
+    pub releases: BTreeSet<Uuid> = BTreeSet::new(),
 }
 
 impl SavedPlan {
@@ -55,7 +42,7 @@ impl SavedPlan {
         let (subject, holder) = (Address::from(Segment::Plan(self.revision.id)), self.saved.clone());
         let stale = state.plans.iter().filter(|(_, plan)| !plan.is_applicable(state)).map(|(address, _)| address.operation()).collect::<BTreeSet<_>>();
         let address = subject.operation();
-        let saving = partition.claim::<Address, Snapshot>(Scope::write(stale.iter().chain([&address])), &holder).until(stop).during(async |claim| {
+        let saving = partition.claim_until::<Address, Snapshot>(Scope::write(stale.iter().chain([&address])), &holder, stop).await?.during(async |claim| {
             let saved = claim.update(|state| {
                 stale.iter().for_each(|known| state.set(known.clone(), None));
                 state.set(address, Some(Snapshot { plans: BTreeMap::from([(subject, self)]), ..Snapshot::default() }));
@@ -74,9 +61,8 @@ impl SavedPlan {
     }
 
     fn is_replaced(&self, state: &Snapshot, current: &Basis) -> bool {
-        let is_foreign = |address: &Address| state.changed_by(address) != Some(self.fingerprint);
         let awaits_rename = state.moving.is_empty() && self.basis.moves.keys().any(|former| current.parts.contains_key(former));
-        !awaits_rename && (state.unreviewed_move(&self.basis.moves).is_some() || self.basis.changed(current).any(is_foreign))
+        !awaits_rename && self.basis.overtaken(state, current, |address| state.changed_by(address) == Some(self.fingerprint)).is_some()
     }
 }
 
@@ -86,11 +72,4 @@ zirbana::Rewrite! { Infrastructure: SavedPlan }
 
 impl Snapshot {
     pub(crate) fn applicable_plans(&self) -> impl Iterator<Item = &SavedPlan> { self.plans.values().filter(|plan| plan.is_applicable(self)) }
-}
-
-pub(crate) fn saving_scope() -> Scope { Scope::default().reading([Address::from(Segment::Artifacts).operation()]) }
-
-pub(crate) fn removal_scope() -> Scope {
-    let artifacts = Address::from(Segment::Artifacts);
-    Scope::write([artifacts.operation(), artifacts])
 }

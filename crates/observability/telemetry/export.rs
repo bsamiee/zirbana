@@ -57,7 +57,10 @@ impl OtlpExporter {
         Ok(Self(Arc::new([route(Signal::Metrics)?, route(Signal::Logs)?, route(Signal::Traces)?])))
     }
 
-    pub async fn send(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> { self.route(payload.signal).deliver(payload).await }
+    pub async fn send(&self, payload: impl Into<Payload>) -> Result<Acceptance, DeliveryError> {
+        let payload = payload.into();
+        self.route(payload.signal).deliver(payload).await
+    }
 
     pub(crate) fn route(&self, signal: Signal) -> &Route {
         let [metrics, logs, traces] = &*self.0;
@@ -90,25 +93,23 @@ pub enum Answer {
 
 impl Answer {
     fn disposition(self, advice: Option<Duration>) -> Disposition {
-        match (self, advice) {
-            (
-                Self::Http(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
-                | Self::Grpc(Code::Cancelled | Code::DeadlineExceeded | Code::Aborted | Code::OutOfRange | Code::Unavailable | Code::DataLoss),
-                after,
-            ) => Disposition::Retryable { after: after.unwrap_or_default() },
-            (Self::Grpc(Code::ResourceExhausted), Some(after)) => Disposition::Retryable { after },
-            (Self::Http(_) | Self::Grpc(_), _) => Disposition::Refused,
-        }
+        let (_, is_repeatable) = self.failure();
+        let after = advice.filter(|_| is_repeatable || self == Self::Grpc(Code::ResourceExhausted)).or(is_repeatable.then_some(Duration::ZERO));
+        after.map_or(Disposition::Refused, |after| Disposition::Retryable { after })
     }
 
-    fn kind(self) -> ErrorKind {
+    fn failure(self) -> (ErrorKind, bool) {
         match self {
-            Self::Http(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) | Self::Grpc(Code::Unauthenticated | Code::PermissionDenied) => ErrorKind::PermissionDenied,
-            Self::Http(StatusCode::REQUEST_TIMEOUT) | Self::Grpc(Code::DeadlineExceeded) => ErrorKind::TimedOut,
-            Self::Http(StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS) | Self::Grpc(Code::Aborted | Code::ResourceExhausted) => ErrorKind::ResourceBusy,
-            Self::Grpc(Code::FailedPrecondition | Code::InvalidArgument | Code::NotFound | Code::OutOfRange | Code::Unimplemented) => ErrorKind::InvalidInput,
-            Self::Http(status) if status.is_client_error() => ErrorKind::InvalidInput,
-            Self::Http(_) | Self::Grpc(_) => ErrorKind::Other,
+            Self::Http(StatusCode::REQUEST_TIMEOUT) | Self::Grpc(Code::DeadlineExceeded) => (ErrorKind::TimedOut, true),
+            Self::Http(StatusCode::TOO_MANY_REQUESTS) | Self::Grpc(Code::Aborted) => (ErrorKind::ResourceBusy, true),
+            Self::Http(StatusCode::CONFLICT) | Self::Grpc(Code::ResourceExhausted) => (ErrorKind::ResourceBusy, false),
+            Self::Http(StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) | Self::Grpc(Code::Cancelled | Code::Unavailable | Code::DataLoss) =>
+                (ErrorKind::Other, true),
+            Self::Http(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) | Self::Grpc(Code::Unauthenticated | Code::PermissionDenied) => (ErrorKind::PermissionDenied, false),
+            Self::Grpc(Code::OutOfRange) => (ErrorKind::InvalidInput, true),
+            Self::Grpc(Code::FailedPrecondition | Code::InvalidArgument | Code::NotFound | Code::Unimplemented) => (ErrorKind::InvalidInput, false),
+            Self::Http(status) if status.is_client_error() => (ErrorKind::InvalidInput, false),
+            Self::Http(_) | Self::Grpc(_) => (ErrorKind::Other, false),
         }
     }
 }
@@ -138,28 +139,22 @@ pub enum DeliveryError {
 }
 
 impl DeliveryError {
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Setting { .. } | Self::RequestSize { .. } => ErrorKind::InvalidInput,
-            Self::Encode(source) => source.kind(),
-            Self::Transport(source) if source.is_builder() => ErrorKind::InvalidInput,
-            Self::Transport(source) if source.is_timeout() => ErrorKind::TimedOut,
-            Self::Deadline(_) => ErrorKind::TimedOut,
-            Self::Answered { answer, .. } => answer.kind(),
-            #[cfg(feature = "storage")]
-            Self::Store(source) => source.kind(),
-            Self::Transport(_) | Self::Response(_) | Self::ResponseSize { .. } => ErrorKind::Other,
-        }
-    }
+    pub fn kind(&self) -> ErrorKind { self.failure().0 }
+    pub fn disposition(&self) -> Disposition { self.failure().1 }
 
-    pub fn disposition(&self) -> Disposition {
+    fn failure(&self) -> (ErrorKind, Disposition) {
         match self {
-            Self::RequestSize { .. } | Self::ResponseSize { .. } | Self::Encode(_) => Disposition::Refused,
-            Self::Transport(source) if !source.is_builder() => Disposition::Retryable { after: Duration::ZERO },
-            Self::Setting { .. } | Self::Transport(_) | Self::Deadline(_) | Self::Response(_) => Disposition::Waiting,
+            Self::Setting { .. } => (ErrorKind::InvalidInput, Disposition::Waiting),
+            Self::RequestSize { .. } => (ErrorKind::InvalidInput, Disposition::Refused),
+            Self::ResponseSize { .. } => (ErrorKind::Other, Disposition::Refused),
+            Self::Encode(source) => (source.kind(), Disposition::Refused),
+            Self::Transport(source) if source.is_builder() => (ErrorKind::InvalidInput, Disposition::Waiting),
+            Self::Transport(source) => (if source.is_timeout() { ErrorKind::TimedOut } else { ErrorKind::Other }, Disposition::Retryable { after: Duration::ZERO }),
+            Self::Deadline(_) => (ErrorKind::TimedOut, Disposition::Waiting),
+            Self::Response(_) => (ErrorKind::Other, Disposition::Waiting),
+            Self::Answered { answer, disposition, .. } => (answer.failure().0, *disposition),
             #[cfg(feature = "storage")]
-            Self::Store(_) => Disposition::Waiting,
-            Self::Answered { disposition, .. } => *disposition,
+            Self::Store(source) => (source.kind(), Disposition::Waiting),
         }
     }
 }

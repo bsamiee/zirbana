@@ -1,10 +1,10 @@
-use core::error::Error;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde_json::Value;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
@@ -15,16 +15,17 @@ use zirbana::resource::postgres::TablePattern;
 use zirbana_backup::{Archive, Subject};
 use zirbana_jobs::postgres::schema::Discarded;
 use zirbana_object_storage::BucketRestore;
-use zirbana_postgres::backup::{ExcludedExtension, InventoryDifference};
-use zirbana_postgres::docker::{self, RecoveredServer, RestoredCopy, Successor};
+use zirbana_postgres::backup::ExcludedExtension;
+use zirbana_postgres::docker::{self, RecoveredServer, RestoreReview, RestoredCopy, Successor};
 use zirbana_postgres::pgbackrest::Recovery;
-use zirbana_provisioning::procedure::{Cause, Undo, Withdrawal};
+use zirbana_provisioning::procedure::{Cause, Stage, Undo};
 use zirbana_provisioning::record::{Request, State};
 use zirbana_service_manager::{Control, ServiceId};
 use zirbana_valkey::Engine;
-use zirbana_valkey::container::{self, Capacity};
+use zirbana_valkey::container;
 
-use super::{Infrastructure, stored};
+use super::{Infrastructure, Rewrite, stored};
+use crate::DeploymentError;
 use crate::definition::disclosure::Withheld;
 use crate::state::Snapshot;
 use crate::state::availability::{AwaitedArchive, AwaitedSource};
@@ -65,12 +66,13 @@ impl FromStr for Database {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, InvalidValue> {
-        let parts = text.split_once('/').and_then(|(instance, name)| Some(Self { instance: Name::try_new(instance).ok()?.into(), name: name.to_owned() }));
+        let parts = text.split_once('/').and_then(|(instance, name)| Some(Self { instance: instance.parse::<Name>().ok()?.into(), name: name.to_owned() }));
         parts.ok_or_else(|| InvalidValue::new("a database in its service, such as `main/shop_db`", text))
     }
 }
 
-#[stored(PartialOrd, Ord, schemars::JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema, Rewrite, derive_more::Display)]
+#[schemars(with = "String")]
 pub enum Selector {
     Database(Database),
     Resource(Address),
@@ -130,14 +132,6 @@ pub enum LoadStage {
 }
 
 impl LoadStage {
-    pub(crate) fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
-        match self {
-            Self::Loading { overwritten } => Undo::Stage(Self::Undoing { overwritten, reason: cause.to_string() }),
-            Self::Exchanging | Self::Forgetting { .. } => Undo::Irreversible,
-            undoing @ Self::Undoing { .. } => Undo::Stage(undoing),
-        }
-    }
-
     pub(super) fn effect(&self, _: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
         let load = request.work_of::<Load>()?;
         let has_ended = matches!((self, &request.state), (Self::Forgetting { .. }, State::Completed { .. }) | (Self::Undoing { .. }, State::Rejected { .. }));
@@ -146,6 +140,16 @@ impl LoadStage {
             Self::Undoing { overwritten, .. } => state.abandon_copy(load.overwritten().take(*overwritten).map(|resource| resource.owner.clone()).collect()),
             Self::Loading { .. } | Self::Exchanging => (),
         })
+    }
+}
+
+impl Stage<Infrastructure> for LoadStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
+        match self {
+            Self::Loading { overwritten } => Undo::Stage(Self::Undoing { overwritten, reason: cause.to_string() }),
+            Self::Exchanging | Self::Forgetting { .. } => Undo::Irreversible,
+            undoing @ Self::Undoing { .. } => Undo::Stage(undoing),
+        }
     }
 }
 
@@ -160,24 +164,9 @@ pub struct Cleared {
 
 // --- [RESTORES]
 
-pub(crate) trait RecoveryStage: Clone {
-    const FIRST: Self;
-
-    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self>;
-
-    fn withdrawn(self, withdrawal: &Withdrawal) -> Option<Self> {
-        match self.clone().undo::<!>(Cause::Withdrawn(withdrawal)) {
-            Undo::Stage(stage) => Some(stage),
-            Undo::Nothing => Some(self),
-            Undo::Irreversible => None,
-        }
-    }
-}
-
 #[stored(schemars::JsonSchema)]
 pub struct Restoration {
     pub id: Uuid,
-    pub backend: RecordedName,
     pub environment: RecordedName,
     #[schemars(with = "Store")]
     pub store: Withheld<Store>,
@@ -252,16 +241,7 @@ pub struct FormerArchive {
 #[serde(tag = "kind")]
 #[schemars(rename = "Change")]
 pub enum DataChange {
-    Postgres {
-        restoration: docker::Restoration,
-        source_system: u64,
-        major: u16,
-        bytes: u64,
-        required_bytes: u64,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        excluded: BTreeSet<ExcludedExtension>,
-        objects: Vec<InventoryDifference>,
-    },
+    Postgres(RestoreReview),
     Recovery {
         restoration: docker::Restoration,
         recovery: Recovery,
@@ -276,9 +256,7 @@ pub enum DataChange {
         volume: String,
         #[schemars(with = "Option<String>")]
         created: Option<Timestamp>,
-        current_keys: u64,
-        archived_keys: u64,
-        capacity: Capacity,
+        rehearsal: container::Rehearsal,
     },
     Bucket {
         restore: BucketRestore,
@@ -302,23 +280,25 @@ pub enum DataChange {
 impl DataChange {
     pub(crate) const fn is_staged(&self) -> bool {
         match self {
-            Self::Postgres { .. } | Self::Recovery { .. } | Self::Server { .. } | Self::KeyValue { .. } | Self::Disk { .. } | Self::Claim { .. } => true,
+            Self::Postgres(_) | Self::Recovery { .. } | Self::Server { .. } | Self::KeyValue { .. } | Self::Disk { .. } | Self::Claim { .. } => true,
             Self::Bucket { .. } | Self::Volume { .. } => false,
         }
     }
 
-    pub(crate) const fn restoration(&self) -> Option<&docker::Restoration> { if let Self::Postgres { restoration, .. } | Self::Recovery { restoration, .. } = self { Some(restoration) } else { None } }
+    pub(crate) const fn restoration(&self) -> Option<&docker::Restoration> {
+        if let Self::Postgres(RestoreReview { restoration, .. }) | Self::Recovery { restoration, .. } = self { Some(restoration) } else { None }
+    }
 
     pub(crate) const fn recovery(&self) -> Option<&Recovery> {
         match self {
             Self::Recovery { recovery, .. } => Some(recovery),
             Self::Server { successor } => Some(successor.recovery()),
-            Self::Postgres { .. } | Self::KeyValue { .. } | Self::Bucket { .. } | Self::Volume { .. } | Self::Disk { .. } | Self::Claim { .. } => None,
+            Self::Postgres(_) | Self::KeyValue { .. } | Self::Bucket { .. } | Self::Volume { .. } | Self::Disk { .. } | Self::Claim { .. } => None,
         }
     }
 }
 
-#[stored(stage)]
+#[stored(stage = Reserving)]
 pub enum RestoreStage {
     Reserving,
     Loading { loaded: BTreeSet<usize> },
@@ -358,8 +338,7 @@ impl RestoreStage {
         self.has_paused().then(|| format!("{next} its `backup restore` command, apply its saved plan, or give it up. `backup restore {environment} --withdraw` says what that leaves"))
     }
 
-    #[expect(clippy::unused_self, reason = "the table of kinds asks every stage for its effect")]
-    pub(super) fn effect(&self, _: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
+    pub(super) fn effect(_: &Self, _: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
         let (restoration, completed) = (request.work_of::<Restoration>()?, request.outputs_of::<Restoration>()?);
         let lost = restoration.with(&completed.writes, RestoreOutcome::Lost);
         let lost = NEVec::try_from_vec(lost.filter_map(|(_, entry)| Some((entry, entry.archive.as_ref()?, entry.machine()?.clone()))).collect::<Vec<_>>())?;
@@ -372,10 +351,8 @@ impl RestoreStage {
     }
 }
 
-impl RecoveryStage for RestoreStage {
-    const FIRST: Self = Self::Reserving;
-
-    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+impl Stage<Infrastructure> for RestoreStage {
+    fn undo(self, _: &Request<Infrastructure>, cause: Cause<'_, DeploymentError>) -> Undo<Self> {
         let reason = || Some(cause.to_string());
         match (self, &cause) {
             (Self::Reserving | Self::Loading { .. }, _) => Undo::Stage(Self::Ending(CompletedRestore { withdrawn: reason(), .. })),
@@ -460,6 +437,6 @@ pub struct FormerData {
 
 zirbana::Rewrite! {
     Infrastructure:
-    Archive, BucketRestore, Capacity, Control, Discarded, Engine, ExcludedExtension, InventoryDifference, RecoveredServer, Recovery, RestoredCopy, Subject, Successor,
-    Withheld<Store>, docker::Cleared, docker::Restoration, container::Restoration,
+    Archive, BucketRestore, Control, Discarded, Engine, ExcludedExtension, RecoveredServer, Recovery, RestoreReview, RestoredCopy, Subject, Successor,
+    Withheld<Store>, docker::Cleared, docker::Restoration, container::Rehearsal, container::Restoration,
 }

@@ -8,12 +8,12 @@ use crate::declaration::Body;
 
 crate::declaration::types! {
     /// Image and network of a Droplet to create.
-    Launch from serde_json::Value;
+    Launch;
     Droplet by droplet;
     Postgres by postgres;
     Spaces by spaces;
     Vpc by vpc;
-    Zone by zone;
+    Zone by zone at fixed;
 }
 
 impl Launch {
@@ -51,8 +51,6 @@ impl Vpc {
 }
 
 impl Zone {
-    /// Address in a definition, as commands, plans and records name it.
-    pub fn address(&self) -> String { self.0.address() }
     crate::origin! {}
     crate::resource_options! {}
     pub fn credential(self, credential: impl Into<String>) -> Self { Self(self.0.with("credential", credential)) }

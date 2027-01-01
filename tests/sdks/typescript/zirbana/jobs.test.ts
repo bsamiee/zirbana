@@ -27,7 +27,7 @@ interface Observations {
 interface Scenario extends Exchange, Partial<Readonly<Record<keyof Observations, readonly unknown[]>>> {
     readonly name: string;
     readonly fails?: boolean | undefined;
-    readonly group?: { readonly name: string; readonly from: { readonly at: number } } | undefined;
+    readonly group?: { readonly name: string; readonly from: string } | undefined;
     readonly schedules?: readonly Schedule[] | undefined;
 }
 
@@ -60,7 +60,6 @@ const { role: _role, ...source } = queue;
 const { opening } = contract;
 const REFUSED = { refused: { delivery: 'a1', request: 2, reason: contract.failure } };
 const RETRIED = [{ end: { request: 2, failure: { reason: contract.failure } } }, { complete: { outcome: { retry: { reason: contract.failure } } } }];
-const { origin, replica } = opening.worker;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -165,7 +164,6 @@ const place = (error: unknown): unknown => (error instanceof TypeError ? error.m
 // --- [TESTS] ---------------------------------------------------------------------------
 
 installTracing();
-Object.assign(process.env, { ZIRBANA_PROCESS: origin.process, ZIRBANA_RELEASE: origin.release, ZIRBANA_REPLICA: replica });
 
 // --- [CONTRACT]
 
@@ -177,7 +175,7 @@ await Promise.all(SCENARIOS.map(({ name, group, schedules, reasons = [], effects
     const [app = '', reader = ''] = group?.name.split('/') ?? [];
     const working = group === undefined
         ? work(receiver, play(observed, stop), { ...options, engine, schedules, signal: stop.signal })
-        : subscribe({ ...source, message: receiver.message, app }, reader, play(observed, stop), { ...options, engine, from: group.from.at, signal: stop.signal });
+        : subscribe({ ...source, message: receiver.message, app }, reader, play(observed, stop), { ...options, engine, from: BigInt(group.from), signal: stop.signal });
     const failure = await working.then(() => null, (error: unknown) => error);
 
     const sent = exchange.turns.map(({ worker }) => worker).filter((worker) => worker.length > 0);
@@ -306,7 +304,7 @@ await test('a stream resumes behind a record whose position no number holds, and
     await subscribe(stream, 'copies', (job) => { jobs.push(job); }, { engine: first.engine });
     const second = await scriptEngine(context, { turns: [SHUTDOWN] });
     await subscribe(stream, 'copies', fail, { engine: second.engine, from: jobs[0]?.position });
-    assert.partialDeepStrictEqual((await second.answers())[0], [{ source: { group: { name: 'media/copies', from: { at: position } } } }]);
+    assert.partialDeepStrictEqual((await second.answers())[0], [{ source: { group: { name: 'media/copies', from: String(position) } } }]);
     assert.doesNotMatch(`${JSON.stringify(jobs)}${inspect(jobs)}`, /hush/u);
 });
 

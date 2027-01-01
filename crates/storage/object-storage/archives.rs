@@ -2,7 +2,7 @@ use core::{fmt, iter};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Seek},
+    io::{self, ErrorKind, Seek},
     path::Path,
 };
 
@@ -11,7 +11,6 @@ use aws_sdk_s3::types::{ChecksumMode, ChecksumType, ObjectIdentifier, ObjectLock
 use base64::{Engine, prelude::BASE64_STANDARD};
 use crc_fast::CrcAlgorithm;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Either;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -58,6 +57,19 @@ pub enum BucketError {
     File(#[from] io::Error),
     #[error(transparent)]
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
+}
+
+impl BucketError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Changed(_) | Self::Concurrent(_) | Self::Plan => ErrorKind::InvalidInput,
+            Self::Unsupported(_) => ErrorKind::Unsupported,
+            Self::Entry(_) | Self::Decode(_) => ErrorKind::InvalidData,
+            Self::LeftBehind { source, .. } => source.kind(),
+            Self::Transfer(source) => source.kind(),
+            Self::File(source) => source.kind(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -112,36 +124,17 @@ pub struct BucketSnapshot {
 impl BucketSnapshot {
     pub fn is_versioned(&self) -> bool { self.objects.values().all(|object| unique_version(object.version_id()).is_some()) }
 
-    pub async fn capture(self, destination: File) -> Result<BucketCapture, BucketError> {
+    pub async fn capture(self, destination: File) -> Result<BucketArchive, BucketError> {
         let Self { storage, bucket, objects } = self;
         let writer = blocking(move || Writer::create(destination)).await?;
         let captured = stream::iter(objects.into_values()).map(async |listed| {
             let object = Object { version: listed.version_id(), ..storage.object(&bucket, listed.key()) };
-            match object.capture(listed.e_tag()).await {
-                Err(BucketError::Changed(key)) => Ok(Either::Right(key)),
-                captured => captured.map(Either::Left),
-            }
+            object.capture(listed.e_tag()).await
         });
-        let written = captured.buffered(storage.limits.concurrency.get()).try_fold((writer, Vec::new()), async |(writer, mut changed), captured| match captured {
-            Either::Left((object, contents)) => Ok((blocking(move || writer.write(&object, contents)).await?, changed)),
-            Either::Right(key) => {
-                changed.push(key);
-                Ok((writer, changed))
-            }
-        });
-        let (writer, changed) = written.await?;
-        Ok(BucketCapture { archive: blocking(|| writer.finish()).await?, changed })
+        let written = captured.buffered(storage.limits.concurrency.get()).try_fold(writer, async |writer, (object, contents)| blocking(move || writer.write(&object, contents)).await);
+        let writer = written.await?;
+        blocking(|| writer.finish()).await
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BucketCapture {
-    pub archive: BucketArchive,
-    pub changed: Vec<String>,
-}
-
-impl BucketCapture {
-    pub fn complete(self) -> Result<BucketArchive, BucketError> { self.changed.into_iter().next().map_or(Ok(self.archive), |key| Err(BucketError::Changed(key))) }
 }
 
 // --- [FILES]
@@ -293,10 +286,6 @@ impl Object<'_> {
         };
         let is_counted = tag_count.is_none_or(|count| usize::try_from(count) == Ok(tags.as_ref().map_or(0, BTreeMap::len)));
         is_counted.then_some((version, Properties { tags, ..headers })).ok_or_else(|| self.changed())
-    }
-
-    async fn observe_listed(self, etag: Option<&str>) -> Result<Observed, BucketError> {
-        self.observe().await?.filter(|observed| Some(observed.revision.etag.as_str()) == etag).ok_or_else(|| self.changed())
     }
 
     async fn observe(self) -> Result<Option<Observed>, BucketError> {

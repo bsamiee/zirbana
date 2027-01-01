@@ -12,12 +12,11 @@ use zirbana::machine::MachinePool;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 
+use super::Allocation;
 use super::program::{Range, whole};
 use super::workloads::{Demand, Prerequisite, Workloads};
-use super::{Allocation, Reserved};
 use crate::candidates::{Assignment, Located};
 use crate::catalog::{ServiceEngine, interface};
-use crate::dependencies::Link;
 use crate::errors::UnsuitableReason;
 use crate::inventory::{Availability, Compute, Evidence, Limits, Resource};
 use crate::services::{Hosting, Instance, ServicePlacement, reverse_proxy};
@@ -57,7 +56,7 @@ pub(crate) struct Occupancy {
     pub(super) fleet: Arc<Fleet>,
     pub(super) workloads: Workloads,
     pub(super) evidence: Evidence,
-    joined: BTreeSet<(Address, Address)>,
+    pub(super) joined: BTreeSet<(Address, Address)>,
     present: BTreeMap<Address, Assignment>,
     shares: BTreeMap<(Address, ComputeTarget), Option<Size>>,
 }
@@ -258,21 +257,6 @@ impl Occupancy {
         relays.map(|(database, relaying)| (database.clone(), relaying.iter().flat_map(|workload| self.hosts(workload)).cloned().collect())).collect()
     }
 
-    pub(super) fn crossed(&self) -> BTreeSet<(Address, Address)> {
-        let hosts = |target: &ComputeTarget| self.fleet.hosts(target).into_iter().flatten().map(Address::from).collect_vec();
-        let stands = |workload: &Address| match ComputeTarget::try_from(workload) {
-            Ok(target) => hosts(&target),
-            Err(_) if workload.kind() == Kind::SharedFilesystem => vec![workload.clone()],
-            Err(_) => self.served(workload).flat_map(hosts).collect(),
-        };
-        let crossed = self.workloads.prerequisites.iter().filter(|prerequisite| !prerequisite.is_local()).flat_map(|prerequisite| {
-            let Link { from, to, .. } = &prerequisite.link;
-            let (dialing, answering) = if prerequisite.is_entry() { (to, from) } else { (from, to) };
-            stands(dialing).into_iter().cartesian_product(stands(answering)).collect_vec()
-        });
-        crossed.filter(|ends| self.joined.contains(ends)).collect()
-    }
-
     // --- [RESERVATIONS]
 
     pub(super) fn allocations(&self) -> Vec<Allocation> {
@@ -285,7 +269,7 @@ impl Occupancy {
         held.sorted_by(|one, next| one.machine.cmp(&next.machine)).collect()
     }
 
-    pub(super) fn reserved(&self, allocations: &[Allocation]) -> BTreeMap<Id<{ Kind::Machine }>, Reserved> {
+    pub(super) fn reserved(&self, allocations: &[Allocation]) -> BTreeMap<Id<{ Kind::Machine }>, Compute> {
         let Self { workloads, evidence, .. } = self;
         let ranges = self.assigned().filter(|(workload, _)| !self.is_clustered(workload)).filter_map(|(workload, _)| Some((workload, workloads.get(workload)?)));
         let ranges = ranges.filter_map(|(workload, demand)| Some((workload, (demand, demand.scale?.share)))).collect::<BTreeMap<_, _>>();
@@ -293,18 +277,13 @@ impl Occupancy {
             let observed = &evidence.workload(workload).compute;
             let largest = observed.values().copied().reduce(Compute::reserve);
             let machines = demand.targets.keys().filter_map(|target| Some((target.try_as_machine_ref()?, target)));
-            machines.map(move |(machine, target)| (machine.clone(), [(workload, demand.running(observed.get(target).copied().or(largest)), share)]))
+            machines.map(move |(machine, target)| (machine.clone(), [(demand.running(observed.get(target).copied().or(largest)), share)]))
         });
         let fixed = allocations.iter().filter(|held| !ranges.contains_key(&held.workload)).map(|Allocation { machine, workload, copies, compute }| {
             let least = workloads.get(workload).and_then(Demand::elastic).or(compute.memory);
-            (machine.clone(), [(workload, Compute { memory: least, ..*compute }, *copies)])
+            (machine.clone(), [(Compute { memory: least, ..*compute }, *copies)])
         });
-        let reserved = grouped::<_, _, Vec<_>>(shares.chain(fixed)).into_iter().map(|(machine, parts)| {
-            let unstated = parts.iter().cartesian_product([Resource::Cpu, Resource::Memory]).filter(|((_, compute, _), resource)| compute.amount(*resource) == 0);
-            let unstated = grouped(unstated.map(|(&(workload, ..), resource)| (resource, [workload.clone()])));
-            (machine, Reserved { compute: Compute::total(&parts.iter().map(|&(_, compute, copies)| (compute, copies))), unstated })
-        });
-        reserved.collect()
+        grouped::<_, _, Vec<_>>(shares.chain(fixed)).into_iter().map(|(machine, parts)| (machine, Compute::total(&parts.into_iter()))).collect()
     }
 
     pub(super) fn budgets(&self, instances: &[Instance<Hosting>], allocations: &[Allocation]) -> BTreeMap<Id<{ Kind::Machine }>, BTreeMap<Address, Size>> {

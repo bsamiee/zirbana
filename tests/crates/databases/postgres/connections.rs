@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use secrecy::SecretString;
 use url::{Host, ParseError};
-use zirbana_postgres::connection::{Access, Connection, Tls};
+use zirbana_postgres::connection::{Access, Connection, Transport, Trust};
 use zirbana_postgres::docker::{MemberAddress, Router};
 use zirbana_postgres::pgbouncer::{Route, Routes, Traffic};
 use zirbana_postgres::replication::{Activity, Address, Routing};
@@ -26,13 +26,13 @@ fn member(port: u16) -> Result<MemberAddress, Box<dyn Error>> { Ok(MemberAddress
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::public_roots(Tls::PublicRoots, "db.example", "sslmode=verify-full&sslrootcert=system")]
-#[case::authority_of_many(Tls::Authority(String::new()), "[2001:db8::5]", "sslmode=verify-full&sslrootcert=/run/root%20%26%20co.pem")]
-#[case::authority_of_the_server_alone(Tls::Server(String::new()), "203.0.113.5", "sslmode=verify-ca&sslrootcert=/run/root%20%26%20co.pem")]
-#[case::no_verification(Tls::Require, "db.example", "sslmode=require")]
-fn a_url_says_how_a_client_checks_the_server(#[case] tls: Tls, #[case] host: &str, #[case] parameters: &str) -> Result<(), ParseError> {
+#[case::public_roots(Trust::Public, "db.example", "sslmode=verify-full&sslrootcert=system")]
+#[case::authority_of_many(Trust::Authority(String::new()), "[2001:db8::5]", "sslmode=verify-full&sslrootcert=/run/root%20%26%20co.pem")]
+#[case::authority_of_the_server_alone(Trust::Server(String::new()), "203.0.113.5", "sslmode=verify-ca&sslrootcert=/run/root%20%26%20co.pem")]
+#[case::no_verification(Trust::Unverified, "db.example", "sslmode=require")]
+fn a_url_says_how_a_client_checks_the_server(#[case] trust: Trust, #[case] host: &str, #[case] parameters: &str) -> Result<(), ParseError> {
     let (host, password) = (Host::parse(host)?, SecretString::from("50%+/@"));
-    let connection = Connection { host: &host, port: const { NonZero::new(5433).unwrap() }, tls: &tls, user: "sales%20eu", password: &password, .. };
+    let connection = Connection { host: &host, port: const { NonZero::new(5433).unwrap() }, tls: &Transport::Tls(trust), user: "sales%20eu", password: &password, .. };
     assert_eq!(connection.url("/run/root & co.pem")?.as_str(), format!("postgresql://sales%2520eu:50%25%2B%2F%40@{host}:5433/postgres?{parameters}"));
     Ok(())
 }
@@ -46,7 +46,7 @@ fn requests_wait_while_nobody_writes_and_never_go_back_to_a_former_writer() -> R
     let [main, second, third] = names(["main", "second", "third"])?;
     let members = BTreeMap::from([(main.clone(), member(1)?), (second.clone(), member(2)?), (third.clone(), member(3)?)]);
     let databases = BTreeMap::from([("shop".to_owned(), Some(MAX_STALENESS)), ("blog".to_owned(), None)]);
-    let router = Router { timeline: timeline(1), members, databases, user: "router".to_owned(), password: SecretString::from("drawn"), tls: Tls::Disabled };
+    let router = Router { timeline: timeline(1), members, databases, user: "router".to_owned(), password: SecretString::from("drawn"), tls: Transport::Plain };
 
     let turns = [
         (1, vec![(&main, 1, 100, Writing), (&second, 1, 100, Following)], [(1, Open), (2, Open)], "both answer"),

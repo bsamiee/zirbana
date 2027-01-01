@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
-use crate::job::{CancellationReason, DeadLetterCause, Envelope, Lease};
-use crate::operation::{Answer, Operation, Reservation};
+use crate::job::{DeadLetterCause, Envelope, Lease};
+use crate::operation::{Answer, Operation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -76,9 +76,10 @@ pub(crate) struct Leased {
     pub(crate) next_visible: Option<Instant>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct LeaseGrant {
     pub(crate) envelope: Envelope,
+    #[serde(deserialize_with = "jiff::fmt::serde::unsigned_duration::optional::deserialize")]
     pub(crate) remaining: Option<Duration>,
 }
 
@@ -135,14 +136,4 @@ pub(crate) struct StepRequest {
     pub(crate) operation: Operation,
     pub(crate) result: Option<Box<RawValue>>,
     pub(crate) receipt: Option<String>,
-}
-
-impl StepRequest {
-    pub(crate) fn answer(&self, result: Option<Box<RawValue>>, unknown: bool, receipt: Option<String>) -> Result<Answer, JobsError> {
-        match (result, self.operation.suspends()) {
-            (Some(result), _) => Ok(Answer::Recorded(result)),
-            (None, false) => Ok(Answer::Opened(Reservation { key: self.id, unknown, receipt })),
-            (None, true) => Err(self.lease.revoked(CancellationReason::Suspended)),
-        }
-    }
 }

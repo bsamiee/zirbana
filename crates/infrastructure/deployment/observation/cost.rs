@@ -11,32 +11,32 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use zirbana::errors::grouped;
 use zirbana::hosting::HostedService;
-use zirbana::machine::Machine;
 use zirbana::machine::assets::Asset;
+use zirbana::machine::{Capacity, Machine};
 use zirbana::names::{Name, VariableName};
 use zirbana::network::Provider;
 use zirbana::provider::ProviderScope;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana_compute::offers::Offering;
 use zirbana_costs::prices::Price;
 use zirbana_costs::{Gap, Partial, charges::Statement, rates::Cost};
 use zirbana_managed_databases::offers::Offer;
 use zirbana_placement::placement::Intent;
 use zirbana_placement::services::ServicePlacement;
 
-use crate::DeploymentError;
 use crate::accounts::BillingScope;
 use crate::accounts::compute::terms;
+use crate::errors::failure::report;
 use crate::host::{boxed, each};
 use crate::operator::Operator;
 use crate::services::hosted::origin;
 use crate::state::Snapshot;
 use crate::state::availability::Availability;
 use crate::state::work::steps::StepKind;
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Report {
     #[schemars(with = "String")]
     pub at: Timestamp,
@@ -89,7 +89,7 @@ impl<T> From<Result<T, DeploymentError>> for Evidence<T> {
 
 // --- [CATALOG]
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Quote {
     pub resources: BTreeSet<Address>,
     #[schemars(description = "Resources that are charged now. Members of a machine pool are once they are ordered.")]
@@ -115,29 +115,36 @@ impl fmt::Display for Quote {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, derive_more::Display, derive_more::From, strum::EnumTryAs)]
 pub enum Listing {
-    Machine(Offering),
+    Machine(zirbana_compute::offers::Offer),
     Asset(Partial<Price>),
     Database(Offer),
 }
 
 impl Listing {
-    const fn estimate(&self) -> &Partial<Price> {
+    pub(crate) const fn estimate(&self) -> &Partial<Price> {
         match self {
-            Self::Machine(offering) => &offering.offer.estimate,
+            Self::Machine(offer) => &offer.estimate,
             Self::Asset(estimate) => estimate,
             Self::Database(offer) => &offer.estimate,
         }
     }
 
-    fn is_read(&self) -> bool { if let Self::Machine(offering) = self { offering.is_read() } else { self.estimate().is_read() } }
+    pub(crate) fn obstacle(&self) -> Option<(FailureClass, String)> {
+        match self {
+            Self::Machine(offer) => offer.is_unavailable().then(|| (FailureClass::Unavailable, "the provider reports no available location".to_owned())),
+            Self::Asset(_) => None,
+            Self::Database(offer) => (!offer.restrictions.is_empty()).then(|| (FailureClass::Refused, offer.restrictions.iter().join(", "))),
+        }
+    }
+
+    fn is_read(&self) -> bool { if let Self::Machine(offer) = self { offer.is_read() } else { self.estimate().is_read() } }
 }
 
 // --- [STATEMENTS]
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Billing {
     #[schemars(with = "Range<String>")]
     pub dates: Range<Date>,
@@ -163,7 +170,7 @@ impl fmt::Display for Billing {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[report]
 pub struct Account {
     pub scope: BillingScope,
     pub resources: BTreeSet<Address>,
@@ -222,11 +229,15 @@ impl Operator<'_> {
     fn resources<'held>(&'held self, placed: &'held Intent, state: &'held Snapshot, at: Timestamp) -> impl Iterator<Item = (Resource<'held>, Option<Order<'held>>)> {
         let (named, accounts) = (self.environment, &self.accounts);
         let machines = named.machines.iter().map(move |machine| {
-            let listing = async move { Ok(accounts.offering(machine, named, at).await?.map(Listing::from)) };
+            let listing = async move { Ok(accounts.machine_offer(machine, named, at).await?.map(Listing::from)) };
             let order = Order { product: machine.capacity.to_string(), machine: Some(machine), listing: listing.boxed_local() };
             (Resource { address: (&machine.id).into(), origin: Some(&machine.origin), scope: machine.capacity.provider_scope() }, Some(order))
         });
-        let retired = named.retire_machines.iter().map(|retired| (Resource { address: (&retired.machine).into(), origin: None, scope: retired.capacity.provider_scope() }, None));
+        let retired = named.retire_machines.iter().map(move |retired| {
+            let address = Address::from(&retired.machine);
+            let scope = state.recorded_capacity(&address).and_then(Capacity::provider_scope);
+            (Resource { address, origin: None, scope }, None)
+        });
         let assets = named.assets().map(move |asset| {
             let product = match asset {
                 Asset::Disk(disk) => chain!(disk.size.map(|size| size.to_string()), disk.kind.as_ref().map(|kind| kind.name.to_string())).join(" "),
@@ -285,7 +296,7 @@ impl Operator<'_> {
                 None => Either::Right(address.clone()),
             });
         let accounts = each(grouped::<_, _, BTreeSet<_>>(billed), self.run.parallel, async |(scope, resources)| {
-            let evidence = self.accounts.statement(&scope, dates.clone(), at).await.map_err(DeploymentError::from).into();
+            let evidence = self.accounts.statement(&scope, dates.clone(), at).await.into();
             Account { scope, resources, evidence }
         });
         let accounts = accounts.await;

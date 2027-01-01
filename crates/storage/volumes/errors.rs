@@ -1,4 +1,4 @@
-use core::{fmt, net::IpAddr, time::Duration};
+use core::{fmt, time::Duration};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -62,13 +62,6 @@ impl MountRefusal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display("a look at its {files} files takes {:.1} s", took.as_secs_f64())]
-pub struct Look {
-    pub files: u64,
-    pub took: Duration,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 #[non_exhaustive]
 pub enum VolumeRefusal {
@@ -92,8 +85,8 @@ pub enum VolumeRefusal {
     Superseded,
     #[display("its lock cannot be written: {_0}. The machine may have lost it in an outage and changed nothing. Make the call again, and look at the disk if that fails too")]
     Unwritten(String),
-    #[display("its programs would stand still for longer than {limit:?}{}", look.iter().format_with("", |look, out| out(&format_args!(", as {look}"))))]
-    Slow { limit: Duration, look: Option<Look> },
+    #[display("its programs would stand still for longer than {limit:?}{}", look.iter().format_with("", |look, out| out(&format_args!(", as a look at its files takes {:.1} s", look.as_secs_f64()))))]
+    Slow { limit: Duration, look: Option<Duration> },
     #[display("its files changed while they were read")]
     Changed,
     #[display("it is no file, folder or link, so no version can hold it")]
@@ -125,36 +118,15 @@ impl VolumeRefusal {
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum HandshakeError {
-    #[error("`{host}` cannot encrypt NFS: {}", obstacles.iter().format(", "))]
+pub enum VolumeError {
+    #[error("`{host}` cannot mount `{}`: {refusal}", path.display())]
+    Mount { host: String, path: PathBuf, refusal: MountRefusal },
+    #[error("`{host}` cannot use `{}`: {refusal}", path.display())]
+    Volume { host: String, path: PathBuf, refusal: VolumeRefusal },
+    #[error("`{host}` does not meet the needs of NFS: {}", obstacles.iter().format(", "))]
     Obstacles { host: String, obstacles: Vec<Obstacle> },
     #[error("`{host}` has one certificate as {role} of NFS, and no certificate of {} is trusted by all of them. Give each the authorities of the others", owners.iter().format(", "))]
     Authorities { host: String, role: Role, owners: BTreeSet<Uuid> },
-    #[error("the authorities for NFS cannot be read")]
-    Unreadable(#[from] pem::Error),
-    #[error(transparent)]
-    Service(#[from] ServiceError),
-    #[error(transparent)]
-    Machine(#[from] MachineError),
-}
-
-impl HandshakeError {
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Obstacles { .. } => ErrorKind::Unsupported,
-            Self::Authorities { .. } => ErrorKind::AlreadyExists,
-            Self::Unreadable(_) => ErrorKind::InvalidInput,
-            Self::Service(failure) => failure.kind(),
-            Self::Machine(failure) => failure.kind(),
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ServerError {
-    #[error("`{host}` cannot serve NFS: {}", obstacles.iter().format(", "))]
-    Obstacles { host: String, obstacles: Vec<Obstacle> },
     #[error("`{}` is not mounted, and the NFS server keeps records of its clients there. Mount it, or end the exports of {} from it", mount.display(), owners.iter().format(", "))]
     Detached { mount: PathBuf, owners: BTreeSet<Uuid> },
     #[error("`{}` leads to `{}` through a link, which NFS clients cannot follow. Export that path", directory.display(), target.display())]
@@ -166,43 +138,15 @@ pub enum ServerError {
     #[error("this machine exports nothing of {owner}. Ask the one that serves it")]
     NotExported { owner: Uuid },
     #[error("the NFS server does not export `{}` to {client}{}", directory.display(), remarks(messages))]
-    Closed { directory: PathBuf, client: IpAddr, messages: String },
+    Closed { directory: PathBuf, client: String, messages: String },
     #[error("`{}` is still open to `{client}`, as `{}` is exported to it. Take that line out of `/etc/exports` and `/etc/exports.d`{}", directory.display(), export.display(), remarks(messages))]
     Open { directory: PathBuf, export: PathBuf, client: String, messages: String },
     #[error("the NFS server answers the versions `{versions}`, and nobody can wait for a request without a session. Turn NFS 3 and 4.0 off")]
     Sessionless { versions: String },
-    #[error(transparent)]
-    Handshake(#[from] HandshakeError),
-    #[error(transparent)]
-    Service(#[from] ServiceError),
-    #[error(transparent)]
-    Machine(#[from] MachineError),
-}
-
-impl ServerError {
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Obstacles { .. } | Self::Unidentified { .. } | Self::Sessionless { .. } => ErrorKind::Unsupported,
-            Self::Detached { .. } | Self::NotExported { .. } => ErrorKind::NotFound,
-            Self::Linked { .. } => ErrorKind::InvalidInput,
-            Self::Owned { .. } | Self::Open { .. } => ErrorKind::AlreadyExists,
-            Self::Handshake(failure) => failure.kind(),
-            Self::Service(failure) => failure.kind(),
-            Self::Machine(failure) => failure.kind(),
-            Self::Closed { .. } => ErrorKind::Other,
-        }
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum VolumeError {
-    #[error("`{host}` cannot mount `{}`: {refusal}", path.display())]
-    Mount { host: String, path: PathBuf, refusal: MountRefusal },
-    #[error("`{host}` cannot use `{}`: {refusal}", path.display())]
-    Volume { host: String, path: PathBuf, refusal: VolumeRefusal },
-    #[error(transparent)]
-    Handshake(#[from] HandshakeError),
+    #[error("the authorities for NFS cannot be read")]
+    Certificates(#[from] pem::Error),
+    #[error("a record of volumes or exports cannot be written as JSON")]
+    Encoding(#[from] serde_json::Error),
     #[error(transparent)]
     Machine(#[from] MachineError),
     #[error(transparent)]
@@ -214,7 +158,11 @@ impl VolumeError {
         match self {
             Self::Mount { refusal, .. } => refusal.kind(),
             Self::Volume { refusal, .. } => refusal.kind(),
-            Self::Handshake(failure) => failure.kind(),
+            Self::Obstacles { .. } | Self::Unidentified { .. } | Self::Sessionless { .. } => ErrorKind::Unsupported,
+            Self::Authorities { .. } | Self::Owned { .. } | Self::Open { .. } => ErrorKind::AlreadyExists,
+            Self::Detached { .. } | Self::NotExported { .. } => ErrorKind::NotFound,
+            Self::Linked { .. } | Self::Certificates(_) | Self::Encoding(_) => ErrorKind::InvalidInput,
+            Self::Closed { .. } => ErrorKind::Other,
             Self::Machine(failure) => failure.kind(),
             Self::Service(failure) => failure.kind(),
         }

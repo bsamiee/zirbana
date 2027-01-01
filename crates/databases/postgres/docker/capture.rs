@@ -8,28 +8,26 @@ use serde::Deserialize;
 use sqlx::{Connection, PgConnection, Postgres, Transaction, types::Json};
 use tokio::io::AsyncWrite;
 
-use super::Instance;
 use super::manifest::{ArchivedDatabase, DIRECTORY, Replica, Scope, TRANSFER_SETTINGS, exclusions, transaction};
-use super::programs::{Rights, Session, WORKING_DIRECTORY};
+use super::programs::{Session, WORKING_DIRECTORY};
+use super::{Instance, loading::JOBS};
 use crate::backup::{Inventory, Snapshot};
 use crate::{configuration, errors::PostgresError, replication, schema::versions::LOCK};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-#[must_use]
-pub struct Dump<'session> {
-    pub snapshot: Snapshot,
+pub(super) struct Dump<'session> {
+    pub(super) snapshot: Snapshot,
     pub(super) session: Session<'session>,
     pub(super) exported: Option<String> = None,
-    pub(super) jobs: usize,
+    pub(super) jobs: usize = JOBS,
     pub(super) sections: &'session [&'session str] = &[],
     pub(super) scope: Scope = Scope { .. },
     pub(super) available: Option<&'session BTreeSet<String>> = None,
 }
 
 impl Dump<'_> {
-    pub async fn write(self, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
+    pub(super) async fn write(self, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
         let Self { snapshot, session, exported, jobs, sections, scope, available } = self;
         let exported = exported.as_deref();
         let Description { major, bytes, max_wal_size, replica } = session.describe(exported, scope).await?;
@@ -39,10 +37,7 @@ impl Dump<'_> {
         };
         let omitted = exclusions(missing.iter().map(|extension| &extension.name));
         let arguments = exported.map_or_default(|identity| vec!["--snapshot", identity]).into_iter().chain(sections.iter().copied()).chain(omitted.iter().map(String::as_str)).collect_vec();
-        let reserve = match session.rights {
-            Rights::Superuser => max_wal_size,
-            Rights::Administrator => 0,
-        };
+        let reserve = session.sharing_disk(max_wal_size);
         let (inventory, dumped) = join(session.inventory(1, exported), session.pg_dump(jobs, reserve, &arguments)).await;
         dumped?;
         let compressed_bytes = session.archived_bytes().await?;
@@ -83,16 +78,15 @@ impl Exported {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Instance<'_> {
-    pub async fn dump(&self, database: &str, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> { self.snapshot(database, async |dump| dump.write(archive).await).await }
-
-    pub async fn snapshot<T>(&self, database: &str, work: impl AsyncFnOnce(Dump<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+    pub async fn dump(&self, database: &str, archive: &mut (impl AsyncWrite + Unpin), taken: impl FnOnce(Timestamp)) -> Result<Snapshot, PostgresError> {
         let container = self.container;
         let image = container.docker.image_of(&container.primary_name()).await?.portable();
         let dumping = async |session: Session<'_>, connection: &mut PgConnection, exported: Exported| {
-            let settings = configuration::configured_settings(connection).await?;
+            let settings = configuration::current(connection).await?.configured;
             let Exported { identity, captured, system } = exported;
-            let snapshot = Snapshot { database: database.to_owned(), captured, system, image, settings, excluded: BTreeSet::new() };
-            work(Dump { snapshot, session, exported: Some(identity), jobs: self.concurrency.get(), .. }).await
+            taken(captured);
+            let snapshot = Snapshot { database: database.to_owned(), captured, system, image, settings, .. };
+            Dump { snapshot, session, exported: Some(identity), jobs: self.concurrency.get(), .. }.write(archive).await
         };
         self.with_exported(database, dumping).await
     }
@@ -105,7 +99,7 @@ impl Instance<'_> {
     async fn with_exported<T>(&self, database: &str, read: impl AsyncFnOnce(Session<'_>, &mut PgConnection, Exported) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let options = self.options(database)?.options([("event_triggers", "off"), ("lock_timeout", "0"), ("search_path", "")]);
         let exporting = self.with_client(async |administrator| {
-            let holding = self.with_options(options, async |connection| {
+            let holding = self.administrator.with_options(options, async |connection| {
                 let (mut transaction, exported) = Exported::begin(connection).await?;
                 let unexpected = self.system.filter(|&expected| expected != exported.system);
                 unexpected.map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found: exported.system }))?;

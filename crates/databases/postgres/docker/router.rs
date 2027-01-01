@@ -10,8 +10,9 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, PgConnection, types::Json};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
+use zirbana_reachability::paths::Transport;
 
-use crate::connection::{Access, Connection, Tls};
+use crate::connection::{Access, Connection};
 use crate::errors::PostgresError;
 use crate::installation::{ADMINISTRATOR, LOCK_TIMEOUT};
 use crate::pgbouncer::{Live, Pooler, Route, Routes, Traffic};
@@ -37,7 +38,7 @@ pub struct Router {
     pub user: String,
     #[serde(serialize_with = "expose")]
     pub password: SecretString,
-    pub tls: Tls,
+    pub tls: Transport,
 }
 
 impl Router {
@@ -171,20 +172,16 @@ impl Polling {
         loop {
             let session_name = self.pace.borrow().session;
             let answering = async {
-                let kept = match held.take() {
+                match held.take() {
                     Some(mut session) => {
                         let rested = sqlx::query(REST).bind(session_name).bind(turn.as_secs_f64()).execute(&mut session).await;
-                        OptionFuture::from(rested.ok().map(|_| read(session))).await.and_then(Result::ok)
+                        if let Some(Ok(kept)) = OptionFuture::from(rested.ok().map(|_| read(session))).await {
+                            return Ok(kept);
+                        }
                     }
-                    None => {
-                        sleep(turn).await;
-                        None
-                    }
-                };
-                match kept {
-                    Some(kept) => Ok(kept),
-                    None => read(login.connect().await?).await,
+                    None => sleep(turn).await,
                 }
+                read(login.connect().await?).await
             };
             let answer;
             (held, answer) = match timeout(turn + ANSWER, answering).await.unwrap_or_else(silent) {

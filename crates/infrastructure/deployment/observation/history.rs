@@ -1,5 +1,4 @@
 use core::fmt;
-use core::future::pending;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -14,7 +13,6 @@ use reqwest::Client;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 use url::Url;
 use zirbana::names::Name;
 use zirbana_monitoring::storage::RetentionSubject;
@@ -25,8 +23,7 @@ use zirbana_telemetry::serve::{TelemetryServer, fetch};
 use zirbana_telemetry::storage::{AnyFilter, AnyRecord, Forwarding, Page, Query};
 use zirbana_telemetry::{OtlpExporter, TelemetryStore};
 
-use super::collection;
-use crate::definition::Definition;
+use crate::errors::failure::report;
 use crate::host::progress::Progress;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
@@ -47,7 +44,7 @@ impl Default for QuerySource {
     fn default() -> Self { Self::History(None) }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[report(derive_more::Display)]
 #[display("telemetry at {url}\n")]
 pub struct Dashboard {
     pub url: Url,
@@ -92,11 +89,11 @@ impl Run {
                         query.origin.namespace.get_or_insert_with(|| operator.document.backend.to_string());
                         query.origin.environment.get_or_insert_with(|| operator.name().to_string());
                     }
-                    let endpoints = collection::stores(operator.environment).map(|store| store.endpoint.as_ref());
+                    let endpoints = operator.environment.effective_collection().stores.iter().map(|store| store.endpoint.as_ref());
                     let fetched = operator.run.bounded(async || Ok::<_, DeploymentError>(fetch(&Client::new(), endpoints, &query, Limits::default()).await?));
                     fetched.await.map_err(during(format_args!("query the observations of {environment}")))
                 };
-                reply(&Definition::load(self, host).await?.operate(self, host, &environment, searching).await?)
+                reply(&self.operate(host, &environment, searching).await?)
             }
         }
     }
@@ -131,17 +128,7 @@ impl Run {
         store.expire(Timestamp::now()).await?;
         self.progressed(Progress::Dashboard { url: url.clone() });
         ready(&Dashboard { url })?;
-        let (running, stop) = (self.unlimited(), CancellationToken::new());
-        let server = TelemetryServer::new(store, limits, Forwarding { destinations: exporter.into_iter().collect(), .. });
-        let stopping = async {
-            running.interrupted().await;
-            stop.cancel();
-            pending().await
-        };
-        let served = tokio::select! {
-            served = server.serve(listener, stop.clone().cancelled_owned()) => served,
-            unending = stopping => unending,
-        };
-        served.map_err(during("serve the telemetry receiver"))
+        let (server, running) = (TelemetryServer::new(store, limits, Forwarding { destinations: exporter.into_iter().collect(), .. }), self.unlimited());
+        server.serve(listener, async move { _ = running.interrupted().await }).await.map_err(during("serve the telemetry receiver"))
     }
 }

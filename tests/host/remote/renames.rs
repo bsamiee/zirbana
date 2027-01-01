@@ -9,7 +9,7 @@ use zirbana::reference::Segment;
 use zirbana_accounts_tests::Outcome;
 use zirbana_backup::Archive;
 use zirbana_declarations::{
-    App, Instance, Process, ResourceKind, Unnamed, Visibility, Volume, app, backups, bucket, container, environment, external_zone, image, ingress, instance, place, postgres, route, volume,
+    App, Exposure, Instance, Process, ResourceKind, Unnamed, Volume, app, bucket, container, environment, external_zone, image, ingress, instance, place, postgres, route, volume,
 };
 use zirbana_deployment::continuity::Backups;
 use zirbana_placement::catalog::ServiceEngine;
@@ -17,7 +17,6 @@ use zirbana_placement::catalog::ServiceEngine;
 use crate::support::deployment::{Deployment, HOST};
 use crate::support::machines::Machine;
 use crate::support::programs::{idle, idle_container, kill_on_stop, site};
-use crate::support::stores::bucket_of;
 use crate::support::{BUSYBOX, Invocation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -42,7 +41,7 @@ async fn a_rename_keeps_the_data_the_servers_the_route_and_the_history_of_an_app
     let serving = |app: &App, server: &Instance, machine: &zirbana_declarations::Machine| {
         let page = app.select("web");
         let production = environment("production").machines(machine).networks(shop.office_of([machine])).zone(external_zone(HOST)).ingress(ingress(machine));
-        let placed = production.instances(server.clone().serves(app)).place(place(&page).on(machine).replicas(2)).routes(route(&page).visibility(Visibility::Private));
+        let placed = production.instances(server.clone().serves(app)).place(place(&page).on(machine).replicas(2)).routes(route(&page).exposure(Exposure::private()));
         shop.backend().apps(app).environments(placed)
     };
     let kept = async || -> Outcome<_> {
@@ -83,7 +82,7 @@ async fn a_rename_keeps_the_data_the_servers_the_route_and_the_history_of_an_app
 #[tokio::test]
 async fn what_apps_and_containers_store_follows_their_rename_and_stays_apart_from_their_namesakes() -> Outcome {
     let shop = Deployment::on("stored", ["web", "edge"]).await?;
-    let ([web, edge], storing) = (&shop.machines, ServiceEngine::Seaweedfs.image().to_string());
+    let ([web, edge], storing) = (&shop.machines, ServiceEngine::ObjectStorage(zirbana_object_storage::Engine::Seaweedfs).image().to_string());
     let storing_as = |owners: &[(&str, u16, Option<&str>)], on: &Machine| {
         let resting = Process::new().entry(["sleep", "infinity"]).keep(kill_on_stop());
         let apps = owners.iter().map(|(name, _, former)| app(*name, image(&storing)).processes("web", &resting).aliases(former.map(|former| format!("app:{former}")))).collect::<Vec<_>>();
@@ -155,11 +154,11 @@ async fn a_renamed_volume_and_its_namesake_are_told_apart_after_their_records_ar
 
 #[tokio::test]
 async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archives() -> Outcome {
-    let (shop, archives) = Deployment::start("histories").await?.with_archives().await?;
+    let (shop, _stored) = Deployment::start("histories").await?.with_archives().await?;
     let deploy = async |assignments: &[(&str, &str, Option<&str>)]| -> Outcome {
         let apps = assignments.iter().map(|(_, name, former)| app(*name, image(BUSYBOX)).resources("files", bucket(Unnamed)).processes("web", idle()).aliases(*former)).collect::<Vec<_>>();
         let servers = iter::zip(assignments, &apps).map(|((server, ..), app)| instance(ResourceKind::Bucket, *server).serves(app)).collect::<Vec<_>>();
-        shop.deploy(&shop.backend().apps(&apps).environments(shop.production().instances(servers).backup(backups(bucket_of(&archives))))).await
+        shop.deploy(&shop.backend().apps(&apps).environments(shop.production().instances(servers))).await
     };
     let listed = async |address: &str| -> Outcome<Vec<Archive>> { Ok(shop.answer::<Backups>(&["backup", "list", "production", address]).await?.archives().cloned().collect()) };
     deploy(&[("first", "web", None)]).await?;

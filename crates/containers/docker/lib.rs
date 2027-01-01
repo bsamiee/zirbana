@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(array_try_map, default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 #![recursion_limit = "256"]
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -11,7 +11,6 @@ pub mod expiry;
 pub mod images;
 pub mod installation;
 pub mod networks;
-mod output;
 mod ownership;
 pub mod ports;
 pub mod progress;

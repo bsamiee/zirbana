@@ -43,15 +43,8 @@ impl Selection {
     pub fn left(&self) -> Duration { self.until.filter(|_| self.follow).map_or(Duration::MAX, |until| Duration::try_from(until.duration_since(Timestamp::now())).unwrap_or_default()) }
 
     pub fn read<L: Log>(self, log: L) -> impl Stream<Item = Result<Line, L::Error>> + Send {
-        let reading = Reading {
-            log,
-            selection: Self { follow: self.follow && !self.left().is_zero(), ..self },
-            records: None,
-            opening: Opening::First,
-            position: None,
-            parts: BTreeMap::new(),
-            pause: Duration::ZERO,
-        };
+        let reading =
+            Reading { log, selection: Self { follow: self.follow && !self.left().is_zero(), ..self }, records: Err(Opening::First), position: None, parts: BTreeMap::new(), pause: Duration::ZERO };
         stream::try_unfold(Some(reading), Reading::next).map_ok(|lines| stream::iter(lines).map(Ok)).try_flatten()
     }
 }
@@ -63,18 +56,11 @@ pub enum Opening {
     Lost,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Position {
-    at: Timestamp,
-    records: usize,
-}
-
 struct Reading<L: Log> {
     log: L,
     selection: Selection,
-    records: Option<BoxStream<'static, Result<Line, L::Error>>>,
-    opening: Opening,
-    position: Option<Position>,
+    records: Result<BoxStream<'static, Result<Line, L::Error>>, Opening>,
+    position: Option<(Timestamp, usize)>,
     parts: BTreeMap<OutputStream, Line>,
     pause: Duration,
 }
@@ -94,7 +80,7 @@ impl<L: Log> Reading<L> {
                 Ok(Ok(ControlFlow::Break(()))) | Err(_) => break Ok(Some((reading.join(None), None))),
                 Ok(Err(failure)) if reading.log.is_lost(&failure) => {
                     tracing::debug!(error = %Report::new(failure), "lost a log, opening it again");
-                    (reading.records, reading.opening) = (None, Opening::Lost);
+                    reading.records = Err(Opening::Lost);
                 }
                 Ok(Err(failure)) => break Err(failure),
             }
@@ -103,29 +89,28 @@ impl<L: Log> Reading<L> {
 
     async fn receive(&mut self) -> Result<ControlFlow<(), Option<Line>>, L::Error> {
         let Selection { since, until, .. } = self.selection;
-        let records = match &mut self.records {
-            Some(records) => records,
-            closed => {
-                let pause = self.pause;
-                self.pause = pause.saturating_mul(2).clamp(Duration::from_millis(10), Duration::from_secs(1));
-                sleep(pause).await;
-                let unread = Selection { since: self.position.map(|position| position.at).or(since), tail: self.selection.tail.filter(|_| self.position.is_none()), ..self.selection };
-                let Some(records) = self.log.open(self.opening, unread).await? else { return Ok(ControlFlow::Break(())) };
-                closed.insert(match self.position {
-                    None => records,
-                    Some(Position { at, records: count }) => {
-                        let mut received = 0..count;
-                        let begun = records.try_skip_while(move |record| ready(Ok(record.at < at)));
-                        begun.try_skip_while(move |record| ready(Ok(received.next().is_some() && record.at <= at))).boxed()
-                    }
-                })
-            }
-        };
-        while let Some(record) = records.try_next().await? {
+        if let Err(opening) = self.records {
+            let pause = self.pause;
+            self.pause = pause.saturating_mul(2).clamp(Duration::from_millis(10), Duration::from_secs(1));
+            sleep(pause).await;
+            let unread = Selection { since: self.position.map(|(at, _)| at).or(since), tail: self.selection.tail.filter(|_| self.position.is_none()), ..self.selection };
+            let Some(records) = self.log.open(opening, unread).await? else { return Ok(ControlFlow::Break(())) };
+            self.records = Ok(match self.position {
+                None => records,
+                Some((at, count)) => {
+                    let mut received = 0..count;
+                    let begun = records.try_skip_while(move |record| ready(Ok(record.at < at)));
+                    begun.try_skip_while(move |record| ready(Ok(received.next().is_some() && record.at <= at))).boxed()
+                }
+            });
+        }
+        while let Ok(records) = &mut self.records
+            && let Some(record) = records.try_next().await?
+        {
             self.pause = Duration::ZERO;
             self.position = Some(match self.position {
-                Some(Position { at, records }) if record.at <= at => Position { at, records: records + 1 },
-                Some(_) | None => Position { at: record.at, records: 1 },
+                Some((at, count)) if record.at <= at => (at, count + 1),
+                Some(_) | None => (record.at, 1),
             });
             match (since.is_some_and(|since| record.at < since), until.is_some_and(|until| record.at > until)) {
                 (false, false) => return Ok(ControlFlow::Continue(Some(record))),
@@ -133,7 +118,7 @@ impl<L: Log> Reading<L> {
                 (true, _) | (_, true) => (),
             }
         }
-        (self.records, self.opening) = (None, Opening::Ended);
+        self.records = Err(Opening::Ended);
         Ok(ControlFlow::Continue(None))
     }
 

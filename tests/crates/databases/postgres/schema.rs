@@ -1,15 +1,15 @@
 use core::{assert_matches, error::Error};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use proptest::{collection::btree_map, prelude::prop_assert_eq, property_test, sample::select, strategy::Strategy};
 use rstest::rstest;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::hazards::{HazardKind, InvalidRenames, Renamed};
-use zirbana_postgres::schema::{Declaration, read};
+use zirbana_postgres::hazards::{InvalidRenames, Renamed};
+use zirbana_postgres::schema::{read, version};
 
-use super::host::{hazards, renames, same};
+use super::host::{renames, same};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -25,10 +25,9 @@ fn folder() -> impl Strategy<Value = BTreeMap<PathBuf, Vec<u8>>> {
 
 #[property_test]
 fn a_digest_changes_with_the_sql_and_with_nothing_else(#[strategy = [folder(), folder()]] folders: [BTreeMap<PathBuf, Vec<u8>>; 2]) {
-    let ([files, others], allowed) = (&folders, hazards(&[(HazardKind::DropColumn, "public.note.body")]));
-    let (first, second) = (Declaration { files, allowed_hazards: &allowed, .. }, Declaration { files: others, allowed_hazards: const { &BTreeSet::new() }, .. });
+    let [first, second] = folders.each_ref().map(version);
     let [sql, other_sql] = folders.each_ref().map(|held| held.iter().filter(|(path, _)| *path != Path::new(NOTES)).collect::<Vec<_>>());
-    prop_assert_eq!(first.digest() == second.digest(), sql == other_sql);
+    prop_assert_eq!(first == second, sql == other_sql);
 }
 
 #[rstest]

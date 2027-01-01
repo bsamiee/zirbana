@@ -9,7 +9,7 @@ use futures::{FutureExt, stream};
 use rstest::rstest;
 use rustix::io::{Errno, read};
 use rustix::termios::{InputModes, LocalModes, OutputModes, tcgetattr};
-use tokio::io::duplex;
+use tokio::io::{duplex, sink};
 use tokio::time::timeout;
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::console::{Console, OutputStream};
@@ -53,10 +53,10 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
 }
 
 #[tokio::test]
-async fn a_console_passes_over_an_output_it_lacks_and_stops_once_a_reader_left() -> Result<(), TerminalError> {
+async fn a_console_writes_each_stream_to_its_output_and_stops_once_a_reader_left() -> Result<(), TerminalError> {
     let frames = || stream::iter([(OutputStream::Stdout, "out"), (OutputStream::Stderr, "problem")].map(Ok::<_, TerminalError>));
     let (mut shown, (_, abandoned)) = (Vec::new(), duplex(64));
-    let whole = Console { stdout: None, ..Console::new(Vec::new(), &mut shown) }.relay(frames()).await?;
+    let whole = Console::new(sink(), &mut shown).relay(frames()).await?;
     let cut = Console::new(abandoned, &mut shown).relay(frames()).await?;
     assert_eq!((whole, cut, shown.as_slice()), (ControlFlow::Continue(()), ControlFlow::Break(()), b"problem".as_slice()));
     Ok(())

@@ -1,11 +1,10 @@
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::{ops::ControlFlow, time::Duration};
-use std::collections::BTreeMap;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rand::{RngExt, rand_core::UnwrapErr, rngs::SysRng};
 use reqwest::Method;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
@@ -20,23 +19,28 @@ use super::{Tunnel, Tunnels};
 
 // --- [DESCRIPTIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RunParameters {
-    pub metrics: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20_241),
+#[derive(Debug, Clone)]
+pub struct Connector {
+    pub token: SecretString,
+    pub metrics: SocketAddr = Self::METRICS,
     pub grace_period: Duration = Duration::from_secs(30),
 }
 
-#[derive(Debug, Clone)]
-pub struct Connector {
-    pub program: &'static str,
-    pub arguments: Vec<String>,
-    pub environment: BTreeMap<&'static str, SecretString>,
-    pub metrics: SocketAddr,
-    pub stop_timeout: Duration,
-}
-
 impl Connector {
-    pub fn healthcheck(&self) -> [String; 5] { [self.program, "tunnel", "--metrics", &self.metrics.to_string(), "ready"].map(str::to_owned) }
+    pub const METRICS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20_241);
+
+    pub fn command(&self) -> [String; 8] {
+        let (metrics, period) = (self.metrics.to_string(), format!("{}ms", self.grace_period.as_millis()));
+        ["cloudflared", "tunnel", "--no-autoupdate", "--metrics", &metrics, "--grace-period", &period, "run"].map(str::to_owned)
+    }
+
+    pub fn environment(&self) -> (&'static str, &str) { ("TUNNEL_TOKEN", self.token.expose_secret()) }
+    pub fn healthcheck(&self) -> [String; 5] { ["cloudflared", "tunnel", "--metrics", &self.metrics.to_string(), "ready"].map(str::to_owned) }
+
+    pub const fn stop_timeout(&self) -> Duration {
+        const METRICS_SHUTDOWN: Duration = Duration::from_secs(15);
+        self.grace_period.saturating_add(METRICS_SHUTDOWN)
+    }
 }
 
 // --- [OBSERVATIONS]
@@ -70,18 +74,10 @@ struct Applied {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Tunnels {
-    pub async fn connector(&self, tunnel: &ObjectReference, RunParameters { metrics, grace_period }: RunParameters) -> Result<Connector, ProviderError> {
-        const METRICS_SHUTDOWN: Duration = Duration::from_secs(15);
+    pub async fn connector(&self, tunnel: &ObjectReference) -> Result<Connector, ProviderError> {
         (self as &dyn Supplier<Tunnel>).require(tunnel).await?;
         let token = self.api.get::<String>([tunnel.identity.id.as_str(), "token"], &[]).await?;
-        let (address, period) = (metrics.to_string(), format!("{}ms", grace_period.as_millis()));
-        Ok(Connector {
-            program: "cloudflared",
-            arguments: ["tunnel", "--no-autoupdate", "--metrics", &address, "--grace-period", &period, "run"].map(str::to_owned).into(),
-            environment: BTreeMap::from([("TUNNEL_TOKEN", SecretString::from(token))]),
-            metrics,
-            stop_timeout: grace_period.saturating_add(METRICS_SHUTDOWN),
-        })
+        Ok(Connector { token: token.into(), .. })
     }
 
     pub async fn confirm<E>(&self, tunnel: &ObjectReference, routes: &Routes, ask: impl AsyncFn(&'static str) -> Result<Option<Vec<u8>>, E>, within: Duration) -> Result<Uuid, E>

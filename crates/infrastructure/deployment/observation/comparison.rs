@@ -26,7 +26,6 @@ pub(crate) struct Compared {
     pub candidate: Uuid,
     pub share: Share,
     pub since: Timestamp,
-    pub looked: Option<Timestamp>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -51,7 +50,7 @@ impl Operator<'_> {
         let state = self.state().await?;
         let (monitors, now) = (self.monitors(&state), Timestamp::now());
         let read = async |from: Timestamp| DeploymentError::collected::<_, Vec<_>>(each(processes, self.run.parallel, async |process| monitors.program(process, compared, from..now).await).await);
-        let newest = |periods: u32| compared.since.max(before(now, monitors.period(), periods).min(compared.looked.unwrap_or(now)));
+        let newest = |periods: u32| compared.since.max(before(now, monitors.period(), periods));
         let from = newest(NEWEST_PERIODS);
         let programs = read(from).await?;
         let needed = limits.needed(programs.iter().filter_map(|(stable, _)| stable.as_ref()), compared.share);
@@ -85,7 +84,7 @@ impl Monitors<'_> {
     async fn program(
         &self,
         process: &ProcessReference,
-        &Compared { stable, candidate, share, since, .. }: &Compared,
+        &Compared { stable, candidate, share, since }: &Compared,
         Range { start: from, end: now }: Range<Timestamp>,
     ) -> Result<(Option<Sample>, Sample), DeploymentError> {
         let is_routed = self.state.publication(&process.into()).is_some_and(Publication::is_routed);

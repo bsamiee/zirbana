@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
-use crate::databases::{Acquisition, ServerSpec};
+use crate::databases::{Acquisition, Refusal, ServerSpec};
 use crate::installation::Fraction;
 use crate::pgbouncer::{OPEN_FILES, PoolerLimits, UserLimits};
 use crate::roles::{Client, LoginSpec};
@@ -69,7 +69,7 @@ impl<'spec> ConnectionLimits<'spec> {
             Acquisition::Retain { schema } => schema,
             Acquisition::Contents(_) | Acquisition::Read => false,
         });
-        let owners = owners.map(|database| LoginSpec { role: &database.roles.owner, direct_connections: 1, pooled_clients: BTreeMap::new(), poolers: 0 });
+        let owners = owners.map(|database| LoginSpec { role: &database.roles.owner, poolers: 0, .. });
         let fixed = owners.chain(spec.logins.iter().cloned()).map(Share::fixed).collect::<Vec<_>>();
         let administrators = concurrency.get().min(spec.databases.iter().map(|database| database.name).unique().count().max(1)) as u64;
         let reserved = u64::from(capacity.reserved_connections) + u64::from(spec.other_sessions);
@@ -106,6 +106,11 @@ impl<'spec> ConnectionLimits<'spec> {
         }
     }
 
+    pub(crate) fn admits(&self, login: &str) -> Result<(), Refusal> {
+        let is_crowded = self.shares.iter().any(|share| share.login == login && self.pooled.get(share.consumer) == Some(&0));
+        (!is_crowded).ok_or(Refusal::Connections { available: self.available })
+    }
+
     pub fn pooler(&self, serves: impl Fn(&str) -> bool) -> PoolerLimits {
         let pooled = self.shares.iter().filter(|share| share.poolers > 0 && share.transactions() > 0 && serves(share.consumer)).collect::<Vec<_>>();
         let clients = OPEN_FILES.saturating_sub(pooled.iter().map(|share| share.transactions() + share.sessions()).sum());
@@ -131,9 +136,9 @@ struct Share<'spec> {
 }
 
 impl<'spec> Share<'spec> {
-    fn fixed(LoginSpec { role, direct_connections, pooled_clients, poolers }: LoginSpec<'spec>) -> Self {
+    fn fixed(LoginSpec { role, direct_connections, databases, poolers }: LoginSpec<'spec>) -> Self {
         let pools = u64::from(poolers).min(direct_connections + 1);
-        let served = [pools * pooled_clients.len() as u64, direct_connections, 0, 0];
+        let served = [pools * databases.len() as u64, direct_connections, 0, 0];
         Self { app: role, consumer: role, login: role, copies: direct_connections, poolers: poolers.into(), pools, claims: served, served, .. }
     }
 

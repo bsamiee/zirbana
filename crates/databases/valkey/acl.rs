@@ -8,11 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
 use crate::errors::{Subject, ValkeyError};
-use crate::key_prefix;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub const ADMINISTRATOR: &str = "default";
+use crate::{ADMINISTRATOR, key_prefix};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

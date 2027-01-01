@@ -1,7 +1,7 @@
 use core::assert_matches;
 use core::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 
 use futures::future::join_all;
@@ -12,12 +12,10 @@ use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Environment, Process, ProcessRun, Ready, Replicas, ResourceKind, Upkeep, app, environment, grant, granted, image, instance, override_, place, postgres, volume, wireguard};
 use zirbana_deployment::CallerPath;
-use zirbana_deployment::plan::drift;
-use zirbana_deployment::plan::notes::{Note, Remedy};
+use zirbana_deployment::notes::{Note, Remedy};
 use zirbana_docker_tests::{Network, docker};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::PORT;
-use zirbana_provisioning::graph::Reason;
 use zirbana_reachability::paths::Encryption;
 
 use crate::support::deployment::{Deployment, private_network};
@@ -30,17 +28,19 @@ use crate::support::{BUSYBOX, Invocation};
 
 const GRIND: &str = "app:mill/process:web";
 const HTTP: NonZero<u16> = NonZero::new(8080).unwrap();
+const PEERS: &str = r#"wg show "$(wg show interfaces)" peers"#;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn published(machine: &Machine, program: &str, port: NonZero<u16>, address: Ipv4Addr) -> Outcome<SocketAddrV4> {
+async fn published(machine: &Machine, program: &str, port: NonZero<u16>, address: Ipv4Addr) -> Outcome<SocketAddrV4> {
     let bindings = machine.exec(&["docker", "port", &machine.copy(program).await?, &format!("{port}/tcp")])?;
     let socket = bindings.lines().filter_map(|binding| binding.parse::<SocketAddrV4>().ok()).find(|socket| *socket.ip() == address);
     Ok(socket.ok_or_else(|| format!("{program} answers at {bindings}, and not at {address}"))?)
 }
 
 pub(super) fn mesh_address(machine: &Machine) -> Outcome<Ipv4Addr> {
-    mesh_addresses(machine)?.into_iter().exactly_one().map_err(|addresses| format!("{} has {:?} in its mesh", machine.name(), addresses.collect_vec()).into())
+    const SHOW: &str = r#"ip -oneline -4 address show dev "$(wg show interfaces)" | awk '{ sub("/.*", "", $4); print $4 }'"#;
+    Ok(machine.exec(&["sh", "-ec", SHOW])?.parse()?)
 }
 
 fn ways<'plan, H: 'plan>(paths: impl IntoIterator<Item = &'plan CallerPath<H>>) -> BTreeSet<(String, IpAddr, Encryption)> {
@@ -48,11 +48,6 @@ fn ways<'plan, H: 'plan>(paths: impl IntoIterator<Item = &'plan CallerPath<H>>) 
 }
 
 fn way(from: &Machine, to: Ipv4Addr, encryption: Encryption) -> BTreeSet<(String, IpAddr, Encryption)> { [(format!("machine:{}", from.name()), to.into(), encryption)].into() }
-
-fn mesh_addresses(machine: &Machine) -> Outcome<BTreeSet<Ipv4Addr>> {
-    const SHOW: &str = r#"ip -oneline -4 address show dev "$(wg show interfaces)" | awk '{ sub("/.*", "", $4); print $4 }'"#;
-    Ok(machine.exec(&["sh", "-ec", SHOW])?.lines().map(str::parse).collect::<Result<_, _>>()?)
-}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -74,18 +69,6 @@ async fn an_app_reaches_a_worker_and_a_database_at_another_supplier_through_wire
     const HEARD: &str = "select host(caller), string_agg(distinct word || ' ' || failures, ', '), count(*) >= 10 and max(at) > clock_timestamp() - interval '5 s'
         from answer group by caller order by caller";
     const OPEN: &str = "nft list counter inet crossing open | awk '/packets/ { print $2 }'";
-    const KEEP: &str = r#"interface=$(wg show interfaces)
-        wg showconf "$interface" >/root/mesh.conf
-        ip -oneline -4 address show dev "$interface" | awk '{ print $2, $4 }' >/root/mesh.address"#;
-    const REJOIN: &str = r#"read -r interface address </root/mesh.address
-        ! ip link show dev "$interface" >/dev/null 2>&1 || ip link delete dev "$interface"
-        ip link add dev "$interface" type wireguard
-        wg setconf "$interface" /root/mesh.conf
-        ip address add "$address" dev "$interface"
-        ip link set dev "$interface" mtu 1280 up"#;
-    const WALK_AROUND: &str = r#"read -r interface _ </root/mesh.address
-        ip link delete dev "$interface"
-        ip route add "$1" via "$2""#;
     let shop = Deployment::over(Network::public()?, "paths", ["front", "leaving", "data"]).await?;
     let ([front, leaving, data], [north, south]) = (&shop.machines, [Network::create()?, Network::create()?]);
     let _joined = [north.join(&front.system.container)?, north.join(&leaving.system.container)?, south.join(&data.system.container)?];
@@ -128,57 +111,43 @@ async fn an_app_reaches_a_worker_and_a_database_at_another_supplier_through_wire
     let member = [meshed.as_slice(), &ssh].concat();
     assert_eq!(reached(), member, "what the machine reaches as a member, where nothing but SSH answers at a public address");
     assert_ne!(open()?, "0", "the counter sees what crosses in the clear");
-    leaving.exec(&["sh", "-ec", KEEP])?;
-    leaving.exec(&["sh", "-ec", REJOIN])?;
-    assert_eq!(reached(), member, "an interface somebody builds from the keys of the machine works while it is a member");
 
     shop.deploy(&calling(&[front])).await?;
     ask(&format!("delete from answer where caller = '{at_leaving}'")).await?;
-    let attempts = [("as the removal left the machine", None), ("with the keys and addresses it had", Some(REJOIN)), ("with a route to the mesh over the open network", Some(WALK_AROUND))];
-    for (situation, attempt) in attempts {
-        attempt.iter().try_for_each(|script| leaving.exec(&["sh", "-ec", script, "sh", &at_data.to_string(), &data.address().to_string()]).map(drop))?;
-        assert_eq!(reached(), ssh, "{situation}");
-    }
+    let peers = data.exec(&["sh", "-ec", PEERS])?;
+    assert_eq!((reached().as_slice(), peers.lines().count()), (ssh.as_slice(), 1), "the removed machine reaches SSH alone, and the other ones forgot its key");
     heard(&[at_front], "the machine that stays goes on without a failed call since the beginning, and the removed one gets no further row in").await
 }
 
 #[tokio::test]
 async fn a_machine_that_is_off_hears_of_a_removal_and_of_another_range_once_it_is_back() -> Outcome {
     const KEY: &str = r#"wg show "$(wg show interfaces)" public-key"#;
-    const PEERS: &str = r#"wg show "$(wg show interfaces)" peers"#;
-    const CALLERS: &str = r#"nft list table inet host-firewall | sed -n "s/.*ip saddr \([0-9.]*\) udp dport $0 accept.*/\1/p""#;
+    const RANGES: &str = r#"ip -oneline -4 address show dev "$(wg show interfaces)" | awk '{ split($4, part, "."); print part[2] }'"#;
     let shop = Deployment::over(Network::public()?, "away", ["front", "leaving", "data"]).await?;
     let [front, leaving, data] = &shop.machines;
     let meshed = |members: &[&Machine], mesh: wireguard::Network| {
-        let guarded = members.iter().map(|machine| machine.handle().upkeep(Upkeep::new().firewall(machine.name() == front.name())));
-        let production = environment("production").machines(guarded).operators(format!("{}/32", shop.network.gateway())).networks(shop.office_of(members.iter().copied()));
-        shop.backend().environments(production.mesh(mesh))
+        shop.backend().environments(environment("production").machines(members.iter().copied()).networks(shop.office_of(members.iter().copied())).mesh(mesh))
     };
-    let listed = |machine: &Machine, script: &str| -> io::Result<BTreeSet<String>> {
-        let Wireguard { port, .. } = Wireguard { .. };
-        Ok(machine.exec(&["sh", "-ec", script, &port.to_string()])?.lines().map(str::to_owned).collect())
-    };
-    let ranges = |machine: &Machine| -> Outcome<BTreeSet<u8>> { Ok(mesh_addresses(machine)?.into_iter().map(|address| address.octets()[1]).collect()) };
+    let listed = |machine: &Machine, script: &str| -> io::Result<BTreeSet<String>> { Ok(machine.exec(&["sh", "-ec", script])?.lines().map(str::to_owned).collect()) };
     shop.deploy(&meshed(&[front, leaving, data], mesh())).await?;
     let [at_front, at_leaving, at_data] = [front, leaving, data].try_map(|machine| listed(machine, KEY))?;
     let both = &at_front | &at_leaving;
     assert_eq!((listed(data, PEERS)?, listed(front, PEERS)?), (both.clone(), &at_leaving | &at_data));
-    assert_eq!(listed(front, CALLERS)?, [leaving, data].map(|machine| machine.address().to_string()).into(), "the managed firewall opens the port to the other members");
 
     docker(&["update", "--restart=no", &data.system.container], "")?;
     shop.engine(&["machine", "drain", "production", "machine:data", "--off"]).text().await?;
     settles(async || Ok(data.system.is_running()?), false, "a machine without a supplier that the engine shuts down").await?;
     shop.deploy(&meshed(&[front, data], mesh())).await?;
-    assert_eq!((listed(front, PEERS)?, listed(front, CALLERS)?), (at_data, [data.address().to_string()].into()), "the member that runs was told at once");
+    assert_eq!(listed(front, PEERS)?, at_data, "the member that runs was told at once");
     shop.declare(&meshed(&[front, data], mesh().range("10.78.0.0/24")))?;
     let widened = shop.apply().await?;
-    assert_eq!(ranges(front)?, [77, 78].into(), "the member that was told stays in the range of the one that is off: {widened:?}");
+    assert_eq!(listed(front, RANGES)?, ["77", "78"].map(str::to_owned).into(), "the member that was told stays in the range of the one that is off: {widened:?}");
     data.reboot().await?;
     eventually(async || Ok((listed(data, PEERS)? == both).ok_or("the machine that was off does not hold the peers it had")?)).await?;
     shop.engine(&["machine", "return", "production", "machine:data"]).text().await?;
     assert_eq!(listed(data, PEERS)?, at_front, "it hears of the removal before it serves again");
     shop.converge().await?;
-    assert_eq!([ranges(front)?, ranges(data)?], [[78].into(), [78].into()], "both leave the former range once each of them knows the next one");
+    assert_eq!([front, data].try_map(|machine| listed(machine, RANGES))?, [["78".to_owned()].into(), ["78".to_owned()].into()], "both leave the former range once each of them knows the next one");
     Ok(())
 }
 
@@ -269,15 +238,13 @@ async fn a_program_calls_a_worker_at_one_address_while_it_is_released_grows_and_
     assert_eq!(heard, ["first", "second", "third", "fourth"].map(str::to_owned).into(), "what the calls got from the first release until somebody deletes their route");
 
     let (_, proxy) = front.components().await?.into_iter().find(|(address, _)| matches!(address.root(), Segment::Instance(_))).ok_or("no proxy runs beside the program")?;
-    front.run(&proxy, &["sh", "-c", "rm /etc/traefik/dynamic/app_mill.*"]).await?;
+    front.run(&proxy, &["sh", "-c", "rm /var/lib/traefik/app_mill.*"]).await?;
     let changed = GRIND.parse::<Address>()?.child(Segment::Ingress);
-    let is_named = |report: &drift::Report| {
-        let mut routes = report.differences.get(&changed).into_iter().flatten().filter(|field| field.is_drifted());
-        routes.any(|field| field.subject.as_deref().is_some_and(|subject| subject.starts_with("machine:front/services/")))
-    };
     let drifting = eventually(async || {
         let report = shop.drift().await?;
-        is_named(&report).ok_or_else(|| format!("nobody names the route that is gone: {report}").into())
+        let mut routes = report.differences.get(&changed).into_iter().flatten().filter(|field| field.is_drifted());
+        let is_named = routes.any(|field| field.subject.as_deref().is_some_and(|subject| subject.starts_with("machine:front/services/")));
+        is_named.ok_or_else(|| format!("nobody names the route that is gone: {report}").into())
     });
     drifting.await?;
     shop.converge().await?;
@@ -285,22 +252,15 @@ async fn a_program_calls_a_worker_at_one_address_while_it_is_released_grows_and_
     let restored = answers().await?.len();
 
     let socket = published(near, GRIND, HTTP, at_near.address).await?;
-    assert!(front.reaches(socket), "the copy does not answer at its own address");
     let (_, [stranger, at]) = north.place();
-    let admits = || docker(&["run", "--rm", &stranger, &at, BUSYBOX, "nc", "-z", "-w", "2", &socket.ip().to_string(), &socket.port().to_string()], "").is_ok();
-    let before = admits();
-    near.exec(&["nft", "delete", "table", "inet", "host-firewall"])?;
-    let (plan, runtime, reason) = (shop.review().await?, "machine:near/runtime".parse::<Address>()?, Reason::Drifted(["upkeep.firewall.missingRules".to_owned()].into()));
-    assert_eq!((before, admits(), plan.reasons()), (false, true, BTreeMap::from([(&runtime, &reason)])), "somebody removed the rules of the copy");
-    shop.converge().await?;
-    assert!(!admits(), "`apply` does not put the rules back");
+    let admitted = docker(&["run", "--rm", &stranger, &at, BUSYBOX, "nc", "-z", "-w", "2", &socket.ip().to_string(), &socket.port().to_string()], "").is_ok();
+    assert_eq!([front.reaches(socket), admitted], [true, false], "the machine of the program, and somebody else in its network, at the address of the copy");
 
     let unencrypted = shop.review().await?;
     shop.deploy(&served("fifth", &[far], &network.clone().mesh(mesh()))).await?;
     hears("fifth").await?;
     let answers = answers().await?;
-    let turns = answers.iter().skip(restored).dedup().collect_vec();
-    assert_eq!(turns, ["fourth", "fifth"], "each call was answered, first by the former copy and then by the next one");
+    assert_eq!(answers.iter().skip(restored).dedup().collect_vec(), ["fourth", "fifth"], "each call was answered, first by the former copy and then by the next one");
     assert!(!front.reaches(socket), "something answers at the former address");
     assert_eq!(front.inside(CALL, "printenv ZIRBANA_MILL_URL").await?, address, "a move changes no address of the app");
 

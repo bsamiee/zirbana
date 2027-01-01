@@ -5,7 +5,7 @@ use serde_json::json;
 use sqlx::{Connection, PgConnection};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{
-    Binding, ExternalEndpoint, ExternalEndpointFields, Process, ProcessRun, ResourceKind, app, bucket, container, expiring, image, instance, local, override_, postgres, queue, receive, secret, volume,
+    Binding, ExternalEndpoint, ExternalEndpointFields, Lifetime, Process, ProcessRun, ResourceKind, app, bucket, container, image, instance, local, override_, postgres, queue, receive, secret, volume,
 };
 use zirbana_jobs::NewJob;
 use zirbana_jobs::resources::Sender;
@@ -35,7 +35,8 @@ printf 'GET / HTTP/1.0\r\n\r\n' >&3
 bucket=$(tail -n 1 <&3)
 ledger=$(psql "$LEDGER_URL" -XAt --set=ON_ERROR_STOP=1 -c "select substring(current_database() from 'ledger.*')") || exit
 psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "insert into line values ('bucket', '$bucket'), ('ledger', '$ledger')"
-take="insert into line select 'job', payload::text from jobs.lease(:'queue', array[gen_random_uuid()], 1, '1 min', 'clerk') where jobs.complete(id, delivery)"
+take="insert into line select 'job', job.payload::text from json_array_elements(jobs.lease(:'queue', array[gen_random_uuid()], 1, '1 min', 'clerk')->'grants') lease
+    cross join lateral json_to_record(lease->'envelope') job (id uuid, delivery uuid, payload json) where jobs.complete(job.id, job.delivery)"
 while echo "$take" | psql "$ZIRBANA_RECEIPTS_URL" -Xq --set=ON_ERROR_STOP=1 --set=queue="$ZIRBANA_RECEIPTS_NAME"; do sleep 0.2; done"#;
     const SHELF: &str = r#"mkdir /tmp/page && printf %s "$ZIRBANA_PHOTOS_BUCKET" >/tmp/page/index.html && exec httpd -f -p 8080 -h /tmp/page"#;
     let run = |shell: &str, script: &str| Process::new().entry([shell, "-c", script]);
@@ -71,7 +72,7 @@ async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothin
     let trial = Checkout::new("leases").await?;
     declare_shared(&trial)?;
     let _session = trial.session_process().await?;
-    let engine = trial.fixtures()?;
+    let engine = trial.fixtures();
     let lease = || engine.fixture(App { name: "notes" });
     let (mine, theirs) = tokio::join!(lease(), lease());
     let (mine, theirs) = (mine?, theirs?);
@@ -117,7 +118,7 @@ async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of
     let present = async || -> Outcome<_> { Ok((files()?, trial.objects().await?)) };
     let before = present().await?;
 
-    let lease = trial.fixtures()?.fixture(App { name: "site" }).await?;
+    let lease = trial.fixtures().fixture(App { name: "site" }).await?;
     let leased = &trial.objects().await? - &before.1;
     assert!([Kind::Folder, Kind::Image].iter().all(|own| leased.iter().any(|(kind, _)| kind == own)), "the image and the folder of the lease: {leased:?}");
     let web = lease.process(WEB)?;
@@ -142,7 +143,7 @@ async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of
 #[tokio::test]
 async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again() -> Outcome {
     let (trial, shelves) = (Checkout::new("refused").await?, volume("shelf"));
-    let index = container("index", BUSYBOX).command(["httpd", "-f"]).port(80).lifetime(expiring("1h"));
+    let index = container("index", BUSYBOX).command(["httpd", "-f"]).port(80).lifetime(Lifetime::new("1h"));
     let apps = [
         ("till", Process::new().entry(["sh", "-c", r#"echo "$((40 + 2)) sheets"; exit 3"#])),
         ("billing", httpd("billing").env("KEY", secret("BILLING_KEY"))),

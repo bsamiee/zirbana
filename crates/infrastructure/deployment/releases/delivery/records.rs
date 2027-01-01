@@ -1,8 +1,9 @@
-use core::{iter, num::NonZero, pin::pin};
+use core::{iter, num::NonZero, ops::ControlFlow, pin::pin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::TryStreamExt;
+use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,14 +11,15 @@ use url::Url;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana_code_hosts::Commit;
-use zirbana_code_hosts::github::{Attempt, CommitStatus, Deployment, DeploymentState, DeploymentStatus, DeploymentTier, GitHub, Publication, actions};
-use zirbana_state::{Claim, Document, Holder, Partition, Scope};
+use zirbana_code_hosts::github::{Attempt, CommitState, CommitStatus, Deployment, DeploymentState, DeploymentStatus, DeploymentTier, GitHub, Publication, actions};
+use zirbana_provisioning::errors::StepError;
+use zirbana_state::{Claim, Document, Partition, Scope};
 
-use super::preview::{Active, Preview, Previews};
-use super::{Candidate, Delivery, Phase, ReleaseState, Superseded};
+use super::preview::{Preview, Previews};
+use super::{Candidate, Delivery, Superseded};
 use crate::operator::Operator;
 use crate::plan::Executable;
-use crate::releases::Applied;
+use crate::releases::{Outcome, Unfinished};
 use crate::state::{DeploymentIdentity, Snapshot};
 use crate::{DeploymentError, FailureClass};
 
@@ -27,6 +29,76 @@ const FIRST: Publication = Publication::Pending(Attempt::First);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+pub enum Phase {
+    #[display("planned")]
+    Planned,
+    #[display("under way")]
+    Applying,
+    #[display("ended before its release was complete")]
+    Interrupted,
+    #[display("waits: {_0}")]
+    Waiting(String),
+    #[display("failed: {_0}")]
+    Failed(String),
+    #[display("succeeded")]
+    Succeeded(Option<Url>),
+    #[display("succeeded")]
+    Retired,
+}
+
+impl Phase {
+    pub fn of(outcome: &Outcome, endpoint: Option<Url>) -> Self {
+        let unfinished = outcome.unfinished.iter().map(|(address, unfinished)| match unfinished {
+            Unfinished::Failed(error) if error.awaited().is_some() || error.is_cancelled() => (3, Self::Waiting(format!("{address}: {error}"))),
+            Unfinished::Failed(error) => (0, Self::Failed(format!("{address}: {error}"))),
+            Unfinished::Withheld(needs) if needs.is_empty() => (2, Self::Failed(format!("the run stopped before {address}"))),
+            Unfinished::Rolling(rollout) => (3, Self::Waiting(format!("{address}: {rollout}"))),
+            Unfinished::Withheld(needs) => (4, Self::Waiting(format!("{address} needs {}", needs.keys().format(", ")))),
+        });
+        let failures = outcome.failures.iter().map(|error| (1, Self::Failed(error.to_string())));
+        unfinished.chain(failures).min_by_key(|(rank, _)| *rank).map_or(Self::Succeeded(endpoint), |(_, phase)| phase)
+    }
+
+    // --- [TRANSITIONS]
+
+    pub fn corrected(&self, release: &ReleaseState) -> Self {
+        match (self, release) {
+            (Self::Succeeded(_), ReleaseState::Returned(_)) | (_, ReleaseState::Replaced) => Self::Retired,
+            (Self::Retired | Self::Succeeded(_), _) => self.clone(),
+            (_, ReleaseState::Serving(endpoint)) => Self::Succeeded(endpoint.clone()),
+            (Self::Failed(_), _) | (Self::Waiting(_), ReleaseState::Open) | (Self::Interrupted, ReleaseState::Open | ReleaseState::Absent) => self.clone(),
+            (_, ReleaseState::Returned(cause)) => Self::Failed(cause.clone()),
+            (Self::Planned | Self::Applying | Self::Waiting(_), ReleaseState::Open | ReleaseState::Absent) => Self::Interrupted,
+        }
+    }
+
+    // --- [STATUSES]
+
+    const fn states(&self) -> (Option<DeploymentState>, Option<CommitState>) {
+        match self {
+            Self::Planned => (None, Some(CommitState::Pending)),
+            Self::Applying => (Some(DeploymentState::InProgress), None),
+            Self::Waiting(_) => (Some(DeploymentState::InProgress), Some(CommitState::Pending)),
+            Self::Interrupted => (Some(DeploymentState::Error), Some(CommitState::Error)),
+            Self::Failed(_) => (Some(DeploymentState::Failure), Some(CommitState::Failure)),
+            Self::Succeeded(_) => (Some(DeploymentState::Success), Some(CommitState::Success)),
+            Self::Retired => (Some(DeploymentState::Inactive), Some(CommitState::Success)),
+        }
+    }
+
+    fn description(&self) -> String { format!("Delivery {self}").chars().take(GitHub::DESCRIPTION_LIMIT).collect() }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseState {
+    Open,
+    Returned(String),
+    Serving(Option<Url>),
+    Replaced,
+    Absent,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub workflow: actions::Run,
@@ -34,13 +106,13 @@ pub(super) struct Entry {
     pub source: Commit,
     pub target: Name,
     pub preview: Option<Preview>,
-    pub text: Option<Arc<str>>,
-    pub comments: BTreeMap<NonZero<u64>, Publication<Url>>,
+    text: Option<Arc<str>>,
+    comments: BTreeMap<NonZero<u64>, Publication>,
     pub id: Uuid,
     is_complete: bool,
     context: Option<String>,
-    pub phase: Phase,
-    deployment: Publication<NonZero<u64>>,
+    pub phase: Phase = Phase::Planned,
+    deployment: Publication<NonZero<u64>> = Publication::Pending(Attempt::First),
     reported: Publication,
 }
 
@@ -55,14 +127,17 @@ impl Entry {
             target: candidate.target().clone(),
             preview,
             text: (!pulls.is_empty()).then(|| text.into()),
-            comments: pulls.into_iter().map(|pull| (pull, Publication::Pending(Attempt::First))).collect(),
+            comments: pulls.into_iter().map(|pull| (pull, FIRST)).collect(),
             id: approval.unwrap_or_else(Uuid::new_v4),
             is_complete: approval.is_some(),
             context: approval.map(|_| context),
-            phase: Phase::Planned,
-            deployment: Publication::Pending(Attempt::First),
             reported: approval.map_or(Publication::Published(()), |_| FIRST),
+            ..
         }
+    }
+
+    fn newest(entries: &zirbana_state::Snapshot<Uuid, Self>, run: NonZero<u64>) -> Option<&Self> {
+        entries.iter().map(|(_, entry)| entry).filter(|entry| entry.workflow.id == run).max_by_key(|entry| entry.workflow.attempt)
     }
 
     pub(super) fn approval(&self) -> Option<Uuid> { self.is_complete.then_some(self.id) }
@@ -88,7 +163,10 @@ impl Entry {
         is_settled && (!self.is_complete || matches!((&self.phase, release), (Phase::Retired, _) | (Phase::Interrupted | Phase::Failed(_) | Phase::Succeeded(_), ReleaseState::Absent)))
     }
 
-    fn entering(self, phase: Phase) -> Self { Self { phase, reported: FIRST, ..self } }
+    fn entering(self, phase: Phase) -> Self {
+        let reported = if phase == self.phase { self.reported } else { FIRST };
+        Self { phase, reported, ..self }
+    }
 
     async fn save(&self, claim: &Claim<Uuid, Self>, change: impl FnOnce(Self) -> Self) -> Result<(), DeploymentError> {
         claim
@@ -98,17 +176,6 @@ impl Entry {
                 Ok(())
             })
             .await
-    }
-
-    async fn post_comments(&self, claim: &Claim<Uuid, Self>, github: &GitHub) -> Result<(), DeploymentError> {
-        let Some(text) = &self.text else { return Ok(()) };
-        let posting = stream::iter(&self.comments).then(async |(&pull, comment)| {
-            let save = async |comment| self.save(claim, |entry| Self { comments: iter::chain(entry.comments, [(pull, comment)]).collect(), ..entry }).await;
-            comment.publish(save, async |attempt| Ok::<_, DeploymentError>(github.comment(attempt, pull, text).await?.url)).await
-        });
-        let failures = posting.filter_map(async |posted: Result<Url, DeploymentError>| posted.err()).collect::<Vec<_>>().await;
-        DeploymentError::all(failures)?;
-        self.save(claim, |entry| Self { text: None, ..entry }).await
     }
 
     async fn submit(&self, claim: &Claim<Uuid, Self>, github: &GitHub) -> Result<NonZero<u64>, DeploymentError> {
@@ -131,11 +198,12 @@ impl Entry {
                 let Some(state) = deployment.filter(|_| self.deployment != Publication::Pending(Attempt::First)) else { return Ok(()) };
                 let id = self.submit(claim, github).await?;
                 let endpoint = if let Phase::Succeeded(endpoint) = &self.phase { endpoint.clone() } else { None };
-                github.deployment_status(attempt, id, &DeploymentStatus { state, description: description.clone(), log: log.clone(), endpoint }).await?;
-                match self.phase {
-                    Phase::Succeeded(_) => Ok::<_, DeploymentError>(github.deactivate(self.target.as_ref(), Some(id), log.as_ref()).await?),
-                    Phase::Planned | Phase::Applying | Phase::Interrupted | Phase::Waiting(_) | Phase::Failed(_) | Phase::Retired => Ok(()),
+                let status = DeploymentStatus { state, description: description.clone(), log: log.clone(), endpoint };
+                github.deployment_status(attempt, id, &status).await?;
+                if status.state == DeploymentState::Success {
+                    github.deactivate(self.target.as_ref(), Some(id), log.as_ref()).await?;
                 }
+                Ok::<_, DeploymentError>(())
             };
             DeploymentError::collected::<_, ()>([on_commit.await, on_deployment.await])
         };
@@ -143,68 +211,40 @@ impl Entry {
     }
 }
 
-pub(super) enum Progress {
-    Unrecorded,
-    Planned(Entry),
-    Serving(Entry),
-    Waiting(Name, String),
-}
-
 pub(super) struct Journal<'run> {
     pub operator: &'run Operator<'run>,
     records: Partition,
-    holder: Holder,
 }
 
 impl<'run> Journal<'run> {
     pub(super) async fn open(operator: &'run Operator<'run>, production: &Name) -> Result<Self, DeploymentError> {
-        Ok(Self { operator, records: operator.store().await?.environment(production).child("deliveries"), holder: operator.host.claimant("report GitHub delivery") })
+        Ok(Self { operator, records: operator.store().await?.environment(production).child("deliveries") })
     }
 
     async fn claimed<T>(&self, work: impl AsyncFnOnce(&Claim<Uuid, Entry>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let run = self.operator.run;
-        self.records.claim(Scope::everything(), &self.holder).until(run.interrupted()).during(async |claim: &Claim<Uuid, Entry>| run.bounded(async || work(claim).await).await).await
+        let (run, holder) = (self.operator.run, self.operator.run.claimant("report GitHub delivery"));
+        self.records.claim_until(Scope::everything(), &holder, run.interrupted()).await?.during(async |claim: &Claim<Uuid, Entry>| run.bounded(async || work(claim).await).await).await
     }
 
-    async fn publishing<T>(&self, github: &GitHub, work: impl AsyncFnOnce(&Claim<Uuid, Entry>, &GitHub) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(super) async fn publishing<T>(&self, github: &GitHub, work: impl AsyncFnOnce(&Claim<Uuid, Entry>, &GitHub) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         self.claimed(async |claim| work(claim, &github.clone().fenced(claim.fence())).await).await
     }
 
     // --- [PLANS]
-
-    pub(super) async fn keep(&self, saved: &Executable) -> Result<(), DeploymentError> { self.operator.run.bounded(async || Ok(self.plan(saved.revision.id).write(saved).await?)).await }
 
     pub(super) async fn reviewed_plan(&self, release: Uuid) -> Result<Executable, DeploymentError> {
         let saved = self.operator.run.bounded(async || Ok::<_, DeploymentError>(self.plan(release).read().await?)).await?;
         Ok(saved.ok_or(Superseded::Plan)?)
     }
 
-    pub(super) async fn discard(&self, release: Uuid) {
-        if let Err(error) = self.operator.run.bounded(async || Ok::<_, DeploymentError>(self.plan(release).remove().await?)).await {
-            tracing::warn!(%release, %error, "the plan of this delivery is still in the store");
-        }
-    }
-
-    fn plan(&self, release: Uuid) -> Document<Executable> { self.records.child("plans").document(&release.to_string()) }
-
-    async fn discard_unrecorded(&self, entries: &zirbana_state::Snapshot<Uuid, Entry>) -> Result<(), DeploymentError> {
-        const LONGEST_APPROVAL: SignedDuration = SignedDuration::from_hours(30 * 24);
-        let plans = self.records.child("plans").documents::<Value>().await?;
-        for (release, plan) in plans.into_iter().filter(|(release, _)| entries.iter().all(|(id, _)| id.to_string() != *release)) {
-            if plan.read_dated().await?.is_some_and(|(kept, _)| Timestamp::now().duration_since(kept) > LONGEST_APPROVAL) {
-                tracing::info!(release, "nobody approved this plan while GitHub waited for it");
-                plan.remove().await?;
-            }
-        }
-        Ok(())
-    }
+    pub(super) fn plan(&self, release: Uuid) -> Document<Executable> { self.records.child("plans").document(&release.to_string()) }
 
     // --- [ENTRIES]
 
     pub(super) async fn reviewed(&self, job: &actions::Context, pull: Option<NonZero<u64>>, approval: Option<Uuid>) -> Result<Option<Entry>, DeploymentError> {
         let attempt = job.run.attempt;
         self.claimed(async |claim| {
-            let Some(entry) = newest(claim.found(), job.run.id) else { return Ok(None) };
+            let Some(entry) = Entry::newest(claim.found(), job.run.id) else { return Ok(None) };
             (entry.source == job.commit && entry.pull() == pull && entry.workflow.attempt <= attempt && (approval.is_none() || entry.approval() == approval)).ok_or(Superseded::Plan)?;
             let attempt = if entry.phase == Phase::Planned { attempt } else { entry.workflow.attempt };
             let entry = Entry { workflow: actions::Run { attempt, ..entry.workflow.clone() }, ..entry.clone() };
@@ -216,121 +256,95 @@ impl<'run> Journal<'run> {
 
     pub(super) async fn remember(&self, entry: &Entry) -> Result<(), DeploymentError> {
         self.claimed(async |claim| {
-            let planned = newest(claim.found(), entry.workflow.id).filter(|prior| prior.phase == Phase::Planned);
+            let planned = Entry::newest(claim.found(), entry.workflow.id).filter(|prior| prior.phase == Phase::Planned);
             let is_same = |planned: &Entry| (planned.source, planned.pull(), planned.workflow.attempt) == (entry.source, entry.pull(), entry.workflow.attempt);
             planned.is_none_or(|planned| is_same(planned) && !planned.is_complete && planned.text.is_none()).ok_or(Superseded::Plan)?;
-            let is_reported = |other: &&Entry| other.source == entry.source && other.context.as_ref().zip(entry.context.as_ref()).is_some_and(|(other, own)| other.eq_ignore_ascii_case(own));
+            let is_reported = |other: &&Entry| entry.context.is_some() && (other.source, &other.context) == (entry.source, &entry.context);
             let reported = claim.found().iter().map(|(_, other)| other).find(is_reported);
-            claim
-                .update(|entries| {
-                    reported.into_iter().for_each(|other| entries.set(other.id, Some(Entry { context: None, ..other.clone() })));
-                    planned.into_iter().for_each(|planned| entries.set(planned.id, None));
-                    entries.set(entry.id, Some(entry.clone()));
-                })
-                .await?;
-            Ok(())
+            let remembering = claim.update(|entries| {
+                reported.into_iter().for_each(|other| entries.set(other.id, Some(Entry { context: None, ..other.clone() })));
+                planned.into_iter().for_each(|planned| entries.set(planned.id, None));
+                entries.set(entry.id, Some(entry.clone()));
+            });
+            Ok(remembering.await?)
         })
         .await
     }
 
     pub(super) async fn comment(&self, github: &GitHub, entry: &Entry) -> Result<(), DeploymentError> {
-        if entry.text.is_none() {
-            return Ok(());
-        }
+        let Some(text) = &entry.text else { return Ok(()) };
         self.publishing(github, async |claim, publisher| {
-            let is_current = |current: &&Entry| current.source.repository == publisher.id() && current.workflow.attempt == entry.workflow.attempt;
-            claim.found().get(&entry.id).filter(is_current).ok_or(Superseded::Plan)?.post_comments(claim, publisher).await
+            let is_current = |recorded: &&Entry| recorded.source.repository == publisher.id() && recorded.workflow.attempt == entry.workflow.attempt;
+            let recorded = claim.found().get(&entry.id).filter(is_current).ok_or(Superseded::Plan)?;
+            let posting = recorded.comments.iter().map(async |(&pull, comment)| {
+                let save = async |comment| entry.save(claim, |entry| Entry { comments: iter::chain(entry.comments, [(pull, comment)]).collect(), ..entry }).await;
+                comment.publish(save, async |attempt| Ok::<_, DeploymentError>(publisher.comment(attempt, pull, text).await.map(drop)?)).await
+            });
+            DeploymentError::in_turn::<(), ()>(posting).await?;
+            entry.save(claim, |entry| Entry { text: None, ..entry }).await
         })
         .await
     }
 
-    pub(super) async fn execute(
-        &self,
-        delivery: &Delivery<'_>,
-        planned: Entry,
-        work: impl AsyncFnOnce(Option<NonZero<u64>>) -> Result<(Applied, Option<Active>), DeploymentError>,
-    ) -> Result<Option<Active>, DeploymentError> {
-        let github = &delivery.github;
-        let (applying, id) = self
-            .publishing(github, async |claim, publisher| {
-                let is_ready = |entry: &&Entry| entry.phase == Phase::Planned && entry.is_complete && entry.text.is_none();
-                let entry = claim.found().get(&planned.id).filter(|entry| entry.workflow.attempt == planned.workflow.attempt).filter(is_ready).ok_or(Superseded::Plan)?;
-                let id = entry.submit(claim, publisher).await?;
-                let applying = Entry { phase: Phase::Applying, deployment: Publication::Published(id), reported: FIRST, ..entry.clone() };
-                claim.set(applying.id, Some(applying.clone())).await?;
-                if let Err(error) = applying.report(claim, publisher).await {
-                    tracing::warn!(run = %applying.workflow.id, %error, "could not publish GitHub deployment progress");
-                }
-                Ok((applying, id))
-            })
-            .await?;
-        let applied = work(Some(id)).await;
-        let phase = match &applied {
-            Ok((applied, preview)) => Phase::of(&applied.outcome, preview.as_ref().and_then(Active::endpoint)),
-            Err(error) => Phase::Failed(error.to_string()),
-        };
-        match (applied, self.publish(github, applying.id, Some((&applying, phase))).await) {
-            (Ok((applied, _)), Ok(Phase::Waiting(reason))) => {
-                let sent = delivery.print(&super::Report::Applied(applied.into()));
-                DeploymentError::cleaned(sent, delivery.wait(self.operator.run, &applying.target, &reason).await).map(|()| None)
+    pub(super) async fn begin(&self, github: &GitHub, planned: &Entry) -> Result<(Entry, NonZero<u64>), DeploymentError> {
+        self.publishing(github, async |claim, publisher| {
+            let is_ready = |entry: &&Entry| entry.workflow.attempt == planned.workflow.attempt && entry.phase == Phase::Planned && entry.is_complete && entry.text.is_none();
+            let entry = claim.found().get(&planned.id).filter(is_ready).ok_or(Superseded::Plan)?;
+            let id = entry.submit(claim, publisher).await?;
+            let applying = Entry { deployment: Publication::Published(id), ..entry.clone().entering(Phase::Applying) };
+            claim.set(applying.id, Some(applying.clone())).await?;
+            if let Err(error) = applying.report(claim, publisher).await {
+                tracing::warn!(run = %applying.workflow.id, %error, "could not publish GitHub deployment progress");
             }
-            (applied, reported) => DeploymentError::cleaned(delivery.released(applied), reported.map(drop)),
-        }
+            Ok((applying, id))
+        })
+        .await
     }
 
-    pub(super) async fn publish(&self, github: &GitHub, release: Uuid, judged: Option<(&Entry, Phase)>) -> Result<Phase, DeploymentError> {
+    pub(super) async fn publish(&self, github: &GitHub, judged: &Entry, phase: Phase) -> Result<Phase, DeploymentError> {
         self.publishing(github, async |claim, publisher| {
-            let is_approved = |entry: &&Entry| entry.is_complete && entry.source.repository == publisher.id();
-            let own = judged.as_ref().map(|(judged, _)| *judged);
-            let recorded = claim.found().get(&release).or(own).filter(is_approved).ok_or(Superseded::Plan)?;
-            let is_same = |judged: &Entry| recorded.workflow.attempt == judged.workflow.attempt && [&judged.phase, &Phase::Interrupted].contains(&&recorded.phase);
-            let entry = judged.filter(|(judged, _)| is_same(judged)).map_or_else(|| recorded.clone(), |(_, phase)| recorded.clone().entering(phase));
-            if entry.phase != recorded.phase {
-                claim.set(entry.id, Some(entry.clone())).await?;
-            }
+            let recorded = claim.found().get(&judged.id).unwrap_or(judged);
+            (recorded.is_complete && recorded.source.repository == publisher.id()).ok_or(Superseded::Plan)?;
+            let is_judged = recorded.workflow.attempt == judged.workflow.attempt && [&judged.phase, &Phase::Interrupted].contains(&&recorded.phase);
+            let entry = recorded.clone().entering(if is_judged { phase } else { recorded.phase.clone() });
+            claim.set(entry.id, Some(entry.clone())).await?;
             entry.report(claim, publisher).await?;
             Ok(entry.phase)
         })
         .await
     }
 
-    pub(super) async fn retire(&self, github: &GitHub, preview: &Name, log: Option<&Url>) -> Result<(), DeploymentError> {
-        self.publishing(github, async |_, publisher| Ok(publisher.deactivate(preview.as_ref(), None, log).await?)).await
-    }
-
     pub(super) async fn keep_ready(&self, release: Uuid, endpoint: Option<Url>) -> Result<(), DeploymentError> {
         self.claimed(async |claim| {
-            let ready = ReleaseState::Serving(endpoint);
-            let corrected = claim.found().get(&release).and_then(|entry| Some(entry.clone().entering(entry.phase.corrected(&ready)?)));
-            Ok(claim.update(|entries| corrected.into_iter().for_each(|entry| entries.set(release, Some(entry)))).await?)
+            let Some(entry) = claim.found().get(&release) else { return Ok(()) };
+            let phase = entry.phase.corrected(&ReleaseState::Serving(endpoint));
+            Ok(claim.set(release, Some(entry.clone().entering(phase))).await?)
         })
         .await
     }
 
     // --- [RECOVERY]
 
-    pub(super) async fn recover(&self, delivery: &Delivery<'_>, entry: &Entry) -> Result<(Phase, ReleaseState), DeploymentError> {
+    pub(super) async fn recover(&self, delivery: &Delivery<'_>, entry: &Entry) -> Result<Phase, DeploymentError> {
         let (state, previews) = self.observe().await?;
-        let release = entry.release(&state, &previews);
-        let phase = self.publish(&delivery.github, entry.id, entry.phase.corrected(&release).map(|phase| (entry, phase))).await?;
-        Ok((phase, release))
+        self.publish(&delivery.github, entry, entry.phase.corrected(&entry.release(&state, &previews))).await
     }
 
-    pub(super) async fn resume(&self, delivery: &Delivery<'_>, pull: Option<NonZero<u64>>, approval: Option<Uuid>) -> Result<Progress, DeploymentError> {
-        let Some((job, approval)) = delivery.recorded.as_ref().zip(approval) else { return Ok(Progress::Unrecorded) };
+    pub(super) async fn resume(&self, delivery: &Delivery<'_>, pull: Option<NonZero<u64>>, approval: Option<Uuid>) -> Result<ControlFlow<(), Option<Entry>>, DeploymentError> {
+        let Some((job, approval)) = delivery.recorded.as_ref().zip(approval) else { return Ok(ControlFlow::Continue(None)) };
         let ended =
             |outcome: &str| DeploymentError::reported(FailureClass::Refused, format!("GitHub delivery {} {outcome}, and this job does not repeat it. Re-run all jobs to plan it again", job.run.id));
         let entry = self.reviewed(job, pull, Some(approval)).await?.ok_or_else(|| ended("is over"))?;
-        match entry.phase {
-            Phase::Planned => return Ok(Progress::Planned(entry)),
+        let phase = match entry.phase {
+            Phase::Planned => return Ok(ControlFlow::Continue(Some(entry))),
             Phase::Applying if job.run.attempt == entry.workflow.attempt => return Err(Superseded::Plan.into()),
-            Phase::Applying | Phase::Interrupted | Phase::Waiting(_) | Phase::Failed(_) | Phase::Succeeded(_) | Phase::Retired => {}
-        }
-        match self.recover(delivery, &entry).await? {
-            (Phase::Succeeded(_), ReleaseState::Serving(_)) => Ok(Progress::Serving(entry)),
-            (Phase::Waiting(reason), _) => Ok(Progress::Waiting(entry.target, reason)),
-            (Phase::Planned | Phase::Applying, _) => Err(Superseded::Plan.into()),
-            (phase @ (Phase::Interrupted | Phase::Failed(_) | Phase::Succeeded(_) | Phase::Retired), _) => Err(ended(&phase.to_string())),
+            Phase::Applying | Phase::Interrupted | Phase::Waiting(_) | Phase::Failed(_) | Phase::Succeeded(_) | Phase::Retired => self.recover(delivery, &entry).await?,
+        };
+        match phase {
+            Phase::Succeeded(_) if delivery.conclude(self.operator, &entry.target, entry.preview, entry.id).await? => Ok(ControlFlow::Break(())),
+            Phase::Waiting(reason) => delivery.wait(self.operator.run, &entry.target, &reason).await.map(ControlFlow::Break),
+            Phase::Planned | Phase::Applying => Err(Superseded::Plan.into()),
+            Phase::Interrupted | Phase::Failed(_) | Phase::Succeeded(_) | Phase::Retired => Err(ended(&phase.to_string())),
         }
     }
 
@@ -343,31 +357,39 @@ impl<'run> Journal<'run> {
         let mut failures = Vec::new();
         for (entry, release) in current.into_iter().filter(|(entry, _)| entry.source.repository == github.id()) {
             failures.extend(self.comment(github, entry).await.err());
-            if !entry.is_complete {
-                continue;
-            }
             let has_ended = match entry.phase {
-                Phase::Planned | Phase::Applying =>
-                    run.bounded(async || Ok::<_, DeploymentError>(github.has_ended(&entry.workflow).await?)).await.map_err(|error| failures.push(error)).unwrap_or_default(),
+                Phase::Planned | Phase::Applying => {
+                    let looking = async || Ok::<_, DeploymentError>(entry.is_complete && github.has_ended(&entry.workflow).await?);
+                    run.bounded(looking).await.map_err(|error| failures.push(error)).unwrap_or_default()
+                }
                 Phase::Interrupted | Phase::Waiting(_) | Phase::Failed(_) | Phase::Succeeded(_) | Phase::Retired => true,
             };
-            let phase = has_ended.then(|| entry.phase.corrected(&release)).flatten();
-            if phase.is_some() || entry.reported != Publication::Published(()) {
-                failures.extend(self.publish(github, entry.id, phase.map(|phase| (entry, phase))).await.err());
+            let phase = if has_ended { entry.phase.corrected(&release) } else { entry.phase.clone() };
+            if phase != entry.phase || entry.reported != Publication::Published(()) {
+                failures.extend(self.publish(github, entry, phase).await.err());
             }
         }
         failures.extend(self.announce(github, &state).await.err());
-        failures.extend(run.bounded(async || self.discard_unrecorded(&journal).await).await.err());
-        if !over.is_empty() {
-            let forgetting = self.claimed(async |claim| {
-                for release in over.iter().filter_map(|(entry, _)| entry.approval()) {
-                    self.plan(release).remove().await?;
-                }
-                Ok(claim.update(|entries| over.iter().for_each(|(entry, _)| entries.set(entry.id, None))).await?)
-            });
-            failures.extend(forgetting.await.err());
-        }
+        let over = over.into_iter().map(|(entry, _)| entry.id).collect::<BTreeSet<_>>();
+        failures.extend(run.bounded(async || self.forget(&journal, &over).await).await.err());
         DeploymentError::all(failures)
+    }
+
+    async fn forget(&self, entries: &zirbana_state::Snapshot<Uuid, Entry>, over: &BTreeSet<Uuid>) -> Result<(), DeploymentError> {
+        const LONGEST_APPROVAL: SignedDuration = SignedDuration::from_hours(30 * 24);
+        for (release, plan) in self.records.child("plans").documents::<Value>().await? {
+            let is_over = match entries.addresses().find(|id| id.to_string() == release) {
+                Some(id) => over.contains(id),
+                None => plan.read_dated().await?.is_some_and(|(kept, _)| Timestamp::now().duration_since(kept) > LONGEST_APPROVAL),
+            };
+            if is_over {
+                plan.remove().await?;
+            }
+        }
+        if over.is_empty() {
+            return Ok(());
+        }
+        self.claimed(async |claim| Ok(claim.update(|entries| over.iter().for_each(|id| entries.set(*id, None))).await?)).await
     }
 
     async fn observe(&self) -> Result<(Snapshot, Previews<'run>), DeploymentError> { Ok((self.operator.state().await?, Previews::read(self.operator).await?)) }
@@ -391,10 +413,4 @@ impl<'run> Journal<'run> {
         })
         .await
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn newest(deliveries: &zirbana_state::Snapshot<Uuid, Entry>, run: NonZero<u64>) -> Option<&Entry> {
-    deliveries.iter().map(|(_, entry)| entry).filter(|entry| entry.workflow.id == run).max_by_key(|entry| entry.workflow.attempt)
 }

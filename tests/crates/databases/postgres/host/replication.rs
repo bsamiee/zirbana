@@ -1,17 +1,17 @@
-use core::{assert_matches, cell::RefCell, error::Error, time::Duration};
+use core::{assert_matches, cell::RefCell, error::Error, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, PgConnection};
-use zirbana_postgres::PostgresError;
 use zirbana_postgres::replication::{
     Activity, Election, ElectionError, Former, Isolation, LastPosition, Loss, Lsn, Member, Policy, Position, Promotion, Quorum, Reading, Unreached, archived_through, install, is_followed,
 };
 use zirbana_postgres::schema::backfill::{Backfill, Batch, Obstruction};
 use zirbana_postgres::schema::changes::Fill;
 use zirbana_postgres::schema::versions;
-use zirbana_postgres::statistics::{Sample, ServerSample};
+use zirbana_postgres::statistics::{Problem, Sample, ServerSample};
+use zirbana_postgres::{Connection, Hosting, PostgresError, Server};
 use zirbana_postgres_tests::{eventually, login, replicated_server};
 
 use crate::replication::{Stopped, names};
@@ -46,8 +46,12 @@ async fn rows_at(connection: &mut PgConnection, position: Position, within: Dura
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn servers() -> Result<[PgConnection; 3], Box<dyn Error>> {
-    let ([main, standby], password) = (replicated_server()?, SecretString::from(""));
+const fn server(port: NonZero<u16>, password: &SecretString) -> Server<'_> {
+    Server { administrator: Connection { port, password, .. }, hosting: Hosting::SelfHosted, owner: "tests", concurrency: NonZero::<usize>::MIN, .. }
+}
+
+async fn servers([main, standby]: [NonZero<u16>; 2]) -> Result<[PgConnection; 3], Box<dyn Error>> {
+    let password = SecretString::from("");
     let session = async |port| login(port, "postgres", &password, "postgres").await;
     let mut main = session(main).await?;
     install(&mut main).await?;
@@ -58,7 +62,7 @@ async fn servers() -> Result<[PgConnection; 3], Box<dyn Error>> {
 
 #[tokio::test]
 async fn a_read_sees_the_write_before_it_or_goes_to_the_writer_and_a_backfill_waits_for_the_standby() -> Result<(), Box<dyn Error>> {
-    let [mut main, mut standby, _] = servers().await?;
+    let [mut main, mut standby, _] = servers(replicated_server()?).await?;
     execute(&mut main, "CREATE TABLE written (at timestamptz DEFAULT now())").await?;
     for rows in 1..=20 {
         execute(&mut main, "INSERT INTO written DEFAULT VALUES").await?;
@@ -86,7 +90,8 @@ async fn a_read_sees_the_write_before_it_or_goes_to_the_writer_and_a_backfill_wa
     execute(&mut main, "CREATE TABLE noted (note int, remark int); INSERT INTO noted SELECT n FROM generate_series(1, 10000) n").await?;
     versions::SCHEMA.install(&mut main).await?;
     execute(&mut standby, "SELECT pg_wal_replay_pause()").await?;
-    eventually(async || Ok(ServerSample::observe(&mut standby).await?.standby.is_some_and(|standby| !standby.is_replaying()).ok_or("no sample says that the replay stands still"))).await?;
+    eventually(async || Ok(ServerSample::observe(&mut standby).await?.problems.iter().any(|problem| matches!(problem, Problem::Replay { .. })).ok_or("no sample says that the replay stands still")))
+        .await?;
     let columns = [Fill { column: "remark".to_owned(), expression: "note".to_owned() }];
     let mut backfill = Backfill::new("public.noted", &columns, Duration::from_secs(5));
     assert_matches!(backfill.advance(&mut main).await?, Some(Batch::Filled { rows: 1.., .. }), "first batch");
@@ -110,7 +115,7 @@ async fn a_read_sees_the_write_before_it_or_goes_to_the_writer_and_a_backfill_wa
 
 #[tokio::test]
 async fn wal_that_a_standby_or_the_archive_lacks_is_not_followed() -> Result<(), Box<dyn Error>> {
-    let [mut main, mut standby, _] = servers().await?;
+    let [mut main, mut standby, _] = servers(replicated_server()?).await?;
     let written = async |main: &mut PgConnection| {
         execute(main, "SELECT pg_logical_emit_message(true, 'tests', 'written')").await?;
         Ok::<Lsn, Box<dyn Error>>(Position::current(main).await?.lsn)
@@ -144,8 +149,7 @@ async fn wal_that_a_standby_or_the_archive_lacks_is_not_followed() -> Result<(),
 #[tokio::test]
 async fn a_quorum_is_recorded_before_it_weakens_and_after_it_holds() -> Result<(), Box<dyn Error>> {
     let ([port, _], password) = (replicated_server()?, SecretString::from(""));
-    let session = async || login(port, "postgres", &password, "postgres").await;
-    let (mut main, mut other, mut beside) = (session().await?, session().await?, session().await?);
+    let (main, mut other) = (server(port, &password), login(port, "postgres", &password, "postgres").await?);
     let of = |voters: &[&str], synchronous| Ok::<_, Box<dyn Error>>(Policy::new(voters.iter().map(|voter| voter.parse()).collect::<Result<_, _>>()?, synchronous)?);
     let ([none, one], [either, all]) = ([0, 1].try_map(|synchronous| of(&["standby"], synchronous))?, [1, 2].try_map(|synchronous| of(&["2nd", "standby"], synchronous))?);
     let mut change = async |policy: &Policy, recorded: Option<&Policy>| {
@@ -156,11 +160,11 @@ async fn a_quorum_is_recorded_before_it_weakens_and_after_it_holds() -> Result<(
             Ok::<_, PostgresError>(execute(&mut other, "SELECT pg_reload_conf()").await?)
         };
         let record = async |quorum: &Quorum| {
-            steps.borrow_mut().push(Step::Record(quorum.policy().clone()));
+            steps.borrow_mut().push(Step::Record(quorum.policy.clone()));
             Ok(())
         };
-        let recorded = recorded.map(|policy| Quorum::new(1, policy.clone()));
-        let enforced = policy.clone().enforce(recorded.as_ref(), &mut main, Duration::from_secs(5), configure, record).await;
+        let recorded = recorded.map(|policy| Quorum { timeline: 1, policy: policy.clone() });
+        let enforced = main.enforce_quorum(policy.clone(), recorded.as_ref(), Duration::from_secs(5), configure, record).await;
         (enforced, steps.into_inner())
     };
     let (configured, record) = (|names: &str| Step::Configure(names.to_owned()), |policy: &Policy| Step::Record(policy.clone()));
@@ -173,25 +177,26 @@ async fn a_quorum_is_recorded_before_it_weakens_and_after_it_holds() -> Result<(
     ];
     for (occasion, policy, recorded, expected) in changes {
         let (enforced, steps) = change(policy, recorded).await;
-        assert_eq!((enforced?.policy(), steps), (policy, expected), "{occasion}");
+        assert_eq!((&enforced?.policy, steps), (policy, expected), "{occasion}");
     }
     let (unreached, steps) = change(&all, Some(&one)).await;
     assert_eq!(steps, [record(&either), configured(r#"ANY 2 ("2nd", "standby")"#)], "to a quorum that one absent standby prevents");
     assert_matches!(unreached, Err(PostgresError::Refused { .. }));
 
     let nested = async |_: &str| {
-        let second = Policy::default().enforce(None, &mut beside, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, PostgresError>(())).await;
+        let second = main.enforce_quorum(Policy::default(), None, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, PostgresError>(())).await;
         assert_matches!(second, Err(PostgresError::Refused { .. }), "while another caller changes the quorum");
         execute(&mut other, "ALTER SYSTEM RESET synchronous_standby_names").await?;
         Ok(execute(&mut other, "SELECT pg_reload_conf()").await?)
     };
-    Policy::default().enforce(None, &mut main, PATIENCE, nested, async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await?;
-    Policy::default().enforce(None, &mut beside, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await.map(drop)
+    main.enforce_quorum(Policy::default(), None, PATIENCE, nested, async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await?;
+    main.enforce_quorum(Policy::default(), None, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await.map(drop)
 }
 
 #[tokio::test]
 async fn a_promotion_needs_the_right_fence_and_ends_the_former_timeline_once() -> Result<(), Box<dyn Error>> {
-    let [mut main, mut standby, mut router] = servers().await?;
+    let (ports @ [_, port], password) = (replicated_server()?, SecretString::from(""));
+    let ([mut main, mut standby, mut router], member) = (servers(ports).await?, server(port, &password));
     execute(&mut main, "CREATE TABLE written (at timestamptz DEFAULT now()); INSERT INTO written DEFAULT VALUES").await?;
     let before = Position::current(&mut main).await?;
     assert_matches!(rows_at(&mut standby, before, PATIENCE).await?, Ok(1), "rows on the standby at {before}");
@@ -209,23 +214,23 @@ async fn a_promotion_needs_the_right_fence_and_ends_the_former_timeline_once() -
         Election::hold(&fence, former, limit, within, ask).await
     };
     let election = elect(&mut standby, 1, PATIENCE).await?;
-    assert_matches!(election.loss(), Loss::AtLeast { .. }, "loss of a writer that fell silent");
-    let refused = election.clone().promote(&Stopped(successor.clone()), &mut standby, PATIENCE, async |_: &Promotion| Ok::<_, PostgresError>(())).await;
+    assert_matches!(election.loss(), Loss { observed: Some(_), .. }, "loss of a writer that fell silent");
+    let refused = member.promote(&election, &Stopped(successor.clone()), PATIENCE, async |_: &Promotion| Ok::<_, PostgresError>(())).await;
     assert_matches!((refused, holds(&mut standby, "SELECT pg_is_in_recovery()").await?), (Err(PostgresError::Refused { .. }), true), "with the fence of another member");
 
     execute(&mut standby, "SELECT pg_promote(false)").await?;
     let mut activity = async || Ok::<_, PostgresError>(Reading::observe(&mut router).await?.activity);
-    let (first, settling) = election.clone().promote(&fence, &mut standby, PATIENCE, async |_: &Promotion| activity().await).await?;
+    let (first, settling) = member.promote(&election, &fence, PATIENCE, async |_: &Promotion| activity().await).await?;
     assert_eq!((settling, activity().await?), (Activity::Leaving, Activity::Writing), "what routers read while the caller settles the promotion, and after it");
     assert_eq!((first.end.timeline, first.position.timeline, &first.member), (1, 2, &successor), "a promotion that somebody had begun");
     assert!(first.end.lsn >= before.lsn, "timeline 1 ends at {}, before the write at {before}", first.end);
-    let failed = election.clone().promote(&fence, &mut standby, PATIENCE, async |_: &Promotion| Err::<(), Box<dyn Error>>("no login could be set".into())).await;
+    let failed = member.promote(&election, &fence, PATIENCE, async |_: &Promotion| Err::<(), Box<dyn Error>>("no login could be set".into())).await;
     assert_eq!(
         (failed.err().map(|failure| failure.to_string()).as_deref(), activity().await?),
         (Some("no login could be set"), Activity::Writing),
         "what routers read once a promotion that nobody could settle has failed"
     );
-    let (again, settling) = election.promote(&fence, &mut standby, PATIENCE, async |_: &Promotion| activity().await).await?;
+    let (again, settling) = member.promote(&election, &fence, PATIENCE, async |_: &Promotion| activity().await).await?;
     assert_eq!((again.end, again.loss, settling), (first.end, first.loss, Activity::Leaving), "a repeated promotion while it settles");
     assert_matches!(elect(&mut standby, 0, Duration::ZERO).await, Err(PostgresError::Election(ElectionError::Promoted { .. })), "an election without loss, after a promotion that allowed one");
 
@@ -241,14 +246,15 @@ async fn a_promotion_needs_the_right_fence_and_ends_the_former_timeline_once() -
 
 #[tokio::test]
 async fn a_member_that_never_heard_of_the_last_timeline_begins_one_that_nobody_has() -> Result<(), Box<dyn Error>> {
-    let [mut main, mut standby, _] = servers().await?;
+    let (ports @ [_, port], password) = (replicated_server()?, SecretString::from(""));
+    let [mut main, mut standby, _] = servers(ports).await?;
     let (Member { position, time, .. }, [lost, successor]) = (Member::observe(&mut main).await?, names(["main", "standby"])?);
     drop(execute(&mut main, CRASH).await);
     let (fence, fork) = (Stopped(lost), Lsn(position.lsn.0 + (1 << 24)));
-    let last = LastPosition::observed(Position { timeline: 2, lsn: Lsn(fork.0 + 1), ..position }, time);
+    let last = LastPosition { position: Position { timeline: 2, lsn: Lsn(fork.0 + 1), ..position }, observed: Some(time) };
     let former = Former { last, quorum: None, ancestors: &BTreeMap::from([(1, fork)]) };
     let election = Election::hold(&fence, former, u64::MAX, PATIENCE, async || BTreeMap::from([(successor.clone(), Member::observe(&mut standby).await)])).await?;
-    let (promotion, ()) = election.promote(&fence, &mut standby, PATIENCE, async |_: &Promotion| Ok::<_, PostgresError>(())).await?;
+    let (promotion, ()) = server(port, &password).promote(&election, &fence, PATIENCE, async |_: &Promotion| Ok::<_, PostgresError>(())).await?;
     assert_eq!((promotion.end.timeline, promotion.position.timeline), (1, 3), "timelines before and after a promotion beside a lost timeline 2");
     Ok(())
 }

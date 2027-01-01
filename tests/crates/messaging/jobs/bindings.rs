@@ -6,7 +6,7 @@ use rstest::rstest;
 use schemars::{Schema, generate::SchemaSettings, transform::RecursiveTransform};
 use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf, duplex, sink, split};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio::time::timeout;
@@ -15,7 +15,7 @@ use uuid::Uuid;
 use zirbana_jobs::bindings::{Initialize, Request, Response, ServeError, Source, protocol, serve};
 use zirbana_jobs::{DeadLetterCause, JobStatus, JobsError, MemoryQueue, MessageSchema, NewJob, PositiveDuration, Worker, WorkerConfig};
 
-use crate::{decode, seconds};
+use crate::decode;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -134,10 +134,10 @@ struct Uploads {
 }
 
 impl Uploads {
-    fn new(job: NewJob<u32>, worker: Value) -> Self {
-        let queue = MemoryQueue::new(PositiveDuration::week());
-        let job = queue.send(job);
-        Self { queue, worker, job }
+    fn new(worker: Value) -> serde_json::Result<Self> {
+        let (queue, of_two_lines) = (MemoryQueue::new(PositiveDuration::week()), RawValue::from_string("[\r\n17]".to_owned())?);
+        let job = queue.send(NewJob::new(&of_two_lines)?);
+        Ok(Self { queue, worker, job })
     }
 
     async fn connect(&self) -> Result<(Client, Work), Box<dyn Error>> {
@@ -157,16 +157,8 @@ impl Uploads {
 
 #[derive(Deserialize)]
 struct Contract {
-    opening: Opening,
+    opening: Value,
     scenarios: Vec<Scenario>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Opening {
-    source: Map<String, Value>,
-    worker: Map<String, Value>,
-    slots: Value,
 }
 
 #[derive(Deserialize)]
@@ -198,11 +190,9 @@ fn the_lines_of_the_sdk_suites_are_messages_of_this_worker() -> Result<(), Box<d
     let response = MessageSchema::try_from(schemas.into_root_schema_for::<Response<'_>>().to_value())?;
     let Contract { opening, scenarios } = decode(include_str!("../../../sdks/jobs.json"))?;
     for Scenario { group, schedules, turns } in scenarios {
-        let Opening { mut source, mut worker, slots } = opening.clone();
-        source.insert("group".to_owned(), group);
-        worker.insert("schedules".to_owned(), schedules.into());
-        let line = json!({ "protocol": protocol(), "source": source, "worker": worker, "slots": slots }).to_string();
-        decode::<Initialize>(&line).map_err(|error| format!("{line}: {error}"))?;
+        let mut line = opening.clone();
+        (line["protocol"], line["source"]["group"], line["worker"]["schedules"]) = (protocol().into(), group, schedules.into());
+        decode::<Initialize>(&line.to_string()).map_err(|error| format!("{line}: {error}"))?;
         for Turn { engine, worker } in turns {
             for line in worker {
                 let line = line.to_string().replace(r#""delivery":""#, &format!(r#""delivery":"{:0>30}"#, ""));
@@ -230,11 +220,11 @@ async fn a_client_is_refused_by_its_version_first_and_then_by_the_option_no_work
 
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_malformed_line_fails_the_job_it_names_and_one_that_names_none_ends_the_worker() -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?, json!({}));
+    let uploads = Uploads::new(json!({}))?;
     let (mut client, work) = uploads.connect().await?;
     assert_matches!(client.call(&work, 1, &json!({ "opne": {} })).await?, Err(Line::Revoke { delivery, .. }) if delivery == work.delivery);
-    let _next = uploads.queue.send(NewJob::new(&RawValue::from_string("[\r\n18]".to_owned())?)?);
-    assert_matches!(client.read().await?, Line::Work(next) if next.payload == json!([18]), "a payload of two lines");
+    let _next = uploads.queue.send(NewJob::new(&18)?);
+    assert_matches!(client.read().await?, Line::Work(next) if next.payload == json!(18));
     assert_matches!(uploads.queue.status(uploads.job), Some(JobStatus::Failed { cause: DeadLetterCause::Failed, .. }));
     client.send(&json!({ "finished": true })).await?;
     client.remaining().await?;
@@ -246,7 +236,7 @@ async fn a_malformed_line_fails_the_job_it_names_and_one_that_names_none_ends_th
 
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_lost_client_leaves_the_key_and_the_receipt_of_its_charge_to_the_next_attempt() -> Result<(), Box<dyn Error>> {
-    let (uploads, charge) = (Uploads::new(NewJob::new(&17)?, json!({})), json!({ "effect": { "name": "charge" } }));
+    let (uploads, charge) = (Uploads::new(json!({}))?, json!({ "effect": { "name": "charge" } }));
     let (mut lost, work) = uploads.connect().await?;
     let key = match lost.open(&work, &charge).await? {
         Ok(Answer::Opened { key, unknown: false, receipt: None }) => Ok(key),
@@ -269,7 +259,7 @@ async fn a_lost_client_leaves_the_key_and_the_receipt_of_its_charge_to_the_next_
 #[case::a_step_in_a_supplier_callback(json!({ "within": 1, "operation": { "step": { "name": "order" } } }), json!({ "effect": { "name": "charge" } }))]
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn an_operation_in_the_wrong_place_is_refused_and_its_attempt_fails(#[case] second: Value, #[case(default(json!({ "step": { "name": "order" } })))] first: Value) -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?, json!({ "retry": { "attempts": 1 } }));
+    let uploads = Uploads::new(json!({ "retry": { "attempts": 1 } }))?;
     let (mut client, work) = uploads.connect().await?;
     assert_matches!(client.open(&work, &first).await?, Ok(Answer::Opened { .. }));
     assert_eq!(client.call(&work, 2, &json!({ "open": second })).await?, Err(Line::Refused { delivery: work.delivery, request: 2 }), "{second}");
@@ -282,7 +272,7 @@ async fn an_operation_in_the_wrong_place_is_refused_and_its_attempt_fails(#[case
 #[case::at_its_commit(json!({ "reason": "the commit was refused" }), DeadLetterCause::Attempts)]
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_transaction_that_failed_completes_no_job(#[case] failure: Value, #[case] cause: DeadLetterCause) -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?, json!({ "retry": { "attempts": 1 } }));
+    let uploads = Uploads::new(json!({ "retry": { "attempts": 1 } }))?;
     let (mut client, work) = uploads.connect().await?;
     assert_matches!(client.open(&work, &json!("completion")).await?, Ok(Answer::Opened { .. }));
     assert_matches!(client.call(&work, 1, &json!("read")).await?, Ok(Answer::Opened { .. }), "nothing committed");
@@ -293,7 +283,7 @@ async fn a_transaction_that_failed_completes_no_job(#[case] failure: Value, #[ca
 
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_sleep_takes_the_delivery_back_and_the_next_one_reads_that_it_is_over() -> Result<(), Box<dyn Error>> {
-    let (uploads, sleep) = (Uploads::new(NewJob::new(&17)?, json!({})), json!({ "sleep": { "duration": "20000000us" } }));
+    let (uploads, sleep) = (Uploads::new(json!({}))?, json!({ "sleep": { "duration": "20000000us" } }));
     let (mut client, first) = uploads.connect().await?;
     assert_eq!(client.open(&first, &sleep).await?, Err(Line::Revoke { delivery: first.delivery, reason: "suspended".to_owned() }));
     let Line::Work(second) = client.read().await? else { return Err("expected the job again".into()) };
@@ -306,7 +296,7 @@ async fn a_sleep_takes_the_delivery_back_and_the_next_one_reads_that_it_is_over(
 
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_client_told_of_its_timeout_records_and_completes_within_its_grace_period() -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?, json!({ "timeout": "1000000us", "grace_period": "600000000us" }));
+    let uploads = Uploads::new(json!({ "timeout": "1000000us", "grace_period": "600000000us" }))?;
     let (mut client, work) = uploads.connect().await?;
     assert_eq!(client.read().await?, Line::Cancel { delivery: work.delivery, reason: "timeout".to_owned() });
     assert_matches!(client.open(&work, &json!({ "step": { "name": "charge" } })).await?, Ok(Answer::Opened { .. }));
@@ -318,20 +308,20 @@ async fn a_client_told_of_its_timeout_records_and_completes_within_its_grace_per
 
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_client_that_outstays_its_limit_is_asked_to_end_and_then_loses_its_lease() -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?.with_deadline(seconds(1)), json!({}));
+    let uploads = Uploads::new(json!({ "timeout": "1000000us", "retry": { "attempts": 1 } }))?;
     let (mut client, Work { delivery, .. }) = uploads.connect().await?;
-    let (told, reason) = ([client.read().await?, client.read().await?], "expired".to_owned());
+    let (told, reason) = ([client.read().await?, client.read().await?], "timeout".to_owned());
     assert_eq!(told, [Line::Cancel { delivery, reason: reason.clone() }, Line::Revoke { delivery, reason }]);
     client.end(Ending::ShutdownRequested).await?;
     assert_eq!(client.finish().await?, [Line::Shutdown]);
-    assert_matches!(uploads.queue.status(uploads.job), Some(JobStatus::Failed { cause: DeadLetterCause::Expired, .. }));
+    assert_matches!(uploads.queue.status(uploads.job), Some(JobStatus::Failed { cause: DeadLetterCause::Attempts, .. }));
     Ok(())
 }
 
 #[rstest]
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_shutdown_takes_an_open_delivery_back_and_spends_no_attempt(#[values(Ending::ShutdownRequested, Ending::Stopped)] ending: Ending) -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?, json!({}));
+    let uploads = Uploads::new(json!({}))?;
     let (mut client, Work { delivery, .. }) = uploads.connect().await?;
     client.end(ending).await?;
     assert_eq!(client.finish().await?, [Line::Revoke { delivery, reason: "shutdown".to_owned() }, Line::Shutdown], "{ending:?}");

@@ -6,20 +6,24 @@ use std::{collections::BTreeMap, error::Report};
 use backon::{BackoffBuilder, ConstantBuilder, ExponentialBuilder, Retryable};
 use futures::future::{OptionFuture, join};
 use jiff::Timestamp;
+use serde::Deserialize;
+use serde::de::value::{self, StrDeserializer};
+use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
 use sqlx::{Acquire, Connection, PgConnection, PgPool};
 use tokio::sync::{OnceCell, SetOnce, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
+use zirbana_postgres::errors::kind;
 
 use self::{consumer::Consumer, schema::Schema};
 use crate::configuration::WorkerConfig;
-use crate::{errors::JobsError, job::InitialPosition, worker::Worker};
+use crate::errors::{ErrorCode, JobsError};
+use crate::{job::InitialPosition, worker::Worker};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod consumer;
-mod errors;
 pub mod homes;
 #[cfg(feature = "opentelemetry")]
 mod metrics;
@@ -79,7 +83,7 @@ impl Postgres {
         &self.0.leases
     }
 
-    fn worker(&self, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Worker {
+    pub(crate) fn worker(&self, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Worker {
         let heard = self.subscribe(&name);
         Worker::spawn(Consumer { postgres: self.clone(), name, group, heard: heard.clone(), presence: OnceCell::new() }, heard, config)
     }
@@ -224,6 +228,22 @@ where JobsError: From<E> {
 
 async fn with_timeout<T, E: From<sqlx::Error>>(limit: Duration, request: impl Future<Output = Result<T, E>>) -> Result<T, E> {
     timeout(limit, request).await.unwrap_or_else(|elapsed| Err(sqlx::Error::from(io::Error::from(elapsed)).into()))
+}
+
+// --- [FAILURES]
+
+impl From<&sqlx::Error> for ErrorCode {
+    fn from(source: &sqlx::Error) -> Self {
+        let state = source.as_database_error().and_then(DatabaseError::code);
+        state.as_deref().and_then(|state| Self::deserialize(StrDeserializer::<value::Error>::new(state)).ok()).unwrap_or_else(|| match kind(source) {
+            ErrorKind::HostUnreachable | ErrorKind::ResourceBusy | ErrorKind::StorageFull => Self::Unavailable,
+            _ => Self::Refused,
+        })
+    }
+}
+
+impl From<sqlx::Error> for JobsError {
+    fn from(cause: sqlx::Error) -> Self { Self::Store { code: ErrorCode::from(&cause), kind: kind(&cause), cause: Arc::new(cause) } }
 }
 
 // --- [NOTIFICATIONS]

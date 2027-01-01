@@ -1,7 +1,7 @@
 use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{Either, Itertools, chain};
+use itertools::{Itertools, chain};
 use rust_decimal::{Decimal, serde::float, serde::float_option};
 use serde::{Deserialize, Serialize};
 
@@ -146,12 +146,13 @@ pub struct UnitPrice {
 
 impl UnitPrice {
     pub fn listed<'list>(gigabyte: Measure, rows: impl IntoIterator<Item = (Tier, &'list str, &'list str)>) -> Option<Self> {
-        let (tiers, units): (Vec<_>, Vec<_>) = rows.into_iter().sorted_by_key(|(tier, ..)| tier.from).map(|(tier, currency, unit)| (tier, (currency, unit))).unzip();
-        let (currency, unit) = units.into_iter().all_equal_value().ok()?;
+        let rows = rows.into_iter().sorted_by_key(|(tier, ..)| tier.from);
+        let (currency, unit) = rows.as_slice().iter().map(|&(_, currency, unit)| (currency, unit)).all_equal_value().ok()?;
         let (measure, per) = unit_of(unit, gigabyte)?;
-        let allowance = tiers.iter().take_while(|tier| tier.amount.is_zero()).count().min(tiers.len() - 1);
-        let is_ordered = tiers.is_sorted_by(|tier, next| tier.from < next.from);
-        let charged = tiers.into_iter().skip(allowance).dedup_by(|tier, next| tier.amount == next.amount);
+        let tiers = rows.as_slice();
+        let allowance = tiers.iter().take_while(|(tier, ..)| tier.amount.is_zero()).count().min(tiers.len() - 1);
+        let is_ordered = tiers.is_sorted_by(|(tier, ..), (next, ..)| tier.from < next.from);
+        let charged = rows.skip(allowance).map(|(tier, ..)| tier).dedup_by_key(|tier| (tier.amount, tier.monthly_cap));
         is_ordered.then_some(Self { currency: currency.parse().ok()?, measure, per, tiers: charged.collect() })
     }
 
@@ -235,49 +236,48 @@ impl Measure {
 
 impl Partial<Price> {
     pub fn of<'list>(subject: &str, products: impl IntoIterator<Item = &'list Product>, quantity: Quantity) -> Self {
-        let prices = products.into_iter().map(|product| product.price(quantity)).collect_vec();
-        let unmatched = match prices.len() {
-            0 => Some(format!("The price list names no price for {subject}")),
-            1 => None,
-            count => Some(format!("The price list names {count} products for {subject}, and not which of them it is")),
+        let many = match products.into_iter().at_most_one() {
+            Ok(Some(product)) => return product.price(quantity),
+            Ok(None) => return Gap::Omitted(format!("The price list names no price for {subject}")).into(),
+            Err(products) => products.collect_vec(),
         };
-        prices.into_iter().collect::<Self>().omit(unmatched)
+        let reason = format!("The price list names {} products for {subject}, and not which of them it is", many.len());
+        many.into_iter().map(|product| product.price(quantity)).collect::<Self>().omit([reason])
     }
 
     pub fn cost(&self) -> Result<Cost, CostError> {
-        let costs = self.whole()?.iter().map(|price| price.cost()?.ok_or(CostError::Metered)).collect::<Result<Vec<_>, _>>()?;
-        match Cost::totals(costs).as_slice() {
+        let costs = self.whole()?.iter().map(|price| price.cost()?.ok_or(CostError::Metered));
+        match costs.process_results(|costs| Cost::totals(costs))?.as_slice() {
             [] => Err(Incomplete(BTreeSet::new()).into()),
             [cost] => Ok(*cost),
             [first, second, ..] => Err(CostError::Currencies(first.currency, second.currency)),
         }
     }
 
-    pub fn fixed(&self) -> Result<Vec<Cost>, CostError> { self.whole()?.iter().filter_map(|price| price.cost().transpose()).collect::<Result<Vec<_>, _>>().map(Cost::totals) }
+    pub fn fixed(&self) -> Result<Vec<Cost>, CostError> { self.whole()?.iter().filter_map(|price| price.cost().transpose()).process_results(|costs| Cost::totals(costs)) }
 }
 
 fn unit_of(text: &str, gigabyte: Measure) -> Option<(Option<Measure>, Option<Period>)> {
     let text = text.to_ascii_lowercase();
-    let words = text.split(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "gibps" | "iops" | "item" | "mibps" | "per"));
-    let unit = words.map(|word| match word {
-        "gb" => Some(Either::Left(gigabyte)),
-        "gby" => Some(Either::Left(Measure::Gigabyte)),
-        "gib" | "giby" => Some(Either::Left(Measure::Gibibyte)),
-        "s" | "second" | "seconds" => Some(Either::Right(Period::Second)),
-        "h" | "hr" | "hrs" | "hour" | "hours" => Some(Either::Right(Period::Hour)),
-        "d" | "day" | "days" => Some(Either::Right(Period::Day)),
-        "mo" | "month" | "months" => Some(Either::Right(Period::Month)),
-        _ => None,
-    });
-    match unit.collect::<Option<Vec<_>>>()?.as_slice() {
-        [Either::Left(measure)] => Some((Some(*measure), None)),
-        [Either::Right(period)] => Some((None, Some(*period))),
-        [Either::Left(measure), Either::Right(period)] => Some((Some(*measure), Some(*period))),
-        _ => None,
-    }
+    let mut words = text.split(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "gibps" | "iops" | "item" | "mibps" | "per"));
+    let (measure, period) = match words.next()? {
+        "gb" => (Some(gigabyte), words.next()),
+        "gby" => (Some(Measure::Gigabyte), words.next()),
+        "gib" | "giby" => (Some(Measure::Gibibyte), words.next()),
+        word => (None, Some(word)),
+    };
+    let per = match period {
+        None => None,
+        Some("s" | "second" | "seconds") => Some(Period::Second),
+        Some("h" | "hr" | "hrs" | "hour" | "hours") => Some(Period::Hour),
+        Some("d" | "day" | "days") => Some(Period::Day),
+        Some("mo" | "month" | "months") => Some(Period::Month),
+        Some(_) => return None,
+    };
+    words.next().is_none().then_some((measure, per))
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 #[cfg(feature = "accounts")]
-pub use lists::{PriceList, Query};
+pub use lists::{Meters, PriceList, Query};

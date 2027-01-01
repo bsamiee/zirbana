@@ -13,56 +13,13 @@ use zirbana::resource::connection::Interface;
 use zirbana::schema::Outputs;
 
 use crate::builders::annotations::{Builder, Conversion, Parameter};
-use crate::builders::declarations::{Admitted, Target, split_qualified};
-use crate::builders::{Content, Module, Syntax};
+use crate::builders::declarations::{Admitted, Target, local};
+use crate::builders::{Content, Module};
 use crate::python::{blocks, documentation, identifier, listed, union};
 use crate::source::format_body;
 use crate::types::{Body, Declaration, Type};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-pub(super) struct Python;
-
-impl Syntax for Python {
-    fn header(&self) -> &'static str {
-        r#""""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
-
-"#
-    }
-
-    fn parameters(&self, builder: &Builder) -> Vec<String> {
-        builder.parameters().map(|parameter| identifier(parameter.name())).chain(builder.parts.first().map(|_| "declarations".to_owned())).collect()
-    }
-
-    fn files(&self, module: Module<'_>) -> Vec<(PathBuf, String)> {
-        let apart = Module { name: Some("_records"), ..module };
-        let written = module.types().filter(|(name, own)| !module.catalog.is_anonymous(name) || own.body.fields().is_some());
-        let (records, types): (Vec<_>, Vec<_>) = written.partition(|(_, own)| module.name.is_none() && own.body.fields().is_some());
-        let records = records.into_iter().map(|(name, own)| (local(name), Spelling(apart).declaration(name, own))).collect_vec();
-        let is_expressive = types.iter().any(|(name, _)| matches!(module.catalog.targets.get(*name), Some(Target::Expression { .. })));
-        let types = types.into_iter().flat_map(|(name, own)| iter::once((local(name), Spelling(module).declaration(name, own))).chain(variants(module, name, own)));
-        let children = module.children().map(|child| {
-            let (name, summary) = (local(&child.handle()), child.description(&identifier(&child.parent.name())));
-            let class = class(&quote!($(name.as_str())), &summary, &quote!(_values.Declaration), output_members(module, child.outputs));
-            (name, class)
-        });
-        let builders = module.builders().flat_map(|built| [(local(&built.handle), handle(module, built)), (identifier(&built.name()), builder_function(module, built))]);
-        let declared = types.chain(children).chain(builders).collect_vec();
-
-        let package = module.package;
-        let connections = module.builders().any(|built| connection(built).is_some()).then_some("connections");
-        let passed = [
-            (package.to_owned(), module.others().flatten().chain(connections).map(str::to_owned).collect()),
-            (format!("{package}._lists"), vec!["ListOf".to_owned()]),
-            (format!("{package}._records"), records.iter().map(|(name, _)| name.clone()).collect_vec()),
-            (format!("{package}._values"), ["Field", "Join", "Setting", "join", "setting"].into_iter().filter(|_| is_expressive).map(str::to_owned).collect()),
-        ];
-        let passed = passed.into_iter().filter(|(_, names)| module.name.is_none() && !names.is_empty()).collect_vec();
-        let imports = passed.iter().map(|(source, names)| format!("lazy from {source} import {}\n", names.join(", "))).join("");
-        let own = file(module, &format!("from {package} import _values\n{imports}"), passed.into_iter().flat_map(|(_, names)| names), declared);
-        iter::once(own).chain((!records.is_empty()).then(|| file(apart, "", iter::empty(), records))).collect()
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Spelling<'builders>(Module<'builders>);
@@ -87,9 +44,9 @@ impl Spelling<'_> {
     fn declaration(self, name: &str, own: &Declaration) -> python::Tokens {
         let (local, summary) = (local(name), translate(self.0, own.description.as_deref().unwrap_or_default()));
         match self.0.catalog.targets.get(name) {
-            Some(Target::Expression { .. }) => alias(&local, &expression(self.0, &own.body, None), &summary),
-            Some(Target::Tree) => alias(&local, &tree(&local, own.body.annotations().into_iter().map(|leaf| self.annotation(leaf))), &summary),
-            Some(Target::Handle | Target::Key(_)) | None => Self::SPELLING.declared(&local, own, &|name| self.target(name), &|text| translate(self.0, text)),
+            Some(Target::Expression { .. }) => alias(local, &expression(self.0, &own.body, None), &summary),
+            Some(Target::Tree) => alias(local, &tree(local, own.body.annotations().into_iter().map(|leaf| self.annotation(leaf))), &summary),
+            Some(Target::Handle | Target::Key(_)) | None => Self::SPELLING.declared(local, own, &|name| self.target(name), &|text| translate(self.0, text)),
         }
     }
 }
@@ -98,16 +55,43 @@ impl Spelling<'_> {
 
 // --- [FILES]
 
-fn local(name: &str) -> String { split_qualified(name).1.to_owned() }
+pub(super) fn files(module: Module<'_>) -> Vec<(PathBuf, String)> {
+    let apart = Module { name: Some("_records"), ..module };
+    let written = module.types().filter(|(name, own)| !module.catalog.is_anonymous(name) || own.body.fields().is_some());
+    let (records, types): (Vec<_>, Vec<_>) = written.partition(|(_, own)| module.name.is_none() && own.body.fields().is_some());
+    let records = records.into_iter().map(|(name, own)| (local(name).to_owned(), Spelling(apart).declaration(name, own))).collect_vec();
+    let is_expressive = types.iter().any(|(name, _)| matches!(module.catalog.targets.get(*name), Some(Target::Expression { .. })));
+    let types = types.into_iter().flat_map(|(name, own)| iter::once((local(name).to_owned(), Spelling(module).declaration(name, own))).chain(variants(module, name, own)));
+    let children = module.children().map(|child| {
+        let (name, summary) = (local(&child.handle()).to_owned(), child.description(&identifier(&child.parent.name())));
+        let class = class(&quote!($(name.as_str())), &summary, &quote!(_values.Declaration), output_members(child.outputs));
+        (name, class)
+    });
+    let handles = module.handles().map(|built| (local(&built.handle).to_owned(), handle(module, built)));
+    let functions = module.builders().map(|built| (identifier(&built.name()), builder_function(module, built)));
+    let declared = types.chain(children).chain(handles).chain(functions).collect_vec();
+
+    let package = module.package;
+    let connections = module.builders().any(|built| connection(built).is_some()).then_some("connections");
+    let passed = [
+        (package.to_owned(), module.others().flatten().chain(connections).map(str::to_owned).collect()),
+        (format!("{package}._records"), records.iter().map(|(name, _)| name.clone()).collect_vec()),
+        (format!("{package}._values"), ["Field", "Join", "ListOf", "Setting", "join", "setting"].into_iter().filter(|name| is_expressive || *name == "ListOf").map(str::to_owned).collect()),
+    ];
+    let passed = passed.into_iter().filter(|(_, names)| module.name.is_none() && !names.is_empty()).collect_vec();
+    let imports = passed.iter().map(|(source, names)| format!("lazy from {source} import {}\n", names.join(", "))).join("");
+    let own = file(module, &format!("from {package} import _values\n{imports}"), passed.into_iter().flat_map(|(_, names)| names), declared);
+    iter::once(own).chain((!records.is_empty()).then(|| file(apart, "", iter::empty(), records))).collect()
+}
 
 fn file(module: Module<'_>, imports: &str, passed: impl Iterator<Item = String>, declared: Vec<(String, python::Tokens)>) -> (PathBuf, String) {
-    let root = module.name.map_or_else(String::new, |_| format!("lazy import {}\nlazy from {0}._lists import ListOf\n", module.package));
+    let root = module.name.map_or_else(String::new, |_| format!("lazy import {}\nlazy from {0}._values import ListOf\n", module.package));
     let standard = "lazy from collections.abc import Mapping\nlazy from string.templatelib import Template\nlazy from typing import Any, Literal, NotRequired, overload, TypedDict\n";
     let (names, items): (Vec<_>, Vec<_>) = declared.into_iter().unzip();
     let exports = passed.chain(names).collect::<BTreeSet<_>>().into_iter().map(|name| quote!($(quoted(name)))).collect_vec();
     let body = blocks(iter::once(listed(&quote!(__all__ = $("[")), &exports, "]")).chain(items));
     let path = PathBuf::from("python").join(module.package).join(module.name.unwrap_or("__init__")).with_extension("py");
-    (path, format!("{imports}{root}{standard}{}\n", format_body(&body)))
+    (path, format!("\"\"\"{}\"\"\"\n\n{imports}{root}{standard}{}\n", module.header, format_body(&body)))
 }
 
 fn alias(name: &str, value: &python::Tokens, summary: &str) -> python::Tokens {
@@ -127,8 +111,8 @@ fn translate(module: Module<'_>, doc: &str) -> String {
     doc.split('`').zip([false, true].into_iter().cycle()).map(|(part, is_code)| if is_code { translated(part) } else { part.to_owned() }).join("`")
 }
 
-fn summary(module: Module<'_>, built: &Builder) -> String {
-    built.description.as_deref().map_or_else(|| format!("Declaration that `{}()` makes.", built.qualified(&identifier(&built.name()))), |doc| translate(module, doc))
+fn summary(module: Module<'_>, built: &Builder, description: Option<&str>) -> String {
+    description.map_or_else(|| format!("Declaration that `{}()` makes.", built.qualified(&identifier(&built.name()))), |doc| translate(module, doc))
 }
 
 fn documented(module: Module<'_>, built: &Builder, parameters: &[&Parameter]) -> String {
@@ -137,7 +121,7 @@ fn documented(module: Module<'_>, built: &Builder, parameters: &[&Parameter]) ->
         Some(format!("\n    {}: {text}", identifier(parameter.name())))
     });
     let described = described.collect::<String>();
-    iter::once(summary(module, built)).chain((!described.is_empty()).then(|| format!("Args:{described}"))).join("\n\n")
+    iter::once(summary(module, built, built.description.as_deref())).chain((!described.is_empty()).then(|| format!("Args:{described}"))).join("\n\n")
 }
 
 // --- [EXPRESSIONS]
@@ -194,26 +178,14 @@ fn class(head: &python::Tokens, summary: &str, bases: &python::Tokens, members: 
     quote! {
         class $head($bases):
             $(documentation(summary))
-            $['\n']
-            __slots__ = ()
+            $(if !members.is_empty() => $['\n'])
             $(for member in members => $member$['\r'])
     }
 }
 
-fn property(name: &str, returned: &python::Tokens, doc: &str, value: &python::Tokens) -> python::Tokens {
-    quote! {
-        $['\n']
-        @property
-        def $(identifier(name))(self) -> $returned:
-            $(documentation(doc))
-            return $value
-    }
-}
-
-fn output_members(module: Module<'_>, outputs: Option<&Outputs>) -> Vec<python::Tokens> {
-    let field = &Spelling(module).named("Field");
+fn output_members(outputs: Option<&Outputs>) -> Vec<python::Tokens> {
     let members = outputs.into_iter().flat_map(|Outputs { segment, fields }| {
-        let fields = fields.iter().map(move |(name, encoding)| property(name, &quote!($field[Literal[$(json!(encoding).to_string())]]), "", &quote!($field(self, $(quoted(name))))));
+        let fields = fields.iter().map(|(name, encoding)| quote!($(identifier(name)) = _values.Output[Literal[$(json!(encoding).to_string())]]($(quoted(name)))));
         iter::once(quote!(_segment = $(quoted(segment)))).chain(fields)
     });
     members.collect()
@@ -225,21 +197,21 @@ fn connection(built: &Builder) -> Option<&'static Interface> {
 }
 
 fn handle(module: Module<'_>, built: &Builder) -> python::Tokens {
-    let local = &local(&built.handle);
+    let local = local(&built.handle);
     let request: python::Tokens = match connection(built) {
         Some(interface) => quote!(_values.ServiceRequest[$(quoted(format!("connections.{}", interface.leased())))]),
         None if built.is_recorded() => quote!(_values.Recorded),
         None => quote!(_values.Declaration),
     };
-    let (head, bases): (python::Tokens, python::Tokens) = match (built.is_expression, built.naming(), module.contents(built).next()) {
-        (true, Some(_), _) => (quote!($local[Named: bool = bool]), quote!(_values.Unresolved[Named], _values.Declaration)),
-        (true, None, Some(_)) => (quote!($local[Contents]), quote!(_values.Unresolved[Contents], _values.Declaration)),
-        (true, None, None) => (quote!($local), quote!(_values.Unresolved[Any], _values.Declaration)),
-        (false, Some(_), _) => (quote!($local[Named: bool = bool]), quote!($request, _values.Marker[Named])),
-        (false, None, _) => (quote!($local), request),
+    let (head, bases): (python::Tokens, python::Tokens) = match (built.is_expression, module.is_named(built), module.contents(built).next()) {
+        (true, true, _) => (quote!($local[Named: bool = bool]), quote!(_values.Unresolved[Named], _values.Declaration)),
+        (true, false, Some(_)) => (quote!($local[Contents]), quote!(_values.Unresolved[Contents], _values.Declaration)),
+        (true, false, None) => (quote!($local), quote!(_values.Unresolved[Any], _values.Declaration)),
+        (false, true, _) => (quote!($local[Named: bool = bool]), quote!($request, _values.Marker[Named])),
+        (false, false, _) => (quote!($local), request),
     };
     let selections = module.annotations.rows(built).map(|rows| {
-        let handles = rows.definition.into_iter().flat_map(|name| module.catalog.handles(name)).map(|handle| quote!($(Spelling(module).named(handle)))).collect_vec();
+        let handles = rows.definition.into_iter().flat_map(|name| module.annotations.handles(name)).map(|handle| quote!($(Spelling(module).named(handle)))).collect_vec();
         let (word, bound) = (rows.word, if handles.is_empty() { quote!($(Spelling(module).named("Setting"))[Any]) } else { union(handles.into_iter()) });
         quote! {
             $['\n']
@@ -248,21 +220,26 @@ fn handle(module: Module<'_>, built: &Builder) -> python::Tokens {
                 return _values.select(self, $word)
         }
     });
-    let children = module.annotations.child(built).into_iter().flat_map(|child| {
+    let children = module.annotations.child(built).into_iter().map(|child| {
         let rows = &quote!(Mapping[str, $(Spelling(module).named(&child.handle()))]);
-        [quote!(_children: $rows), property(child.field, rows, &child.listing(), &quote!(self._children))]
+        quote! {
+            _children: $rows
+            $['\n']
+            @property
+            def $(identifier(child.field))(self) -> $rows:
+                $(documentation(&child.listing()))
+                return self._children
+        }
     });
-    class(&head, &summary(module, built), &bases, children.chain(output_members(module, built.outputs.as_ref())).chain(selections).collect())
+    class(&head, &summary(module, built, module.annotations.description(built)), &bases, children.chain(output_members(built.outputs.as_ref())).chain(selections).collect())
 }
 
 // --- [BUILDERS]
 
-fn address(kind: &str, name: &str) -> String { format!("f\"{kind}:{{{name}}}\"") }
-
 fn stated(module: Module<'_>, parameter: &Parameter) -> python::Tokens {
     let name = &identifier(parameter.name());
     match module.annotations.conversion(parameter) {
-        Some(Conversion::Address(kind)) => quote!($(address(kind, name))),
+        Some(Conversion::Address(kind)) => quote!($(format!("f\"{kind}:{{{name}}}\""))),
         Some(Conversion::Copied { dropped, .. }) => quote!(_values.copied($name, ($(for key in dropped join ($[' ']) => $(quoted(key)),)))),
         Some(Conversion::Linked(tag)) => quote!(_values.linked($name, $(quoted(tag)))),
         Some(Conversion::Rows) => quote!(_values.owned($name)),
@@ -273,7 +250,8 @@ fn stated(module: Module<'_>, parameter: &Parameter) -> python::Tokens {
 }
 
 fn builder_function(module: Module<'_>, built: &Builder) -> python::Tokens {
-    let (spelling, function, local) = (Spelling(module), &identifier(&built.name()), &local(&built.handle));
+    let (spelling, function) = (Spelling(module), &identifier(&built.name()));
+    let handle = &spelling.named(&built.handle);
     let parameters = built.arguments.iter().chain(built.options.iter().sorted_by_key(|parameter| !parameter.is_required)).collect_vec();
     let accepted = |parameter: &Parameter| spelling.annotation(module.catalog.accepted(parameter));
     let variable = |parameter: &Parameter| parameter.name().to_upper_camel_case();
@@ -299,10 +277,10 @@ fn builder_function(module: Module<'_>, built: &Builder) -> python::Tokens {
         listed(&quote!(def $function$(bounds.as_ref())$("(")), &arguments.chain(named.iter().cloned()).collect_vec(), &format!(") -> {returned}:"))
     };
     let overloads = built.forms().into_iter().filter_map(|(arguments, is_named)| {
-        let returned = format!("{local}[Literal[{}]]", is_named?.to_string().to_upper_camel_case());
+        let returned = format!("{handle}[Literal[{}]]", is_named.filter(|_| module.is_named(built))?.to_string().to_upper_camel_case());
         Some(quote!(@overload$['\r']$(signature(arguments, true, &returned)) ...$['\r']))
     });
-    let returned = if contents.is_empty() { local.clone() } else { format!("{local}[{}]", contents.join(" | ")) };
+    let returned = if contents.is_empty() { handle.clone() } else { format!("{handle}[{}]", contents.join(" | ")) };
 
     let kinds = |word: &str, is_list: bool| -> Option<python::Tokens> {
         let rows = built.parts.iter().filter(|own| own.is_list() == is_list).map(|own| quote!($(part(own)): $(quoted(&own.key)))).collect_vec();
@@ -311,14 +289,12 @@ fn builder_function(module: Module<'_>, built: &Builder) -> python::Tokens {
     let fields = parameters.iter().map(|parameter| quote!($(quoted(&parameter.key)): $(stated(module, parameter))));
     let fields = fields.chain(built.constants.iter().map(|constant| quote!($(quoted(&constant.key)): $(quoted(module.version))))).collect_vec();
     let given = [
-        Some(quote!($local)),
+        Some(quote!($handle)),
         Some(listed(&quote!($("{")), &fields, "}")),
         built.parts.first().map(|_| quote!(declarations)),
         kinds("one", false),
         kinds("many", true),
         built.tag.as_ref().map(|tag| quote!(tag=$(quoted(tag)))),
-        built.shared().map(|(parameter, kind)| (identifier(parameter.name()), kind)).map(|(name, kind)| quote!(reference=None if $(&name) is None else $(address(kind, &name)))),
-        built.identity().filter(|(_, kind)| kind.is_none()).map(|(parameter, _)| quote!(reference=$(identifier(parameter.name())))),
         module.annotations.child(built).map(|child| {
             let [field, kind, implied] = [child.field, child.kind, child.implied].map(quoted);
             quote!(children=_values.Children(field=$field, kind=$kind, implied=$implied, made=$(spelling.named(&child.handle()))))

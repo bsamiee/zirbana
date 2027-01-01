@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use bollard::models::ContainerSummary;
-use bollard::query_parameters::UploadToContainerOptions;
 use futures::future::{FutureExt, join_all};
 use itertools::Itertools;
 use oci_spec::image::Digest;
@@ -11,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zirbana_registry::sha256;
 use zirbana_service_manager::supervision::{Reload, Signal};
 
-use super::{FileOwner, FileUpdate, Upload, absolute};
+use super::{FileOwner, FileUpdate, Upload, UploadChange, absolute};
 use crate::client::ProjectClient;
 use crate::containers::specification::ContainerSpec;
 use crate::containers::{Revision, State, comparison::Difference, summary_id};
@@ -43,7 +42,12 @@ impl Contents {
             (Some(_), _) | (None, Some(_)) => Err(Difference::Files),
         }?;
         let declared = Self::declared(spec).0;
-        let changed = spec.uploads.iter().filter(|upload| upload.on_change.is_in_place() && self.0.get(&upload.path) != declared.get(&upload.path)).cloned().collect::<Vec<_>>();
+        let changed = spec
+            .uploads
+            .iter()
+            .filter(|upload| matches!(upload.on_change, UploadChange::Reload | UploadChange::Replace) && self.0.get(&upload.path) != declared.get(&upload.path))
+            .cloned()
+            .collect::<Vec<_>>();
         if revised.is_none() && changed.is_empty() {
             return Ok(None);
         }
@@ -56,7 +60,6 @@ impl Contents {
 
     fn agreeing(&self, next: &Self) -> Self { Self(self.0.iter().map(|(path, digest)| (path.clone(), digest.clone().filter(|_| next.0.get(path) == Some(digest)))).collect()) }
     fn path(namespace: &Namespace) -> String { format!("/.{}", namespace.key(Label::Contents)) }
-    fn record(&self, namespace: &Namespace) -> Result<Upload, DockerError> { Ok(Upload { path: Self::path(namespace), owner: FileOwner::Ids(0, 0), bytes: serde_json::to_vec(self)?.into(), .. }) }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,55 +92,37 @@ enum Step {
 struct Exchange {
     client: ProjectClient,
     container: String,
-    removals: usize,
-    replaces_folders: bool,
-    paths: Vec<String>,
+    files: FileUpdate,
 }
 
 impl Exchange {
-    async fn new(client: &ProjectClient, container: String, FileUpdate { uploads, removed, replaces_folders }: &FileUpdate) -> Result<(Self, Vec<(UploadToContainerOptions, Vec<u8>)>), DockerError> {
-        let next = |upload: &Upload| Self::beside(&client.project.namespace, &absolute(&upload.path), "next");
-        let archives = client.archives(&container, uploads.iter().map(|upload| (next(upload), upload))).await?;
-        let paths = removed.iter().chain(uploads.iter().map(|upload| &upload.path)).map(|path| absolute(path)).collect();
-        Ok((Self { client: client.clone(), container, removals: removed.len(), replaces_folders: *replaces_folders, paths }, archives))
-    }
+    fn unfenced(&self) -> Self { Self { client: self.client.unfenced(), ..self.clone() } }
+    fn paths(&self) -> Vec<String> { self.files.removed.iter().chain(self.files.uploads.iter().map(|upload| &upload.path)).map(|path| absolute(path)).collect() }
 
-    fn beside(namespace: &Namespace, path: &str, version: &str) -> String {
+    fn beside(&self, path: &str, version: &str) -> String {
         let (folder, file) = path.rsplit_once('/').unwrap_or_default();
-        format!("{folder}/.{namespace}.{file}.{version}")
+        format!("{folder}/.{}.{file}.{version}", self.client.project.namespace)
     }
 
     async fn run(&self, step: Step) -> Result<(), DockerError> {
-        let (mark, removals, replaces_folders) = (format!(".{}", self.client.project.namespace), self.removals.to_string(), self.replaces_folders.to_string());
+        let FileUpdate { removed, replaces_folders, .. } = &self.files;
+        let (mark, removals, replaces_folders) = (format!(".{}", self.client.project.namespace), removed.len().to_string(), replaces_folders.to_string());
         let command = ["sh", "-c", include_str!("exchange.sh"), "sh", step.into(), &mark, &removals, &replaces_folders];
-        self.client.run_within(&self.container, &command, &self.paths).boxed().await.map(drop)
+        self.client.run_within(&self.container, &command, &self.paths()).boxed().await.map(drop)
     }
 
-    async fn stage(&self, archives: Vec<(UploadToContainerOptions, Vec<u8>)>) -> Result<(), DockerError> {
-        match self.client.extract_each(&self.container, archives).await {
+    async fn stage(&self) -> Result<(), DockerError> {
+        let next = self.files.uploads.iter().map(|upload| (self.beside(&absolute(&upload.path), "next"), upload));
+        match self.client.upload_at(&self.container, next).await {
             staged @ (Ok(()) | Err(DockerError::Fenced(_))) => staged,
             failed => DockerError::cleaned(failed, self.unfenced().run(Step::Restore).await),
         }
     }
 
-    fn unfenced(&self) -> Self { Self { client: self.client.unfenced(), ..self.clone() } }
-
-    async fn edit(&self, reloading: Option<&ContainerSpec>, [earlier, later]: [&Contents; 2]) -> Result<(), EditError> {
-        self.record(&earlier.agreeing(later)).await?;
-        self.run(Step::Change).await?;
-        if let Some(spec) = reloading
-            && let Err(failure) = self.client.reload(spec, &self.container).await
-        {
-            return Err(match failure {
-                DockerError::Fenced(_) => failure.into(),
-                failure => self.unfenced().undo(spec, earlier, failure).await,
-            });
-        }
-        self.run(Step::Forget).await?;
-        Ok(self.record(later).await?)
+    async fn record(&self, contents: &Contents) -> Result<(), DockerError> {
+        let record = Upload { path: Contents::path(&self.client.project.namespace), owner: FileOwner::Ids(0, 0), bytes: serde_json::to_vec(contents)?.into(), .. };
+        self.client.upload(&self.container, &[record]).await
     }
-
-    async fn record(&self, contents: &Contents) -> Result<(), DockerError> { self.client.upload(&self.container, &[contents.record(&self.client.project.namespace)?]).await }
 
     async fn undo(&self, spec: &ContainerSpec, earlier: &Contents, failure: DockerError) -> EditError {
         let undoing = async {
@@ -154,14 +139,14 @@ impl Exchange {
     }
 
     async fn former(&self, spec: &ContainerSpec, earlier: &Contents) -> Result<ContainerSpec, DockerError> {
-        let current = self.client.container(&self.container).await?;
+        let (current, changed) = (self.client.container(&self.container).await?, self.paths());
         current.is_some_and(|current| current.state != State::Paused).ok_or_else(|| DockerError::missing(&self.container))?;
         let restoring = spec.uploads.iter().map(async |upload| {
             let path = absolute(&upload.path);
-            if !self.paths.contains(&path) {
+            if !changed.contains(&path) {
                 return Ok(upload.clone());
             }
-            let former = match self.client.read_archived(&self.container, &Self::beside(&self.client.project.namespace, &path, "former")).await? {
+            let former = match self.client.read_archived(&self.container, &self.beside(&path, "former")).await? {
                 None => self.client.read_archived(&self.container, &path).await?,
                 former => former,
             };
@@ -176,29 +161,40 @@ impl Exchange {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ProjectClient {
-    pub async fn update_files(&self, container: &str, update: &FileUpdate) -> Result<(), DockerError> {
+    pub async fn update_files(&self, container: &str, files: FileUpdate) -> Result<(), DockerError> {
         let current = self.container(container).await?.ok_or_else(|| DockerError::missing(container))?;
         if !current.is_running() {
-            update.removed.is_empty().ok_or_else(|| DockerError::missing(format!("running program of container {container}")))?;
-            return self.upload(&current.id, &update.uploads).await;
+            files.removed.is_empty().ok_or_else(|| DockerError::missing(format!("running program of container {container}")))?;
+            return self.upload(&current.id, &files.uploads).await;
         }
-        let (exchange, archives) = Exchange::new(self, current.id, update).await?;
+        let exchange = Exchange { client: self.clone(), container: current.id, files };
         let updating = async move {
-            exchange.stage(archives).await?;
+            exchange.stage().await?;
             exchange.run(Step::Replace).await
         };
         self.finishing(Box::pin(updating)).await
     }
 
     pub(crate) async fn edit(&self, spec: &ContainerSpec, container: &str, Edit { files, earlier, later }: Edit) -> Result<(), EditError> {
-        let reloading = files.reloads().then(|| spec.clone());
+        let reloading = files.uploads.iter().any(|upload| upload.on_change == UploadChange::Reload).then(|| spec.clone());
         if let Some(ContainerSpec { reload: Reload::Signal(signal), .. }) = &reloading {
             self.require_signal_handler(container, *signal).await?;
         }
-        let (exchange, archives) = Exchange::new(self, container.to_owned(), &files).await?;
+        let exchange = Exchange { client: self.clone(), container: container.to_owned(), files };
         let editing = async move {
-            exchange.stage(archives).await?;
-            exchange.edit(reloading.as_ref(), [&earlier, &later]).await
+            exchange.stage().await?;
+            exchange.record(&earlier.agreeing(&later)).await?;
+            exchange.run(Step::Change).await?;
+            if let Some(spec) = &reloading
+                && let Err(failure) = exchange.client.reload(spec, &exchange.container).await
+            {
+                return Err(match failure {
+                    DockerError::Fenced(_) => EditError::from(failure),
+                    failure => exchange.unfenced().undo(spec, &earlier, failure).await,
+                });
+            }
+            exchange.run(Step::Forget).await?;
+            Ok(exchange.record(&later).await?)
         };
         self.finishing(Box::pin(editing)).await
     }
@@ -209,8 +205,10 @@ impl ProjectClient {
         let read = |text: &[u8]| decode::<Contents>("digests of the files of a container", text);
         let created = read(created.as_bytes()).unwrap_or_default();
         let recorded = self.read_archived(summary_id(container)?, &Contents::path(namespace)).await?;
-        let unknown = |created: &Contents| Contents(created.0.keys().map(|path| (path.clone(), None)).collect());
-        Ok(recorded.map_or_else(|| created.clone(), |recorded| read(&recorded).unwrap_or_else(|_| unknown(&created))))
+        Ok(match recorded {
+            None => created,
+            Some(recorded) => read(&recorded).unwrap_or_else(|_| created.agreeing(&Contents::default())),
+        })
     }
 
     async fn require_signal_handler(&self, container: &str, signal: Signal) -> Result<(), DockerError> {
@@ -232,7 +230,7 @@ impl ProjectClient {
             Reload::Signal(signal) => self.signal(container, *signal).await,
             Reload::Command(words) => self.commands(container).exec(words).await.map(drop),
         }?;
-        self.wait_ready(spec, container).await
+        self.wait_ready(&self.present(container, &spec.name).await?).await
     }
 }
 

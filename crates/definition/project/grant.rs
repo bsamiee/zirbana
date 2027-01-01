@@ -1,5 +1,5 @@
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
@@ -29,9 +29,8 @@ pub struct Grant {
 
 impl Grant {
     pub fn terms(&self) -> Terms {
-        let kind = self.from.kind();
-        let granted = offered(kind).into_iter().flat_map(|offer| offer.fields).filter(|field| self.fields.is_empty() || self.fields.contains(field));
-        Terms { access: self.access, fields: granted.filter_map(|&field| Some((field, Encoding::of(kind, field)?))).collect() }
+        let offered = offered(self.from.kind()).into_iter().flat_map(|offer| offer.fields);
+        Terms { access: self.access, fields: offered.filter(|field| self.fields.is_empty() || self.fields.contains(field)).copied().collect() }
     }
 }
 
@@ -47,11 +46,11 @@ pub enum Access {
 #[serde(deny_unknown_fields)]
 pub struct Terms {
     pub access: Access,
-    pub fields: BTreeMap<Property, Encoding>,
+    pub fields: BTreeSet<Property>,
 }
 
 impl fmt::Display for Terms {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{} [{}]", self.access, self.fields.keys().format_with(", ", |field, out| out(&field.member()))) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{} [{}]", self.access, self.fields.iter().format_with(", ", |field, out| out(&field.member()))) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

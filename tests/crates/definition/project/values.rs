@@ -6,14 +6,15 @@ use itertools::Itertools;
 use proptest::{prop_assert_eq, property_test};
 use rstest::rstest;
 use serde_json::Value;
-use zirbana::Document;
-use zirbana::errors::{Refusal, Site, Subject};
+use zirbana::errors::{Refusal, Site};
 use zirbana::program::{Destination, Input, ProgramKind};
+use zirbana::reference::Segment;
 use zirbana::resource::connection::Property;
-use zirbana::values::{Content, Field, Source, Supplier, View};
+use zirbana::values::{Content, Field, Source, Supplier};
+use zirbana::{Document, View};
 use zirbana_declarations::{
-    App, AppResourcesValue, Binding, ExternalEndpoint, ExternalEndpointFields, Postgres, Process, Unnamed, app, backend, base64, bucket, cache, container, environment, join, json, local, node,
-    override_, postgres, queue, route, secret, setting, toml, tree,
+    App, Binding, ExternalEndpoint, ExternalEndpointFields, Postgres, Process, Request, Unnamed, app, backend, base64, bucket, cache, container, environment, join, json, local, node, override_,
+    postgres, queue, route, secret, setting, toml, tree,
 };
 use zirbana_project_tests::document;
 
@@ -36,7 +37,7 @@ fn variables(document: &Document, address: &str) -> BTreeMap<String, Result<Stri
 fn content(document: &Document) -> Result<Content<'_>, Refusal> {
     let mut inputs = View::local(document).running().flat_map(|program| program.inputs);
     let config = inputs.find(|input| input.destination == Destination::Variable("CONFIG"));
-    config.map(|input| input.content).ok_or_else(|| Site::from(Subject::Backend).refuse("no program reads `CONFIG`"))
+    config.map(|input| input.content).ok_or_else(|| Site::from(Segment::Backend).refuse("no program reads `CONFIG`"))
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -46,7 +47,7 @@ fn certified() -> ExternalEndpointFields { ExternalEndpointFields::new().url("re
 fn elsewhere(fields: ExternalEndpointFields) -> Binding { Binding::endpoint(ExternalEndpoint::new(fields, "studio/staging")) }
 fn configured(app: App) -> io::Result<Document> { document(&backend("studio").apps(app)) }
 
-fn bound(request: impl Into<AppResourcesValue>, fields: ExternalEndpointFields) -> io::Result<Document> {
+fn bound(request: impl Into<Request>, fields: ExternalEndpointFields) -> io::Result<Document> {
     let web = app("web", node("web")).processes("web", Process::new().port(3000));
     let shop = app("shop", node("shop")).resources("it", request);
     document(&backend("studio").apps((web, &shop)).local(local().overrides(override_(&shop).resources("it", elsewhere(fields)))))
@@ -56,7 +57,7 @@ fn read(secret: &str) -> impl Fn(&Site, &Source<'_>) -> Result<Option<String>, R
     move |at, source| match source {
         Source::Literal(literal) => Ok(Some(literal.to_string())),
         Source::Secret(_) => Ok(Some(secret.to_owned())),
-        Source::Authority(app, key) => Ok(Some(format!("/etc/ssl/{}.{key}.pem", app.id.name()))),
+        Source::Authority(connection) => Ok(Some(format!("/etc/ssl/{}.{}.pem", connection.app.id.name(), connection.key))),
         Source::Field(Field { supplier: Supplier::Computer, .. }) => Ok(Some("host.docker.internal".to_owned())),
         Source::Field(field) => match field.output.field {
             Property::Authority => Ok(None),
@@ -123,7 +124,7 @@ fn read(secret: &str) -> impl Fn(&Site, &Source<'_>) -> Result<Option<String>, R
     "BUCKET=shop ENDPOINT=https://objects.example FORCE_PATH_STYLE=true REGION=eu REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED TLS=true"
 )]
 fn the_address_of_an_endpoint_supplies_what_stands_in_it_and_is_refused_for_what_it_lacks(
-    #[case] request: impl Into<AppResourcesValue>,
+    #[case] request: impl Into<Request>,
     #[case] fields: ExternalEndpointFields,
     #[case] secret: &str,
     #[case] want: &str,
@@ -159,7 +160,7 @@ fn an_address_taken_from_another_endpoint_brings_the_authority_of_that_one() -> 
     let url = variables(&document, "postgresql://db.example/orders").remove("URL");
     assert_eq!(url, Some(Ok("postgresql://db.example/orders?sslmode=verify-full&sslrootcert=/etc/ssl/books.db.pem".to_owned())));
     let inputs = connection(&document).map(|(_, input)| input).collect_vec();
-    let files = inputs.iter().flat_map(|input| input.content.authorities()).map(|authority| format!("{}.{}", authority.app.id.name(), authority.key)).collect::<BTreeSet<_>>();
+    let files = inputs.iter().flat_map(|input| input.content.authorities()).map(|authority| format!("{}.{}", authority.connection.app.id.name(), authority.connection.key)).collect::<BTreeSet<_>>();
     assert_eq!(files, BTreeSet::from(["books.db".to_owned()]), "files the program gets");
     Ok(())
 }

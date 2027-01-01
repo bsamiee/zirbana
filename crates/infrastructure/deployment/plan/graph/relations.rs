@@ -200,7 +200,7 @@ impl<'plan> Relations<'plan> {
 
             StepKind::Server(_) => {
                 let instance = placement.instance(address);
-                let programs = instance.filter(|instance| instance.hosting.engine() == Some(ServiceEngine::Postgres)).map_or_default(|instance| placement.programs(instance));
+                let programs = instance.filter(|instance| instance.hosting.engine() == Some(ServiceEngine::Postgres)).map_or_default(|instance| placement.dependencies.consumers(&instance.address()));
                 let pooled = programs.iter().flat_map(|program| placement.on(program).0.into_keys()).filter_map(ComputeTarget::try_as_machine);
                 let hosts = pooled.filter(|on| planning.prepared.contains(on.name())).map(|on| Address::from(StepKind::Runtime(on.name())));
                 change.needing(instance.filter(|instance| self.is_loading(instance)).map(|_| StepKind::DataCopy.into())).following(hosts)
@@ -251,11 +251,11 @@ impl<'plan> Relations<'plan> {
                 let required = ordered.iter().flat_map(|part| &part.needs).filter(|need| !called.contains(need));
                 let mounted = ordered.iter().flat_map(|part| &part.after).filter(|step| matches!(StepKind::of(step), Some(StepKind::VolumeMount(..))));
                 let (first, beside): (Vec<_>, Vec<_>) = others.into_iter().partition(|step| matches!(step.address.kind(), Kind::Artifacts | Kind::Process) || step.work.is_reconciled_endpoint());
-                let machines = planning.running_apps().get(app).into_iter().flatten().map(|on| StepKind::Runtime(on).into());
+                let machines = planning.running_apps.get(app).into_iter().flatten().map(|on| StepKind::Runtime(on).into());
                 let beside = beside.into_iter().map(|step| step.address.clone()).chain(machines);
                 let fronting = planning.environment.machines.iter().map(|machine| &machine.id).filter(|on| !placement.fronted(on).is_disjoint(&called));
                 let change = change.needing(required.cloned().chain(first.into_iter().map(|step| step.address.clone())));
-                let change = change.following(mounted.cloned().chain(fronting.map(proxy)).chain(self.takers(address, declared)));
+                let change = change.following(mounted.cloned().chain(fronting.map(proxy)).chain(self.naming(called.iter().copied(), declared)).chain(self.takers(address, declared)));
                 if change.is_leaving() { change.needing(beside) } else { change.following(beside) }
             }
             StepKind::Container(_) => change.needing(self.trusted_certificates(address)).needing(declared.steps(|kind| matches!(kind, StepKind::Proxy(_)) && planning.routes_container(address))),
@@ -268,6 +268,7 @@ impl<'plan> Relations<'plan> {
                     .needing(declared.steps(|kind| is_process(kind) || is_container(kind) || matches!(kind, StepKind::Proxy(_))))
                     .needing(serving.map(|on| StepKind::Daemons(on.name()).into()))
                     .following(self.routes(owner).filter_map(|routed| self.certificate(&routed.hostname)))
+                    .following(self.naming([&Address::from(owner.clone())], declared))
                     .following(self.takers(address, declared))
             }
 
@@ -332,6 +333,11 @@ impl<'plan> Relations<'plan> {
     fn replicated(&self) -> impl Iterator<Item = Address> {
         let instances = self.planning.placement.resources.instances.iter().filter(|instance| self.planning.state.is_replicated(instance));
         instances.map(|instance| instance.address().child(Segment::Runtime))
+    }
+
+    fn naming<'named>(&self, workloads: impl IntoIterator<Item = &'named Address>, declared: Declared<'_>) -> BTreeSet<Address> {
+        let clusters = workloads.into_iter().flat_map(|workload| self.planning.connectivity.names(workload).into_keys()).collect::<BTreeSet<_>>();
+        declared.staying(|kind| matches!(kind, StepKind::Cluster(cluster) if clusters.iter().any(|on| on.name() == cluster))).collect()
     }
 
     fn takers(&self, owner: &Address, declared: Declared<'_>) -> BTreeSet<Address> {

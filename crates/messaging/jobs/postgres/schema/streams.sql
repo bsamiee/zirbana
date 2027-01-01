@@ -1,241 +1,273 @@
-create or replace function jobs.append_records(stream text) returns int language plpgsql set enable_seqscan = off set enable_bitmapscan = off as $$
+-- --- [TYPES] ---------------------------------------------------------------------------
+
+create type jobs.cursor as (generation uuid, next_position bigint, stored_at numeric);
+
+create table jobs.stream (
+    stream         text primary key,
+    generation     uuid not null default uuidv7(),
+    next_position  bigint not null default 0,
+    stored_bytes   bigint not null default 0,
+    partition_size bigint not null check (partition_size > 0),
+    max_bytes      bigint
+) with (fillfactor = 70);
+
+create table jobs.stream_start (
+    stream    text primary key references jobs.stream on delete cascade,
+    position  bigint not null default 0,
+    stored_at timestamptz
+) with (fillfactor = 70);
+
+create table jobs.stream_buffer (
+    id          uuid primary key,
+    stream      text not null,
+    key         jobs.message_key,
+    payload     jobs.payload not null,
+    headers     jobs.headers not null default '{}',
+    sent_at     timestamptz not null,
+    buffered_at timestamptz not null
+);
+
+create index stream_buffer_order on jobs.stream_buffer (stream, buffered_at, id);
+
+create table jobs.stream_record (
+    stream       text not null references jobs.stream on delete cascade,
+    position     bigint not null,
+    id           uuid not null,
+    key          jobs.message_key,
+    sent_at      timestamptz not null,
+    stored_at    timestamptz not null,
+    payload      jobs.payload not null,
+    headers      jobs.headers not null,
+    stored_bytes bigint not null,
+    primary key (stream, position)
+);
+
+create table jobs.consumer_group (
+    stream          text not null references jobs.stream on delete cascade,
+    name            text not null check (name <> ''),
+    position        bigint not null,
+    unfinished_from bigint not null default 0,
+    dropped_records bigint not null default 0,
+    primary key (stream, name)
+) with (fillfactor = 70);
+
+create view jobs.reader as
+    select q as queue, g as consumer_group, q.name, coalesce(g.name, '') as stream_group from jobs.queue q left join jobs.consumer_group g on g.stream = q.name
+    where q.stored and q.stream = (g.name is not null);
+
+-- --- [OPERATIONS] ----------------------------------------------------------------------
+
+-- --- [RECORDS]
+
+create function jobs.stored_before(stream text, at_position bigint) returns timestamptz stable
+    return coalesce((select r.stored_at from jobs.stream_record r where r.stream = stored_before.stream and r.position = at_position - 1),
+                    (select t.stored_at from jobs.stream_start t where t.stream = stored_before.stream and t.position = at_position));
+
+create function jobs.page(stream text, first bigint, most bigint) returns setof jobs.stream_record stable begin atomic
+    select r.* from jobs.stream_record f join jobs.stream_record r on r.stream = f.stream and r.position >= f.position and r.position < f.position + most
+        and jobs.fits(r.position - f.position + 1, r.stored_bytes - f.stored_bytes)
+    where f.stream = page.stream and f.position = first order by r.position;
+end;
+
+create function jobs.first_kept(log jobs.stream, retention interval, max_bytes bigint, most bigint default null) returns bigint stable
+    return (select coalesce((select r.position from jobs.stream_record r
+                             where r.stream = t.stream and r.position >= t.position and r.position < least(t.position + most, log.next_position)
+                               and r.sent_at >= statement_timestamp() - retention and (log.stored_bytes - r.stored_bytes >= max_bytes) is not true order by r.position limit 1),
+                            least(t.position + most, log.next_position))
+            from jobs.stream_start t where t.stream = log.stream);
+
+-- --- [APPENDS]
+
+create function jobs.has_buffered(stream text) returns boolean stable
+    return (select exists (select from jobs.stream_buffer b where b.stream = q.name and b.buffered_at >= q.buffered_from) from jobs.queue q where q.name = has_buffered.stream and q.stored);
+
+create function jobs.append_records(stream text) returns int language plpgsql set enable_seqscan = off set enable_bitmapscan = off as $$
 declare
-    target jobs.stream;
+    is_free constant boolean := case when jobs.has_buffered(append_records.stream) then pg_try_advisory_xact_lock(jobs.lock_id('append', append_records.stream)) end;
+    log jobs.stream;
     clock timestamptz;
     appended int;
 begin
-    select h.* into target from jobs.queue q join jobs.stream h on h.name = q.name
-        where q.name = append_records.stream and q.stored and exists (select from jobs.stream_buffer b where b.stream = h.name and b.buffered_at >= q.buffered_from) for key share of q skip locked for update of h skip locked;
-    if not found then
-        return 0;
+    if is_free is not true then
+        return case when is_free is null then 0 end;
     end if;
-    clock := greatest(clock_timestamp(), jobs.stored_before(target.name, target.next_position));
-    with taken as (
-        select b.id from (
-            select b.id, row_number() over ordered as turn, sum(pg_column_size(b.payload)) over ordered as bytes
-            from (select * from jobs.stream_buffer b where b.stream = target.name and b.buffered_at >= (select q.buffered_from from jobs.queue q where q.name = target.name) order by b.buffered_at, b.id limit 1000) b
-            window ordered as (order by b.sent_at, b.id)) b where jobs.fits(b.turn, b.bytes)
+    select h.* into log from jobs.queue q join jobs.stream h on h.stream = q.name where q.name = append_records.stream and q.stored
+        for key share of q skip locked for no key update of h skip locked;
+    clock := greatest(clock_timestamp(), jobs.stored_before(log.stream, log.next_position));
+    with taken as materialized (
+        select b.ctid, jobs.fits(row_number() over ordered, sum(pg_column_size(b.payload)) over ordered) as fits
+        from (select b.ctid, b.id, b.payload, b.sent_at from jobs.stream_buffer b
+              where b.stream = log.stream and b.buffered_at >= (select q.buffered_from from jobs.queue q where q.name = log.stream) order by b.buffered_at, b.id limit 1000) b
+        window ordered as (order by b.sent_at, b.id)
     ), gone as (
-        delete from jobs.stream_buffer b where b.id = any(array(select t.id from taken t)) returning b.*
+        delete from jobs.stream_buffer b where b.ctid = any(array(select t.ctid from taken t where t.fits)) returning b.*
     ), stored as (
-        insert into jobs.stream_record as r (stream, position, id, key, sent_at, stored_at, payload, headers, bytes)
-            select g.stream, target.next_position + row_number() over (order by g.sent_at, g.id) - 1, g.id, g.key, g.sent_at, clock, g.payload, g.headers, octet_length(g.payload::text) + octet_length(g.headers::text)
-            from gone g returning r.bytes
+        insert into jobs.stream_record as r (stream, position, id, key, sent_at, stored_at, payload, headers, stored_bytes)
+            select g.stream, log.next_position + row_number() over ordered - 1, g.id, g.key, g.sent_at, clock, g.payload, g.headers,
+                   log.stored_bytes + sum(octet_length(g.payload::text) + octet_length(g.headers::text)) over ordered
+            from gone g window ordered as (order by g.sent_at, g.id) returning r.position, r.stored_bytes
     )
-    update jobs.stream h set next_position = h.next_position + s.count, stored_bytes = h.stored_bytes + s.bytes from (select count(*), coalesce(sum(s.bytes), 0) as bytes from stored s) s
-        where h.name = target.name returning h.next_position - target.next_position into appended;
-    return appended;
+    update jobs.stream h set next_position = s.position + 1, stored_bytes = s.stored_bytes from (select max(s.position) as position, max(s.stored_bytes) as stored_bytes from stored s) s
+        where h.stream = log.stream and s.position >= 0 returning h.next_position - log.next_position into appended;
+    return coalesce(appended, 0);
 end $$;
 
-create or replace function jobs.append_past(stream text, last_position bigint default null) returns void language plpgsql set enable_seqscan = off set enable_bitmapscan = off as $$
+create function jobs.append_past(stream text, last_position bigint default null) returns void language plpgsql set enable_seqscan = off set enable_bitmapscan = off as $$
+declare
+    append_lock constant bigint := jobs.lock_id('append', append_past.stream);
+    appended int;
 begin
-    while exists (
-        select from jobs.queue q join jobs.stream h on h.name = q.name
-            where q.name = append_past.stream and q.stored and (append_past.last_position < h.next_position) is not true and exists (select from jobs.stream_buffer b where b.stream = h.name and b.buffered_at >= q.buffered_from)
-    ) loop
-        continue when jobs.append_records(append_past.stream) > 0;
-        begin
-            perform from jobs.queue q where q.name = append_past.stream for key share;
-            perform from jobs.stream h where h.name = append_past.stream for key share;
-            raise lock_not_available;
-        exception when lock_not_available then
-            null;
-        end;
+    while (last_position < (select h.next_position from jobs.stream h where h.stream = append_past.stream)) is not true and jobs.has_buffered(append_past.stream) loop
+        appended := jobs.append_records(append_past.stream);
+        perform pg_advisory_lock_shared(append_lock), pg_advisory_unlock_shared(append_lock) where appended is null;
+        perform from jobs.queue q join jobs.stream h on h.stream = q.name where q.name = append_past.stream and appended = 0 for key share of q for no key update of h;
     end loop;
 end $$;
 
-create or replace function jobs.oldest_position(stream text, from_position bigint default 0) returns bigint language sql stable as $$
-    select least(greatest(t.position, oldest_position.from_position), h.next_position) from jobs.stream h join jobs.stream_start t on t.stream = h.name where h.name = oldest_position.stream
-$$;
+-- --- [CURSORS]
 
-create or replace function jobs.resolve_position(stream text, initial_position text) returns bigint language plpgsql strict as $$
+create function jobs.resolve_position(stream text, initial_position text) returns bigint language plpgsql strict as $$
 begin
-    if resolve_position.initial_position !~ '^(start|end|\d+)$' then
-        raise exception 'stream % begins at start, end or a position from 0 on, unlike %', resolve_position.stream, resolve_position.initial_position using errcode = 'JB003';
-    end if;
-    perform jobs.append_past(resolve_position.stream) where resolve_position.initial_position = 'end';
-    return (select case resolve_position.initial_position when 'start' then jobs.oldest_position(h.name) when 'end' then h.next_position
-                   else least(resolve_position.initial_position::numeric, 9223372036854775807)::bigint end from jobs.stream h where h.name = resolve_position.stream);
+    perform jobs.refuse('JB003', format('stream %s begins at start, end or a position from 0 on, unlike %s', resolve_position.stream, initial_position)) where initial_position !~ '^(start|end|\d+)$';
+    perform jobs.append_past(resolve_position.stream) where initial_position = 'end';
+    return (select case initial_position when 'start' then t.position when 'end' then h.next_position else least(initial_position::numeric, 9223372036854775807)::bigint end
+            from jobs.stream h join jobs.stream_start t using (stream) where h.stream = resolve_position.stream);
 end $$;
 
-create or replace function jobs.page(stream text, first bigint, most bigint) returns setof jobs.stream_record language plpgsql stable set enable_seqscan = off set enable_bitmapscan = off as $$
+create function jobs.cursor_at(log jobs.stream, at_position bigint) returns text stable
+    return row(log.generation, at_position, extract(epoch from jobs.stored_before(log.stream, at_position)))::jobs.cursor::text;
+
+create function jobs.stream_cursor(stream text, initial_position text default 'end') returns text language plpgsql as $$
 declare
-    budget bigint := pg_size_bytes(current_setting('work_mem'));
-    expected bigint := page.first;
-    entry jobs.stream_record;
+    named constant jobs.queue := jobs.find_queue(stream_cursor.stream, 'read', true);
+    start constant bigint := jobs.resolve_position(named.name, initial_position);
 begin
-    for entry in select r.* from jobs.stream_record r where r.stream = page.stream and r.position >= page.first and r.position < page.first + page.most order by r.position loop
-        budget := budget - octet_length(entry.payload::text);
-        exit when entry.position <> expected or budget < 0 and expected > page.first;
-        return next entry;
-        expected := expected + 1;
-    end loop;
+    return (select jobs.cursor_at(h, start) from jobs.stream h where h.stream = named.name);
 end $$;
 
-create or replace function jobs.stored_before(stream text, at_position bigint) returns timestamptz language sql stable as $$
-    select case when t.position = stored_before.at_position then t.stored_at else (select r.stored_at from jobs.page(t.stream, stored_before.at_position - 1, 1) r) end from jobs.stream_start t where t.stream = stored_before.stream
-$$;
-
-create or replace function jobs.position_after(held jobs.stream, below bigint, stored_at timestamptz) returns bigint language sql stable as $$
-    select case when position_after.stored_at is null then held.next_position
-                else greatest(jobs.oldest_position(held.name), (select r.position + 1 from jobs.stream_record r where r.stream = held.name and r.position < position_after.below and r.stored_at <= position_after.stored_at
-                                                                order by r.position desc limit 1)) end
-$$;
-
-create or replace function jobs.format_cursor(generation uuid, next_position bigint, stored_at timestamptz) returns text language sql stable as $$
-    select concat_ws('/', format_cursor.generation, format_cursor.next_position, (extract(epoch from format_cursor.stored_at) * 1000000)::bigint)
-$$;
-
-create or replace function jobs.parse_cursor(stream_cursor text, out generation uuid, out next_position bigint, out stored_at timestamptz) language plpgsql immutable as $$
-begin
-    generation := split_part(stream_cursor, '/', 1);
-    next_position := nullif(split_part(stream_cursor, '/', 2), '')::bigint;
-    stored_at := timestamptz 'epoch' + nullif(split_part(stream_cursor, '/', 3), '')::bigint * interval '1 microsecond';
-    if next_position < 0 or next_position is null then
-        raise data_exception;
-    end if;
-exception when data_exception then
-    raise exception 'a stream cursor comes from `stream_cursor` or `records`, unlike %', stream_cursor using errcode = 'JB003';
-end $$;
-
-create or replace function jobs.stream_cursor(stream text, initial_position text default 'end') returns text language plpgsql as $$
+create function jobs.records(stream text, after_cursor text, most int default 100) returns json language plpgsql as $$
 declare
-    named constant jobs.queue := jobs.stored_queue(stream_cursor.stream, true);
-    start constant bigint := jobs.resolve_position(named.name, stream_cursor.initial_position);
+    named constant jobs.queue := jobs.find_queue(records.stream, 'read', true);
+    after jobs.cursor;
 begin
-    return (select jobs.format_cursor(h.generation, start, jobs.stored_before(h.name, start)) from jobs.stream h where h.name = named.name);
-end $$;
-
-create or replace function jobs.records(stream text, after_cursor text, most int default 100) returns json language plpgsql as $$
-declare
-    named constant jobs.queue := jobs.stored_queue(records.stream, true);
-    after record;
-begin
-    select * into after from jobs.parse_cursor(after_cursor);
+    perform jobs.refuse('JB003', format('a stream cursor comes from `stream_cursor` or `records`, unlike %s', after_cursor)) where pg_input_is_valid(after_cursor, 'jobs.cursor') is not true;
+    after := after_cursor;
     perform jobs.append_past(named.name, after.next_position);
     return (
-        select case when seen.is_stored and resume.at = after.next_position then json_build_object('records', (
-                        select coalesce(json_agg(json_build_object('cursor', jobs.format_cursor(h.generation, r.position + 1, r.stored_at), 'position', r.position, 'id', r.id, 'key', r.key, 'sent', r.sent_at,
-                                                                   'headers', r.headers, 'payload', r.payload) order by r.position), '[]') from jobs.page(h.name, resume.at, most) r))
-                    else json_build_object('gap', json_build_object('lost', case when seen.is_stored then resume.at - after.next_position end,
-                                                                    'resume', jobs.format_cursor(h.generation, resume.at, jobs.stored_before(h.name, resume.at)))) end
-        from jobs.stream h cross join lateral (
-            select h.generation = after.generation as is_same, h.generation = after.generation and after.next_position <= h.next_position
-                                                               and (after.stored_at <> jobs.stored_before(h.name, after.next_position)) is not true as is_stored) seen
-            cross join lateral (select case when seen.is_stored then jobs.oldest_position(h.name, after.next_position)
-                                            when seen.is_same then jobs.position_after(h, after.next_position, after.stored_at)
-                                            else jobs.oldest_position(h.name) end as at) resume
-        where h.name = named.name);
+        select case when known.is_kept and resume.at = after.next_position
+                    then json_object('records': json_array(
+                        select json_object('cursor': row(h.generation, r.position + 1, extract(epoch from r.stored_at))::jobs.cursor::text, 'position': r.position, 'id': r.id, 'key': r.key,
+                                           'sent': r.sent_at, 'headers': r.headers, 'payload': r.payload) from jobs.page(h.stream, resume.at, most) r order by r.position))
+                    else json_object('gap': json_object('lost': case when known.is_kept then resume.at - after.next_position end, 'resume': jobs.cursor_at(h, resume.at))) end
+        from jobs.stream h join jobs.stream_start t using (stream) cross join lateral (
+            select h.generation = after.generation and after.next_position <= h.next_position
+               and (after.stored_at <> extract(epoch from jobs.stored_before(h.stream, after.next_position))) is not true as is_kept
+        ) known cross join lateral (
+            select greatest(t.position, case when known.is_kept then after.next_position when h.generation = after.generation then (
+                select r.position + 1 from jobs.stream_record r
+                where r.stream = h.stream and r.position < after.next_position and extract(epoch from r.stored_at) <= coalesce(after.stored_at, 'infinity') order by r.position desc limit 1) end) as at
+        ) resume where h.stream = named.name);
 end $$;
 
-create or replace function jobs.finished_through(held jobs.consumer_group) returns bigint language sql stable as $$
-    select coalesce(min(j.stream_position), held.position) from jobs.job j
-    where j.queue = held.stream and j.stream_group = held.name and j.stream_group <> '' and j.stream_position >= held.unfinished_from and j.finished_at is null
-$$;
+-- --- [GROUPS]
 
-create or replace function jobs.feed_limit(held jobs.consumer_group) returns bigint language sql stable as $$
-    select jobs.finished_through(held) + (select s.partition_size from jobs.stream s where s.name = held.stream)
-$$;
+create function jobs.finished_through(reader jobs.consumer_group) returns bigint stable
+    return (select coalesce(min(j.stream_position), reader.position) from jobs.job j
+            where j.queue = reader.stream and j.stream_group = reader.name and j.stream_group <> '' and j.stream_position >= reader.unfinished_from and j.finished_at is null);
 
-create or replace function jobs.unread_since(held jobs.consumer_group) returns timestamptz language sql stable as $$
-    select least(case when held.position < s.next_position then coalesce((select r.sent_at from jobs.page(s.name, held.position, 1) r), statement_timestamp()) end,
-                 (select b.sent_at from jobs.stream_buffer b where b.stream = s.name and b.buffered_at >= q.buffered_from order by b.buffered_at, b.id offset greatest(held.position - s.next_position, 0) limit 1))
-    from jobs.stream s join jobs.queue q on q.name = s.name where s.name = held.stream and held.position < jobs.feed_limit(held)
-$$;
+create function jobs.unread(reader jobs.consumer_group, most int) returns table (count bigint, oldest timestamptz) stable begin atomic
+    select greatest(h.next_position - first.position, 0) + b.count, coalesce(r.sent_at, b.oldest)
+    from jobs.stream h join jobs.stream_start t on t.stream = h.stream cross join lateral (select greatest(t.position, reader.position) as position) first
+        left join jobs.stream_record r on r.stream = h.stream and r.position = first.position cross join lateral (
+            select count(*), min(b.sent_at) as oldest from (
+                select b.sent_at from jobs.stream_buffer b where b.stream = h.stream and b.buffered_at >= (select q.buffered_from from jobs.queue q where q.name = h.stream)
+                order by b.buffered_at, b.id offset greatest(reader.position - h.next_position, 0) limit most) b) b
+    where h.stream = reader.stream;
+end;
 
-create or replace function jobs.hold_order(stream text, group_name text, ordering_key text, waits boolean default false) returns boolean language plpgsql as $$
-declare
-    group_lock constant bigint := jobs.lock_id('ordering', hold_order.stream, hold_order.group_name);
-    key_lock constant bigint := jobs.lock_id('ordering', hold_order.stream, hold_order.group_name, hold_order.ordering_key);
-begin
-    case
-        when hold_order.ordering_key is null then
-            return true;
-        when waits then
-            perform pg_advisory_xact_lock_shared(group_lock);
-            perform pg_advisory_xact_lock(key_lock);
-            return true;
-        when pg_try_advisory_xact_lock_shared(group_lock) then
-            return pg_try_advisory_xact_lock(key_lock);
-        else
-            return false;
-    end case;
-end $$;
+create function jobs.unread_since(reader jobs.consumer_group) returns timestamptz stable
+    return (select coalesce(u.oldest, case when reader.position < h.next_position then statement_timestamp() end) from jobs.stream h cross join jobs.unread(reader, 1) u
+            where h.stream = reader.stream and reader.position < jobs.finished_through(reader) + h.partition_size);
 
-create or replace function jobs.ready_jobs(named jobs.queue, group_name text, consumer jobs.consumer, at timestamptz, most int, out count bigint, out oldest timestamptz) language sql stable as $$
+create function jobs.ready_jobs(named jobs.queue, group_name text, consumer jobs.consumer, at timestamptz, most int) returns table (count bigint, oldest timestamptz) stable begin atomic
     select count(*), min(w.visible_at) from (
-        select j.visible_at from jobs.job j where j.queue = named.name and j.stream_group = ready_jobs.group_name and jobs.is_ready(j, named.visible_from, ready_jobs.at)
-            and (ready_jobs.consumer is null or jobs.is_available(j, ready_jobs.consumer)) order by j.visible_at limit ready_jobs.most) w
-$$;
+        select j.visible_at from jobs.job j
+        where j.queue = named.name and j.stream_group = group_name and jobs.is_ready(j, named.visible_from, ready_jobs.at) and (consumer is null or jobs.is_available(j, consumer))
+        order by j.visible_at limit most) w;
+end;
 
-create or replace function jobs.feed_group(stream text, group_name text, consumer jobs.consumer, wanted int, initial_position text) returns void language plpgsql as $$
-#variable_conflict use_column
+create function jobs.hold_order(stream text, group_name text, ordering_key text, waits boolean default false) returns boolean
+    return case when ordering_key is null then true
+                when waits then num_nulls(pg_advisory_xact_lock_shared(jobs.lock_id('ordering', stream, group_name)),
+                                          pg_advisory_xact_lock(jobs.lock_id('ordering', stream, group_name, ordering_key))) = 0
+                when pg_try_advisory_xact_lock_shared(jobs.lock_id('ordering', stream, group_name))
+                then pg_try_advisory_xact_lock(jobs.lock_id('ordering', stream, group_name, ordering_key))
+                else false end;
+
+create function jobs.feed_group(stream text, group_name text, consumer jobs.consumer, wanted int, initial_position text) returns void language plpgsql as $$
 declare
-    held jobs.consumer_group;
+    reader jobs.consumer_group;
     unfinished bigint;
     size bigint;
     first bigint;
 begin
     insert into jobs.consumer_group (stream, name, position)
-        select q.name, feed_group.group_name, jobs.resolve_position(q.name, feed_group.initial_position) from jobs.queue q
-        where q.name = feed_group.stream and q.stream and jobs.is_open(q) and not exists (select from jobs.consumer_group g where g.stream = q.name and g.name = feed_group.group_name)
+        select q.name, group_name, jobs.resolve_position(q.name, initial_position) from jobs.queue q
+        where q.name = feed_group.stream and q.stream and q.stage = 'serving' and not exists (select from jobs.consumer_group g where g.stream = q.name and g.name = group_name)
         for key share skip locked
         on conflict do nothing;
-    select g.* into held from jobs.consumer_group g join jobs.queue q on q.name = g.stream
-        where g.stream = feed_group.stream and g.name = feed_group.group_name and not q.paused and jobs.is_open(q) and jobs.unread_since(g) is not null
-          and (select r.count from jobs.ready_jobs(q, g.name, feed_group.consumer, jobs.now(), feed_group.wanted) r) < feed_group.wanted
+    select g.* into reader from jobs.consumer_group g join jobs.queue q on q.name = g.stream
+        where g.stream = feed_group.stream and g.name = group_name and not q.paused and q.stage = 'serving' and jobs.unread_since(g) is not null
+          and (select r.count from jobs.ready_jobs(q, g.name, consumer, jobs.now(), wanted) r) < wanted
         for key share of q skip locked for update of g;
     if not found then
         return;
     end if;
-    perform pg_advisory_xact_lock(jobs.lock_id('ordering', held.stream, held.name));
-    perform jobs.append_records(h.name) from jobs.stream h where h.name = held.stream and held.position + feed_group.wanted > h.next_position;
-    unfinished := nullif(jobs.finished_through(held), held.position);
-    size := (select s.partition_size from jobs.stream s where s.name = held.stream);
-    first := greatest(held.position, least(unfinished + size, jobs.oldest_position(held.stream, held.position)));
+    perform pg_advisory_xact_lock(jobs.lock_id('ordering', reader.stream, reader.name));
+    perform jobs.append_records(h.stream) from jobs.stream h where h.stream = reader.stream and reader.position + wanted > h.next_position;
+    unfinished := nullif(jobs.finished_through(reader), reader.position);
+    select h.partition_size, greatest(reader.position, least(unfinished + h.partition_size, t.position)) into size, first
+        from jobs.stream h join jobs.stream_start t using (stream) where h.stream = reader.stream;
     unfinished := coalesce(unfinished, first);
     with unread as (
         select r.*, r.key is not null and r.position > min(r.position) over (partition by r.key) as is_behind
-        from jobs.page(held.stream, first, least(greatest(feed_group.wanted * 10, 1000), unfinished + size - first)) r
+        from jobs.page(reader.stream, first, least(greatest(wanted * 10, 1000), unfinished + size - first)) r
     ), fed as (
         insert into jobs.job (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
-            select md5(concat_ws('/', clock.origin, u.id, u.position, held.name))::uuid, u.stream, u.payload, u.headers,
-                   case when u.is_behind or exists (select from jobs.job e where e.queue = u.stream and e.stream_group = held.name and e.ordering_key = u.key and e.finished_at is null) then 'infinity'
+            select md5(concat_ws('/', clock.origin, u.id, u.position, reader.name))::uuid, u.stream, u.payload, u.headers,
+                   case when u.is_behind or exists (select from jobs.job e where e.queue = u.stream and e.stream_group = reader.name and e.ordering_key = u.key and e.finished_at is null)
+                        then 'infinity'
                         else clock.at + (u.position - first) * interval '1 microsecond' end,
-                   u.sent_at, held.name, u.position, u.key
+                   u.sent_at, reader.name, u.position, u.key
             from unread u cross join (select i.origin, jobs.now() as at from jobs.installation i) clock order by u.position
     )
-    update jobs.consumer_group g
-        set position = first + unread_count.count, unfinished_from = unfinished, dropped_records = g.dropped_records + first - held.position
-        from (select count(*) from unread) unread_count
-        where g.stream = held.stream and g.name = held.name;
+    update jobs.consumer_group g set position = first + (select count(*) from unread), unfinished_from = unfinished, dropped_records = g.dropped_records + first - reader.position
+        where g.stream = reader.stream and g.name = reader.name;
 end $$;
 
-create or replace function jobs.move_group(stream text, group_name text, initial_position text) returns text language plpgsql set enable_seqscan = off as $$
+create function jobs.move_group(stream text, group_name text, initial_position text) returns text language plpgsql set enable_seqscan = off as $$
 declare
-    named constant jobs.queue := jobs.open_queue(move_group.stream, true);
-    target constant bigint := jobs.resolve_position(named.name, move_group.initial_position);
+    named constant jobs.queue := jobs.hold_queue(move_group.stream, 'change', true);
+    target constant bigint := jobs.resolve_position(named.name, initial_position);
     idle bigint;
+    obstacle text;
 begin
-    perform from jobs.consumer_group g where g.stream = named.name and g.name = move_group.group_name for update;
+    perform from jobs.consumer_group g where g.stream = named.name and g.name = group_name for update;
     if not found then
         return 'absent';
     end if;
-    perform pg_advisory_xact_lock(jobs.lock_id('ordering', named.name, move_group.group_name));
-    perform from jobs.job j where j.queue = named.name and j.stream_group = move_group.group_name and j.finished_at is null and not jobs.is_leased(j, jobs.now()) for update skip locked;
+    perform pg_advisory_xact_lock(jobs.lock_id('ordering', named.name, group_name));
+    perform from jobs.job j where j.queue = named.name and j.stream_group = group_name and j.finished_at is null and not jobs.is_leased(j, jobs.now()) for update skip locked;
     get diagnostics idle = row_count;
-    if (select count(*) <> idle or bool_or(exists (select from jobs.pending_effects(j.id))) from jobs.job j
-        where j.queue = named.name and j.stream_group = move_group.group_name and j.finished_at is null) then
-        return 'busy';
+    obstacle := (select case when count(*) filter (where j.finished_at is null) <> idle
+                                  or bool_or(j.finished_at is null and exists (select from jobs.pending_effect e where e.job = j.id)) then 'busy'
+                             when bool_or(jobs.is_unresolved(j) and j.stream_position >= coalesce(target, 0)) then 'held_dead_letters' end
+                 from jobs.job j where j.queue = named.name and j.stream_group = group_name);
+    if obstacle is not null then
+        return obstacle;
     end if;
-    if exists (select from jobs.job j where j.queue = named.name and j.stream_group = move_group.group_name
-                 and jobs.is_unresolved(j)
-                 and j.stream_position >= coalesce(target, 0)) then
-        return 'held_dead_letters';
-    end if;
-    delete from jobs.job j where j.queue = named.name and j.stream_group = move_group.group_name
-                             and (j.finished_at is null or j.stream_position >= coalesce(target, 0));
-    merge into jobs.consumer_group g using (values (named.name, move_group.group_name)) m (stream, name) on (g.stream, g.name) = (m.stream, m.name)
+    delete from jobs.job j where j.queue = named.name and j.stream_group = group_name and (j.finished_at is null or j.stream_position >= coalesce(target, 0));
+    merge into jobs.consumer_group g using (values (named.name, group_name)) m (stream, name) on (g.stream, g.name) = (m.stream, m.name)
         when matched and target is null then delete
         when matched then update set position = target, unfinished_from = target;
     perform jobs.notify_workers(named.name);

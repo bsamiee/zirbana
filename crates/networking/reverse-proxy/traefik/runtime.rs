@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hex::FromHex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use zirbana_certificates::Certificate;
 
+use super::certificates::ServedCertificate;
 use super::configuration::{File, Marker, decode, endpoint, normalize_hostname, owner};
 use super::routes::{Endpoint, Http, Route, Routes};
 use super::startup::EntryPoint;
@@ -33,11 +35,19 @@ impl LoadedFile {
 pub struct LoadedConfiguration {
     #[serde(rename = "udpServices", deserialize_with = "files")]
     files: BTreeMap<String, LoadedFile>,
+    #[serde(skip)]
+    pub entry_points: BTreeSet<String>,
+    #[serde(skip)]
+    pub(super) certificates: Vec<ServedCertificate>,
+    #[serde(skip)]
+    pub(super) held: Vec<Certificate>,
     #[serde(flatten)]
     sections: BTreeMap<String, BTreeMap<String, Element>>,
 }
 
 impl LoadedConfiguration {
+    pub(super) fn with_listings(self, entry_points: BTreeSet<String>, certificates: Vec<ServedCertificate>, held: Vec<Certificate>) -> Self { Self { entry_points, certificates, held, ..self } }
+
     pub fn files(&self) -> impl Iterator<Item = &str> { self.files.iter().filter(|(_, file)| matches!(file.marker, None | Some(Marker::Routes(_)))).map(|(file, _)| file.as_str()) }
     pub fn routes(&self, file: &str) -> Option<&Routes> { self.files.get(file).and_then(LoadedFile::routes) }
     pub fn serves(&self, file: &str, routes: &Routes) -> bool { self.holds(file, routes.file(file).as_ref()) && self.issues(routes).next().is_none() }
@@ -77,11 +87,12 @@ impl LoadedConfiguration {
 
     // --- [BACKENDS]
 
-    pub fn endpoints(&self) -> BTreeSet<Endpoint> { self.elements().flat_map(|(_, element)| element.statuses.keys()).filter_map(|server| endpoint(server)).collect() }
+    pub fn endpoints(&self) -> BTreeSet<Endpoint> { self.reported(|_| true) }
+    pub fn unhealthy(&self) -> BTreeSet<Endpoint> { self.reported(|status| status != "UP") }
 
-    pub(super) fn status(&self, route: &str, backend: &Endpoint) -> Option<&str> {
-        let reported = self.elements().filter(|(name, _)| owner(name) == route).flat_map(|(_, element)| &element.statuses);
-        reported.filter(|(server, _)| endpoint(server).as_ref() == Some(backend)).map(|(_, status)| status.as_str()).max_by_key(|status| *status != "UP")
+    fn reported(&self, is_meant: impl Fn(&str) -> bool) -> BTreeSet<Endpoint> {
+        let reported = self.elements().flat_map(|(_, element)| &element.statuses).filter(|(_, status)| is_meant(status));
+        reported.filter_map(|(server, _)| endpoint(server)).collect()
     }
 }
 

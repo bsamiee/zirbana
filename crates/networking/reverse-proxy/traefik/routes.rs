@@ -168,11 +168,10 @@ impl Routes {
         Self { declared: self.declared.iter().map(|(name, route)| (name.clone(), Route { revisions: led(name), ..route.clone() })).collect(), learned: other.learned.clone() }
     }
 
-    pub fn reachable(&self, next: &Self, open: &BTreeSet<String>, interchangeable: &[EntryPoint<'_>]) -> Self {
-        let answers_at = |route: &Route, entry: &EntryPoint<'_>| route.http.is_some() && route.entry_point.name == entry.name;
-        let visited = interchangeable.iter().filter(|entry| open.contains(entry.name) && next.declared.values().any(|route| answers_at(route, entry)));
-        let shared = self.declared.values().filter(|route| interchangeable.iter().any(|entry| answers_at(route, entry)));
-        let moved = shared.cartesian_product(visited).map(|(route, entry)| Route { entry_point: (*entry).into(), ..route.clone() });
+    pub fn reachable(&self, next: &Self, open: &BTreeSet<String>, interchangeable: &[&str]) -> Self {
+        let is_shared = |route: &&Route| route.http.is_some() && interchangeable.contains(&route.entry_point.name.as_str());
+        let visited = next.declared.values().filter(is_shared).map(|route| &route.entry_point).filter(|entry| open.contains(&entry.name));
+        let moved = self.declared.values().filter(is_shared).cartesian_product(visited).map(|(route, entry)| Route { entry_point: entry.clone(), ..route.clone() });
         let own = self.declared.iter().filter(|(_, route)| open.contains(&route.entry_point.name)).map(|(name, route)| (name.clone(), route.clone()));
         Self { declared: moved.map(|route| (route.name(), route)).chain(own).collect(), learned: self.learned.clone() }
     }

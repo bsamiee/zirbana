@@ -1,5 +1,5 @@
 use core::{fmt, marker::PhantomData, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -158,8 +158,6 @@ impl Schema {
     pub const fn queue<'queue>(&'queue self, name: &'queue str) -> Queue<'queue> { Queue::new(self, name) }
     pub const fn stream<'stream>(&'stream self, name: &'stream str) -> Stream<'stream> { Queue::new(self, name) }
 
-    pub async fn queues(&self, executor: impl PgExecutor<'_>) -> Result<BTreeMap<String, StoredQueue>, JobsError> { Ok(ask!(self, executor, "jobs.queues()")) }
-
     pub async fn lock_queue_at(&self, transaction: &mut Transaction<'_, sqlx::Postgres>, address: &str) -> Result<Option<StoredQueue>, JobsError> {
         let name: Option<String> = ask!(self, &mut **transaction, "(SELECT q.name FROM jobs.queue q WHERE q.address = $1 AND (NOT q.retired OR jobs.holds_records(q)) FOR NO KEY UPDATE)", address);
         match name {
@@ -193,7 +191,13 @@ impl Schema {
                 Err(refusal) => break Ok(Err(refusal)),
             };
             let released = events.iter().filter(|event| accepted.contains(&event.id)).collect::<Vec<_>>();
-            let IgnoredAny = ask!(self, &mut *connection, "jobs.release_dead_batch($1)", Json(released));
+            let IgnoredAny = ask!(
+                self,
+                &mut *connection,
+                "(SELECT count(jobs.release_dead(l.queue, l.id, l.finished)) FROM jsonb_to_recordset($1) l (queue text, id uuid, finished timestamptz)
+                  JOIN jobs.queue q ON q.name = l.queue AND q.stage = 'serving')",
+                Json(released)
+            );
             last = events.pop();
         }
     }

@@ -1,4 +1,3 @@
-use core::future::ready;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,11 +7,11 @@ use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use tokio::task::spawn_blocking;
 use walkdir::{DirEntry, WalkDir};
-use zirbana::errors::{Site, Subject};
+use zirbana::View;
+use zirbana::errors::Site;
 use zirbana::reference::{Address, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
 use zirbana::secrets;
-use zirbana::values::View;
 use zirbana_build::WorkingTree;
 
 use super::builds::{Artifact, Files};
@@ -37,13 +36,13 @@ struct Names {
 }
 
 impl Names {
-    fn of(context: &Context<'_>, definition: &Definition, tree: &WorkingTree, shell: &Secrets) -> Self {
+    fn of(context: &Context<'_>, definition: &Definition, tree: &WorkingTree, shell: Option<&Secrets>) -> Self {
         let root = &context.host.root;
         let tracked = tree.paths().collect::<BTreeSet<_>>();
         let is_tracked = |read: &&Path| tracked.range::<&Path, _>(*read..).next().is_some_and(|next| next.starts_with(read));
         let databases = context.document.apps.iter().flat_map(|app| app.resources.values().filter_map(Request::try_as_postgres_ref).map(move |database| (app, database)));
         let sealed = if let secrets::Source::Sealed { file, .. } = context.secret_sources().application { Some(context.host.workspace().join(&**file)) } else { None };
-        let settings = shell.is_ambient().then(|| Settings::path(context.home(), &context.project.name));
+        let settings = shell.filter(|shell| shell.is_ambient()).map(|_| Settings::path(context.home(), &context.project.name));
         Self {
             reads: definition.reads().filter(|read| !is_tracked(read)).map(|read| root.join(read)).collect(),
             settings: sealed.into_iter().chain(settings).collect(),
@@ -51,11 +50,11 @@ impl Names {
         }
     }
 
-    async fn modified(self) -> io::Result<BTreeMap<PathBuf, Option<Timestamp>>> {
+    async fn modified(self, began: Timestamp) -> io::Result<BTreeMap<PathBuf, Option<Timestamp>>> {
         let reading = move || {
             let below = self.schemas.iter().flat_map(|folder| WalkDir::new(folder).follow_links(true)).filter_map(Result::ok).map(DirEntry::into_path).collect::<Vec<_>>();
             let places = self.reads.into_iter().chain(self.settings).chain(self.schemas).chain(below);
-            let modified = |place: &Path| Timestamp::try_from(fs_err::metadata(place).ok()?.modified().ok()?).ok();
+            let modified = |place: &Path| Timestamp::try_from(fs_err::metadata(place).ok()?.modified().ok()?).ok().filter(|at| *at <= began);
             places.map(|place| (modified(&place), place)).map(|(at, place)| (place, at)).collect()
         };
         Ok(spawn_blocking(reading).await?)
@@ -72,7 +71,7 @@ impl Capture {
     pub(super) async fn read(host: &Host, revision: Option<&Revision>, earlier: Option<&Self>) -> Result<Self, DeploymentError> {
         let names = revision.map_or_default(|revision| revision.declared.names.clone());
         let earlier = earlier.or(revision.map(|revision| &revision.capture));
-        let (tree, named) = tokio::join!(WorkingTree::read(&host.root, earlier.map(|earlier| &earlier.tree)), names.modified());
+        let (tree, named) = tokio::join!(WorkingTree::read(&host.root, earlier.map(|earlier| &earlier.tree)), names.modified(Timestamp::now()));
         let tree = tree.map_err(|failure| DeploymentError::reported(FailureClass::Unavailable, failure).during("capture the files of the checkout"))?;
         Ok(Self { tree, named: named? })
     }
@@ -91,7 +90,7 @@ pub(super) struct Declared {
     secrets: Secrets,
     selection: Arc<Selection>,
     recorded: Arc<Snapshot>,
-    shell: Secrets,
+    shell: Option<Secrets>,
     names: Names,
     pub(super) lease: Option<Arc<Lease>>,
 }
@@ -100,11 +99,11 @@ impl Declared {
     async fn read(context: &Context<'_>, scope: Scope, definition: &Arc<Definition>, tree: &WorkingTree, lease: Option<Arc<Lease>>) -> Result<Self, DeploymentError> {
         let opening = async || {
             let settings = Settings::read(context.home(), &context.project.name).await?;
-            LocalEnvironment::select(context, scope).await?.supplied(settings).await
+            LocalEnvironment::select(context, scope).await?.supplied(Some(settings)).await
         };
-        let (environment, shell) = context.run.bounded(opening).await?;
-        let LocalEnvironment { context, selection, recorded, lease, .. } = LocalEnvironment { lease, ..environment }.addressed().await?;
-        let names = Names::of(&context, definition, tree, &shell);
+        let environment = context.run.bounded(opening).await?;
+        let LocalEnvironment { context, selection, recorded, shell, lease, .. } = LocalEnvironment { lease, ..environment }.addressed().await?;
+        let names = Names::of(&context, definition, tree, shell.as_ref());
         let Context { accounts, shared, secrets, .. } = context;
         Ok(Self { definition: Arc::clone(definition), accounts, shared, secrets, selection, recorded, shell, names, lease })
     }
@@ -115,7 +114,7 @@ impl Declared {
             selection: Arc::clone(&self.selection),
             recorded: Arc::clone(&self.recorded),
             connections: None,
-            shell: Some(self.shell.clone()),
+            shell: self.shell.clone(),
             lease: self.lease.clone(),
         }
     }
@@ -130,13 +129,6 @@ impl Declared {
             (_, Kind::Artifacts | Kind::Release | Kind::Runtime, Some(owner)) => declares(&owner),
             _ => declares(address) || ExternalRequest::declared(&View::local(self.definition.document())).any(|bound| bound.address == *address),
         }
-    }
-}
-
-impl PartialEq for Declared {
-    fn eq(&self, other: &Self) -> bool {
-        let values = |declared: &Self| declared.secrets.names.iter().map(|(name, value)| (name.clone(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
-        self.definition.bytes() == other.definition.bytes() && values(self) == values(other)
     }
 }
 
@@ -164,7 +156,7 @@ impl Revision {
         };
         let backend = &definition.document().backend;
         let former = earlier.as_ref().map(|earlier| &earlier.declared.definition.document().backend).filter(|former| *former != backend);
-        former.map_or(Ok(()), |former| Err(Site::from(Subject::Backend).refuse(format!("changed from `{former}` to `{backend}`. Restart `up` to use the new checkout"))))?;
+        former.map_or(Ok(()), |former| Err(Site::from(Segment::Backend).refuse(format!("changed from `{former}` to `{backend}`. Restart `up` to use the new checkout"))))?;
         let run = &run.within(definition.document().timeout);
         let context = definition.context(run, host);
         let declared = match evaluated.filter(|earlier| !capture.moved(&earlier.capture, &earlier.declared.names.settings)) {
@@ -174,14 +166,16 @@ impl Revision {
                 Arc::new(Declared::read(&context, scope.clone(), &definition, &capture.tree, lease).await.map_err(|failure| context.located(failure))?)
             }
         };
-        let named = declared.names.clone().modified().await?;
-        let named = named.into_iter().map(|(place, at)| (place, at.filter(|at| *at <= began))).collect();
+        let named = declared.names.clone().modified(began).await?;
         let environment = declared.environment(run, host);
-        let files = run.bounded(async || environment.files(ready(Ok(capture.tree.clone()))).await).await.map_err(|failure| context.located(failure))?;
+        let files = run.bounded(async || environment.files(Some(capture.tree.clone())).await).await.map_err(|failure| context.located(failure))?;
         Ok(Arc::new(Self { capture: Capture { named, ..capture }, declared, files: Arc::new(files) }))
     }
 
     pub(super) fn redeclares(&self, earlier: &Self) -> bool {
-        !(Arc::ptr_eq(&self.declared, &earlier.declared) || self.declared == earlier.declared) || self.files.schemas.folders() != earlier.files.schemas.folders()
+        let values = |Declared { secrets, .. }: &Declared| secrets.names.iter().map(|(name, value)| (name.clone(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
+        let (declared, former) = (&self.declared, &earlier.declared);
+        let is_declared = Arc::ptr_eq(declared, former) || declared.definition.bytes() == former.definition.bytes() && values(declared) == values(former);
+        !is_declared || self.files.schemas.folders() != earlier.files.schemas.folders()
     }
 }

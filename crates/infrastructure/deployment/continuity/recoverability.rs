@@ -8,7 +8,7 @@ use zirbana_backup::Listing;
 use super::Archives;
 use super::archiving::{Examined, recoverable_since};
 use crate::operator::Operator;
-use crate::services::postgres::queues::exchange::{is_gone, messaging};
+use crate::services::postgres::queues::{is_gone, messaging};
 use crate::state::work::continuity::Database;
 use crate::{DeploymentError, during};
 
@@ -24,7 +24,7 @@ impl Operator<'_> {
         }
         let stores = Archives::all(self, &state).collect::<Vec<_>>();
         let listings = stream::iter(&stores).then(Archives::current).try_collect::<Vec<_>>().await?;
-        let examined = self.examined(|instance| databases.iter().any(|database| *database.instance == *instance)).await?;
+        let examined = self.examine_archives(&state, |instance| databases.iter().any(|database| *database.instance == *instance)).await?;
         let coming = named.backup.as_ref().and_then(|backup| {
             let begun = backup.schedule.map(|schedule| Timestamp::now().saturating_sub(core::time::Duration::from(schedule.limit())).unwrap_or(Timestamp::MIN));
             begun.or_else(|| backup.continuous.map(|_| Timestamp::now()))

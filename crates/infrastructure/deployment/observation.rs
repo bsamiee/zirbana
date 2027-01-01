@@ -17,21 +17,20 @@ use serde_with::serde_as;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use url::Url;
 use zirbana::app::source;
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::Site;
 use zirbana::names::{self, Endpoint, Name, VariableName};
 use zirbana::quantities::Size;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Id, Kind, LOCAL, Segment};
 use zirbana::telemetry::Telemetry;
 use zirbana_docker::Project;
 use zirbana_provisioning::outputs::Exposed;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::signals::{log_record, resource_attributes, unix_nanos};
 use zirbana_telemetry::storage::{Export, Forwarding, RefusedBatch};
-use zirbana_telemetry::{Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_telemetry::{OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::accounts::Secrets;
 use crate::accounts::credentials::Secret;
-use crate::accounts::requirements::unset;
 use crate::definition::values::Values;
 use crate::errors::both;
 use crate::host::Host;
@@ -55,8 +54,8 @@ pub(crate) mod load;
 pub mod metrics;
 pub mod monitoring;
 mod monitors;
-mod probes;
 pub mod release;
+pub(crate) mod supervisor;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,16 +93,6 @@ impl Source {
     fn failure(self, at: Timestamp, error: impl Display) -> LogRecord {
         LogRecord { observed_time_unix_nano: unix_nanos(at), ..log_record(at, SeverityNumber::Error, "collection.failed", error.to_string(), [self.label()]) }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Recorder<'store> {
-    pub(crate) store: &'store TelemetryStore,
-    pub(crate) destinations: &'store [&'store str],
-}
-
-impl Recorder<'_> {
-    pub(crate) async fn record(self, batch: &Batch, received: Timestamp) -> Result<(), DeploymentError> { Ok(self.store.record(batch, received, None, self.destinations).await.map(drop)?) }
 }
 
 #[serde_as]
@@ -151,7 +140,7 @@ impl EngineHome<'_> {
 
 impl Context<'_> {
     pub async fn publish(&self, sampled: &Collection, store: &TelemetryStore, otlp: bool) -> Result<(), DeploymentError> {
-        let ((), exports) = self.export(store, otlp, async |recorder| sampled.retain(recorder, Timestamp::now()).await).await?;
+        let ((), exports) = self.export(store, otlp, async |store| sampled.retain(store, Timestamp::now()).await).await?;
         let incomplete = exports.into_iter().flat_map(|(destination, Export { failures, refused, pending, .. })| {
             let failed = failures.into_iter().map(|(signal, error)| DeploymentError::from(error).during(format!("export {signal} to {destination}"))).collect::<Vec<_>>();
             let refused = refused.into_iter().map(|RefusedBatch { sequence, signal, records, reason }| {
@@ -163,13 +152,12 @@ impl Context<'_> {
         DeploymentError::all(incomplete)
     }
 
-    async fn export<T>(&self, store: &TelemetryStore, otlp: bool, write: impl AsyncFnOnce(Recorder<'_>) -> Result<T, DeploymentError>) -> Result<(T, BTreeMap<String, Export>), DeploymentError> {
+    async fn export<T>(&self, store: &TelemetryStore, otlp: bool, write: impl AsyncFnOnce(&TelemetryStore) -> Result<T, DeploymentError>) -> Result<(T, BTreeMap<String, Export>), DeploymentError> {
         let subject = format!("{}/{}", self.document.backend, self.name());
-        let stores = collection::stores(self.environment).map(|store| (format!("{subject}/{}", store.on.name()), Some(&store.on))).collect::<Vec<_>>();
+        let stores = self.environment.effective_collection().stores.iter().map(|store| (format!("{subject}/{}", store.on.name()), Some(&store.on))).collect::<Vec<_>>();
         let declared = if stores.is_empty() { vec![(subject, None)] } else { stores };
         let receivers = declared.into_iter().filter(|_| otlp).collect::<BTreeMap<_, _>>();
-        let names = receivers.keys().map(String::as_str).collect::<Vec<_>>();
-        self.run.bounded(async || both(write(Recorder { store, destinations: &names }).await, self.deliver(store, &receivers).await)).await
+        self.run.bounded(async || both(write(&store.with_destinations(receivers.keys())).await, self.deliver(store, &receivers).await)).await
     }
 
     async fn deliver(&self, store: &TelemetryStore, receivers: &BTreeMap<String, Option<&Id<{ Kind::Machine }>>>) -> Result<BTreeMap<String, Export>, DeploymentError> {
@@ -190,8 +178,8 @@ impl Context<'_> {
 
 impl Values<'_> {
     pub(crate) fn destinations(&self, on: Option<&Id<{ Kind::Machine }>>) -> Result<Destinations, DeploymentError> {
-        let own = collection::stores(self.environment).find(|store| on == Some(&store.on));
-        let shared = own.or_else(|| collection::stores(self.environment).next());
+        let stores = &self.environment.effective_collection().stores;
+        let shared = stores.iter().find(|store| on == Some(&store.on)).or_else(|| stores.first());
         match (shared, self.telemetry()) {
             (Some(store), _) => Ok(Destinations::of_store(store.endpoint.as_ref().clone())),
             (None, Some(telemetry)) => external(telemetry, self.secrets),
@@ -200,10 +188,8 @@ impl Values<'_> {
     }
 }
 
-pub(crate) fn session_exporter<'name>(declared: Vec<(String, String)>, receiver: Url, variables: impl Iterator<Item = &'name str>) -> Vec<(String, String)> {
-    if !declared.is_empty() {
-        return declared;
-    }
+pub(crate) fn session_exporter<'name>(declared: Vec<(String, String)>, receiver: Option<Url>, variables: impl Iterator<Item = &'name str>) -> Vec<(String, String)> {
+    let Some(receiver) = receiver.filter(|_| declared.is_empty()) else { return declared };
     let destinations = Destinations::beside(receiver, variables);
     let delays = [(Signal::Traces, "OTEL_BSP_SCHEDULE_DELAY", "1000"), (Signal::Metrics, "OTEL_METRIC_EXPORT_INTERVAL", "10000")];
     let delays = delays.into_iter().filter(|(signal, ..)| destinations.base.is_some() || destinations.signals.contains_key(signal));
@@ -231,8 +217,8 @@ fn supplied_headers<'declared>(
     secrets: &BTreeMap<String, SecretString>,
 ) -> Result<HeaderMap, DeploymentError> {
     let headers = declared.into_iter().map(|(header, name)| {
-        let unsent = || Site::from(Subject::Backend).refuse(format!("{name} holds text that no `{header}` header carries"));
-        let text = secrets.get(name.as_ref()).ok_or_else(|| unset(&Secret::Named(name.clone()), Subject::Backend))?;
+        let unsent = || Site::from(Segment::Backend).refuse(format!("{name} holds text that no `{header}` header carries"));
+        let text = secrets.get(name.as_ref()).ok_or_else(|| Secret::Named(name.clone()).unset(Segment::Backend))?;
         let mut value = HeaderValue::try_from(text.expose_secret()).map_err(|_| unsent())?;
         value.set_sensitive(true);
         Ok::<_, DeploymentError>((HeaderName::try_from(header.as_ref()).map_err(|_| unsent())?, value))
@@ -253,10 +239,7 @@ pub(crate) fn origin(project: &Project, environment: &Name) -> ServiceIdentity {
 }
 
 pub(crate) fn container_name<'name>(component: Option<&Component>, label: Option<&'name str>, own: Option<&'name str>) -> Option<&'name str> {
-    match component {
-        Some(Component::Process { replica: Some(_), .. }) => own.or(label),
-        _ => label.or(own),
-    }
+    if component.is_some_and(Component::is_copy) { own.or(label) } else { label.or(own) }
 }
 
 pub(crate) fn workload(machine: &ServiceIdentity, component: Option<&Component>, container: Option<&str>, release: Option<&str>) -> ServiceIdentity {

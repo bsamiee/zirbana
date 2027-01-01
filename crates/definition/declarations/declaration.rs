@@ -94,7 +94,6 @@ pub(crate) enum Content {
     Json(Value),
     List(Vec<Self>),
     Map(BTreeMap<String, Self>),
-    Tagged(&'static str, Box<Self>),
     Join(Vec<Self>),
     Address(String, Option<&'static Location<'static>>),
     Declared(Declaration),
@@ -114,7 +113,7 @@ impl Content {
 
     fn field(&self, key: &str) -> Option<&Self> { if let Self::Map(fields) = self { fields.get(key) } else { None } }
 
-    pub(crate) fn tagged(self, tag: &'static str) -> Self { Self::Tagged(tag, Box::new(self)) }
+    pub(crate) fn tagged(self, tag: &str) -> Self { Self::Map(BTreeMap::from([(tag.to_owned(), self)])) }
 
     fn declared(self) -> Self {
         match self {
@@ -144,25 +143,11 @@ impl Content {
         }
     }
 
-    fn append(self, items: impl IntoIterator<Item = Self>) -> Self {
-        match self {
-            Self::List(list) => Self::List(list.into_iter().chain(items).collect()),
-            _ => Self::Invalid("items beside a value that is no list".to_owned()),
-        }
-    }
+    fn into_items(self) -> Vec<Self> { if let Self::List(items) = self { items } else { vec![self] } }
 
     fn join(self, part: Self) -> Self {
-        match self {
-            Self::Join(parts) => Self::Join(parts.into_iter().chain([part]).collect()),
-            first => Self::Join(vec![first, part]),
-        }
-    }
-
-    fn map_tagged(self, map: impl FnOnce(Self) -> Self) -> Self {
-        match self {
-            Self::Tagged(tag, content) => map(*content).tagged(tag),
-            other => map(other),
-        }
+        let parts = if let Self::Join(parts) = self { parts } else { vec![self] };
+        Self::Join(parts.into_iter().chain([part]).collect())
     }
 }
 
@@ -171,13 +156,7 @@ impl Default for Content {
 }
 
 impl From<Value> for Content {
-    fn from(data: Value) -> Self {
-        match data {
-            Value::Array(items) => Self::List(items.into_iter().map(Self::from).collect()),
-            Value::Object(fields) => Self::Map(fields.into_iter().map(|(name, field)| (name, field.into())).collect()),
-            scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Self::Json(scalar),
-        }
-    }
+    fn from(data: Value) -> Self { Self::Json(data) }
 }
 
 impl From<f64> for Content {
@@ -215,17 +194,15 @@ impl<Mark> Body<Mark> {
         })
     }
 
-    pub(crate) fn child(&self, kind: &str, name: &str) -> Body<Named> { Body::of(Content::Address(format!("{}/{kind}:{name}", self.address()), None)) }
+    pub(crate) fn child(&self, kind: &str, name: &str) -> Body { Body::of(Content::Address(format!("{}/{kind}:{name}", self.address()), None)) }
 
-    pub(crate) fn only_child(&self, field: &str, kind: &str, implied: &str) -> Body<Unnamed> {
-        let owner = self.address();
+    pub(crate) fn only_child(&self, field: &str, kind: &str, implied: &str) -> Body {
         let rows = self.0.declaration().and_then(|declaration| declaration.content.field(field));
-        let names = rows.into_iter().flat_map(Content::rows).map(|(name, _)| name).collect::<Vec<_>>();
-        Body::of(match names.as_slice() {
-            [] => Content::Address(format!("{owner}/{kind}:{implied}"), None),
-            [name] => Content::Address(format!("{owner}/{kind}:{name}"), None),
-            [..] => Content::Invalid(format!("{owner}, which has several {field}. Choose {}", names.join(" or "))),
-        })
+        match rows.into_iter().flat_map(Content::rows).map(|(name, _)| name).collect::<Vec<_>>().as_slice() {
+            [] => self.child(kind, implied),
+            [name] => self.child(kind, name),
+            names => Body::of(Content::Invalid(format!("{}, which has several {field}. Choose {}", self.address(), names.join(" or ")))),
+        }
     }
 
     pub(crate) fn set(self, key: &str, value: impl Into<Content>) -> Self { self.update(key, |_| value.into()) }
@@ -237,7 +214,8 @@ impl<Mark> Body<Mark> {
 
     pub(crate) fn with_items<Item, Form>(self, key: &str, items: impl Elements<Item, Form>) -> Self
     where Content: From<Item> {
-        self.update(key, |list| list.unwrap_or(const { Content::List(Vec::new()) }).append(items.into_items().into_iter().map(Content::from)))
+        let items = items.into_items().into_iter().map(Content::from);
+        self.update(key, |list| Content::List(list.into_iter().flat_map(Content::into_items).chain(items).collect()))
     }
 
     pub(crate) fn with_row<Place>(self, key: &str, name: impl Into<String>, value: impl Into<Place>) -> Self
@@ -287,9 +265,22 @@ impl<Mark> From<Body<Mark>> for Content {
 // --- [MACROS]
 
 macro_rules! types {
+    (@address $name:ident [$($mark:tt)*]) => {};
+    (@address $name:ident [$($mark:tt)*] fixed) => {
+        impl $($mark)* $name $($mark)* {
+            /// Address in a definition, as commands, plans and records name it.
+            pub fn address(&self) -> String { self.0.address() }
+        }
+    };
+    (@address $name:ident [$($mark:tt)*] requested) => {
+        impl $($mark)* $name $($mark)* {
+            /// Address in a definition, or why no single one belongs to this handle. A request without a name has one within an app, as in `api.select(&db).address()`.
+            pub fn address(&self) -> ::std::io::Result<String> { self.0.requested_address() }
+        }
+    };
     ($(
         $(#[$attribute:meta])*
-        $name:ident $(: $empty:ident)? $(<$mark:ident = $default:ty>)? $(by $builder:ident)? $(from $($source:ty $(as $role:ty)? $(=> $tag:literal)?),+)?;
+        $name:ident $(: $empty:ident)? $(<$mark:ident = $default:ty>)? $(by $builder:ident)? $(at $address:ident)? $(from $($source:ty $(as $role:ty)? $(=> $tag:literal)?),+)?;
     )+) => {$(
         $(#[$attribute])*
         $(#[doc = concat!("What [`", stringify!($builder), "`] declares.")])?
@@ -300,6 +291,8 @@ macro_rules! types {
         $(impl $name {
             pub fn new() -> Self { <Self as $empty>::default() }
         })?
+
+        $crate::declaration::types! { @address $name [$(<$mark>)?] $($address)? }
 
         impl $(<$mark>)? $name $(<$mark>)? {
             /// The JSON of this value, as a command of the engine takes it, or everything it refuses.
@@ -320,7 +313,7 @@ macro_rules! types {
             }
 
             impl From<&$source> for $name {
-                fn from(source: &$source) -> Self { Self($crate::declaration::Body::of($crate::declaration::Content::from($(<$role>::from)?(source))$(.tagged($tag))?)) }
+                fn from(source: &$source) -> Self { Self($crate::declaration::Body::of($crate::declaration::Content::from($(<$role>::sole)?(source))$(.tagged($tag))?)) }
             }
         )+)?
     )+};
@@ -345,6 +338,13 @@ macro_rules! words {
 }
 
 macro_rules! parts {
+    ($owner:ty: $part:ident by $kind:literal in $($name:ty),+) => {$(
+        impl $crate::declaration::Selection<$owner> for $name {
+            type Selected = $part;
+
+            fn select(&self, owner: &$owner) -> $part { $part(owner.0.child($kind, self)) }
+        }
+    )+};
     ($owner:ident: $($part:ty),+) => {$(
         impl $crate::declaration::Selection<$owner> for $part {
             type Selected = Self;
@@ -374,10 +374,6 @@ impl Secrecy for Unnamed {
 }
 
 impl Admitted<Self> for Unnamed {}
-
-/// Has a name of its own, as `queue("letters")` has. Several apps can use it.
-#[derive(Debug, Clone, Copy)]
-pub struct Named;
 
 /// Belongs to another environment, as what [`granted`](crate::granted) returns does. `Postgres<Granted>` has the outputs of a `Postgres`, and nothing here changes it.
 #[derive(Debug, Clone, Copy)]
@@ -464,14 +460,10 @@ impl<Level> Tree<Level> {
 
 impl<Level: Secrecy> Tree<Level> {
     /// Put an item at the end of an array.
-    pub fn item<Item: Secrecy>(self, item: impl Into<Tree<Item>>) -> Tree<Level::With<Item>> {
-        Tree(Body::of(Content::from(self).map_tagged(|items| items.append([Into::<Tree<Item>>::into(item).into()]))))
-    }
+    pub fn item<Item: Secrecy>(self, item: impl Into<Tree<Item>>) -> Tree<Level::With<Item>> { Tree(Body::of(self.0.0).with_items::<Tree<Item>, Tree<Item>>("array", item)) }
 
     /// Put a field into an object.
-    pub fn field<Field: Secrecy>(self, name: &str, field: impl Into<Tree<Field>>) -> Tree<Level::With<Field>> {
-        Tree(Body::of(Content::from(self).map_tagged(|fields| fields.update(name, |_| Into::<Tree<Field>>::into(field).into()))))
-    }
+    pub fn field<Field: Secrecy>(self, name: &str, field: impl Into<Tree<Field>>) -> Tree<Level::With<Field>> { Tree(Body::of(self.0.0).with_row::<Tree<Field>>("object", name, field)) }
 }
 
 impl<Own: Operand<Level = Level>, Level: Secrecy> From<Own> for Tree<Level> {
@@ -514,14 +506,8 @@ macro_rules! tree {
     (@array ($array:expr)) => {
         $array
     };
-    (@array ($array:expr) null $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($array.item($crate::tree!(null))) $($($rest)*)?)
-    };
-    (@array ($array:expr) [$($inner:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($array.item($crate::tree!([$($inner)*]))) $($($rest)*)?)
-    };
-    (@array ($array:expr) { $($inner:tt)* } $(, $($rest:tt)*)?) => {
-        $crate::tree!(@array ($array.item($crate::tree!({ $($inner)* }))) $($($rest)*)?)
+    (@array ($array:expr) $value:tt $(, $($rest:tt)*)?) => {
+        $crate::tree!(@array ($array.item($crate::tree!($value))) $($($rest)*)?)
     };
     (@array ($array:expr) $value:expr $(, $($rest:tt)*)?) => {
         $crate::tree!(@array ($array.item($value)) $($($rest)*)?)
@@ -529,14 +515,8 @@ macro_rules! tree {
     (@object ($object:expr)) => {
         $object
     };
-    (@object ($object:expr) $key:literal : null $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($object.field($key, $crate::tree!(null))) $($($rest)*)?)
-    };
-    (@object ($object:expr) $key:literal : [$($inner:tt)*] $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($object.field($key, $crate::tree!([$($inner)*]))) $($($rest)*)?)
-    };
-    (@object ($object:expr) $key:literal : { $($inner:tt)* } $(, $($rest:tt)*)?) => {
-        $crate::tree!(@object ($object.field($key, $crate::tree!({ $($inner)* }))) $($($rest)*)?)
+    (@object ($object:expr) $key:literal : $value:tt $(, $($rest:tt)*)?) => {
+        $crate::tree!(@object ($object.field($key, $crate::tree!($value))) $($($rest)*)?)
     };
     (@object ($object:expr) $key:literal : $value:expr $(, $($rest:tt)*)?) => {
         $crate::tree!(@object ($object.field($key, $value)) $($($rest)*)?)
@@ -556,7 +536,7 @@ macro_rules! tree {
 }
 
 impl<Text: Into<String>> Naming for Text {
-    type Form = Named;
+    type Form = ();
     type Secrecy = Private;
 
     fn into_name(self) -> Option<String> { Some(self.into()) }

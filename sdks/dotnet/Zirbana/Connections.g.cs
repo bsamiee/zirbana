@@ -30,16 +30,16 @@ public sealed record RelationalDatabaseConnection(
     public Secret ReadConnectionString => PostgresKeywords.Direct(ReadUrl, Tls);
 
     public static RelationalDatabaseConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "HOST")),
-        variables.Port(Variables.Part(name, "PORT")),
-        variables.Text(Variables.Part(name, "USER")),
-        variables.Secret(Variables.Part(name, "PASSWORD")),
-        variables.Text(Variables.Part(name, "DATABASE")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Secret(Variables.Part(name, "POOL_URL")),
-        variables.Secret(Variables.Part(name, "READ_URL")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.OptionalText(Variables.Part(name, "AUTHORITY")));
+        variables.Text($"{name}_HOST"),
+        variables.Port($"{name}_PORT"),
+        variables.Text($"{name}_USER"),
+        variables.Secret($"{name}_PASSWORD"),
+        variables.Text($"{name}_DATABASE"),
+        variables.Secret($"{name}_URL"),
+        variables.Secret($"{name}_POOL_URL"),
+        variables.Secret($"{name}_READ_URL"),
+        variables.Flag($"{name}_TLS"),
+        variables.OptionalText($"{name}_AUTHORITY"));
 }
 
 /// <summary>Bucket behind the S3 API.</summary>
@@ -58,15 +58,15 @@ public sealed record ObjectStorageConnection(
     string RequestChecksumCalculation)
 {
     public static ObjectStorageConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "ENDPOINT")),
-        variables.Text(Variables.Part(name, "REGION")),
-        variables.Text(Variables.Part(name, "BUCKET")),
-        variables.Text(Variables.Part(name, "ACCESS_KEY_ID")),
-        variables.Secret(Variables.Part(name, "SECRET_ACCESS_KEY")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.OptionalText(Variables.Part(name, "AUTHORITY")),
-        variables.Flag(Variables.Part(name, "FORCE_PATH_STYLE")),
-        variables.Text(Variables.Part(name, "REQUEST_CHECKSUM_CALCULATION")));
+        variables.Text($"{name}_ENDPOINT"),
+        variables.Text($"{name}_REGION"),
+        variables.Text($"{name}_BUCKET"),
+        variables.Text($"{name}_ACCESS_KEY_ID"),
+        variables.Secret($"{name}_SECRET_ACCESS_KEY"),
+        variables.Flag($"{name}_TLS"),
+        variables.OptionalText($"{name}_AUTHORITY"),
+        variables.Flag($"{name}_FORCE_PATH_STYLE"),
+        variables.Text($"{name}_REQUEST_CHECKSUM_CALCULATION"));
 }
 
 /// <summary>Keys and channels of a cache, which can evict them.</summary>
@@ -84,14 +84,14 @@ public sealed record CacheConnection(
     string? Authority)
 {
     public static CacheConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "HOST")),
-        variables.Port(Variables.Part(name, "PORT")),
-        variables.Text(Variables.Part(name, "USER")),
-        variables.Secret(Variables.Part(name, "PASSWORD")),
-        variables.Text(Variables.Part(name, "PREFIX")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.OptionalText(Variables.Part(name, "AUTHORITY")));
+        variables.Text($"{name}_HOST"),
+        variables.Port($"{name}_PORT"),
+        variables.Text($"{name}_USER"),
+        variables.Secret($"{name}_PASSWORD"),
+        variables.Text($"{name}_PREFIX"),
+        variables.Secret($"{name}_URL"),
+        variables.Flag($"{name}_TLS"),
+        variables.OptionalText($"{name}_AUTHORITY"));
 }
 
 /// <summary>Keys and channels that stay until they are deleted or expire.</summary>
@@ -109,14 +109,14 @@ public sealed record KeyValueConnection(
     string? Authority)
 {
     public static KeyValueConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "HOST")),
-        variables.Port(Variables.Part(name, "PORT")),
-        variables.Text(Variables.Part(name, "USER")),
-        variables.Secret(Variables.Part(name, "PASSWORD")),
-        variables.Text(Variables.Part(name, "PREFIX")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.OptionalText(Variables.Part(name, "AUTHORITY")));
+        variables.Text($"{name}_HOST"),
+        variables.Port($"{name}_PORT"),
+        variables.Text($"{name}_USER"),
+        variables.Secret($"{name}_PASSWORD"),
+        variables.Text($"{name}_PREFIX"),
+        variables.Secret($"{name}_URL"),
+        variables.Flag($"{name}_TLS"),
+        variables.OptionalText($"{name}_AUTHORITY"));
 }
 
 /// <summary>Queue of this app alone, which sends and receives.</summary>
@@ -136,11 +136,11 @@ public sealed record QueueConnection(
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static QueueConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "STORE")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Secret(Variables.Part(name, "POOL_URL")),
-        variables.Text(Variables.Part(name, "NAME")),
-        variables.Flag(Variables.Part(name, "TLS")));
+        variables.Text($"{name}_STORE"),
+        variables.Secret($"{name}_URL"),
+        variables.Secret($"{name}_POOL_URL"),
+        variables.Text($"{name}_NAME"),
+        variables.Flag($"{name}_TLS"));
 }
 
 /// <summary>Queue this app sends to and another app receives from.</summary>
@@ -160,11 +160,11 @@ public sealed record QueueSenderConnection(
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static QueueSenderConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "STORE")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Secret(Variables.Part(name, "POOL_URL")),
-        variables.Text(Variables.Part(name, "NAME")),
-        variables.Flag(Variables.Part(name, "TLS")));
+        variables.Text($"{name}_STORE"),
+        variables.Secret($"{name}_URL"),
+        variables.Secret($"{name}_POOL_URL"),
+        variables.Text($"{name}_NAME"),
+        variables.Flag($"{name}_TLS"));
 }
 
 /// <summary>Queue this app receives from.</summary>
@@ -184,11 +184,11 @@ public sealed record QueueReceiverConnection(
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static QueueReceiverConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "STORE")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Secret(Variables.Part(name, "POOL_URL")),
-        variables.Text(Variables.Part(name, "NAME")),
-        variables.Flag(Variables.Part(name, "TLS")));
+        variables.Text($"{name}_STORE"),
+        variables.Secret($"{name}_URL"),
+        variables.Secret($"{name}_POOL_URL"),
+        variables.Text($"{name}_NAME"),
+        variables.Flag($"{name}_TLS"));
 }
 
 /// <summary>Event stream this app publishes and subscribes to.</summary>
@@ -210,12 +210,12 @@ public sealed record StreamConnection(
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static StreamConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "STORE")),
-        variables.Secret(Variables.Part(name, "URL")),
-        variables.Secret(Variables.Part(name, "POOL_URL")),
-        variables.Text(Variables.Part(name, "NAME")),
-        variables.Text(Variables.Part(name, "APP")),
-        variables.Flag(Variables.Part(name, "TLS")));
+        variables.Text($"{name}_STORE"),
+        variables.Secret($"{name}_URL"),
+        variables.Secret($"{name}_POOL_URL"),
+        variables.Text($"{name}_NAME"),
+        variables.Text($"{name}_APP"),
+        variables.Flag($"{name}_TLS"));
 }
 
 /// <summary>Identity provider whose tokens this app verifies.</summary>
@@ -229,11 +229,11 @@ public sealed record IdentityConnection(
     bool Tls)
 {
     public static IdentityConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "ISSUER")),
-        variables.Text(Variables.Part(name, "DISCOVERY_URL")),
-        variables.Text(Variables.Part(name, "JWKS_URL")),
-        variables.Text(Variables.Part(name, "AUDIENCE")),
-        variables.Flag(Variables.Part(name, "TLS")));
+        variables.Text($"{name}_ISSUER"),
+        variables.Text($"{name}_DISCOVERY_URL"),
+        variables.Text($"{name}_JWKS_URL"),
+        variables.Text($"{name}_AUDIENCE"),
+        variables.Flag($"{name}_TLS"));
 }
 
 /// <summary>Identity provider that signs users in to this app, which holds no secret.</summary>
@@ -249,13 +249,13 @@ public sealed record IdentityPublicClientConnection(
     string Callback)
 {
     public static IdentityPublicClientConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "ISSUER")),
-        variables.Text(Variables.Part(name, "DISCOVERY_URL")),
-        variables.Text(Variables.Part(name, "JWKS_URL")),
-        variables.Text(Variables.Part(name, "AUDIENCE")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.Text(Variables.Part(name, "CLIENT_ID")),
-        variables.Text(Variables.Part(name, "CALLBACK")));
+        variables.Text($"{name}_ISSUER"),
+        variables.Text($"{name}_DISCOVERY_URL"),
+        variables.Text($"{name}_JWKS_URL"),
+        variables.Text($"{name}_AUDIENCE"),
+        variables.Flag($"{name}_TLS"),
+        variables.Text($"{name}_CLIENT_ID"),
+        variables.Text($"{name}_CALLBACK"));
 }
 
 /// <summary>Identity provider that signs users in to this app.</summary>
@@ -274,15 +274,15 @@ public sealed record IdentityConfidentialClientConnection(
     string Scopes)
 {
     public static IdentityConfidentialClientConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "ISSUER")),
-        variables.Text(Variables.Part(name, "DISCOVERY_URL")),
-        variables.Text(Variables.Part(name, "JWKS_URL")),
-        variables.Text(Variables.Part(name, "AUDIENCE")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.Text(Variables.Part(name, "CLIENT_ID")),
-        variables.Secret(Variables.Part(name, "CLIENT_SECRET")),
-        variables.Text(Variables.Part(name, "CALLBACK")),
-        variables.Text(Variables.Part(name, "SCOPES")));
+        variables.Text($"{name}_ISSUER"),
+        variables.Text($"{name}_DISCOVERY_URL"),
+        variables.Text($"{name}_JWKS_URL"),
+        variables.Text($"{name}_AUDIENCE"),
+        variables.Flag($"{name}_TLS"),
+        variables.Text($"{name}_CLIENT_ID"),
+        variables.Secret($"{name}_CLIENT_SECRET"),
+        variables.Text($"{name}_CALLBACK"),
+        variables.Text($"{name}_SCOPES"));
 }
 
 /// <summary>Process of another app.</summary>
@@ -296,11 +296,11 @@ public sealed record ProcessConnection(
     string? Authority) : IProcessConnection
 {
     public static ProcessConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "HOST")),
-        variables.Port(Variables.Part(name, "PORT")),
-        variables.Text(Variables.Part(name, "URL")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.OptionalText(Variables.Part(name, "AUTHORITY")));
+        variables.Text($"{name}_HOST"),
+        variables.Port($"{name}_PORT"),
+        variables.Text($"{name}_URL"),
+        variables.Flag($"{name}_TLS"),
+        variables.OptionalText($"{name}_AUTHORITY"));
 }
 
 /// <summary>Process of an app that runs for a test.</summary>
@@ -316,10 +316,10 @@ public sealed record EndpointConnection(
     string PublicUrl) : IProcessConnection
 {
     public static EndpointConnection Read(Variables variables, string name) => new(
-        variables.Text(Variables.Part(name, "HOST")),
-        variables.Port(Variables.Part(name, "PORT")),
-        variables.Text(Variables.Part(name, "URL")),
-        variables.Flag(Variables.Part(name, "TLS")),
-        variables.OptionalText(Variables.Part(name, "AUTHORITY")),
-        variables.Text(Variables.Part(name, "PUBLIC_URL")));
+        variables.Text($"{name}_HOST"),
+        variables.Port($"{name}_PORT"),
+        variables.Text($"{name}_URL"),
+        variables.Flag($"{name}_TLS"),
+        variables.OptionalText($"{name}_AUTHORITY"),
+        variables.Text($"{name}_PUBLIC_URL"));
 }

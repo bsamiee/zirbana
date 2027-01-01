@@ -8,7 +8,7 @@ use reqwest::{Client, header::USER_AGENT};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
-use zirbana_certificates::acme::{Account, AccountKey, Basis, CertificateId, Order, Progress, RequestError};
+use zirbana_certificates::acme::{Account, AccountKey, Basis, CertificateId, Order, Problem, Progress, RequestError};
 use zirbana_certificates::{Certificate, Domain, ExternalAccountKey, PrivateKey, SubjectName};
 use zirbana_docker_tests::{Service, docker, image, unique_name};
 use zirbana_faults::cancel_after;
@@ -100,6 +100,8 @@ fn names<Name: Ord + FromStr<Err: Error + 'static>>(names: &[&str]) -> Result<NE
     NEBTreeSet::try_from_set(names).ok_or_else(|| "no names".into())
 }
 
+fn refused(problem: &Problem) -> BTreeSet<String> { problem.subproblems.iter().filter_map(|part| Some(part.identifier.as_ref()?.authorized(false).to_string())).collect() }
+
 fn request(domains: &[&str]) -> Result<Order, Box<dyn Error>> { Ok(Order { names: names(domains)?, .. }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -167,7 +169,7 @@ async fn an_order_that_cannot_succeed_ends_with_the_names_its_authority_refuses(
     let mut orders = nev![request(&["example.test", "late.example.test"])?];
     for turn in ["the proof of one name never came", "an ended order says so again"] {
         let ended = obtain(&account, &key, &mut orders, &publish).await?;
-        assert_matches!(&ended, Progress::Ended(error @ RequestError::Refused { names, .. }) if names.keys().eq([&late]) && error.kind() == ErrorKind::InvalidInput, "{turn}");
+        assert_matches!(&ended, Progress::Ended(error @ RequestError::Refused { problem, .. }) if refused(problem) == BTreeSet::from([late.to_string()]) && error.kind() == ErrorKind::InvalidInput, "{turn}");
     }
 
     let advance = async |order: &Order| account.advance(order, &key, WITHIN).await;
@@ -176,7 +178,7 @@ async fn an_order_that_cannot_succeed_ends_with_the_names_its_authority_refuses(
     let forgotten = advance(&Order { url: Some(format!("{address}/0")), ..placed.clone() }).await?;
     assert_matches!(&forgotten, Progress::Ended(error) if error.kind() == ErrorKind::NotFound);
     let forbidden = advance(&request(&["example.test", "blocked-domain.example"])?).await;
-    assert_matches!(&forbidden, Err(error @ RequestError::Refused { names, .. }) if names.keys().map(Domain::to_string).eq(["blocked-domain.example"]) && error.kind() == ErrorKind::InvalidInput);
+    assert_matches!(&forbidden, Err(error @ RequestError::Refused { problem, .. }) if refused(problem) == BTreeSet::from(["blocked-domain.example".to_owned()]) && error.kind() == ErrorKind::InvalidInput);
     Ok(())
 }
 
@@ -186,13 +188,13 @@ async fn a_renewal_replaces_its_predecessor_once_and_is_due_when_the_authority_s
     let account = authority.register(&AccountKey::generate()?, None).await?;
     let request = Order { profile: Some("shortlived".to_owned()), ..request(&["example.test"])? };
     let former = authority.issue(&account, &mut nev![request.clone()]).await?;
-    let renewal = account.renewal(&former).await;
+    let renewal = account.renewal(&former, None).await;
     assert_eq!(renewal.basis, Basis::Window { explanation: None });
     assert!(Timestamp::now() < renewal.at && former.validity.contains(&renewal.at), "{renewal:?} within {:?}", former.validity);
 
     let window = json!({ "suggestedWindow": { "start": "2026-01-01T00:00:00Z", "end": "2026-01-02T00:00:00Z" } }).to_string();
     authority.post(format!("{}/set-renewal-info/", authority.management), &json!({ "Certificate": former.chain, "ARIResponse": window })).await?;
-    assert!(account.renewal(&former).await.at < Timestamp::now(), "a window that passed makes the renewal due");
+    assert!(account.renewal(&former, Some(&renewal)).await.at < Timestamp::now(), "a window that passed makes the renewal due");
 
     let renewing = Order { replaces: Some(CertificateId::try_from(&former)?), ..request };
     let [mut first, mut second] = [nev![renewing.clone()], nev![renewing]];

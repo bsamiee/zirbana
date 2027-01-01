@@ -11,7 +11,7 @@ use zirbana_compute::Compute;
 use zirbana_compute::addresses::AddressFamily;
 use zirbana_compute::hardware::DiskKind;
 use zirbana_compute::machines::{self, BootDisk, MachineOrder, azure::Image, azure::Interface};
-use zirbana_compute::offers::{Catalog, CurrentDisk, DiskOrder, Offering, Order};
+use zirbana_compute::offers::{Catalog, CurrentDisk, DiskOrder, Order};
 use zirbana_costs::Partial;
 use zirbana_costs::prices::{Charge, Price};
 use zirbana_costs::rates::Period::{self, Hour, Month};
@@ -118,7 +118,7 @@ fn list_aws(objects: &mut Objects) {
 }
 
 fn list_azure(objects: &mut Objects) {
-    let stored: [(&str, &str, &str, &[(f64, f64)]); 15] = [
+    let stored: [(&str, &str, &str, &[(f64, f64)]); _] = [
         ("Premium SSD Managed Disks", "P6 LRS Disk", "1/Month", &[(0.0, 11.2272)]),
         ("Premium SSD Managed Disks", "P6 ZRS Disk", "1/Month", &[(0.0, 16.8408)]),
         ("Premium SSD Managed Disks", "P10 LRS Disk", "1/Month", &[(0.0, 21.68)]),
@@ -136,7 +136,8 @@ fn list_azure(objects: &mut Objects) {
         ("Standard HDD Managed Disks", "ZRS Snapshots", "1 GB/Month", &[(0.0, 0.05)]),
     ];
     for (product, meter, unit, tiers) in stored {
-        objects.publish_meter(&json!({ "serviceName": "Storage", "armRegionName": "westeurope", "productName": product, "meterName": meter }), unit, tiers);
+        let sku = meter.split(' ').take(2).collect::<Vec<_>>().join(" ");
+        objects.publish_meter(&json!({ "serviceName": "Storage", "armRegionName": "westeurope", "productName": product, "meterName": meter, "skuName": sku }), unit, tiers);
     }
     for (product, kind, price) in [("IP Addresses", "Standard", 0.005), ("IP Addresses", "Basic", 0.0036), ("Public IP Prefix", "Standard", 0.006)] {
         let meter = json!({ "serviceName": "Virtual Network", "armRegionName": "westeurope", "productName": product, "meterName": format!("{kind} IPv4 Static Public IP") });
@@ -347,29 +348,27 @@ fn a_server_costs_what_comes_with_it_and_takes_from_the_quotas_of_its_family(
     #[case(default(0))] gaps: usize,
 ) -> Outcome {
     online(list(provider), async |internet| {
-        let offering = account(provider, internet).await?.offering(&order, TODAY).await;
-        let limits = offering.as_ref().ok().map(|offering| &offering.limits);
+        let offer = account(provider, internet).await?.offer(&order, TODAY).await;
+        let limits = offer.as_ref().ok().map(|offer| &offer.limits);
         let reserved = limits.iter().flat_map(|limits| &limits.items).flat_map(|quota| &quota.reservations).map(|slots| slots.available).collect::<Vec<_>>();
-        assert_eq!((reserved.as_slice(), limits.map_or(0, |limits| limits.gaps.len())), (free_slots, gaps), "a reservation holds resources, and no machine: {offering:?}");
-        assert_answer(offering.map(|offering| (offering.offer.estimate, offering.limits)), price, quotas)
+        assert_eq!((reserved.as_slice(), limits.map_or(0, |limits| limits.gaps.len())), (free_slots, gaps), "a reservation holds resources, and no machine: {offer:?}");
+        assert_answer(offer.map(|offer| (offer.estimate, offer.limits)), price, quotas)
     })
 }
 
 #[rstest]
-fn an_offering_says_what_it_could_not_read(#[values(Provider::Aws, Provider::Azure, Provider::Digitalocean, Provider::Google)] provider: Provider) -> Outcome {
-    let order = match provider {
-        Provider::Aws => ec2("ami-linux", Some("subnet-1")),
-        Provider::Azure => virtual_machine("Standard_D2s_v6", ubuntu("24.04.1-sold"), 64, Some("Premium_LRS")),
-        Provider::Google => google::server("e2-standard-2"),
-        _ => droplet("s-1vcpu-1gb"),
-    };
+#[case::ec2(Provider::Aws, ec2("ami-linux", Some("subnet-1")))]
+#[case::azure(Provider::Azure, virtual_machine("Standard_D2s_v6", ubuntu("24.04.1-sold"), 64, Some("Premium_LRS")))]
+#[case::digitalocean(Provider::Digitalocean, droplet("s-1vcpu-1gb"))]
+#[case::google(Provider::Google, google::server("e2-standard-2"))]
+fn an_offer_says_what_it_could_not_read(#[case] provider: Provider, #[case] order: MachineOrder) -> Outcome {
     online(list(provider), async |internet| {
-        let read = async || Outcome::Ok(account(provider, internet).await?.offering(&order, TODAY).await?);
+        let read = async || Outcome::Ok(account(provider, internet).await?.offer(&order, TODAY).await?);
         let whole = read().await?;
         let reading = internet.sweep(async |line| {
-            if let Ok(Offering { offer, limits }) = line.during(read()).await {
-                let is_said = !(offer.estimate.is_read() && offer.gaps.is_empty() && limits.is_read());
-                assert!(is_said || (&offer, &limits) == (&whole.offer, &whole.limits), "{line} goes unsaid: {offer}, {limits}");
+            if let Ok(offer) = line.during(read()).await {
+                let is_said = !(offer.is_read() && offer.gaps.is_empty());
+                assert!(is_said || offer == whole, "{line} goes unsaid: {offer}");
             }
             Ok(())
         });

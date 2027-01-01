@@ -86,9 +86,7 @@ impl Manager {
         const ACTIVE: &str = "
             ! systemctl is-active --quiet firewalld.service 2>/dev/null || { echo firewalld; exit; }
             test ! -x /usr/sbin/ufw || ! grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf || echo ufw";
-        let printed = machine.text(shell(ACTIVE)).await?;
-        let active = Some(printed.trim()).filter(|name| !name.is_empty()).map(str::parse).transpose();
-        active.map_err(|_| machine.malformed("active firewall manager", None))
+        machine.parse("active firewall manager", shell(ACTIVE), |name| Some(name.trim_ascii()).filter(|name| !name.is_empty()).map(str::parse).transpose().ok()).await
     }
 
     pub const fn disabling(self) -> &'static str {

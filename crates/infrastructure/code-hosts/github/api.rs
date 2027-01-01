@@ -37,13 +37,12 @@ fn following(response: &Response) -> Result<Option<String>, ProviderError> {
 
 fn refusal(response: &Response) -> Answer {
     let number = |name: &str| response.headers.get(name)?.to_str().ok()?.parse::<i64>().ok();
-    let spent = || number("x-ratelimit-remaining").filter(|left| *left == 0).and_then(|_| Timestamp::from_second(number("x-ratelimit-reset")?).ok());
-    let reset = || spent().map(|reset| Duration::try_from(reset.duration_since(Timestamp::now())).unwrap_or_default());
+    let reset = || number("x-ratelimit-remaining").filter(|left| *left == 0).and_then(|_| Timestamp::from_second(number("x-ratelimit-reset")?).ok());
     let refusal = response.answer();
-    let is_limit = refusal.status == Status::Throttled || refusal.status == Status::Forbidden && exceeds_secondary_limit(response);
-    let after = refusal.after.or_else(reset).or(is_limit.then_some(UNNAMED_PAUSE));
+    let after = refusal.after.or_else(|| Some(Duration::try_from(reset()?.duration_since(Timestamp::now())).unwrap_or_default()));
     match refusal.status {
-        Status::Forbidden | Status::Throttled if after.is_some() => Answer { status: Status::Throttled, after, ..refusal },
+        Status::Forbidden if after.is_none() && !exceeds_secondary_limit(response) => refusal,
+        Status::Forbidden | Status::Throttled => Answer { status: Status::Throttled, after: after.or(Some(UNNAMED_PAUSE)), ..refusal },
         _ => refusal,
     }
 }

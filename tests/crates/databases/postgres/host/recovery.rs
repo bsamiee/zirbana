@@ -116,7 +116,7 @@ fn quoted(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
 
 async fn archived(server: &Instance<'_>, database: &str) -> Result<Vec<u8>, PostgresError> {
     let mut archive = Vec::new();
-    Box::pin(server.dump(database, &mut archive)).await.map(|_| archive)
+    Box::pin(server.dump(database, &mut archive, drop)).await.map(|_| archive)
 }
 
 async fn interrupted_as<T>(
@@ -184,7 +184,7 @@ async fn a_copy_of_a_busy_database_has_its_contents_and_a_changed_character_is_f
     };
     tokio::select! {
         stopped = drawing => return Err(stopped.into()),
-        captured = Box::pin(direct.dump(&source.name, &mut archive)) => drop(captured?),
+        captured = Box::pin(direct.dump(&source.name, &mut archive, drop)) => drop(captured?),
     }
     let target = format!("{}_copy", source.name);
     let restored = Box::pin(direct.recover(Cursor::new(archive), &target)).await?;
@@ -221,7 +221,7 @@ async fn a_recovery_cut_at_any_step_names_no_partial_database_and_its_repeat_sta
         assert_eq!(&stock.holdings(&target).await? ^ &expected, BTreeSet::new(), "after its repeat, {point}");
         Ok::<_, Box<dyn Error>>(stock.removed(&target).await?)
     });
-    swept.await.map_err(|broken| broken.to_string())?;
+    swept.await?;
     assert_eq!(&stock.holdings(tag).await? ^ &before, BTreeSet::new(), "after every cut");
     Ok(stock.removed(tag).await?)
 }
@@ -270,7 +270,7 @@ async fn a_restoration_cut_at_any_step_of_its_exchange_leaves_one_of_both_databa
         }
         Ok::<_, Box<dyn Error>>(shared.administer(format!("DROP ROLE {serving}")).await?)
     });
-    Ok(swept.await.map_err(|broken| broken.to_string())?)
+    Ok(swept.await?)
 }
 
 // --- [REFUSALS]
@@ -283,7 +283,7 @@ async fn nothing_reaches_a_cluster_that_is_not_the_recorded_one() -> Result<(), 
     let (actual, recorded) = (restoration.system, restoration.system ^ 1);
     let server = direct.container().server(Server { system: Some(recorded), ..*direct });
     let misplaced = async |connection: &mut PgConnection| Ok(sqlx::raw_sql("CREATE TABLE misplaced (id int)").execute(connection).await.map(drop)?);
-    let outcomes = [server.with_cluster(&live.name, misplaced).await, restoration.admit(&server).await, Restoration { system: recorded, ..restoration }.undo(&direct).await];
+    let outcomes = [server.with_cluster(&live.name, misplaced).await, restoration.admit(&server).await.map(drop), Restoration { system: recorded, ..restoration }.undo(&direct).await];
     for outcome in outcomes {
         assert_matches!(outcome, Err(PostgresError::ClusterMismatch { expected, found }) if (expected, found) == (recorded, actual));
     }
@@ -310,7 +310,7 @@ async fn a_refused_change_leaves_every_name_and_what_it_holds() -> Result<(), Bo
         let before = stock.holdings(tag).await?;
         let answer = match target {
             Some(target) => stock.recover(&target).await.map(drop),
-            None => Restoration::of(&stock.direct(), source).await?.admit(&stock.direct()).await,
+            None => Restoration::of(&stock.direct(), source).await?.admit(&stock.direct()).await.map(drop),
         };
         assert_matches!(answer, Err(PostgresError::Refused { .. }), "{obstacle}");
         assert_eq!(&stock.holdings(tag).await? ^ &before, BTreeSet::new(), "{obstacle}");
@@ -368,7 +368,7 @@ async fn a_database_with_pg_cron_waits_for_its_other_name_for_room_and_once_for_
     own.execute("postgres", &["DROP DATABASE contrib_regression"]).await?;
     server.reload(&own.configured(&full)).await?;
     assert_matches!(recovering().await, Err(PostgresError::Refused { .. }), "WAL has no room beside a copy");
-    assert_matches!(Box::pin(server.dump("shop", &mut Vec::new())).await, Err(PostgresError::Refused { .. }), "WAL has no room beside an archive");
+    assert_matches!(Box::pin(server.dump("shop", &mut Vec::new(), drop)).await, Err(PostgresError::Refused { .. }), "WAL has no room beside an archive");
     server.reload(&own.configured(&settings)).await?;
     let restored = recovering().await?;
     assert_eq!((restored.rows, restored.changed), (37, Vec::new()), "rows and differences");

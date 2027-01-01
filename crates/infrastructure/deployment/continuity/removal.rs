@@ -1,33 +1,33 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use jiff::Timestamp;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Kind, RecordedName};
 use zirbana_backup::{ArchiveId, Expiry, Need, Problem, Repository, RepositoryError};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_state::Scope;
 
 use super::recovery::Open;
-use super::{ArchivedData, Archives, ExclusionReason, data, lost_machine};
+use super::{ArchivedData, Archives, ExclusionReason, data};
 use crate::definition::disclosure::Withheld;
+use crate::errors::failure::report;
+use crate::host::each;
 use crate::operator::Operator;
-use crate::retirement::report::Reason;
 use crate::state::Snapshot;
-use crate::state::record::Engine;
+use crate::state::record::Instance;
 use crate::state::work::continuity::{Database, Restoration, Selector};
 use crate::state::work::duties::ArchiveFolder;
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[report(PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Removal {
-    backend: Name,
-    pub(crate) environment: Name,
+    environment: Name,
     store: Withheld<Store>,
     source: ArchivedData,
     archive: ArchiveId,
@@ -39,8 +39,8 @@ pub struct Removal {
 
 impl Removal {
     pub async fn apply(self, operator: &Operator<'_>) -> Result<Removed, DeploymentError> {
-        let Self { backend, environment, store, source, archive, .. } = &self;
-        operator.require_own(backend, environment)?;
+        operator.require_planned(&self.environment)?;
+        let Self { environment, store, source, archive, .. } = &self;
         let (run, state, command) = (operator.run, operator.state().await?, format!("backup remove {environment}"));
         let archives = Archives::at(operator, &state, store)?;
         let deletion = run.bounded(async || archives.deletion(source.folder).await).await?;
@@ -83,14 +83,12 @@ impl fmt::Display for Removal {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report]
 pub struct Removed {
     pub source: ArchivedData,
     pub archive: ArchiveId,
     pub was_absent: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub forgotten: Option<Withheld<Store>>,
+    pub forgotten: Option<Withheld<Store>> = None,
 }
 
 impl fmt::Display for Removed {
@@ -109,20 +107,11 @@ impl Operator<'_> {
     pub async fn archive_removal(&self, folder: ArchiveFolder, data: Selector, archive: &ArchiveId) -> Result<Removal, DeploymentError> {
         let state = self.state().await?;
         let (source, stores) = (&data.within(folder, &state)?, Archives::every(self, &state)?);
-        let planning = self.run.bounded(async || {
-            let mut refusals = Vec::new();
-            for archives in &stores {
-                let planning = async { archives.removal(&archives.deletion(folder).await?, &state, source, archive).await };
-                match planning.await {
-                    Ok(Some(removal)) => return Ok(removal),
-                    Ok(None) => {}
-                    Err(refusal) => refusals.push(refusal),
-                }
-            }
-            DeploymentError::all(refusals)?;
-            Err(RepositoryError::Archive { subject: source.subject.clone(), id: archive.uuid, problem: Problem::Missing }.into())
-        });
-        planning.await
+        let planning = async |archives: &Archives<'_>| archives.removal(&archives.deletion(folder).await?, &state, source, archive).await;
+        let planned = self.run.bounded(async || Ok::<_, DeploymentError>(each(&stores, self.run.parallel, planning).await)).await?;
+        let (planned, refusals): (Vec<_>, Vec<_>) = planned.into_iter().partition_result();
+        let missing = || RepositoryError::Archive { subject: source.subject.clone(), id: archive.uuid, problem: Problem::Missing }.into();
+        planned.into_iter().flatten().next().map_or_else(|| DeploymentError::all(refusals).and_then(|()| Err(missing())), Ok)
     }
 }
 
@@ -144,21 +133,20 @@ impl Archives<'_> {
             Err(unread) => (unread.id.clone(), unread.bytes, unread.hold, None),
         };
         let is_awaited = original.is_some_and(|data| {
-            let awaited = lost_machine::Awaited::of(state);
-            let is_pinned = awaited.iter().any(|(lost, awaited)| data.selects(lost) && awaited.source.archive().is_some_and(|awaited| archive.selects(&awaited.id)));
+            let is_pinned = state.awaited_archives().any(|(lost, awaited)| data.selects(lost) && awaited.source.try_as_archive_ref().is_some_and(|awaited| archive.selects(&awaited.id)));
             is_pinned || Open::<Restoration>::of(state).is_some_and(|open| open.reserves(data, archive))
         });
         let is_reserved = is_awaited || repository.is_reserved(&source.subject, &current).await?;
         let need = match (expiry, Timestamp::now()) {
             _ if is_reserved => Some("a restore or machine recovery needs it".to_owned()),
-            _ if let Some(held) = original.and_then(|data| data.protection(state)) => Some(Reason::Protected(held.clone()).to_string()),
+            _ if let Some(held) = original.and_then(|data| data.protection(state)) => Some(format!("{held} is protected. Declare it with `protect` set to `false` and apply that first")),
             (Some(Expiry::At(end)), now) if end > now => Some(Need::Until(end).to_string()),
             (_, now) => hold.filter(|hold| hold.is_active(now)).map(|hold| Need::Held(hold).to_string()),
         };
         need.map_or(Ok(()), |reason| Err(refused(source, archive, reason)))?;
         let (captured, digest) = stored.ok().map(|read| (read.captured, hex::encode(read.sha256))).unzip();
-        let (backend, environment, store) = (self.operator.document.backend.clone(), self.operator.name().clone(), self.policy.store.clone().into());
-        Ok(Some(Removal { backend, environment, store, source: source.clone(), archive: current, bytes, digest, captured }))
+        let (environment, store) = (self.operator.name().clone(), self.policy.store.clone().into());
+        Ok(Some(Removal { environment, store, source: source.clone(), archive: current, bytes, digest, captured }))
     }
 }
 
@@ -181,9 +169,8 @@ impl Selector {
         match self {
             Self::Database(Database { instance, name }) => Some((instance, name)),
             Self::Resource(owner) if owner.kind() == Kind::Bucket => state.services.home(owner).or_else(|| {
-                let request = state.current(owner)?;
-                let (instance, _) = request.dependencies.iter().find_map(|dependency| state.services.server(dependency))?;
-                Some((instance, super::borrowed(&request.work)?))
+                let on = |instance: &'state RecordedName| super::borrowed(state, instance).find(|(_, address)| *address == owner).map(|(object, _)| (&instance.0, object));
+                state.services.instances.keys().find_map(on)
             }),
             Self::Resource(_) => None,
         }
@@ -196,18 +183,15 @@ pub(super) fn server_protection<'state>(state: &'state Snapshot, instance: &Name
 }
 
 pub(super) fn databases(state: &Snapshot, instance: &RecordedName) -> BTreeSet<Database> {
-    let server = state.services.address(instance);
-    let shares = state.services.instances.get(instance).and_then(|held| held.ownership.as_deref()).into_iter().flat_map(|held| held.shares.keys()).map(String::as_str);
-    let borrowed = state.live().filter(|(_, request)| request.dependencies.contains(&server)).filter_map(|(_, request)| super::borrowed(&request.work));
-    let named = shares.chain(borrowed).map(|name| Database { instance: instance.clone(), name: name.to_owned() });
+    let named = shares(state, instance).map(|(object, _)| Database { instance: instance.clone(), name: object.to_owned() });
     named.chain([Database::key_value(instance.clone())]).collect()
 }
 
 fn owners<'state>(state: &'state Snapshot, instance: &Name, name: &str) -> impl Iterator<Item = &'state Address> {
-    let ownership = state.services.instances.get(instance).and_then(|held| held.ownership.as_deref());
-    let owned = ownership.into_iter().flat_map(move |held| {
-        let whole = matches!(held.engine, Engine::KeyValue(_));
-        held.shares.iter().filter(move |(object, _)| whole || *object == name).map(|(_, owner)| owner)
-    });
-    owned.chain(super::readers(state, instance, name))
+    let is_whole = matches!(state.services.instances.get(instance).and_then(Instance::engine), Some(ServiceEngine::KeyValue(_)));
+    shares(state, instance).filter(move |(object, _)| is_whole || *object == name).map(|(_, owner)| owner)
+}
+
+fn shares<'state>(state: &'state Snapshot, instance: &Name) -> impl Iterator<Item = (&'state str, &'state Address)> {
+    state.services.instances.get(instance).into_iter().flat_map(Instance::shares).chain(super::borrowed(state, instance))
 }

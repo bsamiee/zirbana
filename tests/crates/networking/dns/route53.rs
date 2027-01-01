@@ -1,13 +1,14 @@
 use core::assert_matches;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana_accounts::Operation;
 use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, accounts, census, online};
 use zirbana_dns::capabilities::Capacity;
-use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::{ApexTtls, Content, Zone};
+use zirbana_dns::records::{RecordSet, RecordType, Ttl};
+use zirbana_dns::zones::{Content, Zone};
 use zirbana_dns::{DnsError, RecordChange, ZoneClient};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -86,7 +87,7 @@ fn a_zone_made_by_hand_is_read_with_its_limits_and_with_what_only_route53_can_an
         let refused = zone.refusals(&[RecordChange { key: desired.key().clone(), previous: Vec::new(), desired: Some(desired) }]).await?;
         assert_matches!(refused.as_slice(), [DnsError::Unsupported { .. }], "Route 53 changes no protected set");
 
-        assert_eq!(zone.apex_ttls().await?, ApexTtls { name_servers: 172_800, start_of_authority: Some(900) });
+        assert_eq!(zone.apex_ttls().await?, BTreeMap::from([(RecordType::NS, 172_800), (RecordType::SOA, 900)]));
         let (alias, routed) = (Content::Alias { target: "d111.cloudfront.net.".to_owned() }, Content::Routed { policies: vec!["Weight".to_owned()] });
         let rows = zone.contents().await?.into_iter().map(|row| (row.observed.key, row.observed.content)).collect_vec();
         assert_eq!(rows, [(printer()?.key().clone(), Content::Set(printer()?)), ("shop.example.com. A".parse()?, alias), ("www.example.com. A".parse()?, routed)]);
@@ -103,7 +104,7 @@ fn a_change_repeats_an_octal_escape_and_puts_the_name_servers_of_the_apex_in_pla
             let previous = zone.records(Some(&BTreeSet::from([desired.key().clone()]))).await?;
             assert_eq!(zone.send(&[RecordChange { key: desired.key().clone(), previous, desired: Some(desired) }], None).await?, accepted);
         }
-        assert_eq!(zone.set_apex_ttls(ApexTtls { name_servers: 300, start_of_authority: Some(900) }).await?, accepted, "Route 53 deletes no records of the apex");
+        assert_eq!(zone.set_apex_ttls(&BTreeMap::from([(RecordType::NS, 300), (RecordType::SOA, 900)])).await?, accepted, "Route 53 deletes no records of the apex");
         Ok(())
     })
 }

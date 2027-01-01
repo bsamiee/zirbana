@@ -6,7 +6,7 @@ use oci_spec::image::Arch;
 use serde_json::json;
 use zirbana::daemon::HostDuty;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Segment};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_postgres::docker::Turn;
 use zirbana_postgres::replication::Mode;
@@ -15,27 +15,24 @@ use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_provisioning::record::Record;
 use zirbana_service_manager::liveness::{self, Start};
 use zirbana_service_manager::plan::{Action, Change, Comparison, Difference};
-use zirbana_service_manager::{Activation, ProcessState, Service, ServiceError, ServiceManager};
+use zirbana_service_manager::{ProcessState, Service, ServiceError, ServiceManager, supervision};
 use zirbana_state::records::Fingerprint;
 
-use super::Findings;
+use super::{Findings, Host};
 use crate::DeploymentError;
-use crate::changes::comparison::{Field, Reading, private_readings};
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, Reading, ResourceObservation, private_readings};
 use crate::errors::{Unsupplied, refused};
 use crate::host::each;
 use crate::host::ownership::NAMESPACE;
-use crate::machines::daemons::{ProjectServices, UnitName, manager};
-use crate::machines::hosts::{Facts, Reached};
-use crate::machines::supervisor::{self, Settings};
+use crate::machines::daemons::{ProjectServices, UnitName};
 use crate::network::connectivity::Connectivity;
 use crate::network::ingress;
+use crate::notes::Note;
 use crate::observation::duties::HostDuties;
-use crate::observation::monitoring::roles::Roles;
+use crate::observation::supervisor::{self, Settings};
 use crate::plan::Draft;
-use crate::plan::notes::Note;
 use crate::services::members::{Attendance, Attended};
-use crate::services::postgres::queues::exchange::MessageExchange;
+use crate::services::postgres::queues::MessageExchange;
 use crate::services::postgres::queues::relays::RelayHost;
 use crate::state::Snapshot;
 use crate::state::record::MemberDuty;
@@ -66,22 +63,15 @@ impl<'record> From<Option<&'record Record<Infrastructure>>> for Baseline<'record
     }
 }
 
-struct Host<'plan> {
-    draft: &'plan Draft<'plan>,
-    exchange: &'plan MessageExchange,
-    connectivity: &'plan Connectivity<'plan>,
-    id: &'plan Id<{ Kind::Machine }>,
-    reached: &'plan Reached,
-    facts: &'plan Facts,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host<'_> {
     async fn read(&self) -> Result<Findings, DeploymentError> {
-        let Self { draft, connectivity: Connectivity { placement, state, .. }, id, reached, facts, .. } = *self;
-        let (services, architecture) = (ProjectServices::new(draft, manager(reached.connection.clone().into(), &facts.home), Some(id)), &facts.machine.platform.architecture);
-        let roles = Roles::new(draft.environment, &ingress::entrances(placement, state));
+        let Self { draft, connectivity: Connectivity { placement, state, .. }, id, facts, .. } = *self;
+        let (services, architecture) = (ProjectServices::new(draft, facts.services(), Some(id)), &facts.machine.platform.architecture);
+        let entrances = ingress::entrances(placement, state);
         let instances = placement.resources.instances.iter().filter_map(|instance| instance.on(id.name())).collect::<Vec<_>>();
-        let duties = HostDuties { operator: draft, placement, state, machine: id, roles, hosted: draft.serves(placement, id.name()).then_some(instances.as_slice()) };
+        let duties = HostDuties { operator: draft, placement, state, machine: id, entrances: &entrances, hosted: draft.serves(placement, id.name()).then_some(instances.as_slice()) };
         let relay = RelayHost { exchange: self.exchange, connectivity: self.connectivity, machine: id }.relay(None).await.map(|(relay, _)| relay);
         let (assigned, observer, members) =
             tokio::join!(duties.read(relay, architecture), duties.planned_monitor(&services.manager.machine, architecture), self.members(&services.manager, architecture));
@@ -112,8 +102,7 @@ impl Host<'_> {
 
         let (service, former) = (installed.service(&release.version)?, manager.settings(&installed.service(&duty.engine)?)?);
         let plan = manager.group(&service.id.name).plan(slice::from_ref(&service)).await?;
-        let unit = Unit { settings: former.fields, enabled: service.start == Activation::Automatic, process: Activity::expected(&service) };
-        let secrets = UnitSecrets { variables: former.variables, registration: None };
+        let (unit, secrets) = Unit::of(&service, former, None);
         let baseline = Baseline { unit: Some(&unit), secrets: Some(&secrets), program: None };
         let change = plan
             .stages()
@@ -144,17 +133,17 @@ impl Host<'_> {
         let Self { draft, connectivity: Connectivity { placement, state, .. }, id, .. } = *self;
         let (duties, unread): (Vec<_>, BTreeMap<_, _>) = duties.into_iter().partition_map(|(name, duty)| duty.map_or_else(|error| Either::Right((name, error)), Either::Left));
         let includes = |address: &Address| draft.includes(&placement.selection, address);
-        let programs = services.programs(&placement.resources.daemons, includes).await?;
+        let programs = services.programs(&placement.resources.daemons, includes).await;
         let desired = programs.services.into_iter().chain(duties.into_iter().flatten()).collect::<Vec<_>>();
         let observed = services.observe(&desired).await?;
         let plan = services.planned(&desired, &observed)?;
         let duty = |name: HostDuty| Address::from(id).child(name.into());
         let owner_of = |change: &Change| {
-            let daemon = services.daemon_id(&change.service.name)?;
-            match HostDuty::try_from(daemon.name()) {
-                Ok(name) if name != HostDuty::Workloads => (!unread.contains_key(&name)).then(|| duty(name)),
-                Ok(_) | Err(_) => Some(Address::from(&daemon)).filter(|owner| includes(owner) && !programs.failures.contains_key(owner)),
-            }
+            let unit = services.unit(&change.service.name)?;
+            unit.owner(Some(id)).filter(|owner| match &unit {
+                UnitName::Duty(name) => !unread.contains_key(name),
+                UnitName::Daemon(_) | UnitName::Member(_) | UnitName::Router(_) => includes(owner) && !programs.failures.contains_key(owner),
+            })
         };
         let is_ours = |change: &&Change| match change.action {
             Action::Remove(_) => draft.is_whole(),
@@ -178,11 +167,11 @@ impl Host<'_> {
             Some((change.service.name.as_str(), status.start()?))
         });
         let processes = processes.collect::<BTreeMap<_, _>>();
-        let supervising = Settings::new(draft, placement, id).filter(|_| processes.contains_key(UnitName::from(HostDuty::Supervisor).service_name(&draft.project).as_str()));
+        let supervising = Settings::new(draft, placement, state, id).filter(|_| processes.contains_key(UnitName::from(HostDuty::Supervisor).service_name(&draft.project).as_str()));
         if let Some(settings) = supervising {
             let records = findings.settle(duty(HostDuty::Supervisor), supervisor::recorded(&services.manager.machine, &draft.project).await);
             findings.extend(records.iter().flat_map(|records| {
-                let containers = self.reached.engine.iter().flat_map(|engine| &engine.observed.containers).filter_map(|container| {
+                let containers = self.facts.engine().into_iter().flat_map(|engine| &engine.observed.containers).filter_map(|container| {
                     let probes = container.probes(&NAMESPACE).ok().flatten();
                     supervisor::note(&container.name, records.of(liveness::Kind::Container).get(&container.id), Start { at: Some(container.started?), .. }, probes.as_ref())
                 });
@@ -197,14 +186,9 @@ impl Host<'_> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Draft<'_> {
     pub(crate) async fn supervision(&self, connectivity: &Connectivity<'_>, exchange: &MessageExchange) -> Findings {
-        let hosts = self.environment.machines.iter().filter_map(|machine| {
-            let reached = self.connections.get(machine.id.name()).filter(|_| self.supervises(connectivity.placement, machine.id.name()))?;
-            Some(Host { draft: self, exchange, connectivity, id: &machine.id, reached, facts: self.inventory.host(machine.id.name())? })
-        });
+        let hosts = self.reached_hosts(connectivity, exchange).filter(|host| self.supervises(connectivity.placement, host.id.name()));
         let read = each(hosts, self.run.parallel, async |host| Box::pin(host.read()).await.map_err(|error| error.at(Address::from(StepKind::Daemons(host.id.name())))));
         read.await.into_iter().collect()
     }
@@ -234,7 +218,7 @@ impl Findings {
 
 impl ResourceObservation {
     fn supervised(service: &Service, change: &Change, Baseline { unit: registered, secrets, program: baseline }: Baseline<'_>, comparison: &Comparison, pending: &BTreeSet<Difference>) -> Self {
-        let Comparison { status, enabled, is_installed, program, declared, installed, differences } = comparison;
+        let Comparison { status, enabled, is_installed, upload, program, declared, installed, differences } = comparison;
 
         let unit = joined([Some(&declared.fields), registered.map(|unit| &unit.settings), Some(&installed.fields)]).filter_map(|(name, [declared, recorded, live])| {
             let shown = |entries: Option<&Vec<String>>| entries.map(|entries| json!(entries)).into();
@@ -247,8 +231,8 @@ impl ResourceObservation {
             let [declared, recorded, live] = private_readings(declared.filter(|_| !is_pending), recorded, missing, live, Reading::Absent);
             Field::compared(difference.to_string(), [if is_pending { Reading::Unknown } else { declared }, recorded, live])
         });
-        let installed = program.installed.map(hex::encode);
-        let uploaded = program.source.and_then(|digest| {
+        let installed = program.map(hex::encode);
+        let uploaded = upload.and_then(|digest| {
             let recorded = Reading::known(baseline.map(hex::encode));
             Field::compared(Difference::Program.to_string(), [json!(hex::encode(digest)).into(), recorded, installed.as_ref().map(|value| json!(value)).into()])
         });
@@ -262,7 +246,7 @@ impl ResourceObservation {
         let (expected, former) = (Activity::expected(service), registered.and_then(|unit| unit.process));
         let activity = status.as_ref().map(|status| {
             let stopped = [expected, former].into_iter().flatten().find(|activity| *activity == Activity::Stopped && !status.needs_stop());
-            let running = (status.is_active() || status.finished && service.trigger.schedule().is_none()).then_some(Activity::Running);
+            let running = (status.is_active() || status.finished && !service.trigger.is_scheduled()).then_some(Activity::Running);
             stopped.or(running).map_or(Either::Right(&process), Either::Left)
         });
         let mismatch = |difference: Difference, declared: bool| {
@@ -270,7 +254,7 @@ impl ResourceObservation {
             Field::of(difference.to_string(), declared, registered.map(|_| declared), declared != is_different)
         };
         let state = [
-            enabled.and_then(|live| Field::of(Difference::Enablement.to_string(), service.start == Activation::Automatic, registered.map(|unit| unit.enabled), live)),
+            enabled.and_then(|live| Field::of(Difference::Enablement.to_string(), service.start == Some(supervision::Start::Automatic), registered.map(|unit| unit.enabled), live)),
             Field::of(Difference::Process.to_string(), expected, former, activity.map(|activity| activity.either(|activity| json!(activity), |process| json!(process)))),
             mismatch(Difference::Loaded, true),
             mismatch(Difference::Interrupted, false),

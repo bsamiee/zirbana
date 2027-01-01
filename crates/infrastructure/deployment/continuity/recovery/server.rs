@@ -7,12 +7,13 @@ use zirbana_postgres::pgbackrest::Recovery;
 use zirbana_provisioning::procedure::Next;
 use zirbana_state::records::Fingerprint;
 
-use super::{Cutover, Open, completed};
+use super::{Cutover, Open};
 use crate::DeploymentError;
 use crate::continuity::archiving::Turn;
 use crate::operator::Operator;
 use crate::services::RecordSource;
 use crate::state::Snapshot;
+use crate::state::availability::AwaitedSource;
 use crate::state::record::Location;
 use crate::state::work::continuity::{CompletedRestore, Data, DataChange, Restoration, RestoreStage, RestoredData, Write};
 use crate::state::work::workloads::Purpose;
@@ -32,7 +33,7 @@ impl ReturnedServer<'_> {
                 let server = target.postgres()?;
                 let working = async {
                     Ok::<_, DeploymentError>(if let RestoreStage::Ending(completed) = stage {
-                        self.successor.archive(&server, &turn.archiving, &turn).await?;
+                        self.successor.archive(&server, &turn).await?;
                         Next::Complete(completed.clone())
                     } else {
                         self.successor.stage(&server, &turn.archiving).await?;
@@ -47,28 +48,19 @@ impl ReturnedServer<'_> {
     }
 }
 
-pub(crate) struct LastReturn {
-    pub(crate) until: Timestamp,
-    pub(crate) recovery: Recovery,
-    pub(crate) timeline: u32,
-    pub(crate) ended: Option<Timestamp>,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl LastReturn {
-    pub(crate) fn of(state: &Snapshot, instance: &Name) -> Option<Self> {
-        let (open, directory) = (Open::<Restoration>::of(state), state.writer(instance).ok().and_then(|server| server.member.directory.as_deref()));
+impl Snapshot {
+    pub(in crate::continuity) fn last_return(&self, instance: &Name, newest: &Recovery) -> Option<(AwaitedSource, Option<Timestamp>)> {
+        let (open, directory) = (Open::<Restoration>::of(self), self.writer(instance).ok().and_then(|server| server.member.directory.as_deref()));
         let returning = open.iter().filter_map(|open| Some((open.work, open.stage.written()?, None)));
-        let returned = completed(state).map(|(ended, work, completed)| (work, &completed.writes, Some(ended)));
-        let returns = returning.chain(returned).filter_map(|(work, writes, ended)| Some((work.server()?, recovered(writes)?, ended)));
+        let returned = self.completed_restores().map(|(ended, work, completed)| (work, &completed.writes, Some(ended)));
+        let returns = returning.chain(returned).filter_map(|(work, writes, ended)| Some((work.server()?, recovered(writes)?.end, ended)));
         let is_current = |server: &ReturnedServer<'_>, ended: Option<Timestamp>| ended.is_none() || directory.is_some_and(|directory| server.successor.directory() == directory);
-        let last = returns.into_iter().find(|(server, _, ended)| server.instance == instance && is_current(server, *ended));
-        let (ReturnedServer { successor, .. }, RecoveredServer { end, .. }, ended) = last?;
-        let recovery = successor.recovery().clone();
-        Some(Self { until: recovery.holds_until(end), recovery, timeline: end.timeline, ended })
+        let (server, end, ended) = returns.into_iter().find(|(server, _, ended)| server.instance == instance && is_current(server, *ended))?;
+        (newest.timeline() < end.timeline).then(|| (AwaitedSource::Continuous { recovery: server.successor.recovery().clone() }, ended))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Restoration {
     pub(super) fn server(&self) -> Option<ReturnedServer<'_>> {
@@ -91,7 +83,7 @@ impl Restoration {
 impl Cutover<'_> {
     pub(super) async fn direct(&self, &ReturnedServer { entry, instance, successor }: &ReturnedServer<'_>, recovered: &RecoveredServer) -> Result<(), DeploymentError> {
         let returned = Fingerprint::of(&self.work.id)?;
-        let directing = self.machines.claimed.claim.update(|draft| {
+        let directing = self.claimed.claim.update(|draft| {
             let address = draft.services.address(instance);
             let member = draft.services.instances.get_mut(instance).and_then(|held| held.members.get_mut(&Location::from(entry.machine())));
             member.into_iter().for_each(|member| member.directory = Some(successor.directory()));

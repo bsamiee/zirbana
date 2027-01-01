@@ -1,7 +1,7 @@
 """Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 lazy import zirbana
-lazy from zirbana._lists import ListOf
+lazy from zirbana._values import ListOf
 lazy from collections.abc import Mapping
 lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
@@ -15,7 +15,6 @@ __all__ = [
     "BindingAdopt",
     "BindingEndpoint",
     "BindingExisting",
-    "BindingGranted",
     "BootDisk",
     "BuildContextApp",
     "BuildContextFolder",
@@ -30,10 +29,6 @@ __all__ = [
     "CertificateAuthority",
     "ContinuousArchiving",
     "Copies",
-    "DiskPlacementResourceGroup",
-    "DiskPlacementStoragePool",
-    "DiskSlotDevice",
-    "DiskSlotLun",
     "Docker",
     "DockerfileDevelopment",
     "ExtensionVersion",
@@ -46,12 +41,12 @@ __all__ = [
     "HostIdentityHostAuthority",
     "HostIdentityHostKey",
     "Lifecycle",
+    "Lifetime",
     "Limits",
     "LiveExec",
     "LiveGrpc",
     "LiveHttp",
     "LiveTcp",
-    "LivenessNotify",
     "Logs",
     "MachineConnection",
     "Maintenance",
@@ -74,7 +69,6 @@ __all__ = [
     "ReloadCommand",
     "ReloadSignal",
     "RenamedConverted",
-    "RequestProcess",
     "Rollout",
     "ScalingTargetCpu",
     "ScalingTargetMemory",
@@ -90,13 +84,11 @@ __all__ = [
     "Stop",
     "Structure",
     "StructureAllow",
-    "Supervision",
     "SystemPackages",
     "Upkeep",
     "VolumeAccessVersions",
     "VolumeVersions",
 ]
-
 
 
 class ArchiveDeletion(TypedDict, closed=True):
@@ -106,7 +98,6 @@ class ArchiveDeletion(TypedDict, closed=True):
     """Machine that runs retention, for `continuous` too. It must not write archives. Omit to run retention through the operator."""
 
 
-
 class AutomaticRecovery(TypedDict, closed=True):
     """How controllers recover a lost machine."""
 
@@ -114,7 +105,6 @@ class AutomaticRecovery(TypedDict, closed=True):
     """Time without contact to most controllers after which the machine counts as lost. Its supplier can confirm it earlier. Defaults to 2 minutes."""
     replace: NotRequired[bool]
     """Order a new server when the lost one is gone or does not start again. Servers with a paid term are never ordered this way. Defaults to true."""
-
 
 
 class BackupSchedule(TypedDict, closed=True):
@@ -128,7 +118,6 @@ class BackupSchedule(TypedDict, closed=True):
     """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
 
-
 class Bake(TypedDict, closed=True):
     """How long each step is watched, and what it is judged by."""
 
@@ -140,7 +129,6 @@ class Bake(TypedDict, closed=True):
     """Time from the beginning of a step within which its limits have to be decided, such as `2h`. The step goes on as soon as they are, and waits for a person after it. Defaults to `time`. Few requests reach the new version in a small step, so it needs the longest."""
 
 
-
 class BaseBackups(TypedDict, closed=True):
     """How often whole PostgreSQL servers are copied. Most copies hold only what changed since the one before."""
 
@@ -150,12 +138,10 @@ class BaseBackups(TypedDict, closed=True):
     """Time between two full ones, and no less than `every`. Defaults to 7 days. A longer time uploads less, but a recovery reads more base backups, and the store holds expired ones for longer."""
 
 
-
 class BindingAdopt(TypedDict, closed=True):
     """Database or bucket on that server to take over. The engine then manages it as one it created."""
 
     adopt: str
-
 
 
 class BindingEndpoint(TypedDict, closed=True):
@@ -164,19 +150,10 @@ class BindingEndpoint(TypedDict, closed=True):
     endpoint: zirbana.ExternalEndpoint
 
 
-
 class BindingExisting(TypedDict, closed=True):
     """Database or bucket on that server to use. The engine gives the app a login and never changes or removes the object."""
 
     existing: str
-
-
-
-class BindingGranted(TypedDict, closed=True):
-    """Object another environment grants to this one, at the revision you reviewed: `<backend>/<environment>/<address>@<revision>`."""
-
-    granted: zirbana.RecordedAddress
-
 
 
 class BootDisk(TypedDict, closed=True):
@@ -187,12 +164,10 @@ class BootDisk(TypedDict, closed=True):
     """Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput."""
 
 
-
 class BuildContextApp(TypedDict, closed=True):
     """Image that another app of this backend builds or names, for the same platform."""
 
     app: zirbana.App
-
 
 
 class BuildContextFolder(TypedDict, closed=True):
@@ -201,18 +176,15 @@ class BuildContextFolder(TypedDict, closed=True):
     folder: str
 
 
-
 class BuildContextImage(TypedDict, closed=True):
     """Existing container image pinned by digest."""
 
     image: str
 
 
-
 class BuildImages(TypedDict, closed=True):
     builder: str
     runtime: str
-
 
 
 class BuilderBuildkit(TypedDict, closed=True):
@@ -221,12 +193,10 @@ class BuilderBuildkit(TypedDict, closed=True):
     buildkit: zirbana.Buildkit
 
 
-
 class BuilderMachine(TypedDict, closed=True):
     """Docker of a machine in this environment, or of a server from one of its machine pools. A deployment that builds orders a member of the pool and gives it back afterwards. Neither runs a workload unless `place` names it."""
 
     machine: zirbana.MachineReference
-
 
 
 class Buildkit(TypedDict, closed=True):
@@ -238,7 +208,6 @@ class Buildkit(TypedDict, closed=True):
     """TLS settings. Omit for a server that takes unencrypted connections."""
 
 
-
 class BuildkitTls(TypedDict, closed=True):
     """Certificates of a connection to a BuildKit server."""
 
@@ -246,7 +215,6 @@ class BuildkitTls(TypedDict, closed=True):
     """Authority that signed the certificate of the server, stated by the content of its PEM file. Omit to trust the authorities of the system."""
     credential: NotRequired[str]
     """Prefix of the supplier secrets `<prefix>_CERTIFICATE` and `<prefix>_KEY`, with which the engine proves its identity. Omit when the server asks for none."""
-
 
 
 class Builds(TypedDict, closed=True):
@@ -258,7 +226,6 @@ class Builds(TypedDict, closed=True):
     """Repository in which builders keep finished steps for each other, such as `ghcr.io/acme/shop-cache`. It holds source files too. An empty builder then runs only the steps that changed. Omit to keep steps on the builder that ran them."""
 
 
-
 class BurnRate(TypedDict, closed=True):
     name: str
     budget: float
@@ -268,7 +235,6 @@ class BurnRate(TypedDict, closed=True):
     severity: NotRequired[zirbana.Severity]
 
 
-
 class CertificateAuthority(TypedDict, closed=True):
     """Certificate authority that issues over ACME, in place of Let's Encrypt."""
 
@@ -276,7 +242,6 @@ class CertificateAuthority(TypedDict, closed=True):
     """ACME directory URL over HTTPS."""
     externalAccount: NotRequired[zirbana.ExternalAccount]
     """Account your team has at the authority. Google Trust Services and ZeroSSL issue to such accounts alone. Omit for an authority that asks for none."""
-
 
 
 class ContinuousArchiving(TypedDict, closed=True):
@@ -290,33 +255,11 @@ class ContinuousArchiving(TypedDict, closed=True):
     """Recovery point objective (RPO): the longest time whose changes may be lost with a server. Defaults to 5 minutes. A server with new changes uploads its log at least this often, so a shorter time stores more files."""
 
 
-
 class Copies(TypedDict, closed=True):
     """What a sanitized copy of an environment's data, from which a checkout or preview starts, leaves out."""
 
     omit: NotRequired[ListOf[str]]
     """Keys or object names that stay behind, such as `session:*`, as the app writes them."""
-
-
-
-class DiskPlacementResourceGroup(TypedDict, closed=True):
-    resourceGroup: str
-
-
-
-class DiskPlacementStoragePool(TypedDict, closed=True):
-    storagePool: str
-
-
-
-class DiskSlotDevice(TypedDict, closed=True):
-    device: str
-
-
-
-class DiskSlotLun(TypedDict, closed=True):
-    lun: int
-
 
 
 class Docker(TypedDict, closed=True):
@@ -330,7 +273,6 @@ class Docker(TypedDict, closed=True):
     """Automatic Docker startup policy. Omit to start Docker on first use."""
 
 
-
 class DockerfileDevelopment(TypedDict, closed=True):
     """Dockerfile stage for development and the source `up` copies into its containers."""
 
@@ -340,11 +282,9 @@ class DockerfileDevelopment(TypedDict, closed=True):
     """Stage with the dependencies and tools of development. Defaults to `target` of the Dockerfile."""
 
 
-
 class ExtensionVersion(TypedDict, closed=True):
     name: str
     version: str
-
 
 
 class ExternalAccount(TypedDict, closed=True):
@@ -354,7 +294,6 @@ class ExternalAccount(TypedDict, closed=True):
     """Key ID that the authority issued."""
     key: str
     """Name of the supplier secret that holds the MAC key issued with the ID, in base64url as the authority shows it."""
-
 
 
 class ExternalEndpoint(TypedDict, closed=True):
@@ -368,7 +307,6 @@ class ExternalEndpoint(TypedDict, closed=True):
     """Supplier account the endpoint is expected in. `up` refuses a database server it finds in another one."""
     schema: NotRequired[zirbana.SchemaAuthority]
     """What the engine may change in the database. The default `read` changes nothing there. `reconcile` brings the declared structure, extensions and settings to it with the login of this endpoint."""
-
 
 
 class ExternalEndpointFields(TypedDict, closed=True):
@@ -407,12 +345,10 @@ class ExternalEndpointFields(TypedDict, closed=True):
     value: NotRequired[zirbana.Expression]
 
 
-
 class FailoverMaxLag(TypedDict, closed=True):
     """Let the controller promote the standby that has the most, unless it lacks more of the write-ahead log (WAL) than this, such as `16 MB`. The commits it lacks are lost. What the writer wrote after its last known position is lost too, and this size does not count it."""
 
     maxLag: zirbana.Size
-
 
 
 class Heartbeat(TypedDict, closed=True):
@@ -420,7 +356,6 @@ class Heartbeat(TypedDict, closed=True):
     """External endpoint that accepts an HTTP POST and reports missed pings."""
     every: zirbana.Duration
     """Minimum time between successful pings."""
-
 
 
 class HostFile(TypedDict, closed=True):
@@ -431,12 +366,10 @@ class HostFile(TypedDict, closed=True):
     """Permissions. Defaults to `0644`."""
 
 
-
 class HostIdentityHostAuthority(TypedDict, closed=True):
     """OpenSSH public key of the authority trusted to sign host certificates."""
 
     hostAuthority: str
-
 
 
 class HostIdentityHostKey(TypedDict, closed=True):
@@ -445,21 +378,30 @@ class HostIdentityHostKey(TypedDict, closed=True):
     hostKey: str
 
 
-
 class Lifecycle(TypedDict, closed=True):
-    """Readiness, liveness and shutdown settings for an application process or container."""
+    """Readiness, liveness and shutdown settings for a process, container or daemon."""
 
     drain: NotRequired[zirbana.Duration]
     """Time that open connections, such as WebSockets, may go on after a copy gets no new requests and before it is told to stop. It ends early once none is left. Defaults to the grace period of `stop`."""
     live: NotRequired[zirbana.Live]
-    """Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the copies when the database is down, and belongs in `ready`. Local runs do not probe."""
+    """Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the program when the database is down, and belongs in `ready`. Local runs do not probe."""
     ready: NotRequired[zirbana.Ready]
-    """Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs."""
+    """Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, and for a daemon, it is ready once it runs."""
     reload: NotRequired[zirbana.Reload]
     """How the program takes up a file whose `change` is `reload`. By default it gets the signal `HUP`."""
+    startTimeout: NotRequired[zirbana.Duration]
+    """Time to become ready after a start. Defaults to `1m`."""
     stop: NotRequired[zirbana.Stop]
     """Shutdown signal and grace period."""
 
+
+class Lifetime(TypedDict, closed=True):
+    """How long a temporary container exists."""
+
+    time: zirbana.Duration
+    """Time from the start of the container to its removal."""
+    renew: NotRequired[bool]
+    """Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use."""
 
 
 class Limits(TypedDict, closed=True):
@@ -471,7 +413,6 @@ class Limits(TypedDict, closed=True):
     """Maximum open file descriptors."""
     memory: NotRequired[zirbana.Size]
     """Maximum memory usage."""
-
 
 
 class LiveExec(TypedDict, closed=True):
@@ -486,7 +427,6 @@ class LiveExec(TypedDict, closed=True):
     """Time one probe has to pass. Defaults to `2s`."""
 
 
-
 class LiveGrpc(TypedDict, closed=True):
     """Passes once the gRPC health service of the server answers `SERVING`."""
 
@@ -497,7 +437,6 @@ class LiveGrpc(TypedDict, closed=True):
     """Failures in a row before the restart. Defaults to 3."""
     within: NotRequired[zirbana.Duration]
     """Time one probe has to pass. Defaults to `2s`."""
-
 
 
 class LiveHttp(TypedDict, closed=True):
@@ -512,7 +451,6 @@ class LiveHttp(TypedDict, closed=True):
     """Time one probe has to pass. Defaults to `2s`."""
 
 
-
 class LiveTcp(TypedDict, closed=True):
     """Passes once a port accepts a connection."""
 
@@ -525,14 +463,6 @@ class LiveTcp(TypedDict, closed=True):
     """Time one probe has to pass. Defaults to `2s`."""
 
 
-
-class LivenessNotify(TypedDict, closed=True):
-    """Longest time between two `WATCHDOG=1` messages of the daemon to systemd, which restarts it after a longer silence."""
-
-    notify: zirbana.Duration
-
-
-
 class Logs(TypedDict, closed=True):
     """Log file limits for a Docker container or a launchd job."""
 
@@ -540,7 +470,6 @@ class Logs(TypedDict, closed=True):
     """Maximum number of files including the active log. By default only the active log remains."""
     maxSize: NotRequired[zirbana.Size]
     """Log size before rotation. Defaults to 50 MB."""
-
 
 
 class MachineConnection(TypedDict, closed=True):
@@ -570,7 +499,6 @@ class MachineConnection(TypedDict, closed=True):
     """Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script."""
 
 
-
 class Maintenance(TypedDict, closed=True):
     """Repeating window in which one enrolled machine at a time receives security updates, Docker updates and any reboot they require."""
 
@@ -578,7 +506,6 @@ class Maintenance(TypedDict, closed=True):
     """Five-field cron expression in UTC, or with an IANA zone appended in brackets, such as `0 2 * * SUN [Europe/Vienna]`."""
     within: zirbana.Duration
     """How long the window stays open. Work already dispatched finishes before another host starts."""
-
 
 
 class PartitioningCount(TypedDict, closed=True):
@@ -592,7 +519,6 @@ class PartitioningCount(TypedDict, closed=True):
     """How far behind the newest rows a partition is dropped with its rows. Omit to keep all of them."""
 
 
-
 class PartitioningTime(TypedDict, closed=True):
     """Partitions by a time, with their bounds in UTC."""
 
@@ -604,7 +530,6 @@ class PartitioningTime(TypedDict, closed=True):
     """Age at which a partition is dropped with its rows. Omit to keep all of them."""
 
 
-
 class PostgresCopies(TypedDict, closed=True):
     """What a sanitized copy of a database, from which a checkout or preview starts, leaves out and changes."""
 
@@ -612,7 +537,6 @@ class PostgresCopies(TypedDict, closed=True):
     """Tables whose rows stay behind, such as `audit.*`. The copy has them empty."""
     sanitize: NotRequired[str]
     """Folder of SQL files relative to the application source. They run in name order in an isolated server before `omit` empties its tables, as an administrator from whom row-level security hides nothing."""
-
 
 
 class PostgresLimits(TypedDict, closed=True):
@@ -624,7 +548,6 @@ class PostgresLimits(TypedDict, closed=True):
     """Part of the free disk for temporary files of queries, divided among the sessions. By default, all databases share half of it."""
     unusedSpace: NotRequired[zirbana.Fraction]
     """Part of a table that may be unused space before maintenance rewrites it, beside its readers and writers. Defaults to 0.5."""
-
 
 
 class Process(TypedDict, closed=True):
@@ -662,15 +585,12 @@ class Process(TypedDict, closed=True):
     """Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none."""
 
 
-
 class ProcessRunSchedule(TypedDict, closed=True):
     schedule: zirbana.Schedule
 
 
-
 class ProcessRunSeed(TypedDict, closed=True):
     seed: str | zirbana.Postgres
-
 
 
 class ProgramFile(TypedDict, closed=True):
@@ -686,7 +606,6 @@ class ProgramFile(TypedDict, closed=True):
     """Owner as `user` or `user:group`, each by name or number. Defaults to the user the program runs as."""
 
 
-
 class Rate(TypedDict, closed=True):
     """What something costs over time."""
 
@@ -697,48 +616,34 @@ class Rate(TypedDict, closed=True):
     per: zirbana.RatePeriod
 
 
-
 class ReadyExec(TypedDict, closed=True):
     """Passes once a command exits with success."""
 
     exec: ListOf[str]
-    within: NotRequired[zirbana.Duration]
-    """Time to become ready after a start. Defaults to `1m`."""
-
 
 
 class ReadyGrpc(TypedDict, closed=True):
     """Passes once the gRPC health service of the server answers `SERVING`."""
 
     grpc: zirbana.GrpcProbe
-    within: NotRequired[zirbana.Duration]
-    """Time to become ready after a start. Defaults to `1m`."""
-
 
 
 class ReadyHttp(TypedDict, closed=True):
     """Passes once an HTTP request answers."""
 
     http: zirbana.HttpProbe
-    within: NotRequired[zirbana.Duration]
-    """Time to become ready after a start. Defaults to `1m`."""
-
 
 
 class ReadyTcp(TypedDict, closed=True):
     """Passes once a port accepts a connection."""
 
     tcp: int
-    within: NotRequired[zirbana.Duration]
-    """Time to become ready after a start. Defaults to `1m`."""
-
 
 
 class RegistryConnectionAuthority(TypedDict, closed=True):
     """HTTPS with a certificate of the authority in this PEM file, stated by its content."""
 
     authority: str
-
 
 
 class Rehearsals(TypedDict, closed=True):
@@ -750,7 +655,6 @@ class Rehearsals(TypedDict, closed=True):
     """Machine that runs disposable restorations. Defaults to the first shared store, or the first reachable machine in name order. Continuous archives are replayed on the disk of their own server."""
     within: NotRequired[zirbana.Duration]
     """Maximum time for one rehearsal. Defaults to the interval between attempts."""
-
 
 
 class ReleaseLimits(TypedDict, closed=True):
@@ -768,12 +672,10 @@ class ReleaseLimits(TypedDict, closed=True):
     """Restarts of copies that were ready before."""
 
 
-
 class ReloadCommand(TypedDict, closed=True):
     """Command that reloads it and fails when it cannot."""
 
     command: ListOf[str]
-
 
 
 class ReloadSignal(TypedDict, closed=True):
@@ -782,19 +684,10 @@ class ReloadSignal(TypedDict, closed=True):
     signal: zirbana.Signal
 
 
-
 class RenamedConverted(TypedDict, closed=True):
     to: str
     up: str
     down: str
-
-
-
-class RequestProcess(TypedDict, closed=True):
-    """Another app's process, reached through its address."""
-
-    process: zirbana.ProcessReference
-
 
 
 class Rollout(TypedDict, closed=True):
@@ -808,12 +701,10 @@ class Rollout(TypedDict, closed=True):
     """Copies that may run beyond the declared number meanwhile, as a share of it. By default every former copy stays until the last step has passed. At 0, one former copy stops before each new one starts."""
 
 
-
 class ScalingTargetCpu(TypedDict, closed=True):
     """Part of its CPU limit that a copy uses, at most 0.9."""
 
     cpu: zirbana.Weight
-
 
 
 class ScalingTargetMemory(TypedDict, closed=True):
@@ -822,19 +713,16 @@ class ScalingTargetMemory(TypedDict, closed=True):
     memory: zirbana.Weight
 
 
-
 class ScalingTargetQueueAge(TypedDict, closed=True):
     """Age that the oldest job ready for the program may reach."""
 
     queueAge: zirbana.Duration
 
 
-
 class ScalingTargetRequests(TypedDict, closed=True):
     """Requests per second that a copy gets."""
 
     requests: zirbana.RequestRate
-
 
 
 class Schedule(TypedDict, closed=True):
@@ -848,11 +736,9 @@ class Schedule(TypedDict, closed=True):
     """Skip a run when another is active, wait for the earlier one, or allow both to run."""
 
 
-
 class SealedFileIdentityFile(TypedDict, closed=True):
     file: str
     """Identity file relative to the engine user's home directory."""
-
 
 
 class SecretSources(TypedDict, closed=True):
@@ -868,7 +754,6 @@ class SecretSources(TypedDict, closed=True):
     """Machine keys, cloud and registry logins, archive and deletion credentials."""
 
 
-
 class SignalLimit(TypedDict, closed=True):
     age: NotRequired[zirbana.Duration]
     """Maximum age from receipt."""
@@ -878,12 +763,10 @@ class SignalLimit(TypedDict, closed=True):
     """Maximum total compressed payload bytes. Omit to limit by age alone."""
 
 
-
 class SignalRetention(TypedDict, closed=True):
     logs: NotRequired[zirbana.SignalLimit]
     metrics: NotRequired[zirbana.SignalLimit]
     traces: NotRequired[zirbana.SignalLimit]
-
 
 
 class SshAlgorithms(TypedDict, closed=True):
@@ -894,7 +777,6 @@ class SshAlgorithms(TypedDict, closed=True):
     hostKey: NotRequired[ListOf[str]]
     keyExchange: NotRequired[ListOf[str]]
     mac: NotRequired[ListOf[str]]
-
 
 
 class Standbys(TypedDict, closed=True):
@@ -908,7 +790,6 @@ class Standbys(TypedDict, closed=True):
     """Standbys that must have a commit on disk before the app hears that it succeeded, up to `count`. Defaults to 0, where no commit waits and the last ones can be lost with the writer. From 1 on, losing the writer loses no such commit, but writes wait while fewer standbys answer. State fewer than `count`, so that one can fail without stopping them."""
 
 
-
 class Stop(TypedDict, closed=True):
     """Shutdown signal and time before forced termination."""
 
@@ -916,7 +797,6 @@ class Stop(TypedDict, closed=True):
     """Initial shutdown signal. Defaults to `TERM` or the container image's stop signal."""
     within: NotRequired[zirbana.Duration]
     """Grace period before forced termination. Defaults to 10 seconds."""
-
 
 
 class Structure(TypedDict, closed=True):
@@ -947,31 +827,9 @@ StructureAllow = TypedDict("StructureAllow", {
 """Changes that lose data or show rows to more readers, by kind and with the objects as a plan names them. Others are refused."""
 
 
-
-class Supervision(TypedDict, closed=True):
-    """Startup, restart, readiness, liveness and shutdown settings for a daemon."""
-
-    attempts: NotRequired[zirbana.Attempts]
-    """Maximum number of start attempts. Unlimited by default."""
-    live: NotRequired[zirbana.Liveness]
-    """How its machine tells that the daemon hangs, and restarts it: a probe that has passed before, or the time after which systemd misses its notification. Ask the program alone, as a probe that asks a database restarts the daemon when the database is down. Local runs do not probe."""
-    ready: NotRequired[zirbana.Readiness]
-    """Readiness probe. A daemon is ready at startup by default."""
-    reload: NotRequired[zirbana.ServiceReload]
-    """How the daemon takes up a file whose `change` is `reload`. By default it gets the signal `HUP`. `notify` needs `ready` to be `notify` as well."""
-    restart: NotRequired[zirbana.Restart]
-    """Restart policy after exit. Daemons restart after failure by default."""
-    start: NotRequired[zirbana.Start]
-    """When it starts. Defaults to `automatic`, which is at login for user daemons and at boot for system daemons."""
-    stop: NotRequired[zirbana.Stop]
-    """Shutdown signal and grace period."""
-
-
-
 class SystemPackages(TypedDict, closed=True):
     builder: NotRequired[ListOf[str]]
     runtime: NotRequired[ListOf[str]]
-
 
 
 class Upkeep(TypedDict, closed=True):
@@ -987,12 +845,10 @@ class Upkeep(TypedDict, closed=True):
     """Kernel settings written to the running kernel and kept at boot. Removing a setting clears its boot declaration."""
 
 
-
 class VolumeAccessVersions(TypedDict, closed=True):
     """Let programs on several machines read one published version. Programs change to another version one copy after the other."""
 
     versions: zirbana.VolumeVersions
-
 
 
 class VolumeVersions(TypedDict, closed=True):

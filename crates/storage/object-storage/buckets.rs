@@ -3,19 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use aws_sdk_s3::config::Builder;
-use aws_sdk_s3::operation::{create_bucket::CreateBucketError, head_bucket::HeadBucketError};
+use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use aws_sdk_s3::types::{
-    self, BucketLocationConstraint, BucketVersioningStatus, CorsRule, CreateBucketConfiguration, Delete, ObjectIdentifier, ObjectOwnership, PublicAccessBlockConfiguration, Tag, Tagging,
-    VersioningConfiguration,
+    self, BucketLocationConstraint, BucketVersioningStatus, CorsRule, CreateBucketConfiguration, Delete, ObjectIdentifier, ObjectOwnership, Tag, Tagging, VersioningConfiguration,
 };
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::aws_sdk::policies::Policy;
 use zirbana_accounts::aws_sdk::{self, SafeMutationRetries, read_error, write_error};
 use zirbana_accounts::{
-    Answer, Comparison, Condition, Discovery, Guarantees, Idempotency, Identity, Limits, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal,
-    Resource, Scope, Status, Submission, Supplier, present,
+    Answer, Comparison, Condition, Discovery, Guarantees, Idempotency, Identity, Limits, Location, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource,
+    Scope, Status, Submission, Supplier, present,
 };
 
 use self::access::{PublicAccess, merge_block, merge_public_read};
@@ -84,8 +83,8 @@ impl BucketSpec {
 #[derive(Debug, schemars::JsonSchema)]
 #[schemars(with = "BucketSettings<'static>")]
 pub struct Bucket {
-    pub(crate) access: Result<PublicAccess, ProviderError> = Ok(PublicAccess::Policy(None)),
-    pub(crate) public_access_block: Result<Option<PublicAccessBlockConfiguration>, ProviderError> = Ok(None),
+    pub(crate) access: Result<PublicAccess, ProviderError> = Ok(PublicAccess::Switch(false)),
+    pub(crate) public_access_block: Result<BTreeSet<PublicAccessBlock>, ProviderError> = Ok(BTreeSet::new()),
     pub(crate) versioning: Result<Option<BucketVersioningStatus>, ProviderError> = Ok(None),
     pub(crate) lifecycle: Result<Lifecycle, ProviderError> = Ok(Lifecycle { rules: Vec::new(), smallest_transition: None }),
     pub(crate) cors: Result<Vec<CorsRule>, ProviderError> = Ok(Vec::new()),
@@ -134,10 +133,7 @@ async fn revise<Store: Scope, T: Document<Store>>(store: &Store, bucket: &str, m
 }
 
 fn planned(supplier: &dyn Supplier<Bucket>, Observation { identity: Identity { id, .. }, observed, .. }: &Observation<Bucket>, spec: &BucketSpec) -> Result<Vec<Change>, ProviderError> {
-    observed.changes(id, Some(spec), supplier.capabilities()).map_err(|refusal| match &observed.access {
-        Ok(PublicAccess::Served(domain)) => supplier.provider().refuse(format_args!("{id} at {domain}"), refusal),
-        Ok(PublicAccess::Policy(_) | PublicAccess::Switch(_)) | Err(_) => supplier.provider().refuse(id, refusal),
-    })
+    observed.changes(id, Some(spec), supplier.capabilities()).map_err(|refusal| supplier.provider().refuse(id, refusal))
 }
 
 // --- [MARKS]
@@ -176,51 +172,30 @@ impl ObjectStorage {
     }
 
     pub async fn bucket(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        let Some(storage) = self.locate_bucket(name).await? else { return Ok(None) };
         let reading = async {
             futures::join!(
-                self.locate_bucket(name),
-                Option::<Policy>::read(self, name),
-                Option::<PublicAccessBlockConfiguration>::read(self, name),
-                self.versioning(name),
-                Lifecycle::read(self, name),
-                Vec::<CorsRule>::read(self, name),
-                ObjectLock::read(self, name),
-                BTreeMap::<String, String>::read(self, name),
-                self.encryption(name),
+                Policy::read(&storage, name),
+                BTreeSet::<PublicAccessBlock>::read(&storage, name),
+                storage.versioning(name),
+                Lifecycle::read(&storage, name),
+                Vec::<CorsRule>::read(&storage, name),
+                ObjectLock::read(&storage, name),
+                BTreeMap::<String, String>::read(&storage, name),
+                storage.encryption(name),
             )
         };
-        let (located, policy, public_access_block, versioning, lifecycle, cors, lock, marks, encryption) = Box::pin(reading).await;
-        let Some(storage) = located? else { return Ok(None) };
-        if storage.s3.config().region() != self.s3.config().region() {
-            return Box::pin(storage.bucket(name)).await;
-        }
+        let (policy, public_access_block, versioning, lifecycle, cors, lock, marks, encryption) = Box::pin(reading).await;
         let owner = marks.as_ref().ok().and_then(Owner::among);
         let retention = lock.and_then(|lock| Retention::read(self.provider, lock, &marks?));
         let observed = Bucket { access: policy.map(PublicAccess::Policy), public_access_block, versioning, lifecycle, cors, retention, encryption };
         Ok(Some(Observation { name: Some(name.to_owned()), location: storage.location, ..Observation::new(name, name, owner, Condition::Ready, observed) }))
     }
 
-    pub async fn is_held_by(&self, name: &str, account: &str) -> Result<Option<bool>, ProviderError> {
-        let is_denied = |error: &ProviderError| error.status() == Status::Forbidden;
-        let located = match (&self.account, self.provider) {
-            (Some(owner), _) => return Ok(Some(owner == account)),
-            (None, Provider::Aws) => self.locate_bucket(name).await,
-            (None, _) => return Ok(None),
-        };
-        let located = match located {
-            Err(error) if is_denied(&error) => return Ok(None),
-            located => located?.ok_or_else(|| self.provider.refuse(name, Refusal::Absent))?,
-        };
-        match located.s3.head_bucket().bucket(name).expected_bucket_owner(account).send().await.map_err(read_error(self.provider)) {
-            Err(error) if is_denied(&error) => Ok(Some(false)),
-            owned => owned.map(|_| Some(true)),
-        }
-    }
-
     pub(crate) async fn change_bucket(&self, name: &str, change: &Change) -> Result<(), ProviderError> {
         match &change.setting {
-            Setting::PublicAccessBlock(public) => revise(self, name, |block: &Option<PublicAccessBlockConfiguration>| Ok(merge_block(block.as_ref(), *public).map(Some))).await,
-            Setting::Public(public) => revise(self, name, |policy: &Option<Policy>| Ok(merge_public_read(policy.as_ref(), name, *public)?.map(Some))).await,
+            Setting::PublicAccessBlock(public) => revise(self, name, |block: &BTreeSet<PublicAccessBlock>| Ok(merge_block(block, *public))).await,
+            Setting::Public(public) => revise(self, name, |policy: &Policy| merge_public_read(policy, name, *public)).await,
             Setting::Expiration(expiration) => revise(self, name, |lifecycle: &Lifecycle| expiration.merge(lifecycle)).await,
             Setting::Origins(origins) => revise(self, name, |rules: &Vec<CorsRule>| merge_browser_rule(rules, origins)).await,
             Setting::Retention(days) => self.set_retention(name, *days).await,
@@ -242,7 +217,7 @@ impl ObjectStorage {
             Err(error)
                 if let Some(region) = error.raw_response().and_then(|answer| answer.headers().get("x-amz-bucket-region")).map(str::to_owned)
                     && self.s3.config().region().is_none_or(|current| current.as_ref() != region.as_str()) =>
-                Ok(Some(self.at(Some(&region)))),
+                Box::pin(self.at(Some(&region)).locate_bucket(name)).await,
             Err(error) => Err(ProviderError::unread(format_args!("bucket {name}, which is answered alike when it is missing and when it is denied,"))(read_error(self.provider)(error))),
         }
     }
@@ -261,12 +236,9 @@ impl ObjectStorage {
     }
 
     async fn read_listed(&self, native: types::Bucket) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        self.at(native.bucket_region()).bucket(native.name().unwrap_or_default()).await.map(|bucket| bucket.map(|bucket| self.with_listed_identity(&native, bucket)))
-    }
-
-    fn with_listed_identity(&self, native: &types::Bucket, bucket: Observation<Bucket>) -> Observation<Bucket> {
-        let created = native.creation_date().filter(|_| self.provider != Provider::Aws).map(ToString::to_string);
-        Observation { identity: Identity { immutable: created.unwrap_or(bucket.identity.immutable), ..bucket.identity }, ..bucket }
+        let bucket = self.at(native.bucket_region()).bucket(native.name().unwrap_or_default()).await?;
+        let created = native.creation_date.filter(|_| self.provider != Provider::Aws).map(|created| created.to_string());
+        Ok(bucket.map(|bucket| Observation { identity: Identity { immutable: created.unwrap_or(bucket.identity.immutable), ..bucket.identity }, ..bucket }))
     }
 }
 
@@ -276,14 +248,13 @@ impl ObjectStorage {
     pub async fn delete_bucket(&self, name: &str) -> Result<(), ProviderError> { present(self.write(self.s3.delete_bucket().bucket(name).send()).await).map(drop) }
 
     pub async fn empty(&self, bucket: &str) -> Result<(), ProviderError> {
-        const CONCURRENT_REQUESTS: NonZero<usize> = NonZero::new(64).unwrap();
         const LARGEST_BATCH: usize = 1_000;
-        const LARGEST_LISTING: usize = CONCURRENT_REQUESTS.get() * LARGEST_BATCH;
+        let (concurrency, largest_listing) = (self.limits.concurrency, self.limits.concurrency.get().saturating_mul(LARGEST_BATCH));
         if self.locate_bucket(bucket).await?.is_none() {
             return Ok(());
         }
-        let unaborted = self.abort_uploads(bucket, "", |_, _| true, CONCURRENT_REQUESTS).await?;
-        unaborted.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))?;
+        let unaborted = self.abort_uploads(bucket, "", |_, _| true).await?;
+        unaborted.into_iter().next().map_or(Ok(()), Err)?;
         let Capabilities { batched_deletes, conditional_deletes, longest_retention_days, .. } = self.capabilities;
         let is_versioned = self.capabilities.keeps_versions() && !matches!(self.versioning(bucket).await, Ok(None));
         let guarded = |(mut object, _): (ObjectIdentifier, bool)| {
@@ -292,15 +263,15 @@ impl ObjectStorage {
             object
         };
         loop {
-            let listed = self.list_entries(bucket, is_versioned).map_ok(guarded).take(LARGEST_LISTING).try_collect::<Vec<_>>().await?;
-            let is_last = listed.len() < LARGEST_LISTING;
+            let listed = self.list_entries(bucket, is_versioned).map_ok(guarded).take(largest_listing).try_collect::<Vec<_>>().await?;
+            let is_last = listed.len() < largest_listing;
             let (batched, single): (Vec<_>, Vec<_>) = listed.into_iter().partition(|object| batched_deletes && (object.version_id.is_none() || object.e_tag.is_none()));
-            write_objects(batched.chunks(LARGEST_BATCH).map(|batch| self.delete_batch(bucket, batch)), CONCURRENT_REQUESTS).await?;
+            write_objects(batched.chunks(LARGEST_BATCH).map(|batch| self.delete_batch(bucket, batch)), concurrency).await?;
             let deleting = single.into_iter().map(async |ObjectIdentifier { key, version_id, e_tag, .. }| {
                 let object = Object { version: version_id.as_deref(), ..self.object(bucket, &key) };
                 object.delete_with(|request| request.set_if_match(e_tag).set_bypass_governance_retention(longest_retention_days.map(|_| true))).await
             });
-            write_objects(deleting, CONCURRENT_REQUESTS).await?;
+            write_objects(deleting, concurrency).await?;
             if is_last {
                 break Ok(());
             }
@@ -344,22 +315,17 @@ impl Supplier<Bucket> for ObjectStorage {
     }
 
     async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        match self.provider {
-            Provider::Aws => self.bucket(name).await,
-            _ => {
-                let (listed, bucket) = future::join(self.list_buckets(Some(name)), self.bucket(name)).await;
-                match listed?.iter().find(|native| native.name() == Some(name)) {
-                    Some(native) => Ok(bucket?.map(|bucket| self.with_listed_identity(native, bucket))),
-                    None => Ok(None),
-                }
-            }
+        if self.provider == Provider::Aws {
+            return self.bucket(name).await;
+        }
+        match self.list_buckets(Some(name)).await?.into_iter().find(|native| native.name() == Some(name)) {
+            Some(native) => self.read_listed(native).await,
+            None => Ok(None),
         }
     }
 
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        if has_owned_bucket(self, name, owner).await? {
-            return Ok(Submission::new(name, ()));
-        }
+        self.locate_bucket(name).await?.is_none().ok_or_else(|| self.provider.refuse(name, Refusal::State("the account already has a bucket with the name")))?;
         let is_marked = self.guarantees().ownership == Ownership::Writable;
         let mark = is_marked.then(|| Tag::builder().key(Owner::KEY).value(owner.to_string()).build()).transpose().map_err(|_| self.provider.refuse(name, UNREPRESENTABLE))?;
         let region = self.s3.config().region().map(AsRef::as_ref).filter(|region| !matches!(*region, Endpoint::AUTOMATIC_REGION | REGION));
@@ -367,10 +333,7 @@ impl Supplier<Bucket> for ObjectStorage {
         let request = self.s3.create_bucket().bucket(name).create_bucket_configuration(configuration);
         let request = request.set_object_lock_enabled_for_bucket((spec.versions == Versions::Locked).then_some(true));
         let once = request.set_object_ownership(is_marked.then_some(ObjectOwnership::BucketOwnerEnforced)).customize().config_override(Builder::new().retry_classifier(SafeMutationRetries));
-        match once.send().await {
-            Err(error) if error.as_service_error().is_some_and(CreateBucketError::is_bucket_already_owned_by_you) && has_owned_bucket(self, name, owner).await? => Ok(Submission::new(name, ())),
-            answer => answer.map(|_| Submission::new(name, ())).map_err(write_error(self.provider)),
-        }
+        once.send().await.map(|_| Submission::new(name, ())).map_err(write_error(self.provider))
     }
 
     async fn mark(&self, bucket: &Observation<Bucket>, owner: Uuid) -> Result<Operation, ProviderError> {
@@ -384,13 +347,6 @@ impl Supplier<Bucket> for ObjectStorage {
 
     async fn delete(&self, bucket: &Observation<Bucket>, _: Uuid) -> Result<Operation, ProviderError> {
         self.at(bucket.location.region.as_deref()).delete_bucket(&bucket.identity.id).await.map(Operation::from)
-    }
-}
-
-async fn has_owned_bucket(supplier: &dyn Supplier<Bucket>, name: &str, owner: Uuid) -> Result<bool, ProviderError> {
-    match supplier.find(Lookup::Id(name)).await? {
-        Some(bucket) if !bucket.is_owned_by(owner) => Err(supplier.provider().refuse(name, Refusal::State("the account already has a bucket with the name"))),
-        bucket => Ok(bucket.is_some()),
     }
 }
 

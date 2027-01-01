@@ -1,8 +1,8 @@
-use core::{assert_matches, cell::Cell, error::Error, slice, time::Duration};
+use core::{assert_matches, cell::Cell, error::Error, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Itertools, chain};
+use itertools::{Itertools, chain, iproduct};
 use rstest::rstest;
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::time::Instant;
@@ -78,14 +78,9 @@ impl Release {
         Ok(state.changes(&self.declared, &self.needed(), const { &BTreeSet::new() })?)
     }
 
-    async fn left(&self) -> Result<String, Box<dyn Error>> {
-        let (due, changes) = (self.due().await?, self.changes().await?);
-        Ok(chain!(due.before, changes.steps, due.after).join("; "))
-    }
-
     // --- [RUNS]
 
-    async fn run(&self, steps: &[Step]) -> Result<(), PostgresError> { self.database.run(steps, self.limits).await }
+    async fn run(&self, steps: impl IntoIterator<Item = &Step>) -> Result<(), PostgresError> { self.database.run(steps, self.limits).await }
 
     async fn open(&self) -> Result<Vec<Step>, PostgresError> {
         let mut steps = self.due().await?.before;
@@ -93,24 +88,24 @@ impl Release {
         self.run(&steps).await.map(|()| rest)
     }
 
-    async fn change(&self) -> Result<(), Box<dyn Error>> { Ok(self.run(&self.changes().await?.steps).await?) }
-
     async fn apply(&self) -> Result<(), Box<dyn Error>> {
         let due = self.due().await?;
         self.run(&due.before).await?;
-        self.change().await?;
-        Ok(self.run(&due.after).await?)
+        self.run(&self.changes().await?.steps).await?;
+        self.run(&due.after).await?;
+        let (due, changes) = (self.due().await?, self.changes().await?);
+        assert_eq!(chain!(due.before, changes.steps, due.after).join("; "), "", "steps left while {:?} run", self.needed);
+        Ok(())
     }
 
     async fn apply_with_interruptions(&self) -> Result<(), Box<dyn Error>> {
-        let reviewed = self.due().await?;
-        for step in &reviewed.before {
-            self.run(slice::from_ref(step)).await?;
-            let left = self.due().await?;
-            assert_eq!((reviewed.before.ends_with(&left.before), &left.after), (true, &reviewed.after), "steps left after `{step}`: {:?}", left.before);
+        let reviewed = self.due().await?.before;
+        for step in &reviewed {
+            self.run([step]).await?;
+            let left = self.due().await?.before;
+            assert!(reviewed.ends_with(&left), "{left:?} left after `{step}`");
         }
-        self.change().await?;
-        Ok(self.run(&reviewed.after).await?)
+        self.apply().await
     }
 }
 
@@ -120,7 +115,7 @@ struct Names {
     name: &'static str,
     amount: &'static str,
     view: &'static str,
-    scale: u32,
+    scale: usize,
 }
 
 impl Names {
@@ -139,11 +134,16 @@ impl Names {
                 (format!("public.{view}"), same(next.view)),
             ]
         });
-        entries.collect::<BTreeMap<_, _>>().try_into()
+        entries.filter(|(former, renamed)| renamed.path(former).as_ref() != Some(former)).collect::<BTreeMap<_, _>>().try_into()
     }
 
-    fn insert(&self, id: u32, person: &str, amount: u32) -> String { format!("INSERT INTO {} (id, {}, {}) VALUES ({id}, '{person}', {})", self.table, self.name, self.amount, amount * self.scale) }
+    fn write(&self, id: usize) -> String {
+        let Self { table, name, amount, scale, .. } = self;
+        format!("INSERT INTO {table} (id, {name}, {amount}) VALUES ({id}, 'Ada', {}); UPDATE {table} SET {name} = {name} || '.', {amount} = {amount} + {scale}", 5 * scale)
+    }
+
     fn read(&self) -> String { format!("SELECT string_agg(concat_ws(' ', {}, {}, place), ', ' ORDER BY id) FROM {}, {}", self.name, self.amount, self.table, self.view) }
+    fn rows(&self, writes: usize) -> String { (1..=writes).rev().map(|age| format!("Ada{} {} 1", ".".repeat(age), (5 + age) * self.scale)).join(", ") }
 }
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -154,6 +154,7 @@ const PROTECTION: &str = "ALTER TABLE ? ENABLE ROW LEVEL SECURITY; CREATE POLICY
 
 const CUSTOMER: Names = Names { table: "customer", name: "name", amount: "amount", view: "ranked", scale: 1 };
 const ACCOUNT: Names = Names { table: "account", name: "title", amount: "cents", view: "rated", scale: 100 };
+const RETITLED: Names = Names { table: "customer", ..ACCOUNT };
 const CLIENT: Names = Names { table: "client", name: "heading", amount: "total", view: "listed", scale: 1_000 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -221,9 +222,8 @@ async fn two_releases_write_a_large_table_through_a_rename_and_wait_no_longer_th
     tokio::select! { opened = opening => opened?, written = writing(&former) => written? }
     assert_eq!(release.database.value::<i64>(DIFFERING).await?, 0, "rows whose columns differ before the new release starts");
 
-    tokio::select! { changed = release.change() => changed?, written = writing(&former) => written?, written = writing(&current) => written? }
+    tokio::select! { applied = release.apply() => applied?, written = writing(&former) => written?, written = writing(&current) => written? }
     assert_eq!(release.database.value::<i64>(DIFFERING).await?, 0, "rows whose columns differ while both releases write");
-    assert_eq!(release.left().await?, "", "steps left while the former release is needed");
 
     release.needed = &[SECOND];
     release.record(SECOND, &release.declared).await?;
@@ -288,17 +288,6 @@ async fn a_second_backfill_of_a_table_fills_its_own_columns() -> Result<(), Box<
 }
 
 #[tokio::test]
-async fn a_backfill_leaves_what_the_new_release_wrote() -> Result<(), Box<dyn Error>> {
-    let release = renamed_column(["int"; 2], converted("remark", "note * 100", "remark / 100")).await?;
-    let steps = release.due().await?.before;
-    release.run(&steps).await?;
-    release.database.execute("INSERT INTO sale (remark) VALUES (1055)").await?;
-    release.run(&steps.into_iter().filter(|step| matches!(step.mode, Mode::Backfill { .. })).collect_vec()).await?;
-    assert_eq!(release.database.value::<String>("SELECT concat_ws(' ', note, remark) FROM sale").await?, "10 1055", "both columns once the backfill has run again");
-    Ok(())
-}
-
-#[tokio::test]
 async fn an_open_backfill_goes_on_between_two_changes_and_never_beside_one() -> Result<(), Box<dyn Error>> {
     let [former, current] = ["note", "remark"].map(|column| format!("CREATE TABLE sale (id int PRIMARY KEY, {column} text)"));
     let release = Release::of_note([&format!("{former}; INSERT INTO sale SELECT n, 'note' FROM generate_series(1, 5000) n"), &current]).await?;
@@ -307,12 +296,14 @@ async fn an_open_backfill_goes_on_between_two_changes_and_never_beside_one() -> 
     let server = server.server("tests");
     let unfilled = async || release.database.value::<i64>("SELECT count(*) FROM sale WHERE remark IS DISTINCT FROM note").await;
     let changing = LOCK.acquire(pool.acquire().await?).await?;
-    let advance = async || server.advance(name, &Policy { lock_timeout: release.limits.lock_timeout, .. }, async |_, _| true).await;
-    let beside = advance().await?;
+    let advance = async |allows: bool| server.advance(name, &Policy { lock_timeout: release.limits.lock_timeout, .. }, async |_, _| allows).await;
+    let beside = advance(true).await?;
     assert_matches!((beside.done.as_slice(), beside.left.as_slice(), unfilled().await?), ([], [Remainder::Locked], 5_000), "beside a change of the schema");
     changing.release_now().await?;
+    let postponed = advance(false).await?;
+    assert_matches!((postponed.left.as_slice(), unfilled().await?), ([Remainder::Postponed { .. }], 5_000), "a turn whose caller allows no step");
     for (turn, expected) in [("the next turn", vec![maintenance::Step { action: Action::Fill, relation: table }]), ("a turn with nothing left to fill", Vec::new())] {
-        let report = advance().await?;
+        let report = advance(true).await?;
         assert_eq!((report.done, report.left.len(), unfilled().await?), (expected, 0, 0), "steps, remainders and open rows after {turn}");
     }
     Ok(())
@@ -333,14 +324,12 @@ async fn a_lost_trigger_comes_back_and_fills_only_what_no_release_wrote(
         release.record(version, &release.declared).await?;
     }
     release.database.execute(format!("{loss}; INSERT INTO sale (note) VALUES ('late')")).await?;
-    let due = release.due().await?;
     let diverged = Limitation::Diverged { table: id(Kind::Table, "public.sale"), former: "note".to_owned(), current: "remark".to_owned() };
-    assert_eq!(due.limitations, recorded.iter().map(|_| diverged.clone()).collect_vec(), "what the plan says after `{loss}`");
-    release.run(&due.before).await?;
+    assert_eq!(release.due().await?.limitations, recorded.iter().map(|_| diverged.clone()).collect_vec(), "what the plan says after `{loss}`");
+    release.apply().await?;
     release.database.execute("INSERT INTO sale (note) VALUES ('next')").await?;
     let written = sqlx::query_scalar::<_, Option<String>>("SELECT remark FROM sale ORDER BY note").fetch_all(&release.database.pool).await?;
     assert_eq!(written, [late.map(str::to_owned), Some("next".to_owned())], "new names of the row beside the lost trigger and of the next one");
-    assert_eq!(release.left().await?, "", "steps left");
     Ok(())
 }
 
@@ -376,17 +365,19 @@ async fn records_of_a_dropped_table_leave_with_the_next_release() -> Result<(), 
     "INSERT INTO sale (note) VALUES ('A'); UPDATE sale SET region = 'eu'",
     [Some("A"), Some("a")]
 )]
-#[case::type_without_equality(["json"; 2], same("remark"), "INSERT INTO sale (note) VALUES ('1'); UPDATE sale SET remark = '2'", [Some("2"), Some("2")])]
 #[case::left_out_while_the_new_column_takes_no_null(["int", "int NOT NULL"], converted("remark", "coalesce(note, 0)", "remark"), "INSERT INTO sale DEFAULT VALUES", [None, Some("0")])]
 #[case::left_out_beside_a_default_computed_at_each_insert(["int DEFAULT 7 + floor(random())::int", "int NOT NULL"], same("remark"), "INSERT INTO sale DEFAULT VALUES", [Some("7"), Some("7")])]
+#[case::type_without_equality(["json"; 2], same("remark"), "INSERT INTO sale (note) VALUES ('1'); UPDATE sale SET remark = '2'", [Some("2"), Some("2")])]
 #[case::equal_number_with_more_digits(["numeric"; 2], same("remark"), "INSERT INTO sale (note) VALUES (1.0); UPDATE sale SET note = 1.00", [Some("1.00"), Some("1.00")])]
 #[tokio::test]
 async fn each_release_reads_what_the_other_one_wrote(#[case] types: [&str; 2], #[case] renamed: Renamed, #[case] writes: &str, #[case] expected: [Option<&str>; 2]) -> Result<(), Box<dyn Error>> {
     let release = renamed_column(types, renamed).await?;
-    release.run(&release.due().await?.before).await?;
+    let steps = release.due().await?.before;
+    release.apply().await?;
     release.database.execute(writes).await?;
+    release.run(steps.iter().filter(|step| matches!(step.mode, Mode::Backfill { .. }))).await?;
     let held = release.database.value::<Vec<Option<String>>>("SELECT ARRAY[note::text, remark::text] FROM sale").await?;
-    assert_eq!(held, expected.map(|value| value.map(str::to_owned)), "former and current column after `{writes}`");
+    assert_eq!(held, expected.map(|value| value.map(str::to_owned)), "former and current column after `{writes}` and one more backfill");
     Ok(())
 }
 
@@ -415,10 +406,11 @@ async fn a_computed_column_answers_to_both_names_until_the_former_release_retire
     assert_eq!(release.database.value::<Vec<i32>>("INSERT INTO sale (price) VALUES (4) RETURNING ARRAY[note, remark]").await?, [8, 8], "former and current column");
     release.record(SECOND, &release.declared).await?;
     release.renames = Renames::new();
-    assert_eq!(release.left().await?, "", "steps left once the folder has dropped its entry");
+    release.apply().await?;
+    assert_eq!(release.columns("sale").await?, "price note remark", "columns once the folder has dropped its entry");
     release.needed = &[SECOND];
     release.apply().await?;
-    assert_eq!((release.columns("sale").await?, release.left().await?), ("price remark".to_owned(), String::new()), "columns, and what a plan has left");
+    assert_eq!(release.columns("sale").await?, "price remark", "columns once the former release has retired");
     Ok(())
 }
 
@@ -431,6 +423,7 @@ async fn a_computed_column_answers_to_both_names_until_the_former_release_retire
 #[case::target_of_a_foreign_key("CREATE TABLE sale (? int UNIQUE); CREATE TABLE line (sale int REFERENCES sale (?))")]
 #[case::column_with_heirs("CREATE TABLE sale (? int); CREATE TABLE returned () INHERITS (sale)")]
 #[case::default_that_differs_at_each_insert("CREATE TABLE sale (? uuid DEFAULT gen_random_uuid())")]
+#[case::default_of_each_name("CREATE TABLE sale (? text DEFAULT '?')")]
 #[tokio::test]
 async fn a_column_that_cannot_stand_twice_waits_for_the_release_that_names_it(#[case] table: &str) -> Result<(), Box<dyn Error>> {
     let [former, current] = ["note", "remark"].map(|name| table.replace('?', name));
@@ -438,35 +431,93 @@ async fn a_column_that_cannot_stand_twice_waits_for_the_release_that_names_it(#[
     assert_matches!(release.due().await, Err(PostgresError::Refused { .. }), "while a release names it: {former}");
     release.needed = &[];
     release.apply().await?;
-    assert_eq!((release.columns("sale").await?, release.left().await?), ("remark".to_owned(), String::new()), "columns, and what a plan has left");
+    assert_eq!(release.columns("sale").await?, "remark", "columns once nobody waits");
     Ok(())
 }
 
 #[rstest]
 #[case::column_that_becomes_a_computed_one(
     ["CREATE TABLE sale (price int, note int)", "CREATE TABLE sale (price int, remark int GENERATED ALWAYS AS (price * 2) STORED)"],
-    renames(&[("public.sale.note", same("remark"))])
+    renames(&[("public.sale.note", same("remark"))]),
+    "which PostgreSQL computes"
 )]
 #[case::identity_that_becomes_a_computed_column(
     ["CREATE TABLE sale (price int, note int GENERATED BY DEFAULT AS IDENTITY)", "CREATE TABLE sale (price int, remark int GENERATED ALWAYS AS (price * 2) STORED)"],
-    renames(&[("public.sale.note", same("remark"))])
+    renames(&[("public.sale.note", same("remark"))]),
+    "which PostgreSQL computes"
 )]
 #[case::two_columns_of_one_name(
     ["CREATE TABLE sale (note text, remark text)", "CREATE TABLE sale (entry text)"],
-    renames(&[("public.sale.note", same("entry")), ("public.sale.remark", same("entry"))])
+    renames(&[("public.sale.note", same("entry")), ("public.sale.remark", same("entry"))]),
+    "values of its own"
 )]
 #[case::two_tables_of_one_name(
     ["CREATE TABLE sale (id int); CREATE TABLE refund (id int)", "CREATE TABLE deal (id int)"],
-    renames(&[("public.sale", same("deal")), ("public.refund", same("deal"))])
+    renames(&[("public.sale", same("deal")), ("public.refund", same("deal"))]),
+    "objects of their own"
+)]
+#[case::table_beside_the_one_it_leads_to(
+    ["CREATE TABLE sale (id int); CREATE TABLE deal (id int)", "CREATE TABLE deal (id int)"],
+    renames(&[("public.sale", same("deal"))]),
+    "rows of its own"
 )]
 #[case::two_expressions_for_one_column(
     ["CREATE TABLE deal (note int)", "CREATE TABLE deal (entry int)"],
-    renames(&[("public.sale", same("deal")), ("public.sale.note", converted("entry", "note * 2", "entry / 2")), ("public.deal.note", converted("entry", "note * 3", "entry / 3"))])
+    renames(&[("public.sale", same("deal")), ("public.sale.note", converted("entry", "note * 2", "entry / 2")), ("public.deal.note", converted("entry", "note * 3", "entry / 3"))]),
+    "other expressions"
 )]
+#[case::expressions_for_a_table(["CREATE TABLE sale (id int)", "CREATE TABLE deal (id int)"], renames(&[("public.sale", converted("deal", "id", "id"))]), "compute a column")]
+#[case::view_that_becomes_a_table(["CREATE VIEW sale AS SELECT 1 AS id", "CREATE TABLE deal (id int)"], renames(&[("public.sale", same("deal"))]), "leads to a table")]
+#[case::name_the_folder_lacks(["CREATE TABLE sale (note int)", "CREATE TABLE sale (remark int)"], renames(&[("public.sale.note", same("entry"))]), "does not declare")]
+#[case::name_the_folder_still_declares(["CREATE TABLE sale (note int)", "CREATE TABLE sale (note int, remark int)"], renames(&[("public.sale.note", same("remark"))]), "still declares")]
 #[tokio::test]
-async fn a_rename_that_would_lose_values_is_refused_also_when_no_release_waits(#[case] schemas: [&str; 2], #[case] entries: Result<Renames, InvalidRenames>) -> Result<(), Box<dyn Error>> {
+async fn a_rename_that_would_lose_values_is_refused_also_when_no_release_waits(
+    #[case] schemas: [&str; 2],
+    #[case] entries: Result<Renames, InvalidRenames>,
+    #[case] told: &str,
+) -> Result<(), Box<dyn Error>> {
     let release = Release { needed: &[], ..Release::new(schemas, entries?).await? };
-    assert_matches!(release.due().await, Err(PostgresError::Refused { .. }), "{:?} in a database with {}", release.renames, schemas[0]);
+    assert_matches!(release.due().await, Err(PostgresError::Refused { reason, .. }) if reason.contains(told), "{:?} in a database with {}", release.renames, schemas[0]);
+    Ok(())
+}
+
+#[rstest]
+#[case::type_that_has_one_name(["CREATE TYPE mood AS ENUM ('good')", "CREATE TYPE feeling AS ENUM ('good')"], renames(&[("public.mood", same("feeling"))]), "has one name")]
+#[case::column_of_another_type(["CREATE TABLE sale (note int)", "CREATE TABLE sale (remark text)"], renames(&[("public.sale.note", same("remark"))]), "changes the type")]
+#[tokio::test]
+async fn a_rename_that_a_running_release_could_not_follow_waits_until_nobody_uses_the_former_name(
+    #[case] schemas: [&str; 2],
+    #[case] entries: Result<Renames, InvalidRenames>,
+    #[case] told: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut release = Release::new(schemas, entries?).await?;
+    assert_matches!(release.due().await, Err(PostgresError::Refused { reason, .. }) if reason.contains(told), "while a release uses {}", schemas[0]);
+    release.needed = &[];
+    release.apply().await
+}
+
+#[tokio::test]
+async fn expressions_that_a_release_writes_through_do_not_change_beneath_it() -> Result<(), Box<dyn Error>> {
+    let by = |factor: u32| renames(&[("public.sale.note", converted("remark", &format!("note * {factor}"), &format!("remark / {factor}")))]);
+    let mut release = Release::new(["CREATE TABLE sale (note int)", "CREATE TABLE sale (remark int)"], by(2)?).await?;
+    release.apply().await?;
+    release.record(SECOND, &release.declared).await?;
+    release.needed = &[FIRST, SECOND];
+    release.renames = by(4)?;
+    assert_matches!(release.due().await, Err(PostgresError::Refused { reason, .. }) if reason.contains("is open with other expressions"), "other expressions while the second release writes the new name");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_nobody_filled_leads_on_from_the_column_that_has_the_values() -> Result<(), Box<dyn Error>> {
+    let table = |column: &str| format!("CREATE TABLE sale ({column} text)");
+    let mut release = Release::of_note([&format!("{}; INSERT INTO sale VALUES ('kept')", table("note")), &table("remark")]).await?;
+    release.open().await?;
+    release.declare(&table("entry"), renames(&[("public.sale.remark", same("entry"))])?).await?;
+    assert_matches!(release.due().await, Err(PostgresError::Refused { reason, .. }) if reason.contains("is not filled yet"), "the unfilled name alone");
+    release.renames = renames(&[("public.sale.note", same("entry")), ("public.sale.remark", same("entry"))])?;
+    release.apply().await?;
+    assert_eq!(release.database.value::<String>("SELECT entry FROM sale").await?, "kept", "the value once both names lead to the next one");
     Ok(())
 }
 
@@ -530,7 +581,7 @@ async fn an_apply_finishes_a_conversion_nobody_waits_for_and_creates_what_no_nam
     assert_eq!(release.due().await?.limitations, [absent], "what the plan says about the renames");
     release.apply().await?;
     assert_eq!(release.database.value::<i32>("SELECT cents FROM sale").await?, 500, "converted value");
-    assert_eq!((release.left().await?, release.due().await?.limitations), (String::new(), Vec::new()), "steps left, and what the next plan says");
+    assert_eq!(release.due().await?.limitations, [], "what the next plan says");
     Ok(())
 }
 
@@ -545,7 +596,6 @@ async fn a_plan_over_two_tables_goes_on_after_the_first_one() -> Result<(), Box<
     release.apply_with_interruptions().await?;
     release.database.execute("INSERT INTO sale (remark) VALUES ('one'); INSERT INTO refund (note) VALUES ('two')").await?;
     assert_eq!(release.database.value::<String>("SELECT concat_ws(' ', sale.note, refund.remark) FROM sale, refund").await?, "one two", "what each table keeps equal");
-    assert_eq!(release.left().await?, "", "steps left while a release needs the former names");
     Ok(())
 }
 
@@ -578,7 +628,6 @@ async fn a_rename_that_no_release_uses_yet_can_become_another(
     assert_eq!(release.columns("sale").await?, columns, "columns of the table");
     let sum = "SELECT sum((SELECT sum(value::int) FROM jsonb_each_text(to_jsonb(sale))))::bigint FROM sale";
     assert_eq!(release.database.value::<i64>(sum).await?, total, "sum of all columns of both rows");
-    assert_eq!(release.left().await?, "", "steps left while a release needs the former name");
     Ok(())
 }
 
@@ -615,45 +664,63 @@ async fn a_release_uses_a_table_a_view_and_a_routine_by_their_former_names_until
     release.record(SECOND, &release.declared).await?;
     release.apply().await?;
     let former = "SELECT concat_ws(' ', to_regclass('customer'), to_regclass('recent'), to_regprocedure('total(int)'), to_regprocedure('tally()'))";
-    assert_eq!((release.database.value::<String>(former).await?, release.left().await?), (String::new(), String::new()), "former names after the release has retired, and steps left");
+    assert_eq!(release.database.value::<String>(former).await?, "", "former names after the release has retired");
     Ok(())
 }
 
 #[rstest]
-#[case::back_by_the_folder_alone(&[SECOND], &[FIRST, SECOND], CUSTOMER, &[], "id name amount cents")]
-#[case::back_by_its_entries(&[SECOND], &[FIRST, SECOND], CUSTOMER, &[ACCOUNT], "id name amount cents")]
-#[case::back_after_the_second_release_retired(&[SECOND], &[FIRST], CUSTOMER, &[], "id name amount")]
-#[case::on_before_the_second_name(&[], &[FIRST], CLIENT, &[CUSTOMER, ACCOUNT], "id heading amount total")]
-#[case::on_after_the_second_name_was_given_up(&[SECOND], &[FIRST], CLIENT, &[CUSTOMER, ACCOUNT], "id heading amount total")]
-#[case::on_after_the_first_release_retired(&[SECOND], &[SECOND], CLIENT, &[CUSTOMER, ACCOUNT], "id heading cents total")]
-#[case::on_after_both_retired(&[SECOND], &[], CLIENT, &[CUSTOMER, ACCOUNT], "id heading total")]
+#[case::back_by_the_folder_alone(ACCOUNT, CUSTOMER, &[])]
+#[case::back_by_its_entries(ACCOUNT, CUSTOMER, &[ACCOUNT])]
+#[case::back_in_one_table_by_the_folder_alone(RETITLED, CUSTOMER, &[])]
+#[case::back_in_one_table_by_its_entries(RETITLED, CUSTOMER, &[RETITLED])]
+#[case::on(ACCOUNT, CLIENT, &[CUSTOMER, ACCOUNT])]
+#[case::on_from_the_first_table(RETITLED, CLIENT, &[CUSTOMER, RETITLED])]
+#[case::on_in_the_first_table(RETITLED, Names { table: "customer", ..CLIENT }, &[CUSTOMER, RETITLED])]
+#[case::on_in_the_second_table(ACCOUNT, Names { table: "account", ..CLIENT }, &[CUSTOMER, ACCOUNT])]
+#[case::on_with_the_columns_it_has(RETITLED, ACCOUNT, &[CUSTOMER, RETITLED])]
 #[tokio::test]
-async fn a_table_reaches_its_next_name_from_wherever_its_second_one_stands(
-    #[case] recorded: &[&str],
-    #[case] needed: &'static [&'static str],
+async fn a_table_reaches_its_next_name_from_wherever_its_second_one_stands_and_every_release_reads_and_writes_all_rows(
+    #[case] second: Names,
     #[case] next: Names,
     #[case] former: &[Names],
-    #[case] columns: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let first = format!("{}; {}", CUSTOMER.schema(), CUSTOMER.insert(1, "Ada", 5));
-    let mut release = Release::new([&first, &ACCOUNT.schema()], Names::leading(&[CUSTOMER], &ACCOUNT)?).await?;
-    for version in recorded {
-        release.apply().await?;
-        release.record(version, &release.declared).await?;
-    }
-    release.needed = needed;
-    release.declare(&next.schema(), Names::leading(former, &next)?).await?;
-    assert!(!release.due().await?.limitations.iter().any(|limitation| matches!(limitation, Limitation::Absent { .. })), "names this database lacks are no news");
-    release.apply_with_interruptions().await?;
-    assert_eq!(release.columns(next.table).await?, columns, "columns of the table");
-    let used = [(FIRST, CUSTOMER), (SECOND, ACCOUNT)].into_iter().filter(|(version, _)| needed.contains(version)).map(|(_, names)| names);
-    let used = chain!([next], used).collect_vec();
-    release.database.execute(used.last().map_or_default(|names| names.insert(2, "Grace", 3))).await?;
-    for names in used {
-        assert_eq!(release.database.value::<String>(names.read()).await?, format!("Ada {} 1, Grace {} 1", 5 * names.scale, 3 * names.scale), "rows of `{}`", names.table);
-    }
-    assert_eq!(release.left().await?, "", "steps left while releases need their names");
-    Ok(())
+    const RUNNING: [&[&str]; 4] = [&[], &[FIRST], &[SECOND], &[FIRST, SECOND]];
+    let standing = iproduct!([Some(0), Some(1), Some(2), Some(usize::MAX), None], RUNNING).filter(|(reached, needed)| reached.is_none() || !needed.contains(&SECOND));
+    let histories = stream::iter(standing).map(async |(reached, needed)| {
+        let first = format!("{}; {}", CUSTOMER.schema(), CUSTOMER.write(1));
+        let mut release = Release::new([&first, &second.schema()], Names::leading(&[CUSTOMER], &second)?).await?;
+        match reached {
+            Some(steps) => release.run(release.due().await?.before.iter().take(steps)).await?,
+            None => {
+                release.apply().await?;
+                release.record(SECOND, &release.declared).await?;
+            }
+        }
+        release.needed = needed;
+        release.declare(&next.schema(), Names::leading(former, &next)?).await?;
+        assert!(!release.due().await?.limitations.iter().any(|limitation| matches!(limitation, Limitation::Absent { .. })), "names this database lacks are no news");
+
+        let mut writes = 1;
+        for running in (0..=needed.len()).rev().map(|count| &needed[..count]) {
+            release.needed = running;
+            release.apply_with_interruptions().await?;
+            let used = [(FIRST, CUSTOMER), (SECOND, second)].into_iter().filter(|(version, _)| running.contains(version)).map(|(_, names)| names);
+            let used = chain!([next], used).collect_vec();
+            for names in &used {
+                writes += 1;
+                release.database.execute(names.write(writes)).await?;
+            }
+            for names in &used {
+                let held = release.database.value::<String>(names.read()).await?;
+                assert_eq!(held, names.rows(writes), "rows of `{}` while {running:?} run, where {needed:?} ran and the second names had {reached:?} steps", names.table);
+            }
+        }
+        let left = release.columns(next.table).await?;
+        let declared = BTreeSet::from(["id", next.name, next.amount]);
+        assert_eq!(left.split(' ').collect::<BTreeSet<_>>(), declared, "columns once nobody uses a former name, where {needed:?} ran and the second names had {reached:?} steps");
+        Ok::<_, Box<dyn Error>>(())
+    });
+    histories.buffer_unordered(4).try_collect().await
 }
 
 #[rstest]
@@ -678,7 +745,7 @@ async fn a_release_that_stays_or_returns_while_the_next_name_opens_shares_its_co
     }
     release.needed = &[];
     release.apply().await?;
-    assert_eq!((release.columns("sale").await?, release.left().await?), ("entry".to_owned(), String::new()), "columns and steps left once both releases have retired");
+    assert_eq!(release.columns("sale").await?, "entry", "columns once both releases have retired");
     Ok(())
 }
 
@@ -709,7 +776,6 @@ async fn a_table_moves_while_two_releases_use_its_former_names_and_each_retires_
     for needed in RETIRING {
         release.needed = needed;
         release.apply().await?;
-        assert_eq!(release.left().await?, "", "steps left while {needed:?} run");
     }
     assert_eq!(release.columns("crm.sale").await?, column, "columns once both releases have retired");
     Ok(())
@@ -727,7 +793,6 @@ async fn an_index_stays_when_its_function_and_a_copy_of_it_reach_one_new_name() 
     release.apply().await?;
     assert_eq!(release.database.value::<i64>(FILE).await?, file, "file of the index");
     assert_eq!(release.database.value::<i32>("SELECT total(1) + twice(2)").await?, 6, "answers under the first and the last name");
-    assert_eq!(release.left().await?, "", "steps left while a release needs the first name");
     Ok(())
 }
 

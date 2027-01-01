@@ -21,8 +21,8 @@ use uuid::Uuid;
 use zirbana_faults::{Failpoint, Fault, Pause, Unreached, wire};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::homes::{Databases, Reading, Transfer};
-use zirbana_jobs::postgres::moves::{Blocker, End, Losses, Move, MoveError, Obstacle, Review, Step};
-use zirbana_jobs::postgres::schema::{Contents, History, Installation, Installed, QueueDefinition, QueueLocation, QueueStorage, Receiver, Schema, Stage, StoredQueue, StreamStorage};
+use zirbana_jobs::postgres::moves::{Blocker, End, Losses, Move, MoveError, Obstacle};
+use zirbana_jobs::postgres::schema::{Contents, History, Installation, QueueDefinition, QueueLocation, QueueStorage, Receiver, Schema, Stage, StoredQueue, StreamStorage};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, PositiveDuration, WorkerConfig};
 use zirbana_jobs_tests::postgres::{Jobs, local, relayed_to, remote, stored, trusted};
 use zirbana_jobs_tests::work;
@@ -65,8 +65,8 @@ impl Command {
     }
 
     fn drawn() -> impl Strategy<Value = Self> {
-        let [reserving_or_freezing, releasing_or_opening] = [5_usize..12, 56..68];
-        let pause = prop_oneof![4 => reserving_or_freezing, 1 => releasing_or_opening];
+        let [reserving_or_freezing, releasing_or_opening] = [5_usize..12, 56..75];
+        let pause = prop_oneof![3 => reserving_or_freezing, 1 => releasing_or_opening];
         prop_oneof![
             4 => Self::simple(),
             10 => (Program::drawn(), pause, vec(Self::simple(), 1..=3)).prop_map(|(late, pause, others)| Self::Beside { late, pause, others }),
@@ -86,7 +86,7 @@ struct Program {
 
 impl Program {
     fn drawn() -> impl Strategy<Value = Self> {
-        let [before_the_copy, after_the_copy] = [6_usize..16, 56..64];
+        let [before_the_copy, after_the_copy] = [6_usize..16, 56..76];
         let answers = prop_oneof![1 => Just(None), 1 => before_the_copy.prop_map(Some), 1 => after_the_copy.prop_map(Some)];
         (any::<bool>(), any::<bool>(), 0_usize..2, answers).prop_map(|(gives_up, tells_sender, next_home, answers)| Self { gives_up, tells_sender, next_home, answers })
     }
@@ -148,14 +148,14 @@ impl World {
         Ok(jobs.queue(&self.queue.name).find(jobs.pool()).await?)
     }
 
-    async fn read(&self) -> Result<BTreeMap<&'static str, Installed>, Box<dyn Error>> {
+    async fn read(&self) -> Result<BTreeMap<&'static str, Installation>, Box<dyn Error>> {
         let mut read = BTreeMap::new();
         for (&name, party) in &self.parties {
             let found = self.find(name).await?;
             let is_left = found.as_ref().is_some_and(|queue| queue.stage == Stage::Serving && queue.holds(Contents::Undelivered));
             assert!(!is_left, "messages wait in the outbox of {name}, which serves its queue: {found:?}");
             let queues = found.map(|queue| (self.queue.name.clone(), queue)).into_iter().collect();
-            read.insert(name, Installed::Current(Installation { origin: party.origin, queues, .. }));
+            read.insert(name, Installation { origin: party.origin, queues, .. });
         }
         Ok(read)
     }
@@ -177,8 +177,10 @@ impl World {
         })
     }
 
-    async fn is_copying(&self, from: &str) -> Result<bool, Box<dyn Error>> {
-        Ok(self.jobs(from)?.value("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE state = 'idle in transaction' AND datname = current_database())").await?)
+    async fn is_awaited(&self, from: &str) -> Result<bool, Box<dyn Error>> {
+        const HELD: &str = "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE state = 'idle in transaction' AND datname = current_database())
+            OR EXISTS (SELECT FROM pg_locks JOIN pg_database d ON d.oid = database WHERE locktype = 'advisory' AND datname = current_database())";
+        Ok(self.jobs(from)?.value::<bool>(HELD).await? || self.jobs("shop")?.value::<bool>(HELD).await?)
     }
 
     fn upstream(&self) -> Result<String, Box<dyn Error>> { Ok(format!("127.0.0.1:{}", self.jobs(self.home)?.login().get_port())) }
@@ -204,7 +206,7 @@ impl World {
                 if tells_sender {
                     arrival.redirect(&Schema::default(), &mut connected(&sender).await?).await?;
                 }
-                Ok(arrival.open().await.map(drop)?)
+                Ok(arrival.open().await?)
             });
             moved.await
         })
@@ -224,7 +226,7 @@ impl World {
         let mut running = pin!(cut.run(self.start(ends, late, port)?));
         match pause.during(&mut running).await {
             Ok(paused) => {
-                let others = if self.is_copying(ends.from).await? { Vec::new() } else { others };
+                let others = if self.is_awaited(ends.from).await? { Vec::new() } else { others };
                 for command in others {
                     self.apply(command).await?;
                 }
@@ -369,7 +371,7 @@ impl Trial {
     }
 
     async fn opened(&self, queue: &str, stream: Option<StreamStorage>, within: Duration) -> Result<(), MoveError> {
-        self.moving(&stored(queue, stream), async |moving| Ok(moving.run(within).await?.open().await.map(drop)?)).await
+        self.moving(&stored(queue, stream), async |moving| Ok(moving.run(within).await?.open().await?)).await
     }
 
     async fn given_up(&self) -> Result<bool, MoveError> { self.moving(&stored(ORDERS, None), async |moving| moving.give_up().await).await }
@@ -377,13 +379,13 @@ impl Trial {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn databases<'read>(read: &'read BTreeMap<&'static str, Installed>, declared: &'read BTreeMap<&'static str, QueueDefinition>) -> Databases<'read, &'static str> {
-    let readings = read.iter().map(|(name, installed)| (name, Reading { installed: Ok(installed), .. }));
+fn databases<'read>(read: &'read BTreeMap<&'static str, Installation>, declared: &'read BTreeMap<&'static str, QueueDefinition>) -> Databases<'read, &'static str> {
+    let readings = read.iter().map(|(name, installation)| (name, Reading { installed: Ok(Some(installation)), .. }));
     Databases::new(readings, declared.iter().map(|(name, queue)| (name, [queue])))
 }
 
-fn queues<'read>(read: &'read BTreeMap<&'static str, Installed>) -> impl Iterator<Item = (&'static str, &'read StoredQueue)> {
-    read.iter().flat_map(|(name, installed)| installed.contents().into_iter().flat_map(|contents| contents.queues.values()).map(move |queue| (*name, queue)))
+fn queues<'read>(read: &'read BTreeMap<&'static str, Installation>) -> impl Iterator<Item = (&'static str, &'read StoredQueue)> {
+    read.iter().flat_map(|(name, installation)| installation.queues.values().map(move |queue| (*name, queue)))
 }
 
 fn concluded(moved: Option<Result<(), MoveError>>) -> Result<(), MoveError> {
@@ -503,6 +505,23 @@ async fn everything_a_queue_holds_goes_along_and_its_times_run_on_by_the_clock_o
 // --- [OBSTACLES]
 
 #[tokio::test]
+async fn a_move_goes_on_when_its_target_turns_to_another_receiver_after_it_was_read() -> Result<(), Box<dyn Error>> {
+    const RESERVING: usize = 6;
+    let (source, target) = (Jobs::of(&[local(ORDERS)]).await?, Jobs::of(&[relayed_to("office", ORDERS)]).await?);
+    source.send(ORDERS, "paid").await?;
+    let pause = Pause::before(RESERVING);
+    let (port, _proxy) = wire::postgres(format!("127.0.0.1:{}", source.login().get_port()), &pause.point).await?;
+    let trial = Trial { ends: Trial::between(&source, &target).ends.map(|(name, login)| (name, login.port(port))) };
+    let mut moving = pin!(trial.opened(ORDERS, None, Duration::ZERO));
+    let paused = pause.during(&mut moving).await?;
+    target.schema().define(target.pool(), &relayed_to(FORMER, ORDERS)).await?;
+    paused.resume();
+    moving.await?;
+    assert_eq!(target.payloads(ORDERS).await?, ["paid"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_move_waits_for_running_deliveries_and_takes_an_abandoned_one_along_once_its_lease_ends() -> Result<(), Box<dyn Error>> {
     let (source, target) = (Jobs::of(&[local(ORDERS)]).await?, Jobs::of(&[]).await?);
     let trial = Trial::between(&source, &target);
@@ -561,29 +580,26 @@ async fn a_move_goes_on_once_the_standbys_that_its_login_can_see_have_what_a_fai
 }
 
 #[tokio::test]
-async fn a_review_names_what_a_shorter_retention_deletes_and_the_schedules_that_would_stop() -> Result<(), Box<dyn Error>> {
+async fn a_shorter_retention_says_what_it_deletes_and_a_queue_stays_where_its_schedules_run() -> Result<(), Box<dyn Error>> {
     let (source, target) = (Jobs::of(&[local(ORDERS)]).await?, Jobs::of(&[]).await?);
-    let (trial, worker) = (Trial::between(&source, &target), source.worker(ORDERS, WorkerConfig::default()));
+    let worker = source.worker(ORDERS, WorkerConfig::default());
     source.send(ORDERS, "paid").await?;
     work(&worker).await?.complete(Outcome::Completed).await?;
     worker.close().await?;
     source.age(Duration::from_hours(48)).await?;
-    source.execute("INSERT INTO jobs.schedule (queue, name, last_scheduled_at) VALUES ('orders', 'nightly', now())").await?;
-    let review = async |retention: PositiveDuration| {
+    for (retention, finished) in [(seconds(24 * 3_600), 1), (PositiveDuration::week(), 0)] {
         let queue = QueueDefinition { location: QueueStorage { retention, stream: None }, ..stored(ORDERS, None) };
-        trial.moving(&queue, async |moving| Ok(moving.review().await?)).await
-    };
-    let losses = |Review { preview, .. }: Review| preview.map(|preview| preview.losses);
-    let shorter = review(seconds(24 * 3_600)).await?;
-    assert_eq!((shorter.next, losses(shorter)), (Ok(Step::Reserve), Some(Losses { finished: 1, ..Losses::default() })));
-    assert_eq!(losses(review(PositiveDuration::week()).await?), Some(Losses::default()), "with the retention it has");
+        assert_eq!(source.schema().preview_move(source.pool(), &queue).await?.losses, Losses { finished, ..Losses::default() }, "kept for {retention:?}");
+    }
 
+    source.execute("INSERT INTO jobs.schedule (queue, name, last_scheduled_at) VALUES ('orders', 'nightly', now())").await?;
     let mut forking = target.pool().begin().await?;
     target.schema().fork(&mut forking, History::Keep).await?;
     forking.commit().await?;
-    assert_eq!(review(PositiveDuration::week()).await?.next, Err(Obstacle::SchedulesOff), "a target that runs no schedules");
-    assert_matches!(trial.opened(ORDERS, None, Duration::ZERO).await, Err(MoveError::Refused { obstacle: Obstacle::SchedulesOff, .. }));
-    Ok(())
+    let moving = async || Trial::between(&source, &target).opened(ORDERS, None, Duration::ZERO).await;
+    assert_matches!(moving().await, Err(MoveError::Refused { obstacle: Obstacle::SchedulesOff, .. }), "to a copy, which runs no schedules");
+    assert!(target.schema().run_schedules(target.pool(), true).await?);
+    Ok(moving().await?)
 }
 
 // --- [LOSSES]
@@ -597,7 +613,7 @@ async fn either_database_ends_a_move_alone_once_the_other_one_is_lost() -> Resul
     target.send(ORDERS, "from the target").await?;
     let lease = source.lease(ORDERS, None, &config).await?.ok_or("a job")?;
     assert_matches!(trial.opened(ORDERS, None, Duration::ZERO).await, Err(MoveError::Blocked { .. }));
-    let progress = target.schema().relay_progress(&mut *target.pool().acquire().await?, None).await?.ok_or("a job schema")?;
+    let progress = target.schema().relay_progress(&mut *target.pool().acquire().await?).await?.ok_or("a job schema")?;
     let receivers = progress.outgoing.values().filter_map(|sent| sent.receiver).collect::<Vec<_>>();
     assert_eq!(receivers, [source.schema().identity(source.pool()).await?], "to whom a reserved target sent what it still holds");
     let forget = async |jobs: &Jobs| {
@@ -650,7 +666,7 @@ async fn a_relay_follows_the_queue_while_its_program_goes_on_sending(#[case] is_
             if is_told {
                 arrival.redirect(&Schema::default(), &mut connected(&sender.login()).await?).await?;
             }
-            Ok(arrival.open().await.map(drop)?)
+            Ok(arrival.open().await?)
         });
         moved.await?;
         if leads_on {
@@ -662,7 +678,7 @@ async fn a_relay_follows_the_queue_while_its_program_goes_on_sending(#[case] is_
         failure = sending => return Err(failure),
         followed = following => followed?,
     }
-    until(sender.pool(), "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await?;
+    until(sender.pool(), "NOT EXISTS (SELECT FROM jobs.outbox WHERE settled_at IS NULL)").await?;
     relaying.failures().wait_for(BTreeMap::is_empty).await?;
     drop(relaying.close().await);
     let mut arrived = target.payloads(ORDERS).await?.iter().map(|number| number.parse::<usize>()).collect::<Result<Vec<_>, _>>()?;

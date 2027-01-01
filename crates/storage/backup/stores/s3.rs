@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::fs::File;
 
 use async_trait::async_trait;
@@ -11,7 +10,7 @@ use zirbana_accounts::{Provider, ProviderError, Refusal, Scope, Supplier};
 use zirbana_object_storage::transfers::{self, Condition, Properties, Uploaded};
 use zirbana_object_storage::{ObjectStorage, buckets::Bucket};
 
-use super::{Backend, Hold, Object, ObjectVersion, RECORD, Store, Upload, Versions, occupied};
+use super::{Backend, Hold, Object, ObjectVersion, RECORD, Store, Upload, Versions};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,14 +62,10 @@ impl Backend for S3 {
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until }: Upload<'_>) -> Result<Uploaded, ProviderError> {
         let lock = retain_until.map(|until| (ObjectLockRetentionMode::Compliance, until));
         let properties = Properties { content_type: Some(content_type.to_owned()), metadata: record.map(|record| (RECORD.to_owned(), record)).into_iter().collect(), ..Properties::default() };
-        let uploaded = self.object(key, None).upload(file, transfers::Upload { properties, condition: Condition::Absent, lock, ..transfers::Upload::default() }).await?;
-        match uploaded {
-            Uploaded::Stored { version } => Ok(version),
-            Uploaded::PreconditionFailed => Err(occupied(self.provider())),
-        }
+        self.object(key, None).upload(file, transfers::Upload { properties, condition: Condition::Absent, lock, ..transfers::Upload::default() }).await
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> { self.object(key, version).download(file).await.map(|written| written.is_some()) }
@@ -84,8 +79,8 @@ impl Backend for S3 {
 
     async fn finished(&self) { drop(self.storage.finished().await); }
 
-    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> {
-        Ok(self.storage.abort_uploads(&self.bucket, prefix, select, concurrency).await?.into_iter().map(|(_, failure)| failure).collect())
+    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync)) -> Result<Vec<ProviderError>, ProviderError> {
+        self.storage.abort_uploads(&self.bucket, prefix, select).await
     }
 }
 

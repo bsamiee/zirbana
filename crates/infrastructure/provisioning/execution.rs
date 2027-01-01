@@ -2,7 +2,6 @@ use core::fmt::{self, Debug};
 use core::future::{pending, ready};
 use core::{num::NonZero, ops::ControlFlow, pin::Pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::io;
 
 use futures::future::{BoxFuture, OptionFuture, join_all};
@@ -14,7 +13,7 @@ use uuid::Uuid;
 
 use crate::errors::{ChangeError, Fault, Pending, StepError};
 use crate::graph::{Action, Change, Conflict, Graph, Wait, issued};
-use crate::outputs::{Outputs, Reading};
+use crate::outputs::Outputs;
 use crate::record::{Record, Request};
 use crate::resources::{Resource, Resources};
 
@@ -31,11 +30,11 @@ pub trait Ledger<R: Resources>: Send + Sync {
 // --- [RUNS]
 
 #[derive(Debug)]
-pub enum Event<'event, Address, E> {
+pub enum Event<'event, R: Resources> {
     Started { request: Uuid, resumed: bool },
-    Waiting { needs: BTreeMap<&'event Address, Wait>, reason: Option<&'event str>, retry_in: Option<Duration> },
+    Waiting { needs: BTreeMap<&'event R::Address, Wait>, reason: Option<&'event str>, retry_in: Option<Duration> },
     Submitted { object: Option<&'event str> },
-    Ended(Result<(), &'event Unfinished<Address, E>>),
+    Ended(Result<(), &'event Unfinished<R>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,53 +45,44 @@ pub enum Finding {
 }
 
 #[expect(unevaluated_default_field_value, reason = "the defaults are the same for all resources")]
-pub struct Run<'run, R: Resources, E> {
-    pub limit: NonZero<usize>,
+pub struct Run<'run, R: Resources> {
+    pub limit: NonZero<usize> = NonZero::<usize>::MIN,
     pub stop: CancellationToken,
     pub drain: Option<CancellationToken> = None,
     pub patience: Option<Duration> = None,
     pub limits: BTreeMap<Option<R::Scope>, NonZero<usize>> = BTreeMap::new(),
     pub records: Option<&'run dyn Ledger<R>> = None,
     pub release: Option<Uuid> = None,
-    pub events: Option<&'run (dyn Fn(&R::Address, Event<'_, R::Address, E>) + Send + Sync)> = None,
+    pub events: Option<&'run (dyn Fn(&R::Address, Event<'_, R>) + Send + Sync)> = None,
     pub settles: Option<Finding> = None,
 }
 
-impl<R: Resources, E> Debug for Run<'_, R, E> {
+impl<R: Resources> Debug for Run<'_, R> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Run").field("limit", &self.limit).field("limits", &self.limits).finish_non_exhaustive() }
 }
 
 #[derive(Debug, strum::EnumTryAs)]
-pub enum Unfinished<Address, E> {
-    Failed(E),
-    Withheld(BTreeMap<Address, Wait>),
+pub enum Unfinished<R: Resources> {
+    Failed(R::Error),
+    Withheld(BTreeMap<R::Address, Wait>),
 }
 
-impl<Address, E: StepError<Address>> Unfinished<Address, E> {
-    fn of(failure: E) -> Self {
-        match failure.pending() {
-            Some(Pending::Stopped) => Self::Withheld(BTreeMap::new()),
-            Some(Pending::Awaiting(_) | Pending::Expired | Pending::Unobserved | Pending::Underway { .. }) | None => Self::Failed(failure),
-        }
-    }
+impl<R: Resources> Unfinished<R> {
+    fn of(failure: R::Error) -> Self { if failure.pending() == Some(&Pending::Stopped) { Self::Withheld(BTreeMap::new()) } else { Self::Failed(failure) } }
 }
 
-impl<Address, E: StepError<Address>> From<ChangeError<Address>> for Unfinished<Address, E> {
-    fn from(error: ChangeError<Address>) -> Self { Self::of(error.into()) }
+impl<R: Resources> From<ChangeError<R::Address>> for Unfinished<R> {
+    fn from(error: ChangeError<R::Address>) -> Self { Self::of(error.into()) }
 }
 
 #[derive(Debug)]
-pub struct Execution<R: Resources, E> {
+pub struct Execution<R: Resources> {
     pub completed: BTreeMap<R::Address, Outputs<R>>,
-    pub unfinished: BTreeMap<R::Address, Unfinished<R::Address, E>>,
+    pub unfinished: BTreeMap<R::Address, Unfinished<R>>,
 }
 
-impl<R: Resources, E> Execution<R, E> {
-    pub fn failures(&self) -> impl Iterator<Item = (&R::Address, &E)> { self.unfinished.iter().filter_map(|(address, unfinished)| Some((address, unfinished.try_as_failed_ref()?))) }
-
-    pub fn withheld(&self) -> impl Iterator<Item = (&R::Address, &BTreeMap<R::Address, Wait>)> {
-        self.unfinished.iter().filter_map(|(address, unfinished)| Some((address, unfinished.try_as_withheld_ref()?)))
-    }
+impl<R: Resources> Execution<R> {
+    pub fn failures(&self) -> impl Iterator<Item = (&R::Address, &R::Error)> { self.unfinished.iter().filter_map(|(address, unfinished)| Some((address, unfinished.try_as_failed_ref()?))) }
 }
 
 // --- [STEPS]
@@ -104,12 +94,12 @@ pub(crate) enum Signal {
     Drain,
 }
 
-pub struct Step<'run, R: Resources, E> {
+pub struct Step<'run, R: Resources> {
     pub mut(self) change: &'run Change<R>,
     pub mut(crate) request: Box<Request<R>>,
     saved: Option<Box<Record<R>>>,
     pub mut(crate) record: Box<Record<R>>,
-    scheduler: &'run Scheduler<'run, R, E>,
+    scheduler: &'run Scheduler<'run, R>,
     pub(crate) deadline: Option<Instant>,
     pub patience: Option<Duration>,
     permit: Option<SemaphorePermit<'run>>,
@@ -117,8 +107,8 @@ pub struct Step<'run, R: Resources, E> {
     pub(crate) calls: crate::supplier::Calls,
 }
 
-impl<'run, R: Resources, E> Step<'run, R, E> {
-    fn new(scheduler: &'run Scheduler<'run, R, E>, change: &'run Change<R>, record: Box<Record<R>>, request: Box<Request<R>>, permit: Option<SemaphorePermit<'run>>) -> Self {
+impl<'run, R: Resources> Step<'run, R> {
+    fn new(scheduler: &'run Scheduler<'run, R>, change: &'run Change<R>, record: Box<Record<R>>, request: Box<Request<R>>, permit: Option<SemaphorePermit<'run>>) -> Self {
         scheduler.report(&change.address, Event::Started { request: request.id, resumed: record.is_open(request.id) });
         Self {
             change,
@@ -136,7 +126,6 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
 
     pub fn work<K: Resource<R>>(&self) -> Result<&'run K, ChangeError<R::Address>> { self.change.work_of::<K>().ok_or_else(|| self.refused(Fault::Invalid("its work is of another kind".to_owned()))) }
     pub const fn finding(&self) -> Option<&'run Finding> { self.scheduler.run.settles.as_ref() }
-    pub fn incomplete(&self) -> BTreeSet<&R::Address> { self.scheduler.incomplete(&self.change.after) }
     pub fn remaining(&self) -> Result<Duration, ChangeError<R::Address>> { self.time(self.signal(), Some(Pending::Underway { until: None })) }
     pub fn refused(&self, fault: Fault) -> ChangeError<R::Address> { self.change.refused(Some(self.request.id), fault) }
 
@@ -144,15 +133,8 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
         self.request.inputs.get(producer).ok_or_else(|| self.refused(Fault::Unsupplied { producer: producer.to_string() }))
     }
 
-    pub fn earlier(&self, address: &R::Address) -> Reading<R::Address, &Outputs<R>>
-    where E: StepError<R::Address> {
-        match self.change.earlier().find(|earlier| *earlier == address).and_then(|earlier| self.scheduler.outcome(earlier)) {
-            None => Reading::Unknown,
-            Some(Ok(outputs)) => Reading::Value(outputs),
-            Some(Err(Unfinished::Failed(failure))) if failure.awaited().is_some() => Reading::Pending(BTreeMap::from([(address.clone(), Wait::End)])),
-            Some(Err(Unfinished::Withheld(needs))) => Reading::Pending(needs.clone().into_iter().chain([(address.clone(), Wait::End)]).collect()),
-            Some(Err(Unfinished::Failed(failure))) => Reading::Failed(BTreeMap::from([(address.clone(), Report::new(failure).to_string())])),
-        }
+    pub fn earlier(&self, address: &R::Address) -> Option<&Result<Outputs<R>, Unfinished<R>>> {
+        self.change.earlier().find(|earlier| *earlier == address).and_then(|earlier| self.scheduler.outcome(earlier))
     }
 
     pub(crate) fn time_to_answer(&self) -> Result<Duration, ChangeError<R::Address>> { self.time(self.signal(), None) }
@@ -169,7 +151,7 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
 
     fn time(&self, by: Signal, settling: Option<Pending>) -> Result<Duration, ChangeError<R::Address>> {
         let remaining = self.deadline.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now()));
-        let obstacles = [settling.filter(|_| self.finding().is_some()), self.scheduler.is_interrupted(by).then_some(Pending::Stopped), remaining.is_zero().then_some(Pending::Expired)];
+        let obstacles = [settling.filter(|_| self.finding().is_some()), self.scheduler.is_interrupted(by).then_some(Pending::Stopped), remaining.is_zero().then_some(Pending::Expired(None))];
         obstacles.into_iter().flatten().next().map_or(Ok(remaining), |pending| Err(self.unfinished(pending)))
     }
 
@@ -186,7 +168,7 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
             && records.read(&self.change.address).is_some_and(|record| record.latest.is_none() && record.abandoned.len() == self.record.abandoned.len() && record.last().is_some_and(is_same))
     }
 
-    pub fn settle_part(&self, part: &R::Address, result: Result<Outputs<R>, E>) {
+    pub fn settle_part(&self, part: &R::Address, result: Result<Outputs<R>, R::Error>) {
         drop(self.scheduler.nodes.get(part).filter(|part| part.parent == Some(&self.change.address)).map(|part| part.settled.set(Mutex::new(Some(result)))));
     }
 
@@ -208,8 +190,11 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
     pub fn unless_drained<T>(&self, preparing: impl Future<Output = T>) -> impl Future<Output = Result<T, ChangeError<R::Address>>> { self.until(Signal::Drain, preparing) }
 
     pub async fn pause(&mut self, wait: Duration, reason: &str) -> Result<(), ChangeError<R::Address>> {
-        let wait = self.time_to_wait()?.min(wait);
-        self.park(sleep(wait), Some(reason), Some(wait)).await
+        let pausing = async {
+            let wait = self.time_to_wait()?.min(wait);
+            self.park(sleep(wait), Some(reason), Some(wait)).await
+        };
+        pausing.await.map_err(|error| if let Fault::Unfinished(Pending::Expired(_)) = error.fault { self.unfinished(Pending::Expired(Some(reason.to_owned()))) } else { error })
     }
 
     pub async fn idle<T>(&mut self, waiting: impl Future<Output = T>) -> Result<T, ChangeError<R::Address>> { self.park(waiting, None, None).await }
@@ -297,8 +282,7 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
         Ok(())
     }
 
-    async fn conclude(mut self, result: Result<Outputs<R>, E>) -> Result<Outputs<R>, E>
-    where E: From<ChangeError<R::Address>> {
+    async fn conclude(mut self, result: Result<Outputs<R>, R::Error>) -> Result<Outputs<R>, R::Error> {
         self.permit = None;
         let outputs = result?;
         self.require_saved()?;
@@ -312,7 +296,7 @@ impl<'run, R: Resources, E> Step<'run, R, E> {
     }
 }
 
-impl<R: Resources, E> Debug for Step<'_, R, E> {
+impl<R: Resources> Debug for Step<'_, R> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("Step").field("address", &self.change.address).field("request", &self.request.id).field("deadline", &self.deadline).finish_non_exhaustive()
     }
@@ -320,21 +304,21 @@ impl<R: Resources, E> Debug for Step<'_, R, E> {
 
 // --- [SCHEDULER]
 
-struct Node<'run, R: Resources, E> {
+struct Node<'run, R: Resources> {
     parent: Option<&'run R::Address>,
-    outcome: SetOnce<Result<Outputs<R>, Unfinished<R::Address, E>>>,
-    settled: SetOnce<Mutex<Option<Result<Outputs<R>, E>>>>,
+    outcome: SetOnce<Result<Outputs<R>, Unfinished<R>>>,
+    settled: SetOnce<Mutex<Option<Result<Outputs<R>, R::Error>>>>,
 }
 
-struct Scheduler<'run, R: Resources, E> {
-    run: &'run Run<'run, R, E>,
+struct Scheduler<'run, R: Resources> {
+    run: &'run Run<'run, R>,
     drain: CancellationToken,
     permits: BTreeMap<Option<R::Scope>, Semaphore>,
-    nodes: BTreeMap<&'run R::Address, Node<'run, R, E>>,
+    nodes: BTreeMap<&'run R::Address, Node<'run, R>>,
 }
 
-impl<'run, R: Resources, E> Scheduler<'run, R, E> {
-    fn new(run: &'run Run<'run, R, E>, changes: &'run [Change<R>]) -> Self {
+impl<'run, R: Resources> Scheduler<'run, R> {
+    fn new(run: &'run Run<'run, R>, changes: &'run [Change<R>]) -> Self {
         let permits = |scope: &Option<R::Scope>| Semaphore::new(run.limits.get(scope).unwrap_or(&run.limit).get().min(Semaphore::MAX_PERMITS));
         let node = |part_of: &'run Option<R::Address>| Node { parent: part_of.as_ref(), outcome: SetOnce::new(), settled: SetOnce::new() };
         let former = changes.iter().filter(|change| change.conflict == Conflict::Supersede).filter_map(|change| Some(run.records?.read(&change.address)?.open()?.scope.clone()));
@@ -348,13 +332,9 @@ impl<'run, R: Resources, E> Scheduler<'run, R, E> {
     }
 
     fn records(&self, change: &Change<R>) -> Option<&'run dyn Ledger<R>> { self.run.records.filter(|_| change.recorded) }
-    fn outcome(&self, address: &R::Address) -> Option<&Result<Outputs<R>, Unfinished<R::Address, E>>> { self.nodes.get(address)?.outcome.get() }
+    fn outcome(&self, address: &R::Address) -> Option<&Result<Outputs<R>, Unfinished<R>>> { self.nodes.get(address)?.outcome.get() }
     fn record(&self, change: &Change<R>) -> Box<Record<R>> { Box::new(self.records(change).and_then(|records| records.read(&change.address)).unwrap_or_default()) }
     fn is_interrupted(&self, by: Signal) -> bool { by >= Signal::Stop && self.run.stop.is_cancelled() || by >= Signal::Drain && self.drain.is_cancelled() }
-
-    fn incomplete<'change>(&self, earlier: impl IntoIterator<Item = &'change R::Address>) -> BTreeSet<&'change R::Address> {
-        earlier.into_iter().filter(|earlier| self.outcome(earlier).is_some_and(Result::is_err)).collect()
-    }
 
     fn inputs(&self, change: &Change<R>) -> BTreeMap<R::Address, R::Supplied> {
         change.inputs.iter().filter_map(|producer| Some((producer.clone(), R::supplied(self.outcome(producer)?.as_ref().ok()?)?))).collect()
@@ -364,13 +344,13 @@ impl<'run, R: Resources, E> Scheduler<'run, R, E> {
         issued(change.waits().into_iter().filter(|(address, _)| lacking.contains(address)), |part| self.nodes.get(part)?.parent)
     }
 
-    fn report(&self, address: &R::Address, event: Event<'_, R::Address, E>) { self.run.events.map_or((), |events| events(address, event)) }
+    fn report(&self, address: &R::Address, event: Event<'_, R>) { self.run.events.map_or((), |events| events(address, event)) }
 
-    fn perform(&self, change: &Change<R>, apply: &impl AsyncFn(&mut Step<'_, R, E>) -> Result<Outputs<R>, E>) -> Pin<Box<impl Future<Output = Result<Outputs<R>, Unfinished<R::Address, E>>>>>
-    where E: StepError<R::Address> {
+    fn perform(&self, change: &Change<R>, apply: &impl AsyncFn(&mut Step<'_, R>) -> Result<Outputs<R>, R::Error>) -> Pin<Box<impl Future<Output = Result<Outputs<R>, Unfinished<R>>>>> {
         Box::pin(async move {
             let settled = self.wait(change).await;
-            let needs = self.needs(change, &self.incomplete(change.required().chain(change.part_of.iter().filter(|_| settled.is_none()))));
+            let needed = change.required().chain(change.part_of.iter().filter(|_| settled.is_none()));
+            let needs = self.needs(change, &needed.filter(|needed| self.outcome(needed).is_some_and(Result::is_err)).collect());
             needs.is_empty().ok_or_else(|| Unfinished::Withheld(needs.into_iter().map(|(address, wait)| (address.clone(), wait)).collect()))?;
             let (mut record, mut planned) = (self.record(change), Box::new(Request::planned(change, self.inputs(change), self.run.release)));
             let supersedes = change.conflict == Conflict::Supersede && self.run.settles.is_none();
@@ -400,11 +380,8 @@ impl<'run, R: Resources, E> Scheduler<'run, R, E> {
         change: &Change<R>,
         record: Box<Record<R>>,
         request: Box<Request<R>>,
-        apply: &impl AsyncFn(&mut Step<'_, R, E>) -> Result<Outputs<R>, E>,
-    ) -> Pin<Box<impl Future<Output = Result<Outputs<R>, Unfinished<R::Address, E>>>>>
-    where
-        E: StepError<R::Address>,
-    {
+        apply: &impl AsyncFn(&mut Step<'_, R>) -> Result<Outputs<R>, R::Error>,
+    ) -> Pin<Box<impl Future<Output = Result<Outputs<R>, Unfinished<R>>>>> {
         Box::pin(async move {
             let permit = self.acquire_permit(change).await?;
             let mut step = Step::new(self, change, record, request, Some(permit));
@@ -418,7 +395,7 @@ impl<'run, R: Resources, E> Scheduler<'run, R, E> {
         })
     }
 
-    async fn wait(&self, change: &Change<R>) -> Option<Result<Outputs<R>, E>> {
+    async fn wait(&self, change: &Change<R>) -> Option<Result<Outputs<R>, R::Error>> {
         let earlier = change.required().chain(&change.after).collect::<BTreeSet<_>>();
         let part = change.part_of.as_ref().and_then(|address| Some((self.nodes.get(address)?, self.nodes.get(&change.address)?)));
         let whole = change.part_of.iter().filter(|_| part.is_none_or(|(_, part)| !part.settled.initialized()));
@@ -440,7 +417,7 @@ impl<'run, R: Resources, E> Scheduler<'run, R, E> {
             biased;
             () = self.drain.cancelled(), if by >= Signal::Drain => Err(Fault::Unfinished(Pending::Stopped)),
             done = work => Ok(done),
-            Some(()) = expired => Err(Fault::Unfinished(Pending::Expired)),
+            Some(()) = expired => Err(Fault::Unfinished(Pending::Expired(None))),
             () = self.run.stop.cancelled(), if by >= Signal::Stop => Err(Fault::Unfinished(Pending::Stopped)),
             Some(source) = ended, if by >= Signal::Stop => Err(Fault::Unrecorded(source.into())),
         }
@@ -471,7 +448,7 @@ impl<'run, R: Resources, E> Scheduler<'run, R, E> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<R: Resources> Graph<R> {
-    pub async fn execute<E: StepError<R::Address>>(self, run: &Run<'_, R, E>, apply: impl AsyncFn(&mut Step<'_, R, E>) -> Result<Outputs<R>, E>) -> Execution<R, E> {
+    pub async fn execute(self, run: &Run<'_, R>, apply: impl AsyncFn(&mut Step<'_, R>) -> Result<Outputs<R>, R::Error>) -> Execution<R> {
         let scheduler = Scheduler::new(run, &self.0);
         let performing = self.0.iter().map(async |change| {
             let outcome = scheduler.perform(change, &apply).await;
@@ -489,7 +466,7 @@ impl<R: Resources> Graph<R> {
 }
 
 impl<R: Resources> Change<R> {
-    pub async fn perform<E: StepError<R::Address>>(self, run: &Run<'_, R, E>, apply: impl AsyncFn(&mut Step<'_, R, E>) -> Result<Outputs<R>, E>) -> Result<Outputs<R>, E> {
+    pub async fn perform(self, run: &Run<'_, R>, apply: impl AsyncFn(&mut Step<'_, R>) -> Result<Outputs<R>, R::Error>) -> Result<Outputs<R>, R::Error> {
         let address = self.address.clone();
         let refused = |fault| ChangeError { address: address.clone(), request: None, fault };
         let graph = Graph::new([self], run.records.and_then(|records| records.read(&address)).iter().map(|record| (&address, record)));

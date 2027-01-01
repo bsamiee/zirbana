@@ -12,26 +12,25 @@ use futures::future::join_all;
 use itertools::{Itertools, chain};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
-use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
-use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs};
 use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use serde::{Serialize, Serializer};
 use serde_with::skip_serializing_none;
 use tokio::time::{Instant, timeout_at};
-use zirbana::app::process::Ready;
+use zirbana::app::process::Lifecycle;
 use zirbana::names::Name;
 use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Project, ProjectClient};
 use zirbana_machine::{Machine, facts};
 use zirbana_postgres::pgbouncer::PoolerSample;
 use zirbana_postgres::statistics::ServerSample;
-use zirbana_telemetry::metrics::{Instrument, Observation, Point, metrics, number, points};
+use zirbana_telemetry::metrics::{Instrument, Measurement, Point, metrics, points};
 use zirbana_telemetry::prometheus::Scraper;
-use zirbana_telemetry::signals::{resource_logs, resource_metrics, text};
-use zirbana_telemetry::{Batch, ServiceIdentity};
+use zirbana_telemetry::signals::{Record, text};
+use zirbana_telemetry::{Batch, ServiceIdentity, TelemetryStore};
 
-use super::{Recorder, Source};
+use super::Source;
 use crate::host::{boxed, each};
 use crate::operator::Context;
 use crate::state::Snapshot;
@@ -42,7 +41,6 @@ use crate::{DeploymentError, FailureClass};
 mod containers;
 mod daemons;
 mod databases;
-mod endpoints;
 mod routes;
 mod sources;
 
@@ -65,8 +63,8 @@ impl Collection {
 
     fn batches(&self) -> impl Iterator<Item = &[Reading]> { self.machines.values().map(Vec::as_slice).chain(self.prometheus.chunks(1)) }
 
-    pub(super) async fn retain(&self, recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
-        DeploymentError::settled(self.batches().map(|readings| retain(readings, recorder, received))).await
+    pub(super) async fn retain(&self, store: &TelemetryStore, received: Timestamp) -> Result<(), DeploymentError> {
+        DeploymentError::settled(self.batches().map(|readings| retain(readings, store, received))).await
     }
 }
 
@@ -93,20 +91,14 @@ impl Subject {
 
     fn resource(&self) -> impl Iterator<Item = KeyValue> { self.identity.attributes().chain(self.attributes.iter().cloned()) }
 
-    fn reading<S, E>(&self, source: Source, outcome: Result<S, E>) -> Reading
-    where
-        Sample: From<S>,
-        DeploymentError: From<E>,
-    {
+    fn reading(&self, source: Source, outcome: Result<impl Into<Sample>, DeploymentError>) -> Reading {
         outcome.map_or_else(|error| self.failed(source, error), |sample| self.measured(source, sample))
     }
 
     fn measured(&self, source: Source, sample: impl Into<Sample>) -> Reading { Reading { subject: self.clone(), source, sample: Some(sample.into()), failure: None } }
     fn failed(&self, source: Source, error: impl Into<DeploymentError>) -> Reading { Reading { subject: self.clone(), source, sample: None, failure: Some(error.into()) } }
 
-    fn metrics(&self, readings: impl IntoIterator<Item = (&'static str, &'static str, Instrument, Option<Value>)>) -> Vec<Metric> {
-        metrics(Observation { time: self.observed, start: None }.points([], readings))
-    }
+    fn metrics(&self, measurements: impl IntoIterator<Item = Option<Measurement>>) -> Vec<Metric> { metrics(self.observed, None, measurements) }
 }
 
 #[skip_serializing_none]
@@ -122,13 +114,13 @@ struct Reading {
 impl Reading {
     fn metrics(&self) -> impl Iterator<Item = ResourceMetrics> {
         let source = self.subject.resource().chain([self.source.label()]);
-        let status = resource_metrics(source, self.subject.metrics([("collection.success", "1", Instrument::Gauge, Some(number(self.failure.is_none().into())))]));
+        let status = Metric::of_resource(source, self.subject.metrics([Instrument::Gauge.integer("collection.success", "1", u64::from(self.failure.is_none()))]));
         self.sample.iter().flat_map(|sample| sample.metrics(&self.subject)).chain([status])
     }
 
     fn log(&self) -> Option<ResourceLogs> {
         let record = self.source.failure(self.subject.observed, self.failure.as_ref()?);
-        Some(resource_logs(self.subject.resource(), vec![record]))
+        Some(LogRecord::of_resource(self.subject.resource(), [record]))
     }
 }
 
@@ -172,14 +164,14 @@ impl Sample {
         let metrics = match self {
             Self::Exposition(Batch::Metrics(exposed)) => return exposed.resource_metrics.clone(),
             Self::Exposition(Batch::Logs(_) | Batch::Traces(_)) | Self::Listing(_) => Vec::new(),
-            Self::Host(facts) => facts.metrics(subject.observed).collect(),
-            Self::Container(usage) => usage.metrics().collect(),
-            Self::Postgres(server) => server.metrics().collect(),
-            Self::Pooler(pools) => pools.metrics().collect(),
-            Self::KeyValue(server) => server.metrics().collect(),
+            Self::Host(facts) => facts.metrics(subject.observed),
+            Self::Container(usage) => usage.metrics(),
+            Self::Postgres(server) => server.metrics(),
+            Self::Pooler(pools) => pools.metrics(),
+            Self::KeyValue(server) => server.metrics(),
             Self::Metrics(metrics) => metrics.clone(),
         };
-        (!metrics.is_empty()).then(|| resource_metrics(subject.resource(), metrics)).into_iter().collect()
+        (!metrics.is_empty()).then(|| Metric::of_resource(subject.resource(), metrics)).into_iter().collect()
     }
 }
 
@@ -196,7 +188,7 @@ impl Sampler<'_> {
     fn subject(&self, attributes: impl IntoIterator<Item = KeyValue>) -> Subject { Subject::new(self.identity.clone(), attributes) }
 
     fn deadline(&self) -> Instant {
-        let ordinary = Instant::now() + Duration::from(Ready::within());
+        let ordinary = Instant::now() + Duration::from(Lifecycle::START_TIMEOUT);
         self.until.map_or(ordinary, |until| until.min(ordinary))
     }
 
@@ -205,26 +197,26 @@ impl Sampler<'_> {
         Ok(timeout_at(self.deadline(), work).await.map_err(|error| DeploymentError::reported(FailureClass::Unavailable, error).during(format!("sample {source}")))??)
     }
 
-    async fn attempt<T, E>(&self, source: Source, work: impl Future<Output = Result<T, E>>) -> (Source, Result<Sample, DeploymentError>)
+    async fn read<T, E>(&self, subject: &Subject, source: Source, work: impl Future<Output = Result<T, E>>) -> Reading
     where
         Sample: From<T>,
         DeploymentError: From<E>,
     {
-        (source, self.within(source, work).await.map(Sample::from))
+        subject.reading(source, self.within(source, work).await)
     }
 
     async fn sample(&self, docker: Result<ProjectClient, DeploymentError>, sources: &Sources) -> Vec<Reading> {
-        let (docker, unreached) = docker.map_or_else(|error| (None, Some(self.subject([]).failed(Source::Docker, error))), |docker| (Some(docker), None));
+        let attempted = self.subject([]);
+        let (docker, unreached) = docker.map_or_else(|error| (None, Some(attempted.failed(Source::Docker, error))), |docker| (Some(docker), None));
         let contained = docker.iter().flat_map(|docker| {
-            [self.containers(docker, &sources.servers).boxed_local(), self.queues(docker, &sources.servers, &sources.queues).boxed_local(), self.ingress(docker, &sources.routes).boxed_local()]
+            [self.containers(docker, &sources.databases.servers).boxed_local(), self.queues(docker, &sources.databases).boxed_local(), self.ingress(docker, &sources.routes).boxed_local()]
         });
-        let beside = [self.hosted(&sources.hosted).boxed_local(), self.supervised(&sources.daemons).boxed_local(), self.edge_certificates(&sources.routes).boxed_local()];
-        let (host, readings) = tokio::join!(self.host(), join_all(contained.chain(beside)));
+        let beside = [self.hosted(&sources.databases).boxed_local(), self.supervised(&sources.daemons).boxed_local(), self.edge_certificates(&sources.routes).boxed_local()];
+        let (host, readings) = tokio::join!(self.host(&attempted), join_all(contained.chain(beside)));
         chain!([host], unreached, readings.into_iter().flatten()).collect()
     }
 
-    async fn host(&self) -> Reading {
-        let attempted = self.subject([]);
+    async fn host(&self, attempted: &Subject) -> Reading {
         let facts = self.within(Source::Host, facts::Host::observe(&self.machine)).await;
         let unread = failures(facts.iter().flat_map(facts::Host::failures));
         let reading = attempted.reading(Source::Host, facts);
@@ -283,14 +275,15 @@ impl Context<'_> {
 
 // --- [RECORDS]
 
-async fn retain(readings: &[Reading], recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
-    let stored = recorder.record(&readings.iter().flat_map(Reading::metrics).collect(), received).await;
+async fn retain(readings: &[Reading], store: &TelemetryStore, received: Timestamp) -> Result<(), DeploymentError> {
+    let record = async |batch: Batch| store.record(&batch, received, None).await.map_err(DeploymentError::from);
+    let stored = record(readings.iter().flat_map(Reading::metrics).collect()).await;
     let lost = readings.first().zip(stored.err()).map(|(Reading { subject, source, .. }, error)| {
         let retaining = format!("retain the {source} sample of {}", subject.identity);
         subject.failed(*source, error.during(retaining))
     });
-    let marked = recorder.record(&lost.iter().flat_map(Reading::metrics).collect(), received).await;
-    let logged = recorder.record(&readings.iter().chain(&lost).filter_map(Reading::log).collect(), received).await;
+    let marked = record(lost.iter().flat_map(Reading::metrics).collect()).await;
+    let logged = record(readings.iter().chain(&lost).filter_map(Reading::log).collect()).await;
     DeploymentError::all(chain!(lost.and_then(|reading| reading.failure), marked.err(), logged.err()))
 }
 

@@ -9,7 +9,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, PgPool, Row, Sql
 use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana_postgres::roles::privileges::{Routines, SchemaGrant, SequencePrivilege, TablePrivilege};
-use zirbana_postgres::schema::installation::{IdentityColumn, Privileges, SchemaChange, SchemaObjects};
+use zirbana_postgres::schema::installation::{Privileges, SchemaChange, SchemaObjects};
 use zirbana_postgres::{PostgresError, installation::MAX_IDENTIFIER_LENGTH};
 
 use super::{REQUEST_LIMIT, ask, with_connection};
@@ -18,53 +18,66 @@ use crate::schedule::PositiveDuration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub struct Schema(Arc<str>);
+#[derive(Clone, PartialEq, Eq, derive_more::Debug, derive_more::Display)]
+#[display("{name}")]
+pub struct Schema {
+    name: Cow<'static, str>,
+    #[debug(skip)]
+    declaration: Cow<'static, str>,
+    #[debug(skip)]
+    rows: Cow<'static, str>,
+}
 
 impl Schema {
     pub const OLDEST_MAJOR: NonZero<u16> = NonZero::new(19).unwrap();
 
     pub const WORKER: SchemaGrant<'static> = SchemaGrant {
         tables: &[TablePrivilege::Select, TablePrivilege::Insert, TablePrivilege::Update, TablePrivilege::Delete],
-        sequences: &[SequencePrivilege::Usage, SequencePrivilege::Select],
+        sequences: &[SequencePrivilege::Usage, SequencePrivilege::Select, SequencePrivilege::Update],
         routines: Routines::All,
     };
 
     pub const PRODUCER: SchemaGrant<'static> = SchemaGrant { tables: &[], sequences: &[], routines: Routines::Named(&["send", "send_batch", "signal"]) };
 
-    const DEFAULT_NAME: &str = "jobs";
-
     pub fn new(name: &str) -> Option<Self> {
         let is_identifier = (1..=MAX_IDENTIFIER_LENGTH).contains(&name.len()) && !name.starts_with("pg_") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        is_identifier.then(|| Self(name.into()))
+        is_identifier.then(|| Self::named(name.to_owned().into()))
     }
 
-    pub fn definition(&self) -> Definition {
+    fn named(name: Cow<'static, str>) -> Self {
         const DECLARATION: &str = concat!(
-            include_str!("schema/objects.sql"),
+            include_str!("schema/installation.sql"),
             include_str!("schema/queues.sql"),
-            include_str!("schema/streams.sql"),
             include_str!("schema/jobs.sql"),
+            include_str!("schema/workers.sql"),
             include_str!("schema/workflows.sql"),
+            include_str!("schema/streams.sql"),
+            include_str!("schema/leases.sql"),
+            include_str!("schema/dead_letters.sql"),
             include_str!("schema/outbox.sql"),
-            include_str!("schema/moves.sql"),
+            include_str!("schema/sending.sql"),
+            include_str!("schema/contents.sql"),
             include_str!("schema/retention.sql"),
+            include_str!("schema/moves.sql"),
             include_str!("schema/statistics.sql"),
             include_str!("schema/copies.sql"),
         );
-        let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| self.qualify(text).into_owned());
-        Definition { name: Arc::clone(&self.0), declaration, rows }
+        let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| qualify(&name, text));
+        Self { name, declaration, rows }
     }
 
-    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> { self.definition().schema_objects().install(connection).await.map_err(self.failed()) }
+    pub fn objects(&self) -> SchemaObjects<'_> {
+        let Self { name, declaration, rows } = self;
+        SchemaObjects { name, declaration, rows, privileges: Privileges::WithheldRoutines, .. }
+    }
+
+    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> { self.objects().install(connection).await.map_err(self.failed()) }
 
     pub async fn reconcile(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<SchemaChange, JobsError> {
-        SchemaObjects { owner, ..self.definition().schema_objects() }.reconcile(connection).await.map_err(self.failed())
+        SchemaObjects { owner, ..self.objects() }.reconcile(connection).await.map_err(self.failed())
     }
 
-    pub async fn installed(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<Installed, JobsError> {
-        self.read(connection, owner, async |connection| self.installation(connection, None).await).await
-    }
+    pub async fn installed(&self, connection: &mut PgConnection) -> Result<Installed, JobsError> { self.read(connection, async |connection| self.installation(connection, None).await).await }
 
     pub async fn declare(&self, connection: &mut PgConnection, owner: Option<&str>, queues: &[QueueDefinition]) -> Result<BTreeMap<String, StoredQueue>, JobsError> {
         Box::pin(self.reconcile(&mut *connection, owner)).await?;
@@ -72,7 +85,8 @@ impl Schema {
     }
 
     pub fn fork_statement(&self, history: History) -> String {
-        let statement = self.qualify(
+        let statement = qualify(
+            &self.name,
             "do $fork$ begin
                 if to_regclass('jobs.installation') is null then
                     set local fork.discarded = '{}';
@@ -96,7 +110,7 @@ impl Schema {
     pub async fn identity(&self, executor: impl PgExecutor<'_>) -> Result<Uuid, JobsError> { Ok(ask!(self, executor, "(SELECT origin FROM jobs.installation)")) }
 
     pub async fn record_recoverable_since(&self, connection: &mut PgConnection, since: Option<Timestamp>) -> Result<bool, JobsError> {
-        let is_current = match self.definition().schema_objects().is_current(&mut *connection).await {
+        let is_current = match self.objects().is_current(&mut *connection).await {
             Err(PostgresError::UnmanagedSchema { .. }) => false,
             observed => observed.map_err(self.failed())? == Some(true),
         };
@@ -126,8 +140,8 @@ impl Schema {
         Ok(ask!(self, connection, "(SELECT json_build_object('origin', i.origin, 'runs_schedules', i.schedules_from < 'infinity', 'queues', jobs.queues($1)) FROM jobs.installation i)", queue))
     }
 
-    pub(super) async fn read<T>(&self, connection: &mut PgConnection, owner: Option<&str>, question: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Result<Installed<T>, JobsError> {
-        match self.definition().schema_objects().is_current(&mut *connection).await {
+    pub(super) async fn read<T>(&self, connection: &mut PgConnection, question: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Result<Installed<T>, JobsError> {
+        match self.objects().is_current(&mut *connection).await {
             Ok(None) => Ok(Installed::Absent),
             Err(PostgresError::UnmanagedSchema { .. }) => Ok(Installed::Foreign),
             Ok(Some(true)) => question(connection).await.map(Installed::Current),
@@ -135,7 +149,9 @@ impl Schema {
                 Ok(answer) => Ok(Installed::Behind(answer)),
                 Err(_) => {
                     let upgraded = async |connection: &mut PgConnection| {
-                        self.reconcile(connection, owner).await?;
+                        let owner = sqlx::query_scalar::<_, String>("SELECT pg_get_userbyid(nspowner)::text FROM pg_catalog.pg_namespace WHERE nspname = $1");
+                        let owner = owner.bind(&*self.name).fetch_one(&mut *connection).await?;
+                        self.reconcile(connection, Some(&owner)).await?;
                         question(connection).await
                     };
                     undone(connection, upgraded).await.map(Installed::Behind)
@@ -156,49 +172,20 @@ impl Schema {
         }
     }
 
-    pub(super) fn sql(&self, text: &'static str) -> SqlStr { AssertSqlSafe(self.qualify(text)).into_sql_str() }
+    pub(super) fn sql(&self, text: &'static str) -> SqlStr { AssertSqlSafe(qualify(&self.name, text)).into_sql_str() }
     pub(super) fn relation(&self, name: &str) -> String { format!("\"{self}\".{name}") }
-
-    fn qualify(&self, text: &'static str) -> Cow<'static, str> {
-        match &*self.0 {
-            Self::DEFAULT_NAME => Cow::Borrowed(text),
-            name => {
-                let own = format!("\"{name}\".");
-                let is_inside_name = |before: &str| before.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
-                let renamed = text.split_inclusive("jobs.").map(|part| match part.strip_suffix("jobs.") {
-                    Some(before) if !is_inside_name(before) => [before, own.as_str()].concat(),
-                    Some(_) | None => part.to_owned(),
-                });
-                Cow::Owned(renamed.collect())
-            }
-        }
-    }
 }
 
 impl Default for Schema {
-    fn default() -> Self { Self(Self::DEFAULT_NAME.into()) }
+    fn default() -> Self { Self::named("jobs".into()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Definition {
-    pub name: Arc<str>,
-    pub declaration: String,
-    pub rows: String,
-}
-
-impl Definition {
-    pub fn schema_objects(&self) -> SchemaObjects<'_> {
-        let Self { name, declaration, rows } = self;
-        let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
-        SchemaObjects { name, declaration, rows, privileges: Privileges::WithheldRoutines, identity_column, .. }
-    }
-}
-
+#[expect(unevaluated_default_field_value, reason = "Both defaults are empty for every location")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueDefinition<Location = QueueLocation> {
     pub name: String,
-    pub address: Option<String>,
-    pub senders: Vec<String>,
+    pub address: Option<String> = None,
+    pub senders: Vec<String> = Vec::new(),
     #[serde(flatten)]
     pub location: Location,
 }
@@ -236,12 +223,12 @@ pub enum QueueLocation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receiver {
     pub origin: Uuid,
-    pub former: BTreeSet<Uuid>,
+    pub former: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct QueueStorage {
-    pub retention: PositiveDuration,
+    pub retention: PositiveDuration = PositiveDuration::week(),
     pub stream: Option<StreamStorage>,
 }
 
@@ -341,6 +328,15 @@ pub struct Discarded {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn qualify(name: &str, text: &'static str) -> Cow<'static, str> {
+    let is_inside_name = |before: &str| before.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
+    let renamed = |part: &str| match part.strip_suffix("jobs.") {
+        Some(before) if !is_inside_name(before) => format!("{before}\"{name}\"."),
+        Some(_) | None => part.to_owned(),
+    };
+    if name == "jobs" { Cow::Borrowed(text) } else { Cow::Owned(text.split_inclusive("jobs.").map(renamed).collect()) }
+}
 
 async fn undone<T>(connection: &mut PgConnection, question: impl AsyncFnOnce(&mut PgConnection) -> Result<T, JobsError>) -> Result<T, JobsError> {
     let mut transaction = connection.begin().await?;

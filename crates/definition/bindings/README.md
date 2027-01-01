@@ -20,7 +20,7 @@ struct Server {
 fn main() -> Result<(), Box<dyn Error>> {
     let schema = schema_for!(Server);
     let builders = Builders::compile(&schema).map_err(|faults| faults.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
-    for (path, source) in builders.render(Language::Python, "hosting", "1.0.0") {
+    for (path, source) in builders.render(Language::Python, "Builders of our servers.", "hosting", "1.0.0") {
         println!("{}\n{source}", path.display());
     }
     Ok(())
@@ -33,7 +33,7 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 
 ## [01]-[GENERATED_FILES]
 
-`render` takes the name and version of your package and returns the text of each file by its path. It writes nothing.
+`render` takes the first line of every file and the name and version of your package. It returns the text of each file by its path and writes nothing.
 
 | [INDEX] | [LANGUAGE] | [BUILDERS_AND_TYPES]                             | [THOSE_OF_A_MODULE_SUCH_AS_AWS] |
 | :-----: | :--------- | :----------------------------------------------- | :------------------------------ |
@@ -44,11 +44,11 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 
 Generated code does not run without a small runtime, which you copy from the SDKs. Python has to be 3.15 or later.
 - TypeScript: [`values.ts`](../../../sdks/typescript/zirbana/values.ts), and `"imports": { "#*": "./*.ts" }` in your `package.json`
-- Python: `_values.py` and `_lists.py` of its [package](../../../sdks/python/zirbana/python/zirbana)
+- Python: `_values.py` of its [package](../../../sdks/python/zirbana/python/zirbana)
 - C#: `Declaration.cs`, `Evaluation.cs` and `Expression.cs` of its [package](../../../sdks/dotnet/Zirbana.Definition)
 - Rust: `declaration.rs` and `evaluation.rs` of its [crate](../declarations)
 
-When a module leaves the schema, delete its old file yourself. Generated files start with `Language::header`.
+When a module leaves the schema, delete its old file yourself. The first line tells generated files from your own.
 
 Handles keep their record to themselves. They show outputs, children and selections alone, so an option `port` and an output `port` never meet. The evaluator of each SDK writes the record where the handle is declared, and its address or key everywhere else. `JSON.stringify` writes the record too.
 
@@ -62,20 +62,21 @@ Handles keep their record to themselves. They show outputs, children and selecti
 |  [04]   | `Children`   | Map of one definition       | Gives each entry an address below its owner. `implied` names the entry of a map without any |
 |  [05]   | `Rows`       | Map of a definition         | Lets a handle in the map be selected by itself, as in `api.resource(db)`                    |
 |  [06]   | `Outputs`    | Definition of an expression | Lists what each kind of handle supplies, by the tag or kind of its builder                  |
-|  [07]   | `Named`      | Text                        | Lets a tagged variant be referred to by this field                                          |
-|  [08]   | `Key`        | Text                        | Takes text or what the builder of the variant with this tag returns                         |
-|  [09]   | `Copied`     | Definition                  | Takes what that builder returns and copies its fields                                       |
-|  [10]   | `Tree`       | Definition of plain data    | Takes maps, lists, fractions and empty values, and tags them by their kind                  |
-|  [11]   | `Public`     | Map of expressions          | Takes values that everyone may see, so a private one is a type error                        |
-|  [12]   | `Unnamed`    | Map of expressions          | Takes a `secret()` without a name, whose key names it. A map of `Rows` does so too          |
-|  [13]   | `Version`    | Text                        | Is written as the version given to `render`, and callers do not pass it                     |
-|  [14]   | `Recorded`   | Text                        | Makes a function per kind that takes the address of an object declared elsewhere            |
+|  [07]   | `Key`        | Text                        | Takes text or what the builder of the variant with this tag returns                         |
+|  [08]   | `Copied`     | Definition                  | Takes what that builder returns and copies its fields                                       |
+|  [09]   | `Tree`       | Definition of plain data    | Takes maps, lists, fractions and empty values, and tags them by their kind                  |
+|  [10]   | `Public`     | Map of expressions          | Takes values that everyone may see, so a private one is a type error                        |
+|  [11]   | `Unnamed`    | Map of expressions          | Takes a `secret()` without a name, whose key names it. A map of `Rows` does so too          |
+|  [12]   | `Version`    | Text                        | Is written as the version given to `render`, and callers do not pass it                     |
+|  [13]   | `Recorded`   | Text                        | Makes a function per kind that takes the address of an object declared elsewhere            |
 
 Records flattened into more than one other record can mark their fields with `"x-group": "<name>"`. The Rust file then states them once.
 
-Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`. Handles take the name of their builder, as `Postgres` for `postgres()`.
+Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`. Handles take the name of their builder, as `Postgres` for `postgres()`. When every variant of a definition has a builder and none supplies values, they share the definition's name: `ssh()` and `aws.ec2()` both return a `Capacity`. Rust keeps a type per variant beside it, as options are methods there.
 
-`Recorded` names the module of its functions and what each kind of object supplies, as in `granted.database('shop/production/app:api/database:db').host`. The kinds under `bound` can stand in a map of variants, where the tag of the variant is written around them. In TypeScript the module is a file `<module>.ts`, and `definition.ts` exports it.
+Records without a tag are referred to by their `id`. Variants that supply values and can have a name, such as queues, are referred to by that name.
+
+`Recorded` names the module of its functions and what each kind of object supplies, as in `granted.database('shop/production/app:api/database:db').host`. Where a map takes variants, a variant that holds nothing but such an object takes the handles of the kinds under `bound` in its place, and the runtime writes its tag around them. The same holds for a reference to a part that an owner can stand for, as an app does for its only process. In TypeScript the module is a file `<module>.ts`, and `definition.ts` exports it.
 
 ### [02.1]-[EXPRESSIONS]
 
@@ -106,7 +107,7 @@ One definition of the schema can carry `Outputs`. Its values are known once a pr
 
 Cases of an untagged choice take the name of their Rust variant, for which the generator that writes the schema sets `untagged_enum_variant_titles`. Without a name, their required keys name them. C# and Rust make a function of each such case, as in `Extension.Version("vector", "0.8.7")`. Required fields keep the order of the Rust record, and the others follow by name.
 
-Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. Spell definitions as identifiers, and unlike the types of the C# runtime, such as `Part`. Nothing refuses another name there, and the generated file does not compile.
+Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. So is a field of a builder with a name that a language adds: `declarations`, `options`, `parts`, `sourceFilePath` or `sourceLineNumber`. Spell definitions as identifiers, and unlike the types of the C# runtime, such as `Part`. Nothing refuses another name there, and the generated file does not compile.
 
 ## [04]-[OPERATIONS]
 
@@ -124,12 +125,12 @@ use zirbana_deployment::requests::{Operation, OperationResult, PROGRESS_PREFIX};
 let mut operations = Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX);
 operations.template::<Failure<ResultParameter>>();
 operations.register::<Apply, <Apply as Operation>::Output>(Apply::ID);
-let Sources { typescript, python, csharp } = operations.render()?;
+let Sources { typescript, python, csharp } = operations.render("Operations of our engine.")?;
 ```
 
 Types that share a name with another one, or have a word that a language keeps for itself, take the name of a type that holds them in front. So the `Status` of a `Machine` becomes `MachineStatus`. Where that reads badly, state the whole name on the Rust type with `#[schemars(rename = "…")]`. Generic types always need one with their argument, such as `"{T}Survey"`.
 
-Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files.
+Choices between texts alone become one list of words, also when the texts come from different Rust types. Each source string defines the models and operations for an SDK's engine client. C# reads its unions with the [`CaseClassifier`](../../../sdks/dotnet/Zirbana.Engine/Operations.cs) beside them, which takes the first case whose words or required members the value has. `cargo xtask generate` registers every operation and writes the files.
 
 Engines can be newer than the SDK that reads their report. Words that occur in a report therefore admit unknown ones, and completion still offers the known ones. Requests take the known words alone.
 
@@ -190,8 +191,10 @@ That prints the interfaces `Order` and `OrderLine`. The closure names definition
 
 - Types inside a definition take its name and the path to them, such as `OrderLineSize`
 - Definitions of one name take that of a definition that holds them in front. In what a program sends, `Input` tells a type from the one it receives
+- References without a schema take the name of a type that your program declares
 - Schemas with a whole document make types of that document and what it uses. Without one, every definition becomes a type
 - Definitions with the keyword `x-result` become one generic type per name
+- TypeScript writes a case with a single field where the union stands, as in `{ readonly mail: MailFields }`. The other languages declare it
 - Union cases take their name from the constant that tells them apart, or else from their title, their definition or the property they alone have
-- `Reading` says how the cases of a union are told apart: by a tag, their only key, their kind of JSON, the `Mark` of each or by trying them in order
+- `Reading` says how the cases of a union are told apart: by a tag, their only key, the `Mark` of each or by trying them in order
 - `Types::holds_json` says whether the Rust types need `serde_json`

@@ -40,7 +40,7 @@ pub enum Additions {
 pub struct Contract<'schemas> {
     pub direction: Direction,
     pub additions: Additions,
-    pub formats: &'schemas [&'schemas str],
+    pub format: Option<&'schemas str>,
     pub declares_every: bool,
     pub schemas: &'schemas BTreeMap<Reference, Subschema>,
 }
@@ -51,7 +51,7 @@ impl<'schemas> Contract<'schemas> {
             Direction::Sent => Additions::Refused,
             Direction::Received => Additions::Named,
         };
-        Self { direction, additions, formats: &[], declares_every: true, schemas }
+        Self { direction, additions, format: None, declares_every: true, schemas }
     }
 
     fn roots(self) -> impl Iterator<Item = &'schemas Reference> {
@@ -63,7 +63,6 @@ impl<'schemas> Contract<'schemas> {
 #[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
 pub(crate) enum BuilderDirective {
     Apart,
-    Foreign,
     OneOrMany,
 }
 
@@ -90,23 +89,18 @@ impl Place<'_> {
     fn words(&self) -> String { self.path.iter().map(|(_, word)| word.as_str()).collect() }
 }
 
-enum Member<'schema, Name> {
-    Words { words: Vec<Word>, is_text: bool },
-    Literal(JsonType, Type<Name>),
-    Schema(&'schema Subschema),
-}
-
 struct Lowering<'schemas> {
     contracts: Vec<Contract<'schemas>>,
     shared: BTreeSet<&'schemas Reference>,
     uses: DiGraphMap<Definition<'schemas>, usize>,
     generics: BTreeMap<&'schemas str, Definition<'schemas>>,
-    lowered: BTreeMap<Definition<'schemas>, Type<Place<'schemas>>>,
-    declarations: BTreeMap<Place<'schemas>, Declaration<Place<'schemas>>>,
+    names: BTreeMap<Place<'schemas>, String>,
+    lowered: BTreeMap<Definition<'schemas>, Type>,
+    declarations: BTreeMap<String, Declaration>,
 }
 
 impl<'schemas> Lowering<'schemas> {
-    fn new(contracts: Vec<Contract<'schemas>>) -> Self {
+    fn new<const CONTRACTS: usize>(contracts: [Contract<'schemas>; CONTRACTS], names: BTreeMap<Place<'schemas>, String>) -> (Self, [BTreeMap<Reference, Type>; CONTRACTS]) {
         let shared = shared(&contracts);
         let owner = |direction: Direction, reference: &'schemas Reference| Definition { direction: if shared.contains(reference) { Direction::Received } else { direction }, reference };
         let definitions = contracts.iter().flat_map(|&Contract { direction, schemas, .. }| schemas.iter().map(move |(reference, schema)| (Definition { direction, reference }, schema)));
@@ -117,7 +111,9 @@ impl<'schemas> Lowering<'schemas> {
         let parameter = definitions.iter().find(|(_, schema)| schema.extensions.contains_key(PARAMETER));
         let open = parameter.map_or_default(|&(parameter, _)| Dfs::new(Reversed(&uses), parameter).iter(Reversed(&uses)).collect::<HashSet<_>>());
         let generics = definitions.iter().filter(|(definition, _)| open.contains(definition)).filter_map(|&(definition, schema)| Some((family(schema)?, definition))).collect();
-        Self { contracts, shared, uses, generics, lowered: BTreeMap::new(), declarations: BTreeMap::new() }
+        let mut lowering = Self { contracts: contracts.to_vec(), shared, uses, generics, names, lowered: BTreeMap::new(), declarations: BTreeMap::new() };
+        let roots = contracts.map(|contract| contract.roots().map(|reference| (reference.clone(), lowering.reference(contract.direction, reference))).collect());
+        (lowering, roots)
     }
 
     // --- [NAMES]
@@ -127,9 +123,7 @@ impl<'schemas> Lowering<'schemas> {
             let family = self.generics.iter().find(|(_, generic)| **generic == definition).map(|(family, _)| (*family).to_owned());
             family.unwrap_or_else(|| name(definition.direction, definition.reference))
         };
-        let annotations = self.declarations.values().flat_map(|declaration| declaration.body.annotations()).chain(self.lowered.values());
-        let inline = annotations.flat_map(Type::parts).filter_map(|part| if let Shape::Word { name, .. } | Shape::Tuple { name, .. } = &part.0 { Some(name) } else { None });
-        let places = self.declarations.keys().chain(inline).collect::<BTreeSet<_>>();
+        let places = self.names.keys().collect_vec();
         let spelled = places.iter().map(|place| (place.definition.direction, format!("{prefix}{}{}", stem(place.definition), place.words()))).collect_vec();
         let repeated = spelled.iter().duplicates().map(|(_, name)| name).chain(taken.iter()).cloned().collect::<BTreeSet<_>>();
         let placed = iter::zip(&places, &spelled).filter(|(place, _)| !place.path.is_empty()).map(|(_, (_, name))| name).collect::<BTreeSet<_>>();
@@ -150,13 +144,16 @@ impl<'schemas> Lowering<'schemas> {
             (definition, unique_name(taken, &name))
         });
         let definitions = definitions.collect::<HashMap<_, _>>();
-        let names = places.into_iter().filter_map(|place| {
+        let names = places.iter().filter_map(|place| {
             let name = definitions.get(&place.definition)?;
             let name = if place.path.is_empty() { name.clone() } else { unique_name(taken, &format!("{name}{}", place.words())) };
-            Some((place.clone(), name))
+            Some(((*place).clone(), name))
         });
         names.collect()
     }
+
+    fn name(&self, place: &Place<'schemas>) -> String { self.names.get(place).cloned().unwrap_or_else(|| format!("{place:?}")) }
+    fn placed(&mut self, place: &Place<'schemas>) -> String { self.names.entry(place.clone()).or_insert_with(|| format!("{place:?}")).clone() }
 
     // --- [REFERENCES]
 
@@ -169,10 +166,12 @@ impl<'schemas> Lowering<'schemas> {
         schema.reference().is_none_or(|reference| !reference.is_whole() && count(reference) == 1)
     }
 
-    fn reference(&mut self, direction: Direction, reference: &Reference) -> Type<Place<'schemas>> {
+    fn reference(&mut self, direction: Direction, reference: &Reference) -> Type {
         let Definition { direction, reference } = self.owner(direction, reference);
         let mut contracts = self.contracts.iter().filter(|contract| contract.direction == direction);
-        let Some((contract, (reference, schema))) = contracts.find_map(|contract| Some((*contract, contract.schemas.get_key_value(reference)?))) else { return Type(Shape::Any) };
+        let Some((contract, (reference, schema))) = contracts.find_map(|contract| Some((*contract, contract.schemas.get_key_value(reference)?))) else {
+            return Type(Shape::Named(reference.names().join("")));
+        };
         let definition = Definition { direction, reference };
         if let Some(annotation) = self.lowered.get(&definition) {
             return annotation.clone();
@@ -181,15 +180,14 @@ impl<'schemas> Lowering<'schemas> {
         let (place, schema) = (Place { definition, path: Vec::new() }, contract.normal(schema, &[]));
         let annotation = match schema.reference() {
             _ if schema.extensions.contains_key(PARAMETER) => Type(Shape::Parameter),
-            _ if BuilderDirective::Foreign.stands_on(&schema) => Type(Shape::Named(place)),
             Some(target) => self.reference(direction, target),
-            None => self.applied(contract, &place, &schema).unwrap_or_else(|| self.declared(contract, place, &schema)),
+            None => self.applied(contract, &place, &schema).unwrap_or_else(|| self.declared(contract, &place, &schema)),
         };
         self.lowered.insert(definition, annotation.clone());
         annotation
     }
 
-    fn applied(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Option<Type<Place<'schemas>>> {
+    fn applied(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Option<Type> {
         let generic = *self.generics.get(family(schema)?).filter(|generic| **generic != place.definition)?;
         let Type(Shape::Applied { name, .. }) = self.reference(generic.direction, generic.reference) else { return None };
         let Form::Object(Object { properties, .. }) = &schema.form else { return None };
@@ -201,17 +199,17 @@ impl<'schemas> Lowering<'schemas> {
         Some(Type(Shape::Applied { argument: Box::new(argument?), name }))
     }
 
-    fn declared(&mut self, contract: Contract<'schemas>, place: Place<'schemas>, schema: &Subschema) -> Type<Place<'schemas>> {
-        let (definition, named) = (place.definition, Type(Shape::Named(place.clone())));
+    fn declared(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Type {
+        let (definition, name) = (place.definition, self.name(place));
         let alternatives = Some(contract.alternatives(schema)).filter(|alternatives| !alternatives.is_json(definition.reference)).unwrap_or_default();
         if definition.reference.is_whole() || definition.reference.is_definition() {
-            self.lowered.insert(definition, named);
-            let body = if alternatives.is_nullable { Body::Alias(self.annotation(contract, &place.below(0, "Value"), schema)) } else { self.body(contract, &place, &alternatives) };
+            self.lowered.insert(definition, Type(Shape::Named(name)));
+            let body = if alternatives.is_nullable { Body::Alias(self.annotation(contract, &place.below(0, "Value"), schema)) } else { self.body(contract, place, &alternatives) };
             return self.declare(place, schema, body);
         }
-        self.lowered.insert(definition, alternatives.annotation(named));
-        let annotation = match self.body(contract, &place, &alternatives) {
-            Body::Alias(target) if !target.names().contains(&place) => target,
+        self.lowered.insert(definition, alternatives.annotation(Type(Shape::Named(name.clone()))));
+        let annotation = match self.body(contract, place, &alternatives) {
+            Body::Alias(target) if !target.names().contains(&name) => target,
             body => self.declare(place, schema, body),
         };
         alternatives.annotation(annotation)
@@ -219,30 +217,30 @@ impl<'schemas> Lowering<'schemas> {
 
     // --- [DECLARATIONS]
 
-    fn declare(&mut self, place: Place<'schemas>, schema: &Subschema, body: Body<Place<'schemas>>) -> Type<Place<'schemas>> {
-        let is_generic = body.annotations().into_iter().any(Type::is_generic);
-        self.declarations.insert(place.clone(), Declaration { description: documentation(schema), is_generic, union: None, body });
-        Type(if is_generic { Shape::Applied { name: place, argument: Box::new(Type(Shape::Parameter)) } } else { Shape::Named(place) })
+    fn declare(&mut self, place: &Place<'schemas>, schema: &Subschema, body: Body) -> Type {
+        let (name, is_generic) = (self.placed(place), body.is_generic());
+        self.declarations.insert(name.clone(), Declaration { description: documentation(schema), body });
+        Type(if is_generic { Shape::Applied { name, argument: Box::new(Type(Shape::Parameter)) } } else { Shape::Named(name) })
     }
 
-    fn annotation(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Type<Place<'schemas>> {
+    fn annotation(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Type {
         let alternatives = contract.alternatives(schema);
         let body = self.body(contract, place, &alternatives);
         alternatives.annotation(self.inline(place, schema, body))
     }
 
-    fn inline(&mut self, place: &Place<'schemas>, schema: &Subschema, body: Body<Place<'schemas>>) -> Type<Place<'schemas>> {
+    fn inline(&mut self, place: &Place<'schemas>, schema: &Subschema, body: Body) -> Type {
         let word = if let Body::Words { words, is_open: false } = &body { words.iter().exactly_one().ok().cloned() } else { None };
         match (word, body) {
-            (Some(word), _) => Type(Shape::Word { name: place.clone(), word: Word { description: documentation(schema), ..word } }),
+            (Some(word), _) => Type(Shape::Word { name: self.placed(place), word: Word { description: documentation(schema), ..word } }),
             (None, Body::Alias(target)) => target,
-            (None, body) => self.declare(place.clone(), schema, body),
+            (None, body) => self.declare(place, schema, body),
         }
     }
 
     // --- [BODIES]
 
-    fn body(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, alternatives: &Alternatives) -> Body<Place<'schemas>> {
+    fn body(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, alternatives: &Alternatives) -> Body {
         let is_single = alternatives.schemas.len() == 1;
         let (constants, schemas): (Vec<_>, Vec<_>) = alternatives.schemas.iter().partition_map(|schema| match &schema.form {
             Form::Constants(values) if is_single || !BuilderDirective::Apart.stands_on(schema) =>
@@ -253,38 +251,36 @@ impl<'schemas> Lowering<'schemas> {
         let has = |word: JsonType| schemas.iter().any(|schema| matches!(schema.form, Form::Scalar(scalar) if JsonType::from(scalar) == word));
 
         let words = constants.iter().filter_map(|(value, description)| Some(Word { text: value.as_str()?.to_owned(), description: description.clone() })).collect_vec();
-        let words = (!words.is_empty()).then(|| Member::Words { words, is_text: has(JsonType::String) });
-        let literals = [JsonType::Boolean, JsonType::Integer, JsonType::Number, JsonType::Array, JsonType::Object].into_iter().filter_map(|word| {
-            let values = constants.iter().map(|(value, _)| *value).filter(|value| json_type(value) == word).cloned().collect_vec();
-            let is_covered = has(word) || word == JsonType::Integer && has(JsonType::Number);
-            let is_new = !values.is_empty() && !is_covered;
-            let annotation = match word {
-                JsonType::Number => Type(Shape::Scalar(Scalar::Number)),
-                JsonType::Array | JsonType::Object => Type(Shape::Any),
-                JsonType::Null | JsonType::Boolean | JsonType::Integer | JsonType::String => Type(Shape::Constants(values)),
-            };
-            is_new.then_some(Member::Literal(word, annotation))
+        let words = (!words.is_empty()).then(|| (words, has(JsonType::String)));
+        let is_covered = |word: JsonType| has(word) || word == JsonType::Integer && has(JsonType::Number);
+        let literals = [JsonType::Boolean, JsonType::Integer, JsonType::Number, JsonType::Array, JsonType::Object].into_iter();
+        let literals = literals.filter(|&word| !is_covered(word)).map(|word| {
+            let values = constants.iter().map(|(value, _)| *value).filter(|value| json_type(value) == word).cloned();
+            Subschema::from(Form::constants(values.collect()))
         });
-        let literals = literals.collect_vec();
-        let is_worded = words.is_some();
-        let schemas = schemas.into_iter().filter(|schema| !is_worded || schema.form != Form::Scalar(Scalar::String)).map(Member::Schema);
-        let members = words.into_iter().chain(literals).chain(schemas).collect_vec();
+        let literals = literals.filter(|literal| literal.form != Form::Never);
+        let others = schemas.iter().filter(|schema| words.is_none() || schema.form != Form::Scalar(Scalar::String)).map(|schema| (*schema).clone());
+        let schemas = literals.chain(others).collect_vec();
 
-        match <[Member<'_, _>; 1]>::try_from(members) {
+        match (words, schemas.as_slice()) {
             _ if alternatives.schemas.iter().any(|schema| schema.form == Form::Any) => Body::Alias(Type(Shape::Any)),
-            Ok([Member::Words { words, is_text }]) => enumeration(contract, words, is_text),
-            Ok([Member::Literal(_, annotation)]) => Body::Alias(annotation),
-            Ok([Member::Schema(schema)]) => self.single(contract, place, schema),
-            Err(members) if members.is_empty() => Body::Alias(Type(if alternatives.is_nullable { Shape::Scalar(Scalar::Null) } else { Shape::Any })),
-            Err(members) => self.union(contract, place, members, alternatives.tag.as_deref()),
+            (None, []) => Body::Alias(Type(if alternatives.is_nullable { Shape::Scalar(Scalar::Null) } else { Shape::Any })),
+            (None, [only]) => self.single(contract, place, only),
+            (Some((words, is_text)), []) => enumeration(contract, words, is_text),
+            (words, schemas) => self.union(contract, place, words, schemas, alternatives.tag.as_deref()),
         }
     }
 
-    fn single(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Body<Place<'schemas>> {
+    fn single(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, schema: &Subschema) -> Body {
         match &schema.form {
             Form::Any | Form::Never => Body::Alias(Type(Shape::Any)),
-            Form::Scalar(Scalar::String) if let Some(format) = schema.format.as_deref().filter(|format| contract.formats.contains(format)) => Body::Alias(Type(Shape::Formatted(format.to_owned()))),
+            Form::Scalar(Scalar::String) if let Some(format) = schema.format.as_deref().filter(|format| contract.format == Some(*format)) => Body::Alias(Type(Shape::Formatted(format.to_owned()))),
             Form::Scalar(scalar) => Body::Alias(Type(Shape::Scalar(*scalar))),
+            Form::Constants(values) => Body::Alias(Type(match values.first().map(json_type) {
+                Some(JsonType::Number) => Shape::Scalar(Scalar::Number),
+                Some(JsonType::Array | JsonType::Object) => Shape::Any,
+                Some(JsonType::Null | JsonType::Boolean | JsonType::Integer | JsonType::String) | None => Shape::Constants(values.clone()),
+            })),
             Form::Object(object) => self.object(contract, place, object),
             Form::Array { items, minimum } => {
                 let item = Box::new(self.annotation(contract, &place.below(0, "Item"), items));
@@ -292,14 +288,14 @@ impl<'schemas> Lowering<'schemas> {
             }
             Form::Tuple(items) => {
                 let items = iter::zip(1_usize.., items).map(|(number, item)| Box::new(self.annotation(contract, &place.below(number, &format!("Item{number}")), item)));
-                Body::Alias(Type(Shape::Tuple { items: items.collect(), name: place.clone() }))
+                Body::Alias(Type(Shape::Tuple { items: items.collect(), name: self.placed(place) }))
             }
             Form::Reference(reference) => Body::Alias(self.reference(contract.direction, reference)),
-            Form::Constants(_) | Form::AnyOf { .. } | Form::AllOf(_) => self.body(contract, place, &contract.alternatives(schema)),
+            Form::AnyOf { .. } | Form::AllOf(_) => self.body(contract, place, &contract.alternatives(schema)),
         }
     }
 
-    fn object(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, Object { properties, required, names, others, .. }: &Object) -> Body<Place<'schemas>> {
+    fn object(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, Object { properties, required, names, others, .. }: &Object) -> Body {
         let words = names.as_deref().and_then(|names| contract.words(names));
         let stated = properties.iter().filter(|(_, property)| property.form != Form::Never).map(|(key, _)| key);
         let stated = iter::chain(required, stated).unique().collect_vec();
@@ -332,21 +328,17 @@ impl<'schemas> Lowering<'schemas> {
         Body::Record { fields, others }
     }
 
-    fn union(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, members: Vec<Member<'_, Place<'schemas>>>, tag: Option<&str>) -> Body<Place<'schemas>> {
-        let facts = members.iter().map(|member| match member {
-            Member::Words { .. } => Facts::new(JsonType::String),
-            Member::Literal(word, _) => Facts::new(*word),
-            Member::Schema(schema) => contract.facts(schema, tag),
-        });
-        let facts = facts.collect_vec();
-        let is_external = iter::zip(&members, &facts).all(|(member, facts)| matches!(member, Member::Words { is_text: false, .. }) || facts.is_wrapper());
+    fn union(&mut self, contract: Contract<'schemas>, place: &Place<'schemas>, words: Option<(Vec<Word>, bool)>, schemas: &[Subschema], tag: Option<&str>) -> Body {
+        let facts = schemas.iter().map(|schema| contract.facts(schema, tag)).collect_vec();
+        let is_external = words.as_ref().is_none_or(|(_, is_text)| !is_text) && facts.iter().all(Facts::is_wrapper);
+        let facts = words.iter().map(|_| Facts::new(JsonType::String)).chain(facts).collect_vec();
+        let members = words.into_iter().map(Either::Left).chain(schemas.iter().map(Either::Right));
         let cases = izip!(1_usize.., members, &facts, marks(&facts, tag)).map(|(position, member, facts, mark)| match member {
-            Member::Words { words, is_text } => {
+            Either::Left((words, is_text)) => {
                 let place = place.below(position, words.iter().exactly_one().ok().filter(|_| !is_text).map_or("Name", |only| only.text.as_str()));
                 Case { label: "word".to_owned(), annotation: self.inline(&place, &Subschema::default(), enumeration(contract, words, is_text)), mark, is_owned: true }
             }
-            Member::Literal(word, annotation) => Case { label: word.to_string(), annotation, mark, is_owned: true },
-            Member::Schema(schema) => {
+            Either::Right(schema) => {
                 let property = if let Some(Mark::Property(keys)) = &mark { keys.first().cloned() } else { None };
                 let label = facts.label(mark.as_ref()).or_else(|| schema.title.clone()).or_else(|| schema.reference()?.names().last()).or(property);
                 let label = label.unwrap_or_else(|| facts.types.iter().join("_"));
@@ -354,26 +346,28 @@ impl<'schemas> Lowering<'schemas> {
                 Case { label, annotation: self.annotation(contract, &place, schema), mark, is_owned: self.is_owned(contract, schema) }
             }
         });
+        let cases = cases.collect_vec();
+        let admits_any = |case: &Case| case.annotation.declared().and_then(|name| self.declarations.get(name)).is_some_and(|own| matches!(own.body, Body::Union(Union { is_open: true, .. })));
         let cases = iter::zip(cases, &facts).sorted_by_key(|(case, facts)| {
-            let types = if let Some(Mark::Types { key: None, types }) = &case.mark { Some(types) } else { None };
-            (case.mark.is_none(), types.is_some(), types.is_some_and(|types| types.contains(JsonType::Number)), Reverse(facts.required().count()))
+            let is_number = case.types().is_some_and(|types| types.contains(JsonType::Number));
+            (admits_any(case), case.mark.is_none(), case.types().is_some(), is_number, Reverse(facts.required().count()))
         });
         let cases = cases.map(|(case, _)| case).collect_vec();
 
-        let word = |case: &Case<_>| if let Some(Mark::Constant { values, .. }) = &case.mark { matches!(values.as_slice(), [Value::String(_)]) } else { false };
+        let word = |case: &Case| if let Some(Mark::Constant { values, .. }) = &case.mark { matches!(values.as_slice(), [Value::String(_)]) } else { false };
         let tag = cases.iter().map(|case| case.key().filter(|_| word(case) && case.is_owned)).all_equal_value().ok().flatten().cloned();
-        let types = cases.iter().map(|case| if let Some(Mark::Types { key: None, types }) = &case.mark { Some(*types) } else { None }).fold_options(JsonTypeSet::empty(), JsonTypeSet::union);
+        let types = cases.iter().map(Case::types).fold_options(JsonTypeSet::empty(), JsonTypeSet::union);
         let is_open = match contract.additions {
             Additions::Refused => false,
             Additions::Named => is_external || cases.iter().any(|case| case.key().is_some()),
             Additions::Any => true,
         };
-        let reading = match (tag, types) {
-            (Some(key), _) => Reading::Tag(key),
-            (None, _) if is_external && cases.iter().all(|case| case.is_owned) => Reading::Key,
-            (None, Some(types)) if !(types.contains(JsonType::Integer) && types.contains(JsonType::Number)) => Reading::Type,
-            (None, _) if cases.iter().all(|case| case.mark.is_some()) => Reading::Mark,
-            (None, _) => Reading::Trial,
+        let is_typed = types.is_some_and(|types| !(types.contains(JsonType::Integer) && types.contains(JsonType::Number)));
+        let reading = match tag {
+            Some(key) => Reading::Tag(key),
+            None if is_external && cases.iter().all(|case| case.is_owned) => Reading::Key,
+            None if !is_typed && cases.iter().all(|case| case.mark.is_some()) => Reading::Mark,
+            None => Reading::Trial,
         };
         Body::Union(Union { cases, reading, is_open })
     }
@@ -382,19 +376,15 @@ impl<'schemas> Lowering<'schemas> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Types {
-    pub fn lower<'schemas, const CONTRACTS: usize>(
-        contracts: [Contract<'schemas>; CONTRACTS],
+    pub fn lower<const CONTRACTS: usize>(
+        contracts: [Contract<'_>; CONTRACTS],
         prefix: &str,
         taken: &mut BTreeSet<String>,
         name: impl Fn(Direction, &Reference) -> String,
     ) -> ([BTreeMap<Reference, Type>; CONTRACTS], Self) {
-        let mut lowering = Lowering::new(contracts.to_vec());
-        let roots = contracts.map(|contract| contract.roots().map(|reference| (reference, lowering.reference(contract.direction, reference))).collect_vec());
-        let names = lowering.names(prefix, taken, &name);
-        let named = |place: &Place<'schemas>| names.get(place).cloned().unwrap_or_else(|| name(place.definition.direction, place.definition.reference));
-        let annotations = roots.map(|roots| roots.into_iter().map(|(reference, annotation)| (reference.clone(), annotation.named(&named))).collect::<BTreeMap<_, _>>());
-        let declarations = lowering.declarations.into_iter().map(|(place, declaration)| (named(&place), Declaration { body: declaration.body.named(&named), ..declaration }));
-        let types = Self::new(declarations.collect(), annotations.iter().flat_map(BTreeMap::values).cloned().collect());
+        let names = Lowering::new(contracts, BTreeMap::new()).0.names(prefix, taken, &name);
+        let (Lowering { declarations, .. }, annotations) = Lowering::new(contracts, names);
+        let types = Self::new(declarations, annotations.iter().flat_map(BTreeMap::values).cloned().collect());
         (annotations, types)
     }
 }
@@ -410,7 +400,7 @@ fn documentation(schema: &Subschema) -> Option<String> {
     Some(iter::chain(description, default.map(|value| format!("(default: {value})"))).join(" ")).filter(|text| !text.is_empty())
 }
 
-fn enumeration<Name>(contract: Contract<'_>, words: Vec<Word>, is_text: bool) -> Body<Name> { Body::Words { is_open: is_text || contract.additions != Additions::Refused && words.len() > 1, words } }
+fn enumeration(contract: Contract<'_>, words: Vec<Word>, is_text: bool) -> Body { Body::Words { is_open: is_text || contract.additions != Additions::Refused && words.len() > 1, words } }
 
 fn shared<'schemas>(contracts: &[Contract<'schemas>]) -> BTreeSet<&'schemas Reference> {
     let schemas = |direction| contracts.iter().find(|contract| contract.direction == direction).map(|contract| contract.schemas);

@@ -85,7 +85,7 @@ async fn a_failed_apply_retains_the_partial_report_without_changing_state_and_sa
 
     let (production, writer) = (Partition { store: Arc::new(Files::new(project.state_folder("production")?)), root: "tools/production".into(), .. }, holder("another engine"));
     let address = "app:web".parse::<Address>()?;
-    production.claim::<Address, Value>(Scope::everything(), &writer).during(async |claim| claim.set(address, Some(json!({ "shape": 2 }))).await).await?;
+    production.claim::<Address, Value>(Scope::everything(), &writer).await?.during(async |claim| claim.set(address, Some(json!({ "shape": 2 }))).await).await?;
     let unread = failure::<Value>(project.invoke(Apply::ID, &json!({ "environment": "production" })).await?)?;
     assert_eq!((unread.run.is_some(), unread.message.contains("unknown field `shape`")), (true, true), "a run whose state nobody can read says why: {}", unread.message);
     Ok(())

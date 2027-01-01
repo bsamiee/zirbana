@@ -36,7 +36,7 @@ fn requests() -> Result<Target, PolicyError> { RequestRate::try_from(50.0).map(T
 
 fn web() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(2, MOST, nev![cpu()?, requests()?], None)?) }
 fn worker() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE], None)?) }
-fn renderer() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE, Target::Memory(Weight::try_from(0.7)?)], None)?) }
+fn renderer() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE, cpu()?, Target::Memory(Weight::try_from(0.7)?)], None)?) }
 
 fn minute(count: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_mins(count) }
 
@@ -76,7 +76,7 @@ fn declared(copies: usize) -> Autoscaler { Autoscaler::new(Desired { copies, sin
 #[case::no_loss_of_copies(16, vec![(1, alike(16, 0.65, 790.0), 16), (1, Load { requests: None, ..alike(4, 1.0, 0.0) }, 16), (17, used([], 0, 0.0), 16)])]
 #[case::no_second_release_side_by_side(10, vec![(1, alike(10, 0.65, 480.0), 10), (1, alike(20, 0.325, 480.0), 10)])]
 #[case::no_memory_of_a_second_release(3, vec![(19, filled(6, 0.6), 3)], renderer())]
-#[case::no_full_memory_on_its_way_out(0, vec![(1, filled(1, 1.0), 0)], renderer())]
+#[case::no_full_copy_on_its_way_out(0, vec![(1, Load { cpu: Some(vec![1.0]), ..filled(1, 1.0) }, 0)], renderer())]
 fn a_count_follows(#[case] first: usize, #[case] minutes: Vec<(usize, Load, usize)>, #[case(default(web()))] policy: Result<Policy, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (readings, expected) = minutes.into_iter().flat_map(|(minutes, load, copies)| iter::repeat_n((load, copies), minutes)).unzip::<_, _, Vec<_>, Vec<_>>();
     assert_eq!(counts(&policy?, first, readings), expected);

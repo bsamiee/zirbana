@@ -97,10 +97,11 @@ To talk to a program while it runs, read and write the `Process` as a stream. It
 - Ctrl+C does not reach these programs, as each has a process group of its own. Drop the `Process` to stop one
 - Standard error keeps its first and last 512 KiB. Standard output is held whole in memory
 - Messages name a program by its whole command line. Give one whose words hold a script or a secret another name with `named`
+- `Process::new` makes one for a transport of your own, from the writer of its input and a closure that writes its output
 
 ## [04]-[INTERACTIVE_SESSIONS]
 
-`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own. `Console::relay` writes each frame, an `OutputStream` with its bytes, to that output and stops once a reader has left. On a terminal, it reads on to the end. An output you leave out takes what it gets and shows nothing.
+`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own. `Console::relay` writes each frame, an `OutputStream` with its bytes, to that output and stops once a reader has left. On a terminal, it reads on to the end. State `tokio::io::sink()` for an output that nobody needs.
 
 While a session runs, the terminal is in raw mode. The console restores its settings when the session ends, fails, panics or is dropped. A successful session returns any error restoring the settings. A failed session keeps its original error. After `SIGKILL` the terminal stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. The terminal stays raw until its last guard ends.
 

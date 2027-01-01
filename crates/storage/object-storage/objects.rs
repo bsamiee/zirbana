@@ -192,16 +192,10 @@ impl ObjectStorage {
 // --- [UPLOADS]
 
 impl ObjectStorage {
-    pub async fn abort_uploads(
-        &self,
-        bucket: &str,
-        prefix: &str,
-        select: impl Fn(&str, Timestamp) -> bool,
-        concurrency: NonZero<usize>,
-    ) -> Result<Vec<(MultipartUpload, ProviderError)>, ProviderError> {
+    pub async fn abort_uploads(&self, bucket: &str, prefix: &str, select: impl Fn(&str, Timestamp) -> bool) -> Result<Vec<ProviderError>, ProviderError> {
         let uploads = self.list_uploads(bucket, prefix).try_collect::<Vec<_>>().await?;
-        let aborted = stream::iter(uploads).map(async |upload| self.abort_upload(bucket, &upload, &select).await.err().map(|error| (upload, error)));
-        Ok(aborted.buffer_unordered(concurrency.get()).filter_map(ready).collect().await)
+        let aborted = stream::iter(uploads).map(async |upload| self.abort_upload(bucket, &upload, &select).await.err());
+        Ok(aborted.buffer_unordered(self.limits.concurrency.get()).filter_map(ready).collect().await)
     }
 
     async fn abort_upload(&self, bucket: &str, upload: &MultipartUpload, select: impl Fn(&str, Timestamp) -> bool) -> Result<(), ProviderError> {

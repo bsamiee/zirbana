@@ -5,8 +5,8 @@ use std::{error::Report, io};
 use backon::Retryable;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, Network};
-use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions};
+use bollard::models::ContainerCreateBody;
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
 use futures::{Stream, StreamExt, future};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
 use tokio::{sync::OnceCell, time::sleep};
@@ -14,7 +14,7 @@ use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
 use zirbana_registry::sha256;
 
 use crate::client::{Docker, ProjectClient, filters, joined, repeats, run_bounded, within};
-use crate::containers::{Container, attachment::Attached, summary_id, temporary::reached};
+use crate::containers::{Container, commands::Attached, summary_id, temporary::reached};
 use crate::errors::DockerError;
 use crate::ownership::{Conflict, ConflictReason, Label, Namespace, Resource};
 use crate::projects::replacement::outside;
@@ -153,12 +153,7 @@ impl Docker {
     }
 
     pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), DockerError> {
-        let name = scope.reaper_name()?;
-        if let Some(reaper) = self.container(&name).await?
-            && (Scope { session: scope.session.or(Some(&name)), ..scope }).labels().all(|(label, value)| scope.namespace.value(reaper.labels(), label) == Some(value))
-        {
-            self.stop_and_remove(&reaper.id).await?;
-        }
+        self.stop_and_remove(&scope.reaper_name()?).await?;
         let [managed, every] = scope.dependents_first();
         let removing = async |filter| {
             let listed = self.containers(filter).await?;
@@ -178,8 +173,6 @@ impl Docker {
         let (networks, volumes) = future::join(networks, volumes).await;
         DockerError::gather([containers, networks, volumes]).map(drop)
     }
-
-    async fn networks(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Network>, DockerError> { Ok(self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters) })).await?) }
 }
 
 fn unless_used(name: &str, removed: Result<(), DockerError>) -> Result<(), DockerError> {

@@ -1,42 +1,32 @@
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::{convert, num::NonZero, ops::Deref};
+use core::net::IpAddr;
+use core::{convert, ops::Deref};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
-use url::Url;
 use zirbana::app::App;
 use zirbana::app::source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::declaration::Lookup;
-use zirbana::errors::{Refusal, Site, Subject};
+use zirbana::errors::{Refusal, Site};
 use zirbana::file::{FileMode, FileOwner, ProgramFile};
-use zirbana::literal;
-use zirbana::names::{Hostname, Key, Name, VariableName};
+use zirbana::names::{Hostname, Name, VariableName};
 use zirbana::overrides::EndpointAuthority;
 use zirbana::program::{Destination, Input};
-use zirbana::reference::{Address, Id, Kind, LOCAL, ProcessReference, RecordedAddress, Segment};
-use zirbana::resource::connection::Property;
-use zirbana::values::{Content, Field, Source, Supplier, View};
+use zirbana::reference::{Address, Id, Kind, LOCAL, RecordedAddress, Segment};
+use zirbana::resource::connection::{Connection, Property};
+use zirbana::values::{Content, Field, Source, Supplier};
+use zirbana::{View, literal};
 use zirbana_docker::SharedNetwork;
-use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_placement::IssuedValue;
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::connection::{Binding, Bindings, CONTAINER_AUTHORITIES, Servers};
-use zirbana_placement::services::Instance;
-use zirbana_reachability::paths::{self, Socket, Transport};
+use zirbana_placement::connection::CONTAINER_AUTHORITIES;
+use zirbana_reachability::paths;
 use zirbana_service_manager::supervision::OnChange;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::Secret;
-use crate::accounts::requirements::unset;
 use crate::errors::Unsupplied;
-use crate::services::local_servers;
-use crate::state::record::Record;
-use crate::state::sealed;
-use crate::state::work::workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,25 +38,18 @@ pub(crate) trait Suppliers {
     fn shared_inputs(&self) -> Inputs { Inputs::default() }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Endpoint {
-    pub url: Url,
-    pub host: SocketAddr,
-    pub network: String,
-}
-
 pub(crate) enum Issuer<'value> {
-    Connection(&'value App, &'value Key),
+    Connection(Connection<'value>),
     Granted(&'value RecordedAddress),
     Machine(Id<{ Kind::Machine }>),
     Workload(&'value Address),
 }
 
 impl Issuer<'_> {
-    fn unsupplied(&self, property: Property) -> DeploymentError {
+    pub(crate) fn unsupplied(&self, property: Property) -> DeploymentError {
         let address = match self {
             Self::Machine(machine) => return DeploymentError::unsupplied(Address::from(machine).into(), IssuedValue::Address),
-            Self::Connection(app, key) => app.address(key).unwrap_or_else(|| (&app.id).into()).into(),
+            Self::Connection(connection) => connection.address().into(),
             Self::Granted(contract) => RecordedAddress::clone(contract).into(),
             Self::Workload(workload) => Address::clone(workload).into(),
         };
@@ -77,87 +60,6 @@ impl Issuer<'_> {
 pub(crate) struct Unstarted;
 
 impl Suppliers for Unstarted {}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Reader {
-    Container,
-    Daemon,
-    Program,
-    Browser,
-}
-
-impl Reader {
-    fn socket(self, endpoint: &Endpoint) -> Option<Socket> {
-        match self {
-            Self::Container => {
-                let (alias, port) = endpoint.network.rsplit_once(':')?;
-                Some(Socket { host: url::Host::Domain(alias.to_owned()), port: port.parse().ok()? })
-            }
-            Self::Daemon | Self::Program => Some(Socket { host: url::Host::Ipv4(Ipv4Addr::LOCALHOST), port: NonZero::new(endpoint.host.port())? }),
-            Self::Browser => Some(Socket { host: endpoint.url.host()?.to_owned(), port: NonZero::new(endpoint.host.port())? }),
-        }
-    }
-}
-
-pub(crate) struct LocalValues<'held> {
-    pub values: Values<'held>,
-    apps: &'held [App],
-    reader: Reader,
-    bindings: Bindings<'held, ServiceEngine>,
-    servers: Servers<'held>,
-    endpoints: BTreeMap<Address, Endpoint>,
-}
-
-impl<'held> LocalValues<'held> {
-    pub(crate) fn new(values: Values<'held>, reader: Reader, apps: &'held [App], instances: &'held [Instance], record: &'held Record, endpoints: BTreeMap<Address, Endpoint>) -> Self {
-        let binding = match reader {
-            Reader::Container => paths::Binding::Bridge { projects: BTreeSet::new() },
-            Reader::Daemon | Reader::Program | Reader::Browser => paths::Binding::Loopback,
-        };
-        let services = local_servers(instances, record, &binding);
-        let running = endpoints.iter().filter_map(|(workload, endpoint)| Some((workload.clone(), reader.socket(endpoint)?)));
-        let named = values.named().filter(|_| matches!(reader, Reader::Container));
-        let workloads = named.chain(running).map(|(workload, socket)| (workload, paths::Endpoint { transport: Transport::Plain, server_name: None, socket: Some(socket) })).collect();
-        Self { values, apps, reader, bindings: Bindings::new(instances), servers: Servers { services, workloads, .. }, endpoints }
-    }
-
-    pub(crate) fn trusting(self, authorities: String) -> Self { Self { servers: Servers { authorities: authorities.into(), ..self.servers }, ..self } }
-
-    pub(crate) fn connection(&self, app: &App, key: &Key) -> Result<Option<(&'held Name, BTreeMap<Property, String>)>, DeploymentError> {
-        let app = self.requested(app)?;
-        let binding = self.bindings.get(self.values.view, app, key)?;
-        let (Some(bound @ Binding::Service(service)), Some(connection)) = (&binding, app.connection(key)) else { return Ok(None) };
-        let values = connection.interface.properties().iter().filter_map(|&property| {
-            let value = self.servers.value(app, bound, property).transpose()?;
-            Some(value.map(|value| (property, value.expose_secret().to_owned())))
-        });
-        Ok(Some((service.instance.name(), values.collect::<Result<_, _>>()?)))
-    }
-
-    fn requested(&self, app: &App) -> Result<&'held App, DeploymentError> { Ok(self.apps.require(&app.id)?) }
-}
-
-impl Suppliers for LocalValues<'_> {
-    fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        match issuer {
-            Issuer::Connection(app, key) => Ok(self.bindings.field(self.values.view, self.requested(app)?, (key, property), &self.servers)?),
-            Issuer::Machine(_) => Ok(Some(match self.reader {
-                Reader::Container => HOST_ALIAS.into(),
-                Reader::Daemon | Reader::Program | Reader::Browser => Ipv4Addr::LOCALHOST.to_string().into(),
-            })),
-            Issuer::Workload(workload) if property == Property::PublicUrl => {
-                let endpoint = self.endpoints.get(*workload).ok_or_else(|| issuer.unsupplied(property))?;
-                Ok(Some(endpoint.url.as_str().into()))
-            }
-            Issuer::Workload(workload) => Ok(self.servers.workload(workload, property)?.map(SecretString::from)),
-            Issuer::Granted(_) => Err(issuer.unsupplied(property)),
-        }
-    }
-
-    fn connections(&self, app: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> { Ok(self.bindings.connect(self.values.view, self.requested(app)?, &self.servers)?) }
-    fn authorities(&self) -> &str { &self.servers.authorities }
-    fn certificates(&self) -> BTreeMap<String, String> { self.servers.certificates() }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Values<'held> {
@@ -183,21 +85,21 @@ impl<'held> Values<'held> {
         [self.reading(artifacts.clone(), |destination| matches!(destination, Destination::Argument(_))), self.reading(artifacts, |destination| matches!(destination, Destination::Mount(..)))]
     }
 
-    pub(crate) fn endpoint(self, app: &App, key: &Key, suppliers: &dyn Suppliers) -> Result<(BTreeMap<Property, SecretString>, BTreeMap<String, String>), DeploymentError> {
-        let connections = self.reading(Address::from(&app.id), |destination| matches!(destination, Destination::Connection(_, request, _) if request == key));
-        let program = Program { owner: app.address(key).unwrap_or_else(|| (&app.id).into()), ..connections };
+    pub(crate) fn endpoint(self, connection: Connection<'_>, suppliers: &dyn Suppliers) -> Result<(BTreeMap<Property, SecretString>, BTreeMap<String, String>), DeploymentError> {
+        let connections = self.reading(Address::from(&connection.app.id), |destination| matches!(destination, Destination::Connection(read, _) if read.key == connection.key));
+        let program = Program { owner: connection.address(), ..connections };
         let fields = program.inputs.iter().filter_map(|input| {
-            let Destination::Connection(_, _, property) = input.destination else { return None };
+            let Destination::Connection(_, property) = input.destination else { return None };
             Some(program.read(input, suppliers, |read| Ok(variable(&input.content, &read)?.map(|text| (property, SecretString::from(text))))))
         });
         Ok((DeploymentError::collected(fields.flatten_ok())?, program.certificates(suppliers)?))
     }
 
-    fn named(self) -> impl Iterator<Item = (Address, Socket)> {
-        let processes = self.document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| (app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)));
-        let processes = processes.filter_map(|(app, reference, process)| Some((Address::from(&reference), reference.hostname().to_string(), app.serving_port(process)?)));
+    pub(crate) fn named(self) -> impl Iterator<Item = (Address, paths::Endpoint)> {
+        let processes = self.document.apps.iter().flat_map(App::processes);
+        let processes = processes.filter_map(|process| Some((process.address(), process.reference().hostname().to_string(), process.serving_port()?)));
         let containers = self.environment.containers.iter().filter_map(|container| Some((Address::from(&container.id), container.id.name().to_string(), container.port?)));
-        processes.chain(containers).map(|(workload, hostname, port)| (workload, Socket { host: url::Host::Domain(hostname), port }))
+        processes.chain(containers).map(|(workload, hostname, port)| (workload, paths::Endpoint { host: Some(url::Host::Domain(hostname)), port: Some(port), .. }))
     }
 
     fn reading(self, address: Address, reads: impl Fn(Destination<'held>) -> bool) -> Program<'held> {
@@ -244,13 +146,13 @@ impl<'held> Program<'held> {
     pub(crate) fn pending(&self) -> impl Iterator<Item = Destination<'held>> { self.inputs.iter().filter(|input| self.is_pending(input)).map(|input| input.destination) }
     pub(crate) fn is_deferred(&self) -> bool { self.pending().next().is_some() }
 
-    pub(crate) fn connections(&self) -> impl Iterator<Item = (&'held App, &'held Key)> {
-        self.fields().filter_map(|field| if let Supplier::Connection { app, key, .. } = field.supplier { Some((app, key)) } else { None })
+    pub(crate) fn connections(&self) -> impl Iterator<Item = Connection<'held>> {
+        self.fields().filter_map(|field| if let Supplier::Connection(connection) = field.supplier { Some(connection) } else { None })
     }
 
-    pub(crate) fn requirements(&self) -> impl Iterator<Item = (Secret, Subject)> {
+    pub(crate) fn requirements(&self) -> impl Iterator<Item = (Secret, Address)> {
         self.inputs.iter().flat_map(|input| {
-            let subject = Subject::from(input.destination.subject().unwrap_or_else(|| self.owner.clone()));
+            let subject = input.destination.subject().unwrap_or_else(|| self.owner.clone());
             input.content.secrets().map(move |name| (Secret::Named(name.clone()), subject.clone()))
         })
     }
@@ -302,7 +204,7 @@ impl<'held> Program<'held> {
         let read = |at: &Site, source: &Source<'held>| self.supplied(at, source, suppliers);
         let certificates = self.authorities().filter_map(|authority| {
             let certificate = authority.text(&read).transpose()?;
-            Some(certificate.map(|certificate| (authority_path(suppliers.authorities(), authority.app, authority.key), certificate)))
+            Some(certificate.map(|certificate| (authority_path(suppliers.authorities(), authority.connection), certificate)))
         });
         certificates.collect()
     }
@@ -316,33 +218,17 @@ impl<'held> Program<'held> {
         DeploymentError::collected(read.flatten_ok())
     }
 
-    pub(crate) fn specification(&self, key: &SecretString) -> Result<workloads::Program, serde_json::Error> {
-        let read = |input: &Input<'held>| (input.content.to_string(), input.content.sources().map(|(_, source)| self.known(source)).collect_vec());
-        let (files, variables): (Vec<_>, Vec<_>) = self.inputs.iter().partition_map(|input| match input.destination.try_as_file() {
-            Some(place) => Either::Left((input, place)),
-            None => Either::Right(input),
-        });
-        let files = files.into_iter().map(|(input, (path, file))| {
-            let identity = sealed(key, &(&file.owner, mode(&input.content, file), file.change, read(input)))?;
-            Ok::<_, serde_json::Error>((path.to_owned(), workloads::ProgramFile { source: input.content.to_string(), identity }))
-        });
-        let sources = variables.iter().filter(|input| !input.destination.is_typed()).map(|input| (input.name(), input.content.to_string()));
-        let environment = variables.iter().map(|input| (input.name(), read(input))).collect::<BTreeMap<_, _>>();
-        let environment = environment.first_key_value().map(|_| sealed(key, &environment)).transpose()?;
-        Ok(workloads::Program { environment, sources: sources.collect(), files: files.collect::<Result<_, _>>()? })
-    }
-
     fn is_pending(&self, input: &Input<'held>) -> bool {
         input.content.authorities().next().is_some() || input.content.sources().any(|(_, source)| matches!(self.supply(source), Ok(Supply::Issued(..) | Supply::Authority(..))))
     }
 
     fn supply<'value>(&'value self, source: &'value Source<'held>) -> Result<Supply<'value>, String> {
         let (owner, view) = (&self.owner, self.values.view);
-        let (document, environment) = (view.document, view.environment);
+        let environment = view.environment;
         let field = match source {
-            Source::Authority(app, key) if owner.kind() == Kind::Artifacts =>
+            Source::Authority(Connection { app, key, .. }) if owner.kind() == Kind::Artifacts =>
                 return Err(format!("needs the certificate authority of `{key}` of `{}` in a file, which no image build has. Mount a `secret` that holds what the build needs", app.id)),
-            Source::Authority(app, key) => return Ok(Supply::Authority(app, key)),
+            Source::Authority(connection) => return Ok(Supply::Authority(*connection)),
             Source::Secret(name) => return Ok(Supply::Secret(name)),
             Source::Literal(literal) => return Ok(Supply::Text(literal.to_string().into())),
             Source::Field(field) => field,
@@ -350,30 +236,27 @@ impl<'held> Program<'held> {
         let issued = |issuer| Supply::Issued(issuer, field.output.field);
         view.available(field.supplier)?;
         match (field.supplier, field.output.field) {
-            (Supplier::Connection { app, key, request }, property) if owner.kind() == Kind::Artifacts => {
-                let supplier = request.address(&app.id, key);
+            (Supplier::Connection(connection), property) if owner.kind() == Kind::Artifacts => {
+                let supplier = connection.address();
                 Err(format!("needs `{}` of `{supplier}`, which its server issues after images are built. Mount a `secret` that holds what the build needs", property.member()))
             }
-            (Supplier::Connection { app, key, .. }, _) => Ok(issued(Issuer::Connection(app, key))),
-            (Supplier::Process(address) | Supplier::Container(address), Property::PublicUrl) if !environment.is_local() => view.public_url(address).map(|url| Supply::Text(url.into())),
-            (Supplier::Process(address) | Supplier::Container(address), _) if environment.is_local() || owner.kind() != Kind::Daemon => Ok(issued(Issuer::Workload(address))),
+            (Supplier::Connection(connection), _) => Ok(issued(Issuer::Connection(connection))),
+            (Supplier::Process { address, .. } | Supplier::Container(address), Property::PublicUrl) if !environment.is_local() => view.public_url(address).map(|url| Supply::Text(url.into())),
+            (Supplier::Process { address, .. } | Supplier::Container(address), _) if environment.is_local() || owner.kind() != Kind::Daemon => Ok(issued(Issuer::Workload(address))),
             (Supplier::Container(address), _) => Err(format!("needs `{address}`, whose port is open to containers alone")),
-            (Supplier::Process(address), _) => {
-                let reference = ProcessReference::try_from(address).map_err(|invalid| invalid.to_string())?;
-                let has_port = document.process(&reference).is_some_and(|process| process.port.is_some());
-                let is_published = has_port && !environment.preview && !view.routes().any(|route| route.route.target.declared() == Some(address));
+            (Supplier::Process { address, process }, _) => {
+                let is_published = process.port.is_some() && !environment.preview && !view.routes().any(|route| route.route.target.declared() == Some(address));
                 is_published.then_some(issued(Issuer::Workload(address))).ok_or_else(|| format!("needs `{address}` on a fixed host port, which it does not publish"))
             }
-            (Supplier::Route(address), property) => {
-                let stated = address.root().try_as_route_ref();
-                let domain = stated.map(|domain| environment.preview_routes.get(domain).unwrap_or(domain));
-                let route = view.routes().filter(|route| Some(&route.hostname) == domain).min_by_key(|route| route.route.visibility);
+            (Supplier::Route { hostname, .. }, property) => {
+                let hostname = environment.preview_routes.get(hostname).unwrap_or(hostname);
+                let route = view.routes().filter(|route| route.hostname == *hostname).min_by_key(|route| route.route.visibility());
                 let supplied = route.map(|route| if property == Property::Host { Ok(route.hostname.to_string()) } else { view.url(route) });
-                supplied.transpose()?.map(|text| Supply::Text(text.into())).ok_or_else(|| format!("needs {property} of `{address}`, which this environment does not answer"))
+                supplied.transpose()?.map(|text| Supply::Text(text.into())).ok_or_else(|| format!("needs {}, which this environment does not answer", field.output))
             }
             (Supplier::Computer, _) if owner.kind() == Kind::Artifacts => Err("needs a server on this computer, which an image build does not reach".to_owned()),
             (Supplier::Computer, _) => Ok(issued(Issuer::Machine(literal!(Id<Machine>, LOCAL)))),
-            (Supplier::Machine(address), _) => Id::try_from(address).map(|machine| issued(Issuer::Machine(machine))).map_err(|invalid| invalid.to_string()),
+            (Supplier::Machine { name, .. }, _) => Ok(issued(Issuer::Machine(name.clone().into()))),
             (Supplier::Granted(contract), property) if owner.kind() == Kind::Artifacts && !field.encoding.is_public() =>
                 Err(format!("needs `{}` of `{contract}`, which its backend issues after images are built. Mount a `secret` that holds what the build needs", property.member())),
             (Supplier::Granted(contract), _) => Ok(issued(Issuer::Granted(contract))),
@@ -384,8 +267,8 @@ impl<'held> Program<'held> {
         let supply = self.supply(source).map_err(|reason| at.clone().refuse(reason))?;
         let supplied = match supply {
             Supply::Issued(issuer, property) => suppliers.value(&issuer, property).map(|value| value.map(|value| value.expose_secret().to_owned())),
-            Supply::Authority(app, key) => Ok(Some(authority_path(suppliers.authorities(), app, key))),
-            Supply::Secret(name) => self.values.secret(name).map(|secret| Some(secret.to_owned())).ok_or_else(|| unset(&Secret::Named(name.clone()), self.owner.clone().into()).into()),
+            Supply::Authority(connection) => Ok(Some(authority_path(suppliers.authorities(), connection))),
+            Supply::Secret(name) => self.values.secret(name).map(|secret| Some(secret.to_owned())).ok_or_else(|| Secret::Named(name.clone()).unset(self.owner.clone()).into()),
             Supply::Text(text) => Ok(Some(text.into_owned())),
         };
         supplied.map_err(|error| match error.only::<Unsupplied>() {
@@ -405,7 +288,7 @@ impl<'held> Program<'held> {
         render(&read)
     }
 
-    fn known(&self, source: &Source<'held>) -> Result<Option<String>, String> {
+    pub(crate) fn known(&self, source: &Source<'held>) -> Result<Option<String>, String> {
         self.supply(source).map(|supply| match supply {
             Supply::Issued(..) | Supply::Authority(..) => None,
             Supply::Text(text) => Some(text.into_owned()),
@@ -416,7 +299,7 @@ impl<'held> Program<'held> {
 
 enum Supply<'value> {
     Issued(Issuer<'value>, Property),
-    Authority(&'value App, &'value Key),
+    Authority(Connection<'value>),
     Secret(&'value VariableName),
     Text(Cow<'value, str>),
 }
@@ -424,7 +307,7 @@ enum Supply<'value> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn mode(content: &Content<'_>, file: &ProgramFile) -> u32 { file.mode.unwrap_or(if content.is_public() { FileMode::PUBLIC } else { FileMode::PRIVATE }).bits() }
-pub(crate) fn authority_path(folder: &str, app: &App, key: &Key) -> String { format!("{folder}{}.{key}.pem", app.id.name()) }
+pub(crate) fn authority_path(folder: &str, Connection { app, key, .. }: Connection<'_>) -> String { format!("{folder}{}.{key}.pem", app.id.name()) }
 pub(crate) fn plain_variables(values: BTreeMap<String, SecretString>) -> BTreeMap<String, String> { values.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())).collect() }
 
 fn bytes<'held, E: From<Refusal>>(input: &Input<'held>, read: &impl Fn(&Site, &Source<'held>) -> Result<Option<String>, E>) -> Result<Option<Vec<u8>>, E> {

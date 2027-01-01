@@ -45,7 +45,7 @@ async function* readMessages(output: Readable): AsyncGenerator<unknown, void> {
     for await (const line of readLines(output.setEncoding('utf8'))) if (line.endsWith('\n')) yield decode(line);
 }
 
-// --- [ANSWERS]
+// --- [WAITING]
 
 /** What a promise gives, for no longer than a signal allows. The work behind it goes on, as others can wait for it too. */
 const untilAborted = async <Value>(signal: AbortSignal | undefined, value: Promise<Value>): Promise<Value> => {
@@ -54,39 +54,13 @@ const untilAborted = async <Value>(signal: AbortSignal | undefined, value: Promi
     return await Promise.race([value, promise]);
 };
 
-/** Requests by number, whose answers come in any order. The end of their connection fails those that wait and all later ones, with its reason. */
-const createRequests = <Answer>(ended: AbortSignal) => {
-    const pending = new Map<number | null, PromiseWithResolvers<Answer>>();
-    addAbortListener(ended, () => { for (const { reject } of pending.values()) reject(ended.reason); });
-    return {
-        ask: async (request: number, send: () => void): Promise<Answer> => {
-            ended.throwIfAborted();
-            const reply = Promise.withResolvers<Answer>();
-            pending.set(request, reply);
-            try {
-                send();
-                return await reply.promise;
-            } finally {
-                pending.delete(request);
-            }
-        },
-        answer: (request: number, value: Answer): void => { pending.get(request)?.resolve(value); },
-        /** Whether a request waited for this refusal. */
-        refuse: (request: number | null, error: Error): boolean => {
-            pending.get(request)?.reject(error);
-            return pending.has(request);
-        },
-        isWaiting: (): boolean => pending.size > 0,
-    };
-};
-
 // --- [ENGINE]
 
 /** Start a command of the engine that speaks JSON lines in both directions. */
 const exchange = async (engine: Engine, command: 'hold' | 'work') => {
     const child = engine.start(['internal', command], { stdio: ['pipe', 'pipe', 'inherit'] });
     await once(child, 'spawn');
-    const closed = once(child, 'close').then(() => child.signalCode ?? `status ${child.exitCode}`);
+    const closed = once(child, 'close');
     closed.catch(() => {});
     child.stdin.on('error', () => {});
     return {
@@ -99,4 +73,4 @@ const exchange = async (engine: Engine, command: 'hold' | 'work') => {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-export { createRequests, decode, encode, encodeNumber, exchange, readLines, untilAborted, type Written };
+export { decode, encode, encodeNumber, exchange, readLines, untilAborted, type Written };

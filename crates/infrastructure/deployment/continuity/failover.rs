@@ -15,21 +15,20 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::ProjectClient;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::docker::{self, Divergence, OfflineServer, Promoted};
-use zirbana_postgres::installation::ADMINISTRATOR;
-use zirbana_postgres::replication::{self, Election, ElectionError, Former, LastPosition, Member, MemberName, Nonvoter, Quorum, Role, Standby};
+use zirbana_postgres::docker::{self, Divergence, IsolatedServer};
+use zirbana_postgres::replication::{self, Election, ElectionError, Former, LastPosition, Member, MemberName, Quorum, Role, Standby};
 use zirbana_postgres::statistics::WalReceiverStatus;
 use zirbana_provisioning::graph::{Action, Change, Conflict};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::procedure::{Next, Obstacle, Undo, Until};
+use zirbana_provisioning::procedure::{Next, Obstacle, Until};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::Scope;
 
 use self::messages::Messages;
 use self::reports::Diverged;
+use super::fencing::Fence;
 use crate::changes::execution::Executor;
 use crate::errors::refused;
-use crate::machines::fencing;
 use crate::operator::{Claimed, Operator};
 use crate::services::ServiceTarget;
 use crate::services::members::Attendance;
@@ -60,7 +59,7 @@ type Turn = Next<TakeoverStage, ()>;
 
 struct FencedWriter<'claim> {
     member: MemberName,
-    fence: fencing::Fence<'claim>,
+    fence: Fence<'claim>,
 }
 
 impl replication::Fence for FencedWriter<'_> {
@@ -68,7 +67,6 @@ impl replication::Fence for FencedWriter<'_> {
 }
 
 struct MemberServer<'state> {
-    on: &'state Id<{ Kind::Machine }>,
     stored: MemberRecord<'state>,
     docker: Result<ProjectClient, DeploymentError>,
 }
@@ -121,7 +119,7 @@ impl<'run> Failover<'run> {
         let performing = executor.perform(change, async |step| {
             let work = step.work::<Takeover>()?;
             let since = step.request.at;
-            step.proceed(TakeoverStage::Fencing, async |_, stage| Box::pin(self.advance(work, since, stage)).await, |_, _| Undo::Irreversible).await?;
+            step.proceed(TakeoverStage::Fencing, async |_, stage| Box::pin(self.advance(work, since, stage)).await).await?;
             Ok(Outputs::default())
         });
         performing.await?;
@@ -154,7 +152,7 @@ impl<'run> Failover<'run> {
 
     async fn hand_over(&self, state: &Snapshot, work: &Takeover) -> Result<Turn, DeploymentError> {
         let (writer, limit) = (state.services.member(&self.name, Some(work.former.name()))?, operation_timeout(&Address::from(&work.former)));
-        let former = self.member_servers(state, [writer]).await.pop().ok_or_else(|| refused(self.instance, format!("has no record of its server on {}", work.former)))?;
+        let former = self.member_server(state, writer).await;
         let halted = if former.sample().await.is_ok() {
             let server = former.target()?.postgres()?;
             let draining = server.with_poolers_drained(PATIENCE, async |undrained| {
@@ -170,7 +168,7 @@ impl<'run> Failover<'run> {
         let checkpoint = async {
             let docker = former.target()?.docker;
             let attendance = self.attendance(docker).await?.ok_or_else(|| refused(self.instance, "has no duty installed there that attends it"))?;
-            Ok::<_, DeploymentError>(attendance.server.shutdown_checkpoint(docker, PATIENCE).await?)
+            Ok::<_, DeploymentError>(attendance.server(docker).shutdown_checkpoint(PATIENCE).await?)
         };
         let ended = match halted {
             Ok(_) => checkpoint.await.map_err(|failure| failure.to_string()),
@@ -183,7 +181,7 @@ impl<'run> Failover<'run> {
     async fn elect(&self, state: &Snapshot, work: &Takeover, since: Timestamp, last: LastPosition) -> Result<Turn, Obstacle<DeploymentError>> {
         let writer = &self.fence(state, &work.former, SILENCE).await?;
         let replication = state.replication(&self.name).ok_or_else(|| refused(self.instance, "has no record of who writes"))?;
-        let others = self.member_servers(state, self.others(state, work)).await;
+        let others = join_all(self.others(state, work).map(|stored| self.member_server(state, stored))).await;
         let ask = async || -> BTreeMap<MemberName, Result<Member, DeploymentError>> {
             let named = others.iter().filter_map(|server| Some((server.stored.slot()?, server)));
             join_all(named.map(async |(name, server)| (name, server.sample().await))).await.into_iter().collect()
@@ -210,7 +208,7 @@ impl<'run> Failover<'run> {
             let server = ServiceTarget { docker: &docker, stored: elected }.postgres()?;
             Ok::<_, DeploymentError>(server.promote(election, writer, &state.valid_logins(&self.name)?, PATIENCE).await)
         };
-        let Promoted { promotion, logins } = match promoting.await? {
+        let (promotion, logins) = match promoting.await? {
             Ok(promoted) => promoted,
             Err(PostgresError::Election(ElectionError::Outdated { .. })) => return Ok(Next::Stage(TakeoverStage::Electing { last })),
             Err(PostgresError::Election(refusal)) => return Err(waiting(refusal)),
@@ -286,14 +284,13 @@ impl<'run> Failover<'run> {
         let docker = self.claim.fenced(self.docker(machine, &state).await?);
         let writer = BTreeSet::from([place(self.instance, &machine.id)]);
         let Some(attendance) = self.attendance(&docker).await? else { return self.lift_fences(machine.id.name(), &writer).await };
-        let member = &attendance.server.membership.name;
-        let recorded = state.replication(&self.name).and_then(|replication| replication.quorum.as_ref());
+        let member = &attendance.membership.name;
+        let recorded = state.quorum(&self.name);
         let quorum = recorded.map(|quorum| quorum.without(member));
         if let Some(quorum) = quorum.as_ref().filter(|quorum| recorded != Some(*quorum)) {
             self.holding.record_quorum(self.instance, quorum.clone()).await?;
         }
-        let nonvoter = Nonvoter::new(member.clone(), quorum.as_ref())?;
-        let inspect = async |divergence: &Divergence, server: OfflineServer<'_>| {
+        let inspect = async |divergence: &Divergence, server: IsolatedServer<'_>| {
             let comparing = timeout(Self::SETTLING, self.compare_messages(&state, &self.name, divergence, server)).await;
             let compared = comparing.unwrap_or_else(|_| Err(refused(self.instance, format!("its partners did not answer within {:?}", Self::SETTLING))));
             let messages = compared.unwrap_or_else(|failure| vec![Messages::Unread { database: None, reason: failure.to_string() }]);
@@ -301,7 +298,7 @@ impl<'run> Failover<'run> {
             let diverged = Diverged { machine: machine.id.clone(), at: Timestamp::now(), fork: *fork, end: *end, commits: commits.clone(), messages };
             self.record_divergence(&self.name, diverged).await
         };
-        attendance.server.join(&docker, &nonvoter, REJOINING, inspect).await?;
+        attendance.server(&docker).join(quorum.as_ref(), REJOINING, inspect).await?;
         self.lift_fences(machine.id.name(), &writer).await?;
         attendance.resume(docker.host().machine.clone()).await
     }
@@ -310,14 +307,13 @@ impl<'run> Failover<'run> {
 
     async fn enforce_quorum(&self) -> Result<(), DeploymentError> {
         let state = self.claim.current().await?;
-        let (writer, recorded) = (state.writer(&self.name)?, state.replication(&self.name).and_then(|replication| replication.quorum.as_ref()));
+        let (writer, recorded) = (state.writer(&self.name)?, state.quorum(&self.name));
         let machine = self.require(writer.machine.ok_or_else(|| refused(self.instance, "writes on no machine"))?)?;
         let docker = self.claim.fenced(self.docker(machine, &state).await?);
         let Some(attendance) = self.attendance(&docker).await? else { return Ok(()) };
-        let (server, policy) = (ServiceTarget { docker: &docker, stored: writer }.postgres()?, attendance.server.membership.policy);
+        let (server, policy) = (ServiceTarget { docker: &docker, stored: writer }.postgres()?, attendance.membership.policy);
         let record = async |quorum: &Quorum| Ok::<_, DeploymentError>(self.holding.record_quorum(self.instance, quorum.clone()).await?);
-        let enforcing = server.with_cluster(ADMINISTRATOR, async |connection| Ok::<_, PostgresError>(policy.enforce(recorded, connection, SILENCE, async |_: &str| Ok(()), record).await));
-        enforcing.await?.map(drop)
+        server.enforce_quorum(policy, recorded, SILENCE, async |_: &str| Ok(()), record).await.map(drop)
     }
 }
 
@@ -394,25 +390,25 @@ impl Due {
 impl Operator<'_> {
     pub(crate) async fn advance_failovers(&self) -> Result<(), DeploymentError> {
         let state = &self.state().await?;
-        let turns = join_all(state.services.instances.keys().map(async |name| {
-            let address = state.services.address(name);
-            let mut failures = Vec::new();
-            for due in Due::of(state, self.environment, name, self.silence(state, name).await) {
-                failures.extend(due.perform(self, &address).await.err());
-            }
-            failures
-        }));
-        DeploymentError::all(turns.await.into_iter().flatten())
+        let turns = state.services.instances.keys().map(async |name| {
+            let (address, due) = (state.services.address(name), Due::of(state, self.environment, name, self.silence(state, name).await));
+            DeploymentError::in_turn::<(), ()>(due.into_iter().map(async |due| due.perform(self, &address).await)).await
+        });
+        DeploymentError::settled(turns).await
     }
 
     pub(crate) async fn promote(&self, instance: &Name, to: Option<Id<{ Kind::Machine }>>, max_lag: Option<u64>) -> Result<(), DeploymentError> {
         let state = self.state().await?;
-        let address = state.services.address(instance);
-        let work = match open(&state, &address) {
-            Some(open) => Takeover { max_lag: max_lag.unwrap_or(open.max_lag), ..open.clone() },
-            None => self.requested_takeover(&state, instance, to, max_lag).await?,
-        };
-        let former = work.former.clone();
+        let begun = open(&state, &state.services.address(instance)).map(|open| Takeover { max_lag: max_lag.unwrap_or(open.max_lag), ..open.clone() });
+        let Some(begun) = begun else { return self.replace_writer(instance, self.requested_takeover(&state, instance, to, max_lag).await?).await };
+        self.replace_writer(instance, begun).await?;
+        let state = self.state().await?;
+        let writes = |on: &Id<{ Kind::Machine }>| state.replication(instance).is_some_and(|replication| replication.writer == *on);
+        if to.as_ref().is_none_or(writes) { Ok(()) } else { self.replace_writer(instance, self.requested_takeover(&state, instance, to, max_lag).await?).await }
+    }
+
+    async fn replace_writer(&self, instance: &Name, work: Takeover) -> Result<(), DeploymentError> {
+        let (address, former) = (self.state().await?.services.address(instance), work.former.clone());
         self.failing_over(&address, Some(&former), format!("replace the writer of {address}"), async |failover| failover.perform(work, REJOINING).await).await?;
         let state = self.state().await?;
         let is_apart = state.services.member(instance, Some(former.name())).is_ok_and(|server| server.is_apart(&state));
@@ -430,14 +426,12 @@ impl Operator<'_> {
         let (address, replication) = (state.services.address(instance), state.replication(instance).ok_or_else(|| DeploymentError::refused(instance, "has no standby that could take over"))?);
         let former = &replication.writer;
         (to.as_ref() != Some(former)).ok_or_else(|| refused(&address, format!("writes on {former} already")))?;
-        let answer = self.member_answers(state, state.writer(instance)).await.pop().ok_or_else(|| refused(&address, format!("has no record of its server on {former}")))?;
-        let cause = match (answer, to) {
+        let cause = match (self.member_server(state, state.writer(instance)?).await.sample().await, to) {
             (Ok(_), to) => Cause::Switchover { to },
             (Err(_), None) => Cause::Failure,
             (Err(silent), Some(_)) => return Err(silent.during("choose a machine. While the writer does not answer, the standby that has the most of its log takes over")),
         };
-        let declared = standbys(self.environment, &address).and_then(automatic);
-        Ok(Takeover { former: former.clone(), cause, max_lag: max_lag.or(declared).unwrap_or_default() })
+        Ok(Takeover { former: former.clone(), cause, max_lag: max_lag.or_else(|| self.declared_lag(&address)).unwrap_or_default() })
     }
 
     async fn rejoin_standby(&self, instance: &Address, former: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
@@ -457,23 +451,25 @@ impl Operator<'_> {
         Box::pin(self.claimed(scope, command, async |claimed| work(Failover::new(*claimed, claimed.claim, instance)?).await)).await
     }
 
-    async fn member_servers<'state>(&self, state: &'state Snapshot, members: impl IntoIterator<Item = MemberRecord<'state>>) -> Vec<MemberServer<'state>> {
-        let opening = members.into_iter().filter_map(|stored| Some((stored, stored.machine?))).map(async |(stored, on)| {
+    fn declared_lag(&self, instance: &Address) -> Option<u64> { standbys(self.environment, instance).and_then(automatic) }
+
+    async fn member_server<'state>(&self, state: &'state Snapshot, stored: MemberRecord<'state>) -> MemberServer<'state> {
+        let opening = async {
+            let on = stored.machine.ok_or_else(|| refused(&stored.address(), "runs on no machine"))?;
             let opened = timeout(SILENCE, async { self.docker(self.require(on)?, state).await }).await;
-            let docker = opened.unwrap_or_else(|_| Err(DeploymentError::reported(FailureClass::Unavailable, format!("{on} does not answer within {SILENCE:?}"))));
-            MemberServer { on, stored, docker }
-        });
-        join_all(opening).await
+            opened.unwrap_or_else(|_| Err(DeploymentError::reported(FailureClass::Unavailable, format!("{on} does not answer within {SILENCE:?}"))))
+        };
+        MemberServer { stored, docker: opening.await }
     }
 
     async fn member_answers<'state>(&self, state: &'state Snapshot, members: impl IntoIterator<Item = MemberRecord<'state>>) -> Vec<Result<Member, DeploymentError>> {
-        join_all(self.member_servers(state, members).await.iter().map(MemberServer::sample)).await
+        join_all(members.into_iter().map(async |stored| self.member_server(state, stored).await.sample().await)).await
     }
 
     async fn silence(&self, state: &Snapshot, name: &Name) -> Option<Silence> {
         let writer = state.replication(name).and_then(|_| state.writer(name).ok())?;
         (writer.is_replaceable(state) && state.target(writer.machine?.name()).retains_work()).then_some(())?;
-        let server = self.member_servers(state, [writer]).await.pop()?;
+        let server = self.member_server(state, writer).await;
         let target = server.target().ok()?;
         timeout(SILENCE, target.docker.container(&target.container())).await.ok()?.ok()?;
         if server.sample().await.is_ok() {
@@ -488,24 +484,23 @@ impl Operator<'_> {
 impl Claimed<'_> {
     pub(crate) async fn vacate_databases(&self, machine: &Machine) -> Result<(), DeploymentError> {
         let work = Takeover { former: machine.id.clone(), cause: Cause::Switchover { to: None }, max_lag: 0 };
-        let written = |state: &Snapshot| state.services.servers_on(Some(machine.id.name())).filter(|server| server.is_replaceable(state)).map(MemberRecord::address).collect();
-        let left = self.failing_over_on(machine, written, async |failover| failover.perform(work.clone(), PATIENCE).await).await?;
+        let left = self.failing_over_on(machine, |server, state| server.is_replaceable(state), async |failover| failover.perform(work.clone(), PATIENCE).await).await?;
         DeploymentError::all(left.into_values().map(DeploymentError::waiting))
     }
 
     pub(crate) async fn rejoin_databases(&self, machine: &Machine) -> Result<BTreeMap<Address, String>, DeploymentError> {
-        let apart = |state: &Snapshot| state.services.servers_on(Some(machine.id.name())).filter(|server| server.is_apart(state)).map(MemberRecord::address).collect();
-        self.failing_over_on(machine, apart, async |failover| failover.rejoin(machine).await).await
+        self.failing_over_on(machine, |server, state| server.is_apart(state), async |failover| failover.rejoin(machine).await).await
     }
 
     async fn failing_over_on(
         &self,
         machine: &Machine,
-        due: impl Fn(&Snapshot) -> BTreeSet<Address>,
+        is_due: impl for<'state> Fn(MemberRecord<'state>, &'state Snapshot) -> bool,
         work: impl AsyncFn(Failover<'_>) -> Result<(), DeploymentError>,
     ) -> Result<BTreeMap<Address, String>, DeploymentError> {
         let state = self.run.bounded(async || Ok::<_, DeploymentError>(self.claim.with_current_writers().await?)).await?;
-        let working = due(&state).into_iter().map(async |instance| {
+        let due = state.services.servers_on(Some(machine.id.name())).filter(|server| is_due(*server, &state)).map(|server| server.address());
+        let working = due.map(async |instance| {
             let worked = Box::pin(self.beside([instance.operation()], async |holding| work(Failover::new(*self, holding.claim, &instance)?).await)).await;
             let left = DeploymentError::contained(worked)?.err().map(|failure| format!("{instance} on {}: {failure}", machine.id));
             Ok(left.map(|reason| (instance, reason)))
@@ -515,12 +510,11 @@ impl Claimed<'_> {
 }
 
 impl<'state> MemberRecord<'state> {
-    fn address(self) -> Address { self.instance.address(self.name) }
     fn slot(self) -> Option<MemberName> { self.member.slot.as_deref()?.parse().ok() }
 
     fn writes(self, state: &Snapshot) -> bool { state.writes_on(self.name, self.machine.map(Id::name)) }
     fn is_fenced(self, state: &Snapshot) -> bool { self.machine.is_some_and(|on| state.condition(on.name()).fences.contains_key(&place(&self.address(), on))) }
-    fn is_apart(self, state: &Snapshot) -> bool { self.is_fenced(state) && !self.writes(state) }
+    fn is_apart(self, state: &'state Snapshot) -> bool { self.is_fenced(state) && !self.writes(state) }
     fn is_replaceable(self, state: &'state Snapshot) -> bool { self.writes(state) && self.followers(state).next().is_some() }
 
     fn followers(self, state: &'state Snapshot) -> impl Iterator<Item = Self> {
@@ -547,7 +541,7 @@ fn automatic(standbys: Standbys) -> Option<u64> {
 }
 
 fn is_unproven(replication: &Replication, standbys: Standbys) -> bool {
-    let is_weaker = |quorum: &Quorum| quorum.timeline() != replication.timeline || quorum.policy().synchronous() < usize::from(standbys.synchronous);
+    let is_weaker = |quorum: &Quorum| quorum.timeline != replication.timeline || quorum.policy.synchronous() < usize::from(standbys.synchronous);
     !replication.failovers.is_empty() && replication.quorum.as_ref().is_none_or(is_weaker)
 }
 

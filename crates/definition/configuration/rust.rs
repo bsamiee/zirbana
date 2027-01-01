@@ -1,14 +1,13 @@
-use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use heck::AsShoutySnakeCase;
 use itertools::Itertools;
 use strum::VariantArray;
-use zirbana::resource::connection::{Attributes, Encoding, Interface};
+use zirbana::names::Key;
+use zirbana::resource::connection::{Attributes, Audience, Encoding, Interface};
 use zirbana_bindings::rust::{declarations, documentation, identifier};
 
-use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
+use crate::access::{Access, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
 use crate::reader::{Files, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -24,16 +23,13 @@ pub(crate) const LAYOUT: Layout = Layout { folder: "resources", reader: "mod.rs"
 
 // --- [FILES]
 
-fn render(path: &Path, access: &Access<'_>) -> Files {
+fn render(access: &Access<'_>) -> Vec<Files> {
     let connections = (access.library == Library::Embedded).then(|| {
         let reading = include_str!("rust/reading.rs").replace("#[macro_export]\n", "").replace("$crate::", "");
-        ("connections.rs", file(access, "Connections", &format!("{reading}\n{}", records(access.interfaces(), access.audience))))
+        access.beside("connections.rs", file(access, "Connections", &format!("{reading}\n{}", records(access.interfaces(), access.audience))))
     });
-    let messages = access.messages.declared().map(|types| ("messages.rs", file(access, "Messages", &declarations(types, access.messages.names.values().map(String::as_str)))));
-    let queries = access.queries.map(|queries| queries::render(access, queries)).transpose()?.map(|text| ("queries.rs", text));
-    let clients = access.clients.as_ref().map(|clients| clients::render(&path.with_file_name("clients.rs"), access, clients)).transpose()?;
-    let beside = iter::chain(connections, messages).chain(queries).map(|(name, text)| (path.with_file_name(name), text));
-    Ok(iter::once((path.to_owned(), reader(access))).chain(beside).chain(clients.into_iter().flatten()).collect())
+    let messages = access.messages.declared().map(|types| access.beside("messages.rs", file(access, "Messages", &declarations(types, access.messages.names.values().map(String::as_str)))));
+    access.files(reader(access), [connections, messages], queries::render, clients::render)
 }
 
 fn library() -> String { format!("// {LIBRARY}\n\nuse crate::reading::{{DatabaseUrl, Secret, record}};\n\n{}", records(Interface::VARIANTS.iter().copied(), Audience::Server)) }
@@ -88,10 +84,10 @@ fn reader(access: &Access<'_>) -> String {
     let modules = [
         (access.library == Library::Embedded).then_some("mod connections;\n"),
         access.messages.declared().map(|_| "pub mod messages;\n"),
-        access.queries.map(|_| "pub mod queries;\n"),
+        access.queries.as_ref().map(|_| "pub mod queries;\n"),
         access.clients.as_ref().map(|_| "pub mod clients;\n"),
     ];
-    let messages = entries.iter().filter_map(|entry| entry.connection()?.message.as_ref()).map(|message| (message.name.as_str(), message.schema.to_string())).collect::<BTreeMap<_, _>>();
+    let messages = access.message_types().map(|(_, message)| (message.name.as_str(), message.schema.to_string())).collect::<BTreeMap<_, _>>();
 
     let shared = ["DatabaseUrl", "Fault", "Reason", "Resource", "Scalar", "Secret", "Unset", "Value"];
     let channels = messages.first_key_value().map(|_| ["Channel", "Message"]).into_iter().flatten();
@@ -100,13 +96,11 @@ fn reader(access: &Access<'_>) -> String {
 
     let implementations = messages.iter().map(|(message, schema)| format!("impl Message for messages::{message} {{\n    const SCHEMA: &'static str = {schema:?};\n}}\n\n"));
     let constants = entries.iter().map(|entry| {
-        let leased = entry.connection().and_then(|connection| connection.lease.as_ref()).zip(access.fixtures.as_ref());
-        let (parameter, request) = leased.map_or_default(|(lease, fixtures)| {
-            let key: &str = entry.key.as_ref();
-            (", Request", format!(".with_request(Request {{ key: {key:?}, declaration: {:?}, local: Some({:?}) }})", lease.request, fixtures.local))
-        });
-        let variable: &str = entry.variable.as_ref();
-        format!("pub const {}: Resource<{}{parameter}> = Resource::new({app:?}, {variable:?}){request};\n", constant(entry), annotation(entry))
+        let (key, variable): (&str, &str) = (entry.key.as_ref(), entry.variable.as_ref());
+        let leased = if let Form::Connection { lease: Some(request), .. } = &entry.form { Some(request).zip(access.fixtures.as_ref()) } else { None };
+        let (parameter, request) =
+            leased.map_or_default(|(request, fixtures)| (", Request", format!(".with_request(Request {{ key: {key:?}, declaration: {request:?}, local: Some({:?}) }})", fixtures.local)));
+        format!("pub const {}: Resource<{}{parameter}> = Resource::new({app:?}, {variable:?}){request};\n", constant(entry.key), annotation(entry))
     });
     let body = format!(
         "{}
@@ -122,7 +116,7 @@ pub const RESOURCES: Resource<Resources> = Resource::new({app:?}, \"ZIRBANA\");
 {}{}",
         modules.iter().flatten().format(""),
         names.iter().format(", "),
-        record("Resources", &access.description(), entries.iter().map(|entry| (property(entry), None, annotation(entry)))),
+        record("Resources", &access.description(), entries.iter().map(|entry| (property(entry.key), None, annotation(entry)))),
         implementations.format(""),
         constants.format(""),
         access.fixtures.as_ref().map_or_default(|declared| fixtures(app, source, declared))
@@ -153,19 +147,19 @@ pub mod processes {{
 fn annotation(entry: &Entry<'_>) -> String {
     match &entry.form {
         Form::Setting(encoding) => scalar(*encoding).to_owned(),
-        Form::Connection(Connection { interface, message: None, .. }) => interface.to_string(),
-        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("Channel<{interface}, messages::{}>", message.name),
+        Form::Connection { interface, message: None, .. } => interface.to_string(),
+        Form::Connection { interface, message: Some(message), .. } => format!("Channel<{interface}, messages::{}>", message.name),
     }
 }
 
-fn constant(entry: &Entry<'_>) -> String {
-    match property(entry) {
+fn constant(key: &Key) -> String {
+    match property(key) {
         name if matches!(name.as_str(), "APP" | "RESOURCES") => format!("{name}_"),
         name => name,
     }
 }
 
-fn property(entry: &Entry<'_>) -> String { AsShoutySnakeCase(entry.key.as_ref()).to_string() }
+fn property(key: &Key) -> String { AsShoutySnakeCase(key.as_ref()).to_string() }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

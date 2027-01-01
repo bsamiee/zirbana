@@ -44,7 +44,7 @@ const FILES: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
 const WITHIN: Duration = Duration::from_mins(5);
 
 async fn open(machine: &Machine, export: Export, volume: Uuid) -> Result<Volume<Dataset>, Box<dyn Error>> {
-    let (mount, _) = Mount::share(machine, Path::new("/mnt/files"), export, None, WITHIN).await?;
+    let mount = Mount::share(machine, Path::new("/mnt/files"), export, None, WITHIN).await?;
     Ok(mount.create(machine, volume, &Permissions { .. }, &"search").await?)
 }
 
@@ -90,21 +90,21 @@ Each mount opens 4 connections, or fewer where the `Export` says so. The machine
 
 Each volume has a UUID, a directory for its files and one record beside that directory, with the owner you gave it. An owner is any value that `serde` can write and read. `Volume<Data>` holds one set of files that programs write, and `Volume<Dataset>` published versions that they read. The type you ask for decides what `create` makes, and a volume that holds the other one is refused. Changes of a volume take its lock, which counts on every machine that mounts the filesystem. On an NFS export, the machine needs `write` and `root` in its `Access`.
 
-| [INDEX] | [METHOD]           | [RESULT]                                                                       |
-| :-----: | :----------------- | :----------------------------------------------------------------------------- |
-|  [01]   | `Mount::create`    | New volume, or the one this owner has under the UUID                           |
-|  [02]   | `Mount::volume`    | Volume by its UUID, and `None` when nobody created it or its directory is gone |
-|  [03]   | `Mount::records`   | All volumes by UUID, with owner, versions, captures and restores               |
-|  [04]   | `Mount::assign`    | Same volume under another owner. No file moves                                 |
-|  [05]   | `Mount::removable` | Owner of a volume that nothing uses, for a review before its removal           |
-|  [06]   | `Mount::remove`    | Asks your closure about the owner and deletes the volume, both under its lock  |
+| [INDEX] | [METHOD]               | [RESULT]                                                                       |
+| :-----: | :--------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | `Mount::create`        | New volume, or the one this owner has under the UUID                           |
+|  [02]   | `Mount::volume`        | Volume by its UUID, and `None` when nobody created it or its directory is gone |
+|  [03]   | `Mount::records`       | All volumes by UUID, with owner, versions, captures and restores               |
+|  [04]   | `Volume::change_owner` | Same volume under another owner. No file moves                                 |
+|  [05]   | `Mount::removable`     | Owner of a volume that nothing uses, for a review before its removal           |
+|  [06]   | `Mount::remove`        | Asks your closure about the owner and deletes the volume, both under its lock  |
 
 Draw a UUID for each volume, store it, and pass it to `create`. After an interruption, call `create` with the same UUID and owner, and it answers the volume it made. Never use the UUID of a removed volume again.
 
 | [INDEX] | [REFUSAL]    | [MEANS]                                                 | [NEXT]                                             |
 | :-----: | :----------- | :------------------------------------------------------ | :------------------------------------------------- |
 |  [01]   | `Vacant`     | Nobody created a volume with this UUID                  | `create`                                           |
-|  [02]   | `Taken`      | `create` found the volume of another owner              | `assign`, if that owner gave it up                 |
+|  [02]   | `Taken`      | `create` found the volume of another owner              | `change_owner`, if that owner gave it up           |
 |  [03]   | `Missing`    | Its directory is gone, or its removal stopped half way  | Bring the directory back, or `remove`              |
 |  [04]   | `Unreadable` | Its files are there, and no record that anyone can read | [Choose a record](#031-files_on_the_mount) by hand |
 |  [05]   | `Data`       | It holds files that programs write, and no versions     | Open it as `Volume<Data>`                          |
@@ -172,15 +172,15 @@ Files of a version belong to the owner in the `Permissions` of the volume. Do no
 
 Beside the files its programs use, a `Volume<Data>` keeps other sets of files, each under a UUID you give it. Repeat a call with the same UUID after an interruption, and it goes on or answers what is there already.
 
-| [INDEX] | [METHOD]  | [RESULT]                                                                    |
-| :-----: | :-------- | :-------------------------------------------------------------------------- |
-|  [01]   | `capture` | Present files as they were at one moment, as a `Tree`                       |
-|  [02]   | `stage`   | Files of a `tar` archive, ready to install                                  |
-|  [03]   | `copy`    | Files of a mounted folder, ready to install once their programs stood still |
-|  [04]   | `empty`   | No files, ready to install                                                  |
-|  [05]   | `install` | Puts what is ready in the place of the present files and answers its path   |
-|  [06]   | `former`  | Path of the files from before an `install`                                  |
-|  [07]   | `discard` | Deletes what stands under the UUID. After an `install`, the former files    |
+| [INDEX] | [METHOD]  | [RESULT]                                                                  |
+| :-----: | :-------- | :------------------------------------------------------------------------ |
+|  [01]   | `capture` | Present files as they were at one moment, as a `Tree`                     |
+|  [02]   | `stage`   | Files of a `tar` archive, ready to install                                |
+|  [03]   | `copy`    | Files of a mounted folder as they were at one moment, ready to install    |
+|  [04]   | `empty`   | No files, ready to install                                                |
+|  [05]   | `install` | Puts what is ready in the place of the present files and answers its path |
+|  [06]   | `former`  | Path of the files from before an `install`                                |
+|  [07]   | `discard` | Deletes what stands under the UUID. After an `install`, the former files  |
 
 Programs that write have to stand still for a capture. `capture` takes the future that pauses them and awaits it at the right moment, so they stop for the last step alone.
 
@@ -191,14 +191,13 @@ Programs that write have to stand still for a capture. `capture` takes the futur
 
 `capture` tries on the filesystem itself whether it clones files, as XFS does and ext4 and EFS do not. A copy stays when its capture is discarded, so that the next one sends changes alone.
 
-State the longest time programs may stand still. If a look at all files takes longer than that, `capture` ends with `VolumeRefusal::Slow` and has paused nobody. If the last step takes longer, it ends with the same error at the limit, so programs can go on. On a shared filesystem, `Volume::at_server` reads and writes the files on the machine that serves them, where a look is fastest. Name each machine and mount that writes, as `capture` first flushes what they have not sent yet. This function copies the files of one volume into another and returns where programs find them:
+`Pause::limit` is the longest time programs may stand still, one minute unless you state another. If a look at all files takes longer than that, `capture` ends with `VolumeRefusal::Slow` and has paused nobody. If the last step takes longer, it ends with the same error at the limit, so programs can go on. On a shared filesystem, `Volume::at_server` reads and writes the files on the machine that serves them, where a look is fastest. `Pause::writers` names each machine and mount that writes, as `capture` first flushes what they have not sent yet. This function copies the files of one volume into another and returns where programs find them:
 
 ```rust
 async fn copy(data: Volume<Data>, files: &Machine, writer: (&Machine, &Mount), program: &str, id: Uuid, restored: &mut Volume<Data>) -> Result<PathBuf, VolumeError> {
-    const LIMIT: Duration = Duration::from_mins(1);
     let mut data = data.at_server(files, Path::new("/mnt/media/files"));
     let pausing = async { Ok::<_, VolumeError>(writer.0.exec(["docker", "pause", program]).await.map(drop)?) };
-    let captured = data.capture(id, &[writer], LIMIT, WITHIN, pausing).await;
+    let captured = data.capture(id, Pause { writers: &[writer], .. }, pausing).await;
     drop(writer.0.run(["docker", "unpause", program]).await);
     restored.stage(id, captured?.archive().await?).await?;
     let path = restored.install(id).await?;
@@ -216,9 +215,9 @@ Repeated calls of `capture` pause nobody. If a program woke too early, `discard`
 
 `install` can stop half way on a disk and leave no files at the path, or those of the archive. The next `install` or `discard` under any UUID, or a new set of files, puts the files from before back first, so repeat the call or `discard` its UUID before programs start. If programs have started on the files of the archive, nothing moves under them, and that UUID is refused with `InUse` until they stop. `discard` of a restore that was never installed leaves the files from before.
 
-`copy` serves a move from another filesystem. Copy once with `Writers::Running` while programs go on, stop them, and copy again with `Writers::Stopped`, which transfers the difference alone. Only the last one can be installed. It takes the machines and mounts that wrote and flushes them first, as a closed file can still wait on its client. Files the volume already has are cloned or copied from its present folder, so a move back sends little, and no write reaches the files from before. An NFS source is read past the cache of its attributes, so the last copy has what other machines wrote until they stopped. `Tree::copy` does the same between folders of a machine that belong to no volume.
+`copy` serves a move from another filesystem. Like `capture`, it takes a `Pause` and the future that stops the programs. It copies while they go on, awaits that future and then transfers the difference alone. After an error, the next call under the same UUID goes on from the files that are there already, and only a whole copy can be installed. Files the volume already has are cloned or copied from its present folder, so a move back sends little, and no write reaches the files from before. An NFS source is read past the cache of its attributes, so the last copy has what other machines wrote until they stopped.
 
-Where the filesystem takes no access control lists or extended attributes, as NFS at Amazon EFS, files are copied without them and the answer names what is missing. The copy with running programs finds that out, so the one with stopped programs reads the files once. `Tree::copy` returns it in `Copied::refused`, to pass to the next copy.
+Where the filesystem takes no access control lists or extended attributes, as NFS at Amazon EFS, files are copied without them and the answer names what is missing. The copy with running programs finds that out, so the one with stopped programs reads the files once.
 
 `stage` and `copy` answer the words of `rsync` or `tar` about attributes the target cannot keep, such as access lists on EFS, and an empty text if it keeps all. Store them, as a repeated call has none. Labels of SELinux belong to the host and are left out. Contents that do not arrive are an error.
 
@@ -236,11 +235,11 @@ Give each project or environment that exports from a machine an owner UUID that 
 - Export a directory below the mount, by its own path and not through a link
 - Records of the server stand in `.nfsd` at the top of the disk, which clients of the whole disk could change
 
-`reconcile` reads the table of the kernel's exports when it is done. `ServerError::Closed` names a client that does not get in, with what `exportfs` said about it, and `ServerError::Open` a line of another file that opens a directory of yours to somebody you did not name, or to a client of yours with other rights. `exportfs` takes the first line for a directory and client, so one in `/etc/exports` would replace yours.
+`reconcile` reads the table of the kernel's exports when it is done. `VolumeError::Closed` names a client that does not get in, with what `exportfs` said about it, and `VolumeError::Open` a line of another file that opens a directory of yours to somebody you did not name, or to a client of yours with other rights. `exportfs` takes the first line for a directory and client, so one in `/etc/exports` would replace yours.
 
 ### [06.1]-[HOST_NEEDS]
 
-`obstacles` takes the owners that `reconcile` takes, changes no setting and installs nothing. It returns what stands in the way as `Obstacle` values, which you can store and print. `reconcile` returns the same ones in `ServerError::Obstacles` before it changes anything. For the needs of the host alone, pass an empty list.
+`obstacles` takes the owners that `reconcile` takes, changes no setting and installs nothing. It returns what stands in the way as `Obstacle` values, which you can store and print. `reconcile` returns the same ones in `VolumeError::Obstacles` before it changes anything. For the needs of the host alone, pass an empty list.
 
 | [INDEX] | [NEEDED]                                        | [FOR]                                                                      |
 | :-----: | :---------------------------------------------- | :------------------------------------------------------------------------- |
@@ -264,7 +263,7 @@ Without an `identity`, files cross the network as they are, so use a mesh or ano
 - Other programs that mount call `handshake::reconcile` with `Role::Client` and the identity of each owner
 - State owners that renew together in one call
 - `tlshd` has one certificate for each `Role` of a machine. When it has more than one owner, it takes the one that all accept and that ends last
-- `HandshakeError::Authorities` names owners that accept no common certificate
+- `VolumeError::Authorities` names owners that accept no common certificate
 - `Authentication::Server` encrypts without a certificate of the client. `handshake::trust` names the authorities, or takes those of the machine
 - Authorities that a machine trusts for its mounts never let a client into its server
 - Certificates are read at each new connection. A renewed one ends no mount, and connections made before go on with their keys
@@ -284,7 +283,7 @@ Programs go on with their open files and locks when all served disks of a machin
 - Move the address right after. Clients have the grace period of the server to claim their locks, 90 seconds by default
 - Client records stand on one disk of a server. When its last directory leaves, they move to a disk that stays, and the server restarts
 - Disks that leave alone, or join a machine that already exports, bring no client records, so their clients lose their locks
-- While the disk with the client records is away, the server does not start. `ServerError::Detached` names it with its owners
+- While the disk with the client records is away, the server does not start. `VolumeError::Detached` names it with its owners
 
 ### [06.4]-[CLIENTS]
 
@@ -302,7 +301,7 @@ Open files and locks of the client end with its sessions, on every filesystem of
 
 `Observation::exclusions` has the addresses of each client that is shut out, under the name you gave it. `lift` asks your closure about each of them, lets in those that are over and returns the others. Call it on the machine that serves the disk. A client stands in `exclusions` from the beginning of `exclude` until the end of `lift`, so another `lift` finishes either call after an interruption.
 
-`exclude` fails with `ServerError::Open` while a line of another file still lets the client in. It also fails with `ServerError::Sessionless` when somebody turned NFS 3 on again, as nobody can wait for requests without a session.
+`exclude` fails with `VolumeError::Open` while a line of another file still lets the client in. It also fails with `VolumeError::Sessionless` when somebody turned NFS 3 on again, as nobody can wait for requests without a session.
 
 ### [06.5]-[HOST_CHANGES]
 
@@ -330,10 +329,10 @@ use zirbana_volumes::{Locality, Throughput};
 async fn order(account: &Account, [owner, target]: [Uuid; 2], subnet: &str, machine: &Machine, place: &Locality) -> Result<Mount, Box<dyn Error>> {
     let (filesystems, targets): (&dyn Supplier<SharedFilesystem>, &dyn Supplier<MountTarget>) = (account, account);
     let request = Request { redundancy: Redundancy::Regional, throughput: Some(Throughput::Elastic), .. };
-    let (_, filesystem) = filesystems.order(&request, owner, None, &[], WITHIN).await?;
-    targets.order(&MountTargetRequest { filesystem: &filesystem, subnet, security_groups: None }, target, None, &[], WITHIN).await?;
+    let (_, filesystem) = filesystems.order(&request, owner, None, WITHIN).await?;
+    targets.order(&MountTargetRequest { filesystem: &filesystem, subnet, security_groups: None }, target, None, WITHIN).await?;
     let export = account.export(&filesystem, place).await?;
-    Ok(Mount::share(machine, Path::new("/mnt/assets"), export, None, WITHIN).await?.0)
+    Ok(Mount::share(machine, Path::new("/mnt/assets"), export, None, WITHIN).await?)
 }
 ```
 
@@ -394,13 +393,13 @@ async fn review(account: &Account, request: Request<'_>) -> Result<String, Box<d
 - `Quote::limits` gives a `Quota` or a gap for each [limit](../../cloud/costs/README.md#05-quotes)
 - Prices and limits are read apart, so one can fail without the other
 - Limits of a single filesystem name it, such as `Mount targets per Availability Zone euc1-az2 of fs-1`
-- Largest size or throughput of such a filesystem is listed only when the order goes beyond it
+- EFS and Azure count new filesystems against the account. They report individual ceilings only when exceeded or unreadable
 - Await `estimate` or `limits` alone to read nothing for the other. An error of `quote` refuses the order, such as a snapshot at EFS
 
 What a supplier does by itself counts too:
 - AWS makes daily backups of a new filesystem in one zone and charges for them. Their price names `automaticBackups`, which turns them off
 - AWS takes off provisioned throughput what the stored files include, so the amount is the one of an empty filesystem
-- Azure picks `iops` and `throughput` that you leave out. The estimate asks it which
+- Azure recommends `iops` and `throughput` when you leave either out. The estimate keeps the rates you supplied even when the recommendation fails
 - Snapshots of Filestore take their space from the instance and cost nothing beside it
 - Filestore rates that fall with the amount are `Metered`, as the amounts of all your instances count together
 
@@ -413,4 +412,4 @@ What a supplier does by itself counts too:
 
 ## [08]-[ERRORS]
 
-Errors answer `kind()` with a `std::io::ErrorKind`, and suppliers with `ProviderError`.
+Everything on a machine fails with a `VolumeError`, whose `kind()` is a `std::io::ErrorKind`. Suppliers fail with `ProviderError`.

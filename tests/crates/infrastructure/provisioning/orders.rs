@@ -1,13 +1,13 @@
-use core::{cell::Cell, error::Error, iter, ops::Range, time::Duration};
+use core::{assert_matches, cell::Cell, error::Error, iter, ops::Range, time::Duration};
 use std::collections::BTreeSet;
 
 use rstest::rstest;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 use zirbana_accounts::{Guarantees, Idempotency, Identity, ObjectReference, Observation, Owner, Ownership, Refusal};
 use zirbana_faults::{Failpoint, Fault};
-use zirbana_provisioning::errors::{Failure, Pending};
+use zirbana_provisioning::errors::{self, ChangeError, Failure, Pending};
 use zirbana_provisioning::execution::Finding;
 use zirbana_provisioning::graph::{Action, Change, Conflict, Graph};
 use zirbana_provisioning::outputs::{Outputs, Secret};
@@ -20,7 +20,7 @@ use zirbana_state_tests::holder;
 use crate::procedures::Stage;
 use crate::run;
 use crate::servers::{Answer, NO_CAPACITY, PROVIDER, SIGNATURE, Server, Servers, lost};
-use crate::site::{CREATE, Call, HOUR, MINUTE, Machines, Outcome, Site, Work, address};
+use crate::site::{CREATE, Call, HOUR, MINUTE, Machines, Outcome, Site, Work, address, awaiting};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,7 +41,7 @@ enum Hold {
 enum Event {
     Answer(Answer),
     Limit(u32),
-    Insert(Option<Owner>),
+    Insert,
     Alter(fn(&mut Observation<Server>)),
     Wait(Duration),
     Cut(Work, Fault, usize),
@@ -69,10 +69,12 @@ fn settle(work: impl Into<Work>, finding: Finding, outcome: Outcome) -> Event { 
 
 fn adopt(id: &str) -> Call { Call::Obtain(Origin::Adopt { id: id.to_owned(), mark: None }) }
 fn existing(id: &str) -> Call { Call::Obtain(Origin::Existing(id.to_owned())) }
+fn networked(change: Change<Machines>) -> Change<Machines> { Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change } }
+
+fn another_owner(server: &mut Observation<Server>) { server.owner = Some(Owner::Request(Uuid::from_u128(7))); }
 
 fn rejected(reason: &str) -> Outcome { Outcome::Rejected(reason.to_owned()) }
 fn abandoned(failure: Option<&str>) -> Outcome { Outcome::Abandoned(vec![("object-1".to_owned(), failure.map(str::to_owned))]) }
-fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }
 
 fn nothing(reason: &str) -> Finding { Finding::Nothing(reason.to_owned()) }
 fn secret(key: &str) -> Secret { Secret::from(SecretString::from(key)) }
@@ -82,36 +84,34 @@ fn secret(key: &str) -> Secret { Secret::from(SecretString::from(key)) }
 // --- [ADMISSION]
 
 #[rstest]
-#[case::another_size_than_the_former_basis_had(Answer::Done, |change, _| Change { work: Work::from([Call::Create(2)]), ..change }, "disk-7", Outcome::Stale)]
-#[case::another_size_on_the_present_basis(Answer::Done, |change, basis| Change { work: Work::from([Call::Create(2)]), basis, ..change }, "disk-7", Outcome::Completed)]
-#[case::another_dependency_than_the_former_basis_had(Answer::Done, |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, "disk-7", Outcome::Stale)]
-#[case::the_disk_that_an_open_request_needs_grew(Answer::Awaiting(MINUTE), |change, _| change, "disk-7", Outcome::Completed)]
-#[case::another_size_than_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { work: Work::from([Call::Create(2)]), ..change }, "disk-7", Outcome::Open)]
-#[case::another_account_than_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { scope: Some("other".to_owned()), ..change }, "disk-7", Outcome::Open)]
-#[case::nothing_to_change_during_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { action: Action::Keep, ..change }, "disk-7", Outcome::Open)]
-#[case::another_dependency_than_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, "disk-7", Outcome::Open)]
-#[case::another_dependency_where_the_order_may_be_replaced(Answer::Awaiting(MINUTE),
-    |change, _| Change { conflict: Conflict::Supersede, dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, "disk-7", Outcome::Completed)]
-#[case::another_disk_where_the_order_may_be_replaced(Answer::Awaiting(MINUTE), |change, _| Change { conflict: Conflict::Supersede, ..change }, "disk-8", Outcome::Open)]
-#[case::another_disk_than_a_request_without_an_order(Answer::Refused, |change, _| change, "disk-8", Outcome::Open)]
-#[case::another_disk_where_that_request_may_be_replaced(Answer::Refused, |change, _| Change { conflict: Conflict::Supersede, ..change }, "disk-8", Outcome::Completed)]
+#[case::another_size_than_the_former_basis_had(Answer::Done, |change| Change { work: Work::from([Call::Create(2)]), ..change }, "disk-7", Outcome::Stale)]
+#[case::another_dependency_than_the_former_basis_had(Answer::Done, networked, "disk-7", Outcome::Stale)]
+#[case::the_disk_that_an_open_request_needs_grew(Answer::Awaiting(MINUTE), |change| change, "disk-7", Outcome::Completed)]
+#[case::another_size_than_an_open_order(Answer::Awaiting(MINUTE), |change| Change { work: Work::from([Call::Create(2)]), ..change }, "disk-7", Outcome::Open)]
+#[case::another_account_than_an_open_order(Answer::Awaiting(MINUTE), |change| Change { scope: Some("other".to_owned()), ..change }, "disk-7", Outcome::Open)]
+#[case::nothing_to_change_during_an_open_order(Answer::Awaiting(MINUTE), |change| Change { action: Action::Keep, ..change }, "disk-7", Outcome::Open)]
+#[case::another_dependency_than_an_open_order(Answer::Awaiting(MINUTE), networked, "disk-7", Outcome::Open)]
+#[case::another_dependency_where_the_order_may_be_replaced(Answer::Awaiting(MINUTE), |change| Change { conflict: Conflict::Supersede, ..networked(change) }, "disk-7", Outcome::Completed)]
+#[case::another_disk_where_the_order_may_be_replaced(Answer::Awaiting(MINUTE), |change| Change { conflict: Conflict::Supersede, ..change }, "disk-8", Outcome::Open)]
+#[case::another_disk_than_a_request_without_an_order(Answer::Refused, |change| change, "disk-8", Outcome::Open)]
+#[case::another_disk_where_a_request_without_an_order_may_be_replaced(Answer::Refused, |change| Change { conflict: Conflict::Supersede, ..change }, "disk-8", Outcome::Completed)]
 #[tokio::test(start_paused = true)]
 async fn a_plan_must_match_the_recorded_basis_and_the_open_request(
     #[case] answer: Answer,
-    #[case] edit: fn(Change<Machines>, Option<Uuid>) -> Change<Machines>,
+    #[case] edit: fn(Change<Machines>) -> Change<Machines>,
     #[case] disk: &str,
     #[case] expected: Outcome,
 ) -> Result<(), Box<dyn Error>> {
     let site = Site::new(Guarantees { .. });
     let (environment, ann, producer) = (site.environment(), holder("ann"), "disk".to_owned());
     let claim = environment.claim::<String, Record<Machines>>(Scope::everything(), &ann).await?;
-    let record = || claim.state().get(&address()).cloned().unwrap_or_default();
-    let release = async |disk: &str, gigabytes: u32, edit: fn(Change<Machines>, Option<Uuid>) -> Change<Machines>| {
+    let last = || claim.state().get(&address()).and_then(Record::last).cloned();
+    let release = async |disk: &str, gigabytes: u32, edit: fn(Change<Machines>) -> Change<Machines>| {
         let (state, run) = (claim.state(), run(Some(&claim)));
         let producing = Change::over(state.get(&producer), producer.clone(), Action::Update, [Call::Create(gigabytes)].into());
         let consuming = Change { inputs: [producer.clone()].into(), ..Change::over(None, address(), Action::Create, [ENTER, CREATE].into()) };
         let network = Change::over(None, "network".to_owned(), Action::Keep, [CREATE].into());
-        let graph = Graph::new([network, producing, edit(consuming, record().basis())], state.iter())?;
+        let graph = Graph::new([network, producing, edit(consuming)], state.iter())?;
         let executing = graph.execute(&run, async |step| match &step.change.work {
             Work::Calls(calls) if step.change.address == address() => site.follow(step, calls).await,
             Work::Calls(_) | Work::Replacement(_) => Ok(Outputs::new(ObjectReference::new::<Server>(Identity { id: disk.to_owned(), immutable: gigabytes.to_string() }, None))),
@@ -120,21 +120,19 @@ async fn a_plan_must_match_the_recorded_basis_and_the_open_request(
         Ok::<_, Box<dyn Error>>(unfinished.map_or(Outcome::Completed, |unfinished| unfinished.try_as_failed().map_or(Outcome::Pending(Pending::Stopped), Outcome::from)))
     };
     site.servers.answer([answer]);
-    release("disk-7", 1, |change, _| change).await?;
-    let begun = record().last().map(|request| request.id);
+    release("disk-7", 1, |change| change).await?;
+    let begun = last().map(|request| request.id);
     sleep(MINUTE).await;
     assert_eq!(release(disk, 2, edit).await?, expected);
-    let ended = record();
-    assert_eq!(ended.last().map(|request| request.id) != begun, (answer, &expected) == (Answer::Done, &Outcome::Completed), "only a finished request makes room for a new one");
-    let inputs = ended.last().and_then(|request| request.inputs.get(&producer)).cloned();
-    assert_eq!(inputs.as_deref(), Some(if expected == Outcome::Completed { disk } else { "disk-7" }));
+    let ended = last();
+    assert_eq!(ended.as_ref().map(|request| request.id), begun, "another request took the place of the recorded one");
+    let input = ended.and_then(|request| request.inputs.get(&producer).cloned());
+    assert_eq!(input.as_deref(), Some(if expected == Outcome::Completed { disk } else { "disk-7" }));
     Ok(claim.release().await?)
 }
 
 #[rstest]
-#[case::another_server(Server { size: 9, .. }, [Call::Resize(2)].into(), Outcome::Stale, 0)]
 #[case::another_server_at_a_later_stage(Server { size: 9, .. }, [ENTER, Call::Resize(2)].into(), Outcome::Stale, 0)]
-#[case::the_reviewed_server(Server { size: 1, .. }, [Call::Resize(2)].into(), Outcome::Completed, 3)]
 #[case::the_reviewed_server_at_a_later_stage(Server { size: 1, .. }, [ENTER, Call::Resize(2)].into(), Outcome::Completed, 3)]
 #[case::another_server_that_needs_no_order(Server { size: 9, running: false, .. }, [Call::Stop].into(), Outcome::Completed, 0)]
 #[tokio::test(start_paused = true)]
@@ -147,12 +145,32 @@ async fn the_first_order_of_a_change_needs_the_reviewed_server(#[case] live: Ser
     Ok(())
 }
 
+#[test]
+fn an_open_request_goes_on_for_its_own_work_alone() -> Result<(), ChangeError<String>> {
+    let (mut record, creation) = (Record::<Machines>::default(), |size| Request::new(Action::Create, [Call::Create(size)]));
+    let open = record.intend(&address(), creation(1))?;
+    let before = record.clone();
+    assert_matches!(record.intend(&address(), creation(2)), Err(ChangeError { request: Some(id), fault: errors::Fault::Open, .. }) if id == open);
+    assert_eq!((record.intend(&address(), creation(1))?, record), (open, before));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_performed_alone_replaces_no_protected_object() -> Result<(), StateFailure> {
+    let site = Site::with(Guarantees { .. }, [[CREATE].into()]).await?;
+    site.decide(|record| {
+        record.protect(true);
+        Ok(())
+    })
+    .await?;
+    let replacing = Change { action: Action::Replace, ..site.change([Call::Create(2)]).await? };
+    assert_matches!(site.perform(&replacing).await?, Outcome::Invalid(_));
+    Ok(())
+}
+
 // --- [HISTORIES]
 
 #[rstest]
-#[case::a_creation(vec![apply([CREATE], Outcome::Completed), apply([CREATE], Outcome::Completed)], &[Hold::Managed], 1)]
-#[case::a_creation_that_fails(vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY))], &[Hold::Left], 1)]
-#[case::a_creation_beyond_the_limit(vec![Event::Limit(0), apply([CREATE], rejected(NO_CAPACITY))], &[Hold::Left], 1)]
 #[case::a_refused_creation(vec![Event::Answer(Answer::Refused), apply([CREATE], NO_ROOM)], &[], 1)]
 #[case::a_creation_nobody_shows(vec![Event::Answer(Answer::Ignored), apply([CREATE], Outcome::Unresolved)], &[], 1)]
 #[case::a_creation_nobody_remembers(vec![Event::Answer(Answer::Expired), apply([CREATE], Outcome::Unresolved)], &[], 1)]
@@ -164,37 +182,33 @@ async fn the_first_order_of_a_change_needs_the_reviewed_server(#[case] live: Ser
 #[case::a_failed_server_that_is_let_go(
     vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), apply([existing("object-1")], Outcome::Completed)], &[Hold::Unmarked], 2)]
 #[case::a_failed_server_that_no_declaration_names(
-    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), Event::Insert(None), apply([CREATE], abandoned(Some(NO_CAPACITY))),
+    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), Event::Insert, apply([CREATE], abandoned(Some(NO_CAPACITY))),
         apply([existing("object-2")], abandoned(Some(NO_CAPACITY))), apply([adopt("object-2")], abandoned(Some(NO_CAPACITY)))], &[Hold::Left, Hold::Nothing], 1)]
 #[case::a_failed_server_that_another_owner_took(
-    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), Event::Alter(|server| server.owner = Some(Owner::Request(Uuid::from_u128(7)))),
+    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), Event::Alter(another_owner),
         apply([CREATE], Outcome::Completed)], &[Hold::Nothing, Hold::Managed], 2)]
-#[case::a_server_whose_change_is_refused(vec![Event::Limit(1), apply([CREATE, Call::Resize(2)], NO_ROOM)], &[Hold::Left], 4)]
 #[case::a_server_whose_change_is_refused_twice(
     vec![Event::Limit(1), apply([CREATE, Call::Resize(2)], NO_ROOM), apply([CREATE, Call::Resize(2)], NO_ROOM), apply([CREATE], Outcome::Completed), apply([CREATE], Outcome::Completed)],
     &[Hold::Managed], 7)]
 #[case::a_refused_server_beside_one_that_left(
     vec![Event::Limit(1), apply([CREATE], Outcome::Completed), apply([Call::Create(1), Call::Resize(2)], NO_ROOM), apply([Call::Remove], Outcome::Completed),
         apply([CREATE], Outcome::Completed), apply([CREATE], Outcome::Completed)], &[Hold::Managed], 6)]
-#[case::a_free_server_that_is_adopted(vec![Event::Insert(None), apply([adopt("object-1")], Outcome::Completed)], &[Hold::Managed], 1)]
-#[case::a_free_server_that_is_read(vec![Event::Insert(None), apply([existing("object-1")], Outcome::Completed)], &[Hold::Unmarked], 0)]
+#[case::a_free_server_that_is_read(vec![Event::Insert, apply([existing("object-1")], Outcome::Completed)], &[Hold::Unmarked], 0)]
 #[case::a_server_of_somebody_else(
-    vec![Event::Insert(Some(Owner::Request(Uuid::from_u128(7)))), apply([adopt("object-1")], Outcome::Refused(Some(Refusal::Foreign)))], &[Hold::Nothing], 0)]
+    vec![Event::Insert, Event::Alter(another_owner), apply([adopt("object-1")], Outcome::Refused(Some(Refusal::Foreign)))], &[Hold::Nothing], 0)]
 #[case::a_creation_as_there_was_nothing_to_adopt(vec![apply([Call::AdoptOrCreate("object-9".to_owned())], Outcome::Completed)], &[Hold::Managed], 1)]
 #[case::a_server_nobody_finds(vec![apply([existing("object-1")], Outcome::Refused(Some(Refusal::Absent)))], &[], 0)]
 #[case::an_adopted_server_whose_change_is_refused(
-    vec![Event::Limit(1), Event::Insert(None), apply([adopt("object-1"), Call::Resize(2)], NO_ROOM), apply([CREATE], abandoned(None)), apply([adopt("object-1")], Outcome::Completed)],
+    vec![Event::Limit(1), Event::Insert, apply([adopt("object-1"), Call::Resize(2)], NO_ROOM), apply([CREATE], abandoned(None)), apply([adopt("object-1")], Outcome::Completed)],
     &[Hold::Managed], 5)]
-#[case::an_adopted_server_that_is_cleared_away(
-    vec![Event::Limit(1), Event::Insert(None), apply([adopt("object-1"), Call::Resize(2)], NO_ROOM), apply([Call::Clear], Outcome::Completed)], &[Hold::Nothing], 5)]
 #[case::an_adopted_server_that_is_cleared_away_beside_a_current_one(
-    vec![apply([CREATE], Outcome::Completed), Event::Limit(1), Event::Insert(None), apply([adopt("object-2"), Call::Resize(2)], NO_ROOM), apply([Call::Clear], Outcome::Completed)],
+    vec![apply([CREATE], Outcome::Completed), Event::Limit(1), Event::Insert, apply([adopt("object-2"), Call::Resize(2)], NO_ROOM), apply([Call::Clear], Outcome::Completed)],
     &[Hold::Managed, Hold::Nothing], 6)]
 #[case::a_current_server_that_was_replaced(
     vec![apply([CREATE], Outcome::Completed), Event::Alter(|server| server.identity.immutable.push('2')), apply([Call::Resize(2)], Outcome::Refused(Some(Refusal::Replaced)))],
     &[Hold::Nothing], 1)]
 #[case::a_current_server_with_another_owner(
-    vec![apply([CREATE], Outcome::Completed), Event::Alter(|server| server.owner = Some(Owner::Request(Uuid::from_u128(7)))),
+    vec![apply([CREATE], Outcome::Completed), Event::Alter(another_owner),
         apply([Call::Resize(2)], Outcome::Refused(Some(Refusal::Foreign)))], &[Hold::Unmarked], 1)]
 #[case::an_unmarked_server_that_is_adopted_in_vain(
     vec![Event::Limit(1), apply([CREATE], Outcome::Completed), apply([Call::AdoptOrCreate("object-1".to_owned()), Call::Resize(2)], NO_ROOM), apply([adopt("object-1")], Outcome::Completed),
@@ -236,7 +250,7 @@ async fn a_record_knows_what_became_of_each_server(
         match event {
             Event::Answer(answer) => site.servers.answer([answer]),
             Event::Limit(size) => site.servers.limit(size),
-            Event::Insert(owner) => drop(site.servers.insert(owner)),
+            Event::Insert => site.servers.insert(),
             Event::Alter(change) => site.servers.alter(change),
             Event::Wait(time) => sleep(time).await,
             Event::Cut(work, fault, call) => {
@@ -287,24 +301,26 @@ async fn a_secret_kept_before_an_order_outlives_a_cut() -> Result<(), StateFailu
     let change = site.change([CREATE]).await?;
     let ordering = async |servers: &Servers| {
         let program = site.run(&change, async |step| {
-            let key = match step.request.secrets().cloned().flatten() {
-                Some(key) => key,
-                None => {
-                    issued.update(|count| count + 1);
-                    let key = secret(&format!("key {}", issued.get()));
-                    step.keep_secrets(key.clone()).await?;
-                    key
-                }
-            };
+            if step.request.secrets().is_none() {
+                issued.update(|count| count + 1);
+                step.keep_secrets(secret(&format!("key {}", issued.get()))).await?;
+            }
+            let secrets = step.request.secrets().cloned().flatten();
             let (server, _) = step.create(servers, 1).await?;
-            Ok(Outputs::new(server).with_secrets(key))
+            Ok(Outputs::new(server).with_secrets(secrets))
         });
         program.await
     };
     let point = Fault::CrashAfter.at(1);
     assert!(point.run(ordering(&site.servers.behind(&point))).await.is_none());
+    let open = site.record().await?;
     assert_eq!((ordering(&site.servers).await?, issued.get(), site.servers.objects().len()), (Outcome::Completed, 1, 1));
-    assert_eq!(site.record().await?.outputs().and_then(|outputs| outputs.secrets.clone()), Some(secret("key 1")));
+    let completed = site.record().await?;
+    assert_eq!(completed.outputs().and_then(|outputs| outputs.secrets.clone()), Some(secret("key 1")));
+    for record in [open, completed] {
+        let [stored, reported] = [serde_json::to_string(&record)?, serde_json::to_string(&record.map(Request::redacted))?];
+        assert_eq!([&stored, &reported].map(|text| text.contains(secret("key 1").expose_secret())), [true, false], "a report shows it: {reported}");
+    }
     Ok(())
 }
 

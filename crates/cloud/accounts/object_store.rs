@@ -7,7 +7,7 @@ use aws_types::SdkConfig;
 use jiff::Timestamp;
 use object_store::aws::{AmazonS3Builder, AwsCredential};
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector};
-use object_store::{BackoffConfig, ClientOptions, CredentialProvider, Error, ObjectStore, Result, RetryConfig, RetryError};
+use object_store::{ClientOptions, CredentialProvider, Error, ObjectStore, Result, RetryError};
 
 use crate::aws_sdk::{self, AccessKey};
 use crate::errors::{Answer, ProviderError, Refusal, Status};
@@ -46,28 +46,23 @@ impl Bucket {
         }
     }
 
-    pub fn object_store(&self, silence: Option<Duration>) -> Result<Arc<dyn ObjectStore>, ProviderError> {
+    pub fn object_store(&self) -> Result<Arc<dyn ObjectStore>, ProviderError> {
         let unopened = ProviderError::sdk(self.provider, "open the bucket");
-        let backoff = BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() };
-        let (options, retries) = silence
-            .map_or_default(|silence| (ClientOptions::new().with_timeout_disabled().with_read_timeout(silence), RetryConfig { retry_timeout: Duration::MAX, backoff, ..RetryConfig::default() }));
         Ok(match &self.service {
             Service::S3 { region, config } => {
                 let credentials = SdkCredentials { provider: self.provider, config: SdkConfig::clone(config), issued: Cache::default() };
                 let builder = AmazonS3Builder::new().with_bucket_name(&self.name).with_endpoint(&self.endpoint).with_region(region).with_credentials(Arc::new(credentials));
-                let builder = builder.with_client_options(options).with_retry(retries).with_allow_http(true).with_http_connector(RedactingConnector);
-                Arc::new(builder.build().map_err(unopened)?)
+                Arc::new(builder.with_allow_http(true).with_http_connector(RedactingConnector).build().map_err(unopened)?)
             }
             #[cfg(feature = "azure")]
             Service::Azure { account, client } => {
                 let builder = object_store::azure::MicrosoftAzureBuilder::new().with_account(account).with_container_name(&self.name).with_endpoint(self.endpoint.clone());
-                let builder = builder.with_credentials(Arc::new(crate::azure::Client::clone(client))).with_client_options(options).with_retry(retries);
-                Arc::new(builder.build().map_err(unopened)?)
+                Arc::new(builder.with_credentials(Arc::new(crate::azure::Client::clone(client))).build().map_err(unopened)?)
             }
             #[cfg(feature = "google")]
             Service::Google(client) => {
                 let builder = object_store::gcp::GoogleCloudStorageBuilder::new().with_bucket_name(&self.name).with_credentials(Arc::new(client.clone()));
-                Arc::new(builder.with_client_options(options).with_retry(retries).build().map_err(unopened)?)
+                Arc::new(builder.build().map_err(unopened)?)
             }
         })
     }

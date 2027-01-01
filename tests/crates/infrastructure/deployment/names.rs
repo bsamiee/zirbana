@@ -11,7 +11,7 @@ use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::{Identity, ObjectReference};
 use zirbana_accounts_tests::{Objects, Outcome, Shelf};
 use zirbana_declarations::{backend, container, environment, ingress, route};
-use zirbana_deployment::changes::comparison::{Field, Reading};
+use zirbana_deployment::changes::observation::{Field, Reading};
 use zirbana_deployment::retirement::report::{Effect, Settlement, Target};
 use zirbana_deployment::state::work::routes::{Announcement, HostnameRecords, Tunnel};
 use zirbana_deployment::state::work::zones::{ZoneMove, ZoneMoveStage};
@@ -35,7 +35,7 @@ const EDITED: &str = "api.example.com";
 fn moved(zones: &'static [&'static str], run: impl AsyncFnOnce(&Shelf, Checkout) -> Outcome) -> Outcome {
     let zone = |id: &str| json!({ "name": "example.com", "type": "internal", "name_servers": [format!("{id}.ns.cloudflare.com")] });
     let shelf = Arc::new(Shelf::cloudflare(move |objects| zones.iter().for_each(|id| objects.stock(&format!("zones/{id}"), &zone(id)))));
-    supplied(Arc::clone(&shelf), async || run(&shelf, Checkout::declaring(&backend("tools").environments(environment("production")))?).await)
+    supplied(Arc::clone(&shelf), async || run(&shelf, Checkout::with(&environment("production"))?).await)
 }
 
 fn leads(host: &str, addresses: &[&str]) -> Result<RecordSet, DnsError> { RecordSet::parse(host, "A", Ttl::Seconds(300), addresses.iter().copied()) }
@@ -142,7 +142,7 @@ fn a_rule_of_others_that_leads_a_name_of_ours_elsewhere_shows_at_the_tunnel() ->
             .zone(zirbana_declarations::cloudflare::zone("example.com"))
             .ingress(ingress(&web))
             .containers(&page)
-            .routes(["shop", "api"].map(|label| route(&page).subdomain(label).edge(&edge)));
+            .routes(["shop", "api"].map(|label| route(&page).subdomain(label).exposure(edge.clone())));
         let checkout = Checkout::declaring(&backend("tools").environments(production))?;
         let (origin, tunnel) = (Origin::Adopt { id: "office".to_owned(), mark: None }, ZONE.parse::<Address>()?.child(Segment::Tunnel));
         let object = ObjectReference::new::<zirbana_edge::Tunnel>(Identity { id: "office".to_owned(), immutable: "office".to_owned() }, None);

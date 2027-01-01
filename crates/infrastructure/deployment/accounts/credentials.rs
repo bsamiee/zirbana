@@ -7,6 +7,7 @@ use std::path::Path;
 use heck::AsShoutySnakeCase;
 use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretString};
+use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::HostedService;
 use zirbana::names::VariableName;
 use zirbana::provider::{ProviderAccount, ProviderScope, Store, incus::Endpoint};
@@ -30,13 +31,6 @@ pub const ROOT_KEY: &str = "ZIRBANA_ROOT_KEY";
 pub struct CredentialSets(&'static [CredentialSet]);
 
 impl CredentialSets {
-    fn first_complete(self, is_ambient: bool, is_set: impl Fn(&'static str) -> bool) -> Option<&'static CredentialSet> {
-        self.0.iter().find(|set| {
-            let is_alone = || self.0.iter().flat_map(|other| other.required).filter(|name| !set.required.contains(name)).all(|name| !is_set(name));
-            (is_ambient || !set.required.is_empty()) && set.required.iter().all(|name| is_set(name)) && (!self.is_part(set) || is_alone())
-        })
-    }
-
     fn is_part(self, set: &CredentialSet) -> bool { self.0.iter().any(|whole| whole.required.len() > set.required.len() && set.required.iter().all(|name| whole.required.contains(name))) }
 }
 
@@ -50,7 +44,15 @@ impl<'source> Variables<'source> {
     pub(super) const fn new(source: &'source Secrets, prefix: Option<&'source VariableName>) -> Self { Self { source, prefix } }
 
     fn get(self, name: &str) -> Option<&'source str> { self.source.names.get(credential_variable(self.prefix, name).as_ref()).map(SecretString::expose_secret) }
-    fn first_complete(self, sets: CredentialSets) -> Option<&'static CredentialSet> { sets.first_complete(self.source.is_ambient() && self.prefix.is_none(), |name| self.get(name).is_some()) }
+
+    fn first_complete(self, sets: CredentialSets) -> Option<&'static CredentialSet> {
+        let (is_ambient, is_set) = (self.source.is_ambient() && self.prefix.is_none(), |name: &&str| self.get(name).is_some());
+        sets.0.iter().find(|set| {
+            let others = || sets.0.iter().flat_map(|other| other.required).filter(|name| !set.required.contains(name));
+            (is_ambient || !set.required.is_empty()) && set.required.iter().all(is_set) && (!sets.is_part(set) || !others().any(is_set))
+        })
+    }
+
     fn values<const COUNT: usize>(self, set: &CredentialSet, names: [&'static str; COUNT]) -> Option<[&'source str; COUNT]> { names.try_map(|name| self.get(name)).filter(|_| *set.required == names) }
 }
 
@@ -169,7 +171,7 @@ pub enum Secret {
 }
 
 impl Secret {
-    pub fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
+    pub(crate) fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
         match self {
             Self::Named(name) => Either::Left(iter::once(Cow::Borrowed(name.as_ref()))),
             Self::Credential { scope, sets } => {
@@ -222,10 +224,10 @@ impl Secret {
         }
     }
 
-    pub(crate) fn is_supplied(&self, is_set: impl Fn(&str) -> bool, allows_login: bool) -> bool {
+    pub(crate) fn is_supplied(&self, source: &Secrets) -> bool {
         match self {
-            Self::Named(name) => is_set(name.as_ref()),
-            Self::Credential { scope, sets } => sets.first_complete(allows_login && scope.is_none(), |name| is_set(&credential_variable(scope.as_ref(), name))).is_some(),
+            Self::Named(name) => source.names.contains_key(name.as_ref()),
+            Self::Credential { scope, sets } => Variables::new(source, scope.as_ref()).first_complete(*sets).is_some(),
         }
     }
 
@@ -238,6 +240,7 @@ impl Secret {
         login(scope.as_ref()).zip(login(Some(other))).is_some_and(|(writer, deletion)| writer == deletion)
     }
 
+    pub(crate) fn unset(&self, reader: impl Into<Site>) -> Refusal { reader.into().refuse(format!("needs {self}, which is not set")) }
     pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 }
 
@@ -280,11 +283,13 @@ pub(crate) const fn supplier(account: ProviderAccount<'_>) -> (Provider, Option<
 }
 
 pub(crate) fn is_app_variable(name: &OsStr) -> bool { name.as_encoded_bytes().starts_with(VariableName::APP_PREFIX.as_bytes()) }
-pub(crate) fn machine_variable(machine: &Id<{ Kind::Machine }>) -> VariableName { variable(format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name().as_ref()))) }
-pub(crate) fn token_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(format!("ZIRBANA_CLUSTER_{}_TOKEN", AsShoutySnakeCase(cluster.name().as_ref()))) }
-pub(crate) fn cluster_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(format!("ZIRBANA_CLUSTER_{}_KUBECONFIG", AsShoutySnakeCase(cluster.name().as_ref()))) }
+pub(crate) fn machine_variable(machine: &Id<{ Kind::Machine }>) -> VariableName { variable(&format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name().as_ref()))) }
+pub(crate) fn token_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(&format!("ZIRBANA_CLUSTER_{}_TOKEN", AsShoutySnakeCase(cluster.name().as_ref()))) }
+pub(crate) fn cluster_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(&format!("ZIRBANA_CLUSTER_{}_KUBECONFIG", AsShoutySnakeCase(cluster.name().as_ref()))) }
+
+pub(crate) fn identity_variables(prefix: &VariableName) -> [VariableName; 2] { ["CERTIFICATE", "KEY"].map(|part| variable(&format!("{prefix}_{part}"))) }
 
 fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> { scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}"))) }
 
-#[expect(clippy::expect_used, reason = "A name or key in upper snake case after `ZIRBANA_` is a variable name")]
-fn variable(text: String) -> VariableName { VariableName::try_new(text).expect("a variable name") }
+#[expect(clippy::expect_used, reason = "Words in upper snake case after `ZIRBANA` or another variable name are a variable name")]
+fn variable(text: &str) -> VariableName { text.parse().expect("a variable name") }

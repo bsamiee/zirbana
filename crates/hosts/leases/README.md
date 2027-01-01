@@ -6,7 +6,7 @@ Programs need nightly Rust and Tokio. The server runs on Linux and macOS.
 
 ## [01]-[CALLER_AND_SERVER]
 
-Implement `Broker` for what your server lends. Each request is answered through its `Offer`, with a resource and the values its caller gets. In this program, each lease is a folder of its own, and the closure removes it at the end. `work` is a caller. `serve` is what the same program does for its argument `serve`.
+Implement `Broker` for what your server lends. For each request, `lend` returns a resource and the values its caller gets. In this program, each lease is a folder of its own, and the closure removes it at the end. `work` is a caller. `serve` is what the same program does for its argument `serve`.
 
 ```rust
 use core::future::pending;
@@ -17,9 +17,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use serde::Serialize;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Broker, Lent, Offer};
+use zirbana_leases::server::{Broker, Resource};
 
 struct Folders {
     root: PathBuf,
@@ -30,13 +32,11 @@ impl Broker for Folders {
     type Status = ();
     type Error = io::Error;
 
-    async fn lend(&self, name: String, offer: Offer<io::Error>) -> Lent<io::Error> {
+    async fn lend(&self, name: String, _: CancellationToken) -> io::Result<(impl Resource<Error = io::Error>, impl Serialize)> {
         let folder = self.root.join(name);
-        let creating = async {
-            tokio::fs::create_dir(&folder).await?;
-            Ok::<_, io::Error>((async || tokio::fs::remove_dir_all(&folder).await, &folder))
-        };
-        offer.lend(creating).await
+        tokio::fs::create_dir(&folder).await?;
+        let lent = folder.clone();
+        Ok((async move || tokio::fs::remove_dir_all(&folder).await, lent))
     }
 
     fn status(&self) {}
@@ -51,39 +51,38 @@ async fn work(folder: &Path) -> Result<(), Box<dyn Error>> {
         Ok(server)
     };
     let client = endpoint(folder).connect_or_start(Duration::from_secs(10), server).await?;
-    let (lease, scratch) = client.lease::<PathBuf>(&"scratch").await?;
+    let (mut lease, scratch) = client.lease::<PathBuf>(&"scratch").await?;
     tokio::fs::write(scratch.join("notes"), "gone with this process").await?;
     lease.release().await?;
     Ok(())
 }
 
 async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
-    let listener = endpoint(folder).claim()?.bind(io::stdout())?;
     let folders = Folders { root: folder.to_owned() };
-    let _claim = listener.serve(&folders, Duration::from_mins(1), pending()).await;
+    let _claim = endpoint(folder).claim()?.serve(io::stdout(), &folders, Duration::from_mins(1), pending()).await?;
     folders.drain().await.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
 }
 ```
 
-- `Client::lease` turns a connection into one lease, and `Held::release` or a drop ends both. `Held::closed` returns once the server is gone
+- `Client::lease` turns a connection into one lease, and `Held::release` or a drop ends it. `Held::closed` returns once the server is gone
 - `Client::acquire` takes any number of leases over one connection, each with a `Handle`. Dropping the client ends them all
 - To stop waiting for `acquire`, drop its future. When the lease arrives later, the next call or `closed` gives it back
 - `Endpoint::status` asks a server that runs for your `Status`, and is `None` where none does. It starts none
 - `connect_or_start` starts the command with its standard output as the pipe on which the server reports
-- `Claim::bind` writes to that pipe that callers can connect, and `server::report_failure` why the server ends before that
+- `Claim::serve` writes to that pipe that callers can connect, or why they cannot
+- `server::report` takes the `Refusal` of a server that ends before that
 - Servers that something else starts take `io::sink()` for the report, or a pipe on which `server::wait_ready` waits
-- To lend more than one kind of thing, make `Request` an enum and call `offer.lend` in each arm, with the resource and the values of that kind
+- To lend more than one kind of thing, make `Request` an enum, and lend an enum of your own that implements `Resource`
 - When a caller leaves before its request is answered, the server lets it finish and then releases the resource
-- To end long work early, watch the token of `Offer::departed`
+- To end long work early, watch the token `lend` gets, which is cancelled once the caller left
 - Implement `Resource` for what its holder can act on
 - `Action` is what the holder can ask, such as a restart, and `Answer` the reply, by default nothing
-- Callers get the error of a release that failed
-- What `Resource::release` returns in `Unreleased::left` stays leased, and the server tries again when the connection closes
-- When the resource is a closure that failed, nothing is left, and its lease ends
+- Callers get the error of a release that failed, and the resource stays leased
+- Another attempt follows when they ask once more or their connection closes
 - Calls for one lease run in the order they came. After its release, each further one is refused
 - Give the server a process group of its own, as here, or Ctrl+C ends it together with its callers
 
-Choose one `Endpoint` per set of resources. Its lock files stand beside the socket: `<socket>.start.lock` for callers on their way and whoever starts a server, `<socket>.server.lock` for the server as long as it lives. For Docker, derive the socket from the user home, program version, daemon ID and selected Docker socket. Pass that Docker socket to the child and confirm that it reaches the expected daemon. Use the same identity for resource labels, the reaper and `try_reclaim`. Keep the `Reclaimed` of `try_reclaim` until removal finishes, as nobody can start a server before.
+Choose one `Endpoint` per set of resources. Its lock files stand beside the socket: `<socket>.start.lock` for whoever starts a server, `<socket>.server.lock` for the server as long as it lives. For Docker, derive the socket from the user home, program version, daemon ID and selected Docker socket. Pass that Docker socket to the child and confirm that it reaches the expected daemon. Use the same identity for resource labels, the reaper and `try_reclaim`. Keep the `Claim` of `try_reclaim` until removal finishes, as nobody can start a server before.
 
 ## [02]-[SHARED_RESOURCES]
 
@@ -105,7 +104,7 @@ Your implementation of `Shared` closes a resource by its key and by the value th
 
 ## [03]-[WHAT_CAN_STAY_BEHIND]
 
-Killed servers forget their leases and remove nothing. `closed` returns to each holder then, and the next caller starts a new server. Between `Endpoint::claim` and `Claim::bind`, remove what a killed server left. No other server of the endpoint runs then, and no caller has a lease. When resources must not wait for a next caller, give them a second owner that outlives the server.
+Killed servers forget their leases and remove nothing. `closed` returns to each holder then, and the next caller starts a new server. Between `Endpoint::claim` and `Claim::serve`, remove what a killed server left. No other server of the endpoint runs then, and no caller has a lease. When resources must not wait for a next caller, give them a second owner that outlives the server.
 
 ## [04]-[PROTOCOL]
 

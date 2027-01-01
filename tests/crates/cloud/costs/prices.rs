@@ -5,10 +5,10 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use zirbana_accounts_tests::Outcome;
-use zirbana_costs::prices::Measure::{self, Gibibyte, Gigabyte};
+use zirbana_costs::prices::Measure::{Gibibyte, Gigabyte};
 use zirbana_costs::prices::Quantity::{Bytes, Metered, Pieces};
 use zirbana_costs::prices::{Charge, CostError, Price, Product, Quantity, Term, Tier, UnitPrice};
-use zirbana_costs::rates::Period::{self, Day, Hour, Month, Second, Year};
+use zirbana_costs::rates::Period::{Month, Year};
 use zirbana_costs::rates::{Cost, Currency};
 use zirbana_costs::{Gap, Incomplete, Partial};
 
@@ -38,53 +38,28 @@ fn prepaid(terms: Vec<Term>) -> Partial<Price> { Price { product: "plan".to_owne
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [UNITS]
-
-#[rstest]
-#[case::aws_server("Hrs", &[("0", "0.5")], (None, Some(Hour)), &[("0", "0.5")])]
-#[case::aws_disk("GB-Mo", &[("0", "0.5")], (Some(Gibibyte), Some(Month)), &[("0", "0.5")])]
-#[case::aws_iops("IOPS-Mo", &[("0", "0.5")], (None, Some(Month)), &[("0", "0.5")])]
-#[case::aws_throughput("GiBps-mo", &[("0", "0.5")], (None, Some(Month)), &[("0", "0.5")])]
-#[case::azure_disk_of_one_tier("1/Month", &[("0", "0.5")], (None, Some(Month)), &[("0", "0.5")])]
-#[case::azure_disk_by_its_size("1 GiB/Hour", &[("0", "0.5")], (Some(Gibibyte), Some(Hour)), &[("0", "0.5")])]
-#[case::digitalocean_server("ITEM_PER_SECOND", &[("0", "0.5")], (None, Some(Second)), &[("0", "0.5")])]
-#[case::google_storage("GBy.d", &[("0", "0.5")], (Some(Gigabyte), Some(Day)), &[("0", "0.5")])]
-#[case::traffic_in_tiers("1 GB", &[("0", "0.01"), ("1000000", "0.006")], (Some(Gibibyte), None), &[("0", "0.01"), ("1000000", "0.006")])]
-#[case::unit_of_another_size("MiBy.h", &[("0", "0.5")])]
-#[case::pack_of_requests("10K", &[("0", "0.5")])]
-#[case::free("h", &[("0", "0")], (None, Some(Hour)), &[("0", "0")])]
-#[case::allowance_as_a_free_tier("h", &[("0", "0"), ("30", "0.02")], (None, Some(Hour)), &[("30", "0.02")])]
-#[case::tiers_in_another_order("h", &[("30", "0.02"), ("0", "0")], (None, Some(Hour)), &[("30", "0.02")])]
-#[case::tiers_of_one_amount("h", &[("20", "0.04"), ("100", "0.04")], (None, Some(Hour)), &[("20", "0.04")])]
-#[case::two_amounts_from_one_unit("h", &[("0", "0"), ("0", "0.02")])]
-#[case::no_amount("h", &[])]
-fn a_price_list_states_amounts_for_a_unit_past_its_free_allowance(
-    #[case] unit: &str,
-    #[case] listed: &[(&str, &str)],
-    #[case(opt)] terms: Option<(Option<Measure>, Option<Period>)>,
-    #[case(default(&[]))] charged: &[(&str, &str)],
-) -> Outcome {
-    let tiers = tiers(charged)?;
-    let want = terms.map(|(measure, per)| UnitPrice { currency: Currency::USD, measure, per, tiers });
-    assert_eq!(sold("server", unit, listed)?.unit_price, want, "{unit}");
-    Ok(())
-}
-
-#[test]
-fn a_price_in_two_currencies_or_units_is_none() -> Outcome {
-    let rows = |currency, unit| Outcome::Ok(tiers(&[("0", "1"), ("10", "2")])?.into_iter().zip([("USD", "h"), (currency, unit)]).map(|(tier, (currency, unit))| (tier, currency, unit)));
-    let listed = [rows("USD", "h")?, rows("EUR", "h")?, rows("USD", "mo")?].map(|rows| UnitPrice::listed(Gibibyte, rows).is_some());
-    assert_eq!(listed, [true, false, false]);
-    Ok(())
-}
-
 // --- [ORDERS]
 
 #[rstest]
+#[case::for_a_unit_of_another_size(&[(0, "USD", "MiBy.h")])]
+#[case::twice_from_one_unit(&[(0, "USD", "h"), (0, "USD", "h")])]
+#[case::in_two_currencies(&[(0, "USD", "h"), (10, "EUR", "h")])]
+#[case::for_two_periods(&[(0, "USD", "h"), (10, "USD", "mo")])]
+#[case::that_nobody_states(&[])]
+fn amounts_that_are_no_rate_of_one_unit_have_no_price(#[case] rows: &[(u32, &str, &str)]) {
+    let listed = rows.iter().zip(0_u32..).map(|(&(from, currency, unit), amount)| (Tier { from: from.into(), amount: amount.into(), .. }, currency, unit));
+    assert_eq!(UnitPrice::listed(Gibibyte, listed), None);
+}
+
+#[rstest]
 #[case::pieces("Hrs", &[("0", "0.1")], Pieces(3.into()), "219")]
+#[case::pieces_past_a_free_allowance("Hrs", &[("30", "0.1"), ("0", "0")], Pieces(3.into()), "219")]
+#[case::part_of_a_piece("Hrs", &[("0", "0.1")], Pieces(Decimal::new(25, 2)), "18.25")]
+#[case::pieces_for_nothing("Hrs", &[("0", "0")], Pieces(3.into()), "0")]
+#[case::pieces_at_one_amount_in_every_tier("Hrs", &[("20", "0.04"), ("100", "0.04")], Pieces(3.into()), "87.6")]
+#[case::size_by_the_day("GBy.d", &[("0", "0.1")], Bytes(1_000_000_000.into()), "3.041666667")]
 #[case::size_by_whole_gibibytes("GB-Mo", &[("0", "0.1")], Quantity::capacity(const { NonZero::new((10 << 30) + 1).unwrap() }), "1.1")]
 #[case::memory_by_its_bytes("GB-Mo", &[("0", "0.1")], Bytes(GIBIBYTE * Decimal::new(15, 1)), "0.15")]
-#[case::part_of_a_piece("Hrs", &[("0", "0.1")], Pieces(Decimal::new(25, 2)), "18.25")]
 #[case::size_that_follows_from_use("GB-Mo", &[("0", "0.1")], Metered)]
 #[case::traffic("GB", &[("0", "0.1")], Bytes(GIBIBYTE))]
 #[case::size_priced_by_the_piece("Hrs", &[("0", "0.1")], Bytes(GIBIBYTE))]
@@ -100,7 +75,7 @@ fn an_order_costs_its_quantity_or_what_it_uses(#[case] unit: &str, #[case] liste
 fn every_piece_has_the_monthly_cap_of_one() -> Outcome {
     let listed = Tier { from: Decimal::ZERO, amount: "0.0000024801587302".parse()?, monthly_cap: Some(6.into()), .. };
     let droplet = Product { name: "s-1vcpu-1gb".to_owned(), unit_price: UnitPrice::listed(Gigabyte, [(listed, "USD", "ITEM_PER_SECOND")]), .. };
-    assert_eq!(droplet.price(Pieces(3.into())).cost()?, Cost::from(dollars("0.0000024801587302".parse()?, Second)).capped(6.into()).times(3.into()));
+    assert_eq!(droplet.price(Pieces(3.into())).cost()?.over(Month), Decimal::from(18));
     Ok(())
 }
 

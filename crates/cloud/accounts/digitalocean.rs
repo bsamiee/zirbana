@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal, Status};
 use crate::http::{Client, Protocol, Response};
-use crate::natives::{self, Kind, Natives};
+use crate::natives::{self, Natives};
 use crate::operations::{Mutations, Operation, Progress, gone};
 use crate::orders::{Guarantees, Submission};
 use crate::provider::Provider;
@@ -116,7 +116,7 @@ pub struct Team {
 impl Team {
     pub fn connect(token: &str, region: Option<&str>) -> Result<Self, ProviderError> {
         let client = Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token)?;
-        Ok(Self { location: Location { region: region.map(str::to_owned), .. }, ..client.into() })
+        Ok(Self { client: client.with_protocol(Protocol { open, page_size: Some(("per_page", "200")), .. }), location: Location { region: region.map(str::to_owned), .. } })
     }
 
     pub async fn tag_resources<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<Operation, ProviderError> {
@@ -136,23 +136,18 @@ impl Team {
         Ok(Submission { id: id.map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_owned)), operation })
     }
 
-    pub async fn act<T: Kind<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError>
-    where Self: Natives<T::Native, Endpoint = Endpoint> {
-        let path = || T::ENDPOINT.at(id).into_iter().chain(["actions"]);
+    pub async fn act(&self, resource: [&str; 2], body: Value) -> Result<Operation, ProviderError> {
+        let path = || resource.into_iter().chain(["actions"]);
         match self.client.write::<Started>(Method::POST, path(), &body).await {
             Err(refused) if refused.status() == Status::Invalid => {
                 let running = self.client.get::<Vec<Action>>(path(), &[]).await?.into_iter().find(|action| action.status == ActionStatus::InProgress);
                 Err(running.map_or(refused, |Action { kind, .. }| {
-                    PROVIDER.refuse(format_args!("{} {id}, on which the action {kind} runs", T::KIND), Refusal::State("DigitalOcean changes it once that action ends"))
+                    PROVIDER.refuse(format_args!("{}, on which the action {kind} runs", resource.join("/")), Refusal::State("DigitalOcean changes it once that action ends"))
                 }))
             }
             started => started.map(Operation::from),
         }
     }
-}
-
-impl From<Client> for Team {
-    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, page_size: Some(("per_page", "200")), .. }), location: Location { .. } } }
 }
 
 #[async_trait]
@@ -170,6 +165,7 @@ impl Scope for Team {
 
 impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Team {
     type Endpoint = Endpoint;
+    type Order = Value;
 
     fn guarantees(endpoint: Endpoint) -> Guarantees { Guarantees { ownership: endpoint.tagged_as.map_or(Ownership::ReadOnly, |_| Ownership::Writable), .. } }
 
@@ -178,6 +174,10 @@ impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Team {
     }
 
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<N>, ProviderError> { self.client.find(endpoint.at(id)).await }
+
+    async fn submit(&self, endpoint: Endpoint, _: Option<String>, _: Uuid, body: Value) -> Result<Submission, ProviderError> {
+        self.post(endpoint.collections.get(..1).unwrap_or_default(), body).await
+    }
 
     async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         #[derive(Deserialize)]

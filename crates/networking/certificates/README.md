@@ -111,7 +111,7 @@ Store `Account::credentials`, encrypted. `Account::open` takes them from then on
 
 `Account::set_contacts` replaces the addresses the authority writes to.
 
-`Account::admits_new_keys` says whether an authority answers and lets accounts change their key. `Account::replace_key` puts a new key in the place of the current one. The account keeps its ID, its limits and its orders. Store the new key before the call, and call again with the same one until it answers, as either key can be the valid one in between. `Account::deactivate` ends the account for good, and succeeds again for one that has ended, so repeat it after a lost reply.
+`Account::replace_key` puts a new key in the place of the current one. The account keeps its ID, its limits and its orders. Store the new key before the call, and call again with the same one until it answers, as either key can be the valid one in between. An authority that lets no account change its key refuses with `Unsupported`. `Account::deactivate` ends the account for good, and succeeds again for one that has ended, so repeat it after a lost reply.
 
 ### [03.2]-[ORDER]
 
@@ -174,6 +174,8 @@ For a domain of a customer, the customer adds one `CNAME` from the `validation_n
 
 `Account::renewal` says when to renew. The authority suggests a window, which moves forward when it has to revoke the certificate, and each certificate gets one moment inside it. Without a window, the certificate renews when a third of its lifetime is left, and `basis` says why there was none.
 
+Pass the answer you stored last as `former`. When the authority does not answer, an earlier moment it gave before stays, as a certificate it is about to revoke has to go in time. `Renewal::unanswered` gives the same answer when the account does not open. `ask_again` is then an hour away for an authority out of reach, and six hours for one that refuses.
+
 Store the answer, and call again only after `ask_again`. Once `at` has passed, order the same names with `replaces`. Inside the window, Let's Encrypt then counts it against no rate limit. When the authority refuses the replacement, as for a certificate that was replaced before or belongs to another account, `Next` gives the same request without `replaces`.
 
 `Account::revoke` revokes a certificate whose key others may have.
@@ -190,4 +192,4 @@ Store the answer, and call again only after `ask_again`. Once `at` has passed, o
 |  [04]   | `InvalidInput`, `AlreadyExists`, `Unsupported` | Change the request, or the records the message names |
 |  [05]   | `InvalidData`                                  | Check the key and the PEM text                       |
 
-`Refused` holds a map with what the authority said about each name, also when it did not find the proof of one. An `Err` leaves the order as it was. `Progress::Ended` is final for the order: withdraw its proofs and place a new one when its cause is gone. Let's Encrypt allows five failed proofs per name and hour.
+`Refused` holds the `Problem` of the authority, with a subproblem for each name it refuses, also when it did not find the proof of one. An `Err` leaves the order as it was. `Progress::Ended` is final for the order: withdraw its proofs and place a new one when its cause is gone. Let's Encrypt allows five failed proofs per name and hour.

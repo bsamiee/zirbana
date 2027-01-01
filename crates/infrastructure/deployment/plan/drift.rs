@@ -2,20 +2,17 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind};
+use zirbana_accounts::ProviderError;
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::graph::{Graph, Reason};
-use zirbana_state::StateFailure;
 
-use crate::changes::comparison::{Field, Reading, fields};
-use crate::changes::observation::ResourceObservation;
+use crate::changes::observation::{Field, Reading, fields};
 use crate::definition::disclosure::disclosed;
-use crate::observation::monitoring;
+use crate::errors::failure::report;
 use crate::operator::Operator;
 use crate::plan::inventory::{Finding, Findings};
 use crate::plan::{Draft, Extent, Purpose, Review};
@@ -32,11 +29,9 @@ mod volumes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[report(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Unread {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub address: Option<Address>,
+    pub address: Option<Address> = None,
     pub reason: String,
 }
 
@@ -44,15 +39,17 @@ impl From<&Cause> for Unread {
     fn from(cause: &Cause) -> Self { Self { address: cause.part(), reason: cause.reason().to_string() } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+impl From<&ProviderError> for Unread {
+    fn from(error: &ProviderError) -> Self { Self { reason: std::error::Report::new(error).to_string(), .. } }
+}
+
+#[report(Clone, PartialEq, Eq)]
 pub struct Report {
     pub backend: Name,
     pub environment: Name,
     #[schemars(with = "String")]
     pub observed_at: jiff::Timestamp,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub release: Option<uuid::Uuid>,
+    pub release: Option<uuid::Uuid> = None,
     pub differences: BTreeMap<Address, Vec<Field>>,
     pub unread: BTreeSet<Unread>,
     #[serde(skip)]
@@ -86,10 +83,10 @@ impl Report {
             };
             (change.address.clone(), fields)
         });
-        Self { differences: grouped(self.differences.into_iter().chain(changes)), ..self }.withheld()
+        Self { differences: grouped(self.differences.into_iter().chain(changes)), ..self }
     }
 
-    fn withheld(self) -> Self {
+    pub(super) fn withheld(self) -> Self {
         let Self { differences, unread, changing, .. } = self;
         let is_settled = |address: &Address| !changing.iter().any(|claim| claim.contains(address));
         let differences = differences.into_iter().filter(|(address, fields)| is_settled(address) && !fields.is_empty()).map(|(address, mut fields)| {
@@ -133,16 +130,16 @@ impl Operator<'_> {
     }
 
     pub(crate) async fn follow_drift(&self) -> Result<(), DeploymentError> {
-        if !monitoring::enabled(self.environment) {
+        if !self.environment.is_monitored() {
             return Ok(());
         }
         let report = Box::pin(self.drift()).await?;
         let is_silent = report.unread.iter().any(|unread| !unread.address.as_ref().is_some_and(|address| report.changing.contains(address)));
         let changing = report.changing.first().filter(|_| !is_silent).map(ToString::to_string);
-        let is_reviewed = self.review_drift(report).await?;
+        let is_reviewed = self.review_drift(report.observed_at, report.subjects(), report.unread.iter().map(|unread| unread.address.as_ref())).await?;
         match changing {
             _ if is_reviewed => Ok(()),
-            Some(address) => Err(StateFailure::Changed { partition: self.name().to_string(), address }.into()),
+            Some(address) => Err(DeploymentError::changed(self.name(), address)),
             None => Err(DeploymentError::unresolved("resources the drift review could not read")),
         }
     }
@@ -157,7 +154,11 @@ impl Draft<'_> {
     pub(super) async fn report(&self, compared: &Findings) -> Report {
         let state = self.state.as_ref();
         let observed = || self.inventory.observations.iter().filter(|(address, _)| self.covers(address));
-        let observations = observed().map(|(address, observation)| (address.clone(), observation.differences(state.is_some_and(|state| state.work(address).is_some()))));
+        let observations = observed().map(|(address, observation)| {
+            let recorded = state.and_then(|state| state.work(address)).map(|_| Value::Bool(true));
+            let absence = matches!(observation.state, ObservedState::Absent).then(|| Field::compared("resource", [Reading::from(Value::Bool(true)), recorded.into(), Reading::Absent]));
+            (address.clone(), observation.fields.iter().cloned().chain(absence.flatten()).collect::<Vec<_>>())
+        });
         let silent = observed().filter_map(|(address, observation)| match &observation.state {
             ObservedState::Unread(reason) => Some(Unread { address: Some(address.clone()), reason: reason.clone() }),
             ObservedState::Absent | ObservedState::Current | ObservedState::Differs(_) => None,
@@ -175,18 +176,9 @@ impl Draft<'_> {
             unread: self.inventory.unresolved().map(|cause| Unread::from(&cause)).chain(failed.map(Unread::from)).chain(silent).collect(),
             changing,
         }
-        .withheld()
-    }
-}
-
-impl ResourceObservation {
-    fn differences(&self, is_recorded: bool) -> Vec<Field> {
-        let present = |is_present: bool| is_present.then_some(Value::Bool(true)).into();
-        let absence = matches!(self.state, ObservedState::Absent).then(|| Field::compared("resource", [present(true), present(is_recorded), Reading::Absent])).flatten();
-        self.fields.iter().cloned().chain(absence).collect()
     }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use accounts::{Inventory, Object};
+pub use accounts::Inventory;

@@ -1,18 +1,18 @@
 use itertools::Itertools;
 use zirbana_rollouts::autoscaling::{Policy, Target};
 
-use crate::app::{App, process::Process};
+use crate::app::{App, process::AppProcess};
 use crate::container::Container;
 use crate::daemon::Daemon;
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, repeated};
 use crate::hosting::{ComputeTargets, HostedService, Instance, Place, Replicas, ResourceKind, ServiceHost, ServiceKind};
 use crate::machine::MachineReference;
-use crate::names::Name;
 use crate::quantities::Duration;
-use crate::reference::{Address, ProcessReference, Segment};
-use crate::resource::{connection::Capability, postgres};
-use crate::values::View;
+use crate::reference::Segment;
+use crate::resource::connection::Connection;
+use crate::resource::postgres;
+use crate::view::View;
 use crate::volume::Volume;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -73,11 +73,11 @@ impl Instance {
                 [Segment::App(name)] => format!("{}, so `{id}` cannot serve it", view.app(name).err()?),
                 [Segment::Queue(_)] if *service != ResourceKind::Postgres => format!("PostgreSQL stores `{serve}`, and `{id}` serves `{service}`"),
                 [Segment::Queue(_)] => {
-                    let requests = view.apps().flat_map(|app| app.queues().filter(|(.., queue)| queue == serve).map(move |(key, capabilities, _)| (app, key, capabilities))).collect_vec();
-                    let received = requests.iter().filter(|(.., capabilities)| capabilities.contains(&Capability::Receiver)).find_map(|(app, key, _)| app.address(app.publishing_database(key)?));
+                    let requests = view.apps().flat_map(App::connections).filter(|connection| connection.is_queue() && connection.address() == *serve).collect_vec();
+                    let received = requests.iter().filter(|connection| connection.receives()).find_map(|connection| connection.database());
                     match received {
-                        Some(database) => format!("`{serve}` is kept in `{database}` and goes where that app is served. Leave it out of `{id}`"),
-                        None if requests.is_empty() => format!("no app of {} requests `{serve}`, so `{id}` cannot serve it", view.site().subject),
+                        Some(database) => format!("`{serve}` is kept in `{}` and goes where that app is served. Leave it out of `{id}`", database.address()),
+                        None if requests.is_empty() => format!("no app of `{}` requests `{serve}`, so `{id}` cannot serve it", view.environment.id),
                         None => return None,
                     }
                 }
@@ -102,7 +102,7 @@ impl Place {
         let process = placed.as_ref().ok().and_then(|placed| placed.as_ref().ok());
         let unheld = |is_stated: bool| placed.as_ref().ok()?.as_ref().err().filter(|_| is_stated).cloned();
         let is_copied = *replicas != Replicas::default();
-        let ended = process.filter(|(.., process)| is_copied && process.run.is_task()).map(|_| format!("{workload} runs to its end, and a process takes `replicas` only while it runs continuously"));
+        let ended = process.filter(|process| is_copied && process.run.is_task()).map(|_| format!("{workload} runs to its end, and a process takes `replicas` only while it runs continuously"));
         let unpodded = service.as_ref().filter(|_| process.is_some() && cluster.is_none()).map(|service| format!("`{service}` leads to pods, and this rule places no process in a cluster"));
         let pool = machines.into_iter().flatten().find(|reference| matches!(reference, MachineReference::Pool(_)));
         let pooled = pool.map(|pool| format!("`each` would keep every member of `{pool}`. State a number of copies, or a range"));
@@ -122,33 +122,28 @@ impl Place {
         let absent = machines.into_iter().flatten().filter_map(|reference| view.lacks(reference)).chain(cluster.and_then(|cluster| view.usable(cluster).err()));
         let absent = absent.map(|reason| at.key("on").refuse(format!("{workload} cannot run there: {reason}")));
         let scaled = match (process, replicas) {
-            (Some((app, reference, process)), Replicas::Autoscale(policy)) if !process.run.is_task() =>
-                check_autoscale(policy, &at.keys(&["replicas", "autoscale"]), view, app, &view.environment.sized(reference, process), &reference.into()),
+            (Some(&process), Replicas::Autoscale(policy)) if !process.run.is_task() => self.check_autoscale(policy, &at.keys(&["replicas", "autoscale"]), view, process),
             _ => Vec::new(),
         };
         faults.chain(absent).chain(scaled).collect()
     }
 
-    fn placed<'document>(&self, view: &View<'document>) -> Result<Result<(&'document App, ProcessReference, &'document Process), String>, String> {
+    fn placed<'document>(&self, view: &View<'document>) -> Result<Result<AppProcess<'document>, String>, String> {
         let other = Err(format!("{} is no process of an app, which alone has copies, a size and a service in a rule. A PostgreSQL instance has `standbys`", self.workload));
         let Some(address) = self.workload.declared() else { return Ok(other) };
-        let of = |app: &'document App, name: &Name| Ok(Ok((app, ProcessReference { app: app.id.clone(), process: name.clone() }, app.declared(name)?)));
         match address.segments() {
-            [Segment::App(app), Segment::Process(process)] => of(view.app(app)?, process),
-            [Segment::App(app)] => {
-                let app = view.app(app)?;
-                match app.processes().exactly_one() {
-                    Err(several) => {
-                        let names = several.map(|(name, _)| format!("`{name}`")).join(" and ");
-                        Ok(Err(format!("holds for one process, and `{address}` has {names}. State it in the rule of one")))
-                    }
-                    Ok((only, _)) => {
-                        let own = address.child(Segment::Process(only.clone()));
-                        let is_ruled = view.environment.place.iter().any(|rule| rule.workload.declared() == Some(&own));
-                        if is_ruled { Ok(Err(format!("`{own}` has a rule of its own. State it there"))) } else { of(app, only) }
-                    }
+            [Segment::App(app), Segment::Process(process)] => Ok(Ok(view.app(app)?.declared(process)?)),
+            [Segment::App(app)] => Ok(match view.app(app)?.processes().exactly_one() {
+                Err(several) => {
+                    let names = several.map(|process| format!("`{}`", process.name)).join(" and ");
+                    Err(format!("holds for one process, and `{address}` has {names}. State it in the rule of one"))
                 }
-            }
+                Ok(only) => {
+                    let own = only.address();
+                    let is_ruled = view.environment.place.iter().any(|rule| rule.workload.declared() == Some(&own));
+                    (!is_ruled).then_some(only).ok_or_else(|| format!("`{own}` has a rule of its own. State it there"))
+                }
+            }),
             [Segment::Volume(name)] => view.usable::<Volume>(name).map(|_| other),
             [Segment::Container(name)] => view.usable::<Container>(name).map(|_| other),
             [Segment::Daemon(name)] => view.usable::<Daemon>(name).map(|_| other),
@@ -156,18 +151,19 @@ impl Place {
             _ => Err(format!("`{address}` is no app, process, container, daemon, volume or instance")),
         }
     }
-}
 
-fn check_autoscale(policy: &Policy<Duration>, at: &Site, view: &View<'_>, app: &App, process: &Process, workload: &Address) -> Vec<Refusal> {
-    let is_routed = || view.routes().any(|routed| routed.route.target.declared() == Some(workload));
-    let unmeasured = at.rows("targets", policy.targets()).filter_map(|(at, target)| {
-        let reason = match target {
-            Target::Cpu(_) => process.cpus.is_none().then(|| format!("`{workload}` has no limit on CPUs to measure its use by. State `cpus`")),
-            Target::Memory(_) => process.memory.is_none().then(|| format!("`{workload}` has no limit on memory to measure its use by. State `memory`")),
-            Target::Requests(_) => (!is_routed()).then(|| format!("no route leads to `{workload}`, so nothing counts its requests")),
-            Target::QueueAge(_) => app.queues().all(|(_, capabilities, _)| !capabilities.contains(&Capability::Receiver)).then(|| format!("`{}` receives no queue whose jobs could wait", app.id)),
-        };
-        Some(at.refuse(reason?))
-    });
-    unmeasured.collect()
+    fn check_autoscale(&self, policy: &Policy<Duration>, at: &Site, view: &View<'_>, process: AppProcess<'_>) -> Vec<Refusal> {
+        let (workload, app) = (process.address(), process.app);
+        let is_routed = || view.routes().any(|routed| routed.route.target.declared() == Some(&workload));
+        let unmeasured = at.rows("targets", policy.targets()).filter_map(|(at, target)| {
+            let reason = match target {
+                Target::Cpu(_) => self.cpus.or(process.cpus).is_none().then(|| format!("`{workload}` has no limit on CPUs to measure its use by. State `cpus`")),
+                Target::Memory(_) => self.memory.or(process.memory).is_none().then(|| format!("`{workload}` has no limit on memory to measure its use by. State `memory`")),
+                Target::Requests(_) => (!is_routed()).then(|| format!("no route leads to `{workload}`, so nothing counts its requests")),
+                Target::QueueAge(_) => (!app.connections().any(Connection::receives)).then(|| format!("`{}` receives no queue whose jobs could wait", app.id)),
+            };
+            Some(at.refuse(reason?))
+        });
+        unmeasured.collect()
+    }
 }

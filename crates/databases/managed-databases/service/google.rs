@@ -24,13 +24,15 @@ use uuid::Uuid;
 use zirbana_accounts::google::{Mutation, PROVIDER, Project, items, optional};
 use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Location, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Status, Submission, Supplier, present};
 use zirbana_costs::Gap;
-use zirbana_costs::prices::{Quantity, google::Meters};
+use zirbana_costs::prices::{Meters, Quantity};
+use zirbana_reachability::paths::Trust;
 
+use super::DatabaseService;
 use super::instances::{capacity, expiry, marks};
-use super::{DatabaseService, Trust};
 use crate::offers::{Offer, Terms};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Backup, Billing, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Login, Network, Origin, Point, Request, Role, Server, Setting, Software, Source,
+    AdministratorLogin, AdministratorSource, Backup, Billing, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Login, Network, Origin, Point, Request, Role, Server, Software, Source,
+    SourceChange,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -101,9 +103,9 @@ impl Supplier<Server> for Project {
         SqlInstancesPatchRequest::new().set_instance(id).set_body(body).submit(self).await
     }
 
-    async fn apply(&self, server: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(&self, server: &Observation<Server>, change: &Change<SourceChange<'_>>, _: Uuid) -> Result<Operation, ProviderError> {
         let (id, owner, native) = (&server.identity.id, PROVIDER.owner(server)?, current(self, server).await?);
-        let settings = change.lacking(Some(&server.observed)).into_iter().try_fold(native.settings.unwrap_or_default(), |settings, setting| with_setting(settings, id, owner, setting))?;
+        let settings = with_change(native.settings.unwrap_or_default(), id, owner, change.lacking(Some(&server.observed)))?;
         let body = DatabaseInstance::new().set_database_version(native.database_version).set_settings(settings);
         SqlInstancesUpdateRequest::new().set_instance(id).set_body(body).submit(self).await.map_err(|refusal| match refusal.status() {
             Status::Changed => refusal.unconfirmed(),
@@ -132,7 +134,7 @@ impl DatabaseService for Project {
         let answer = client.get_connect_settings().set_project(&self.id).set_instance(&server.identity.id).send().await;
         let settings = answer.map_err(ProviderError::sdk(PROVIDER, "read the certificate authorities of the Cloud SQL instance"))?;
         Ok(match (settings.server_ca_cert, settings.server_ca_mode) {
-            (None, _) => Trust::Unknown,
+            (None, _) => Trust::Unverified,
             (Some(authority), connect_settings::CaMode::Unspecified | connect_settings::CaMode::GoogleManagedInternalCa) => Trust::Server(authority.cert),
             (Some(authority), _) => Trust::Authority(authority.cert),
         })
@@ -183,7 +185,7 @@ impl DatabaseService for Project {
             let answer = client.open(SqlFlagsService::builder()).await?.list().set_database_version(&version).send().await;
             answer.map(|answer| Arc::<[Flag]>::from(answer.items)).map_err(ProviderError::sdk(PROVIDER, "list the PostgreSQL releases of Cloud SQL"))
         };
-        let (tiers, flags, meters) = join3(client.cache.get(&self.id, tiers), client.cache.get(&version, flags), Meters::read(client, "9662-B51E-5089", region, terms.at)).await;
+        let (tiers, flags, meters) = join3(client.cache.get(&self.id, tiers), client.cache.get(&version, flags), Meters::google(client, "9662-B51E-5089", region, terms.at)).await;
         let tier = tiers?.iter().find(|tier| tier.tier == size).cloned().unwrap_or_default();
         let (edition, vcpus, declared_memory) = match size.split('-').collect::<Vec<_>>().as_slice() {
             ["db", "custom", .., cpus, memory] => (Some(String::new()), cpus.parse::<u32>().ok(), memory.parse::<u64>().ok().map(|mebibytes| mebibytes.saturating_mul(MIB))),
@@ -259,29 +261,25 @@ fn ordered(project: &Project, request: &Request<'_>, owner: Uuid, access: IpConf
     let backups = BackupConfiguration::new().set_enabled(true).set_point_in_time_recovery_enabled(true);
     let zone = project.location.zone.as_ref().map(|zone| LocationPreference::new().set_zone(zone));
     let settings = Settings::new().set_ip_configuration(access).set_backup_configuration(backups).set_or_clear_location_preference(zone);
-    request.change().lacking(None).into_iter().try_fold(settings.set_user_labels(labels(request.name, owner, None)), |settings, setting| with_setting(settings, request.name, owner, setting))
+    with_change(settings.set_user_labels(labels(request.name, owner, None)), request.name, owner, request.change().lacking(None))
 }
 
-fn with_setting(settings: Settings, name: &str, owner: Uuid, setting: Setting<'_>) -> Result<Settings, ProviderError> {
-    match setting {
-        Setting::Sources(sources) => {
-            let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(&sources)?);
-            Ok(settings.set_ip_configuration(access))
-        }
-        Setting::Capacity(Capacity { size, nodes, storage_bytes, .. }) => {
-            let edition = if matches!(size.split('-').nth(1), Some("custom" | "f1" | "g1" | "n1")) { Edition::Enterprise } else { Edition::EnterprisePlus };
-            let availability = nodes.map(|nodes| if nodes.get() > 1 { SqlAvailabilityType::Regional } else { SqlAvailabilityType::Zonal });
-            let settings = availability.into_iter().fold(settings.set_tier(size).set_edition(edition), Settings::set_availability_type);
-            storage_bytes.into_iter().try_fold(settings, |settings, bytes| Ok(settings.set_data_disk_size_gb(PROVIDER.gibibytes::<i64>(bytes)?)))
-        }
-        Setting::ExpiresAt(at) => {
-            let marks = iter::chain(settings.user_labels.clone(), labels(name, owner, Some(at))).collect::<BTreeMap<_, _>>();
-            let backups = BackupConfiguration::new().set_enabled(false).set_point_in_time_recovery_enabled(false);
-            let settings = settings.set_user_labels(marks).set_backup_configuration(backups).set_final_backup_config(FinalBackupConfig::new().set_enabled(false));
-            Ok(settings.set_retain_backups_on_delete(false).set_deletion_protection_enabled(false))
-        }
-        Setting::Administrator(_) => Ok(settings),
-    }
+fn with_change(settings: Settings, name: &str, owner: Uuid, Change { expires_at, sources, capacity, .. }: Change<BTreeSet<Source>>) -> Result<Settings, ProviderError> {
+    let settings = sources.iter().try_fold(settings, |settings, sources| {
+        let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(sources)?);
+        Ok::<_, ProviderError>(settings.set_ip_configuration(access))
+    })?;
+    let settings = capacity.into_iter().try_fold(settings, |settings, Capacity { size, nodes, storage_bytes, .. }| {
+        let edition = if matches!(size.split('-').nth(1), Some("custom" | "f1" | "g1" | "n1")) { Edition::Enterprise } else { Edition::EnterprisePlus };
+        let availability = nodes.map(|nodes| if nodes.get() > 1 { SqlAvailabilityType::Regional } else { SqlAvailabilityType::Zonal });
+        let settings = availability.into_iter().fold(settings.set_tier(size).set_edition(edition), Settings::set_availability_type);
+        storage_bytes.into_iter().try_fold(settings, |settings, bytes| Ok::<_, ProviderError>(settings.set_data_disk_size_gb(PROVIDER.gibibytes::<i64>(bytes)?)))
+    })?;
+    let Some(at) = expires_at else { return Ok(settings) };
+    let marks = iter::chain(settings.user_labels.clone(), labels(name, owner, Some(at))).collect::<BTreeMap<_, _>>();
+    let backups = BackupConfiguration::new().set_enabled(false).set_point_in_time_recovery_enabled(false);
+    let settings = settings.set_user_labels(marks).set_backup_configuration(backups).set_final_backup_config(FinalBackupConfig::new().set_enabled(false));
+    Ok(settings.set_retain_backups_on_delete(false).set_deletion_protection_enabled(false))
 }
 
 fn database_version(name: &str, version: Option<&str>) -> Result<String, ProviderError> {

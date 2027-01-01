@@ -27,7 +27,7 @@ cfg_select! {
         pub mod replication;
         pub mod roles;
         pub mod schema;
-        pub mod server;
+        mod server;
         pub mod statements;
         pub mod statistics;
     }

@@ -1,11 +1,11 @@
 use core::{future::ready, iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use futures::future::join;
-use futures::stream::{self, Stream, StreamExt, TryStreamExt};
+use futures::future::{TryFutureExt, join};
+use futures::stream::{self, Stream, StreamExt, TryChunksError, TryStreamExt};
 use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, Cmd, ErrorKind, FromRedisValue, RedisConnectionInfo, RedisError, RedisResult, ServerErrorKind, Value, cmd, pipe};
+use redis::{AsyncCommands, AsyncConnectionConfig, Cmd, ErrorKind, FromRedisValue, RedisConnectionInfo, RedisResult, ScanOptions, ServerErrorKind, Value, pipe};
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -105,9 +105,9 @@ impl Server {
     // --- [KEYS]
 
     pub async fn other_prefixes(&self, namespaces: &BTreeSet<&str>, limit: usize) -> Result<BTreeSet<String>, ValkeyError> {
+        let mut connection = self.0.clone();
         let mut prefixes = namespaces.iter().map(|namespace| key_prefix(namespace).into_bytes()).collect::<HashSet<_>>();
-        let keys = self.scan("*", Self::SCAN_COUNT).map_ok(|keys| stream::iter(keys.into_iter().map(Ok::<_, RedisError>))).try_flatten();
-        let others = keys.try_filter_map(|key: Vec<u8>| {
+        let others = scan(&mut connection, "*", Self::SCAN_COUNT).try_filter_map(|key| {
             let prefix = key.split_inclusive(|&byte| byte == b':').next().unwrap_or_default();
             ready(Ok(prefixes.insert(prefix.to_vec()).then(|| String::from_utf8_lossy(prefix).into_owned())))
         });
@@ -115,15 +115,14 @@ impl Server {
     }
 
     async fn erase(&self, namespace: &str) -> RedisResult<()> {
-        self.scan(&pattern(namespace), Self::SCAN_COUNT).try_for_each(async |keys| Cmd::unlink(keys).query_async(&mut self.0.clone()).await).await
+        let mut connection = self.0.clone();
+        let batches = scan(&mut connection, &pattern(namespace), Self::SCAN_COUNT).try_chunks(Self::SCAN_COUNT).map_err(|TryChunksError(_, source)| source);
+        batches.try_for_each(async |keys| Cmd::unlink(keys).query_async(&mut self.0.clone()).await).await
     }
+}
 
-    fn scan(&self, pattern: &str, count: usize) -> impl Stream<Item = RedisResult<Vec<Vec<u8>>>> {
-        let batches = stream::try_unfold((self, pattern, count, Some(0_u64)), async |(server, pattern, count, cursor)| {
-            let Some(cursor) = cursor else { return Ok(None) };
-            let (next, keys) = cmd("SCAN").arg((cursor, "MATCH", pattern, "COUNT", count)).query_async::<(u64, Vec<Vec<u8>>)>(&mut server.0.clone()).await?;
-            Ok::<_, RedisError>(Some((keys, (server, pattern, count, Some(next).filter(|&next| next != 0)))))
-        });
-        batches.try_filter(|keys| ready(!keys.is_empty()))
-    }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn scan<'scan>(connection: &'scan mut MultiplexedConnection, pattern: &str, count: usize) -> impl Stream<Item = RedisResult<Vec<u8>>> + use<'scan> {
+    connection.scan_options(ScanOptions::default().with_pattern(pattern).with_count(count)).try_flatten_stream()
 }

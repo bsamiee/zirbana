@@ -1,19 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use heck::ToLowerCamelCase;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use strum::VariantArray;
 use zirbana::resource::connection::Encoding;
 use zirbana::resource::message::Subschema;
-use zirbana::schema::{Annotation, Outputs};
+use zirbana::schema::Annotation;
 
 use crate::builders::annotations::{Annotations, Builder, Child, Parameter};
-use crate::builders::csharp::CSharp;
 use crate::builders::declarations::{Catalog, Target, split_qualified};
-use crate::builders::python::Python;
-use crate::builders::rust::Rust;
-use crate::builders::typescript::TypeScript;
 use crate::errors::{DeclarationError, decode};
 use crate::types::{Body, Declaration, Type, Word};
 
@@ -29,30 +25,12 @@ mod typescript;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-trait Syntax {
-    fn header(&self) -> &'static str;
-    fn parameters(&self, builder: &Builder) -> Vec<String>;
-    fn files(&self, module: Module<'_>) -> Vec<(PathBuf, String)>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     TypeScript,
     Python,
-    #[strum(to_string = "C#")]
     CSharp,
     Rust,
-}
-
-impl Language {
-    fn syntax(self) -> &'static dyn Syntax {
-        match self {
-            Self::TypeScript => &TypeScript,
-            Self::Python => &Python,
-            Self::CSharp => &CSharp,
-            Self::Rust => &Rust,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -72,19 +50,24 @@ impl Builders {
         NEVec::try_from_vec(errors).map_or(Ok(builders), Err)
     }
 
-    pub fn render(&self, language: Language, package: &str, version: &str) -> BTreeMap<PathBuf, String> {
+    pub fn render(&self, language: Language, header: &str, package: &str, version: &str) -> BTreeMap<PathBuf, String> {
         let Self { catalog, annotations } = self;
-        let syntax = language.syntax();
-        let files = annotations.modules().into_iter().flat_map(|name| syntax.files(Module { annotations, catalog, name, package, version }));
-        files.map(|(path, source)| (path, [syntax.header(), &source].concat())).collect()
+        let files = match language {
+            Language::TypeScript => typescript::files,
+            Language::Python => python::files,
+            Language::CSharp => csharp::files,
+            Language::Rust => rust::files,
+        };
+        annotations.modules().into_iter().flat_map(|name| files(Module { annotations, catalog, name, header, package, version })).collect()
     }
 
     fn faults(&self) -> Vec<DeclarationError> {
+        const ADDED: [&str; 5] = ["declarations", "options", "parts", "sourceFilePath", "sourceLineNumber"];
         let (builders, declarations) = (&self.annotations.builders, &self.catalog.types.declarations);
         let repeated = builders.iter().duplicates_by(|built| (built.module(), built.name())).map(|built| DeclarationError::new(&built.source, format!("makes a second builder `{}`", built.name())));
-        let ambiguous = builders.iter().cartesian_product(Language::VARIANTS).flat_map(|(built, language)| {
-            let names = language.syntax().parameters(built).into_iter().duplicates();
-            names.map(move |name| DeclarationError::new(&built.source, format!("gives two parameters the name `{name}` in {language}")))
+        let ambiguous = builders.iter().flat_map(|built| {
+            let names = built.parameters().map(Parameter::name).chain(built.parts.iter().map(|part| part.key.as_str())).chain(ADDED).map(ToLowerCamelCase::to_lower_camel_case);
+            names.duplicates().map(move |name| DeclarationError::new(&built.source, format!("gives two parameters the name `{name}`")))
         });
         let is_list = |value: &Type| self.catalog.resolved(value).item().is_some();
         let is_map = |value: &Type| self.catalog.resolved(value).row().is_some();
@@ -111,13 +94,16 @@ struct Module<'builders> {
     annotations: &'builders Annotations,
     catalog: &'builders Catalog,
     name: Option<&'builders str>,
+    header: &'builders str,
     package: &'builders str,
     version: &'builders str,
 }
 
 impl<'builders> Module<'builders> {
+    fn declares(self, name: &str) -> bool { split_qualified(name).0 == self.name }
+
     fn types(self) -> impl Iterator<Item = (&'builders str, &'builders Declaration)> {
-        self.catalog.types.declarations.iter().map(|(name, own)| (name.as_str(), own)).filter(move |(name, _)| split_qualified(name).0 == self.name)
+        self.catalog.types.declarations.iter().map(|(name, own)| (name.as_str(), own)).filter(move |(name, _)| self.declares(name))
     }
 
     fn nominal_types(self) -> impl Iterator<Item = (&'builders str, &'builders Declaration)> { self.types().filter(move |(name, _)| self.catalog.is_nominal(name)) }
@@ -125,13 +111,17 @@ impl<'builders> Module<'builders> {
 
     fn referenced(self) -> BTreeSet<Option<&'builders str>> {
         let accepted = self.builders().flat_map(Builder::fields).map(move |parameter| self.catalog.accepted(parameter));
-        self.types().flat_map(|(_, own)| own.body.annotations()).chain(accepted).flat_map(Type::names).map(|name| split_qualified(name).0).collect()
+        let named = self.types().flat_map(|(_, own)| own.body.annotations()).chain(accepted).flat_map(Type::names);
+        named.chain(self.builders().map(|built| &built.handle)).map(|name| split_qualified(name).0).collect()
     }
 
     // --- [BUILDERS]
 
-    fn builders(self) -> impl Iterator<Item = &'builders Builder> { self.annotations.builders.iter().filter(move |built| built.module() == self.name) }
-    fn children(self) -> impl Iterator<Item = Child<'builders>> { self.annotations.children().filter(move |child| split_qualified(child.definition).0 == self.name) }
+    fn builders(self) -> impl Iterator<Item = &'builders Builder> { self.annotations.builders.iter().filter(move |built| self.declares(&built.source)) }
+
+    fn handles(self) -> impl Iterator<Item = &'builders Builder> { self.annotations.builders.iter().filter(move |built| self.declares(&built.handle)).unique_by(|built| built.handle.as_str()) }
+
+    fn children(self) -> impl Iterator<Item = Child<'builders>> { self.annotations.children().filter(move |child| self.declares(child.definition)) }
 
     fn spelled(self, name: &str, root: &str) -> String {
         match split_qualified(name) {
@@ -151,9 +141,9 @@ impl<'builders> Module<'builders> {
         matches!(parameter.role(), Some(Annotation::Copied(_))) && self.origin(self.catalog.accepted(parameter)).is_some_and(|origin| origin.naming().is_some())
     }
 
-    fn is_told_by_name(self, built: &Builder) -> bool {
-        let named = self.annotations.builders.iter().flat_map(Builder::fields).filter(|parameter| self.takes_named(parameter));
-        named.filter_map(|parameter| self.origin(self.catalog.accepted(parameter))).any(|origin| origin.handle == built.handle)
+    fn is_named(self, built: &Builder) -> bool {
+        let mut taken = self.annotations.builders.iter().flat_map(Builder::fields).filter(|parameter| self.takes_named(parameter));
+        built.naming().is_some() && (built.is_expression || taken.any(|parameter| self.catalog.handle(self.catalog.accepted(parameter)) == Some(built.handle.as_str())))
     }
 
     fn content(self, built: &Builder, parameter: &Parameter) -> Option<Content<'builders>> {
@@ -162,7 +152,7 @@ impl<'builders> Module<'builders> {
             _ if !built.is_expression => None,
             (Some(Target::Expression { .. }), _) => Some(Content::Expression),
             (Some(Target::Tree), _) => Some(Content::Tree),
-            (None, Some(Body::Words { words, .. })) if words.iter().any(|word| self.encodings().any(|(_, field, _)| field == word.text)) => Some(Content::Selection(words)),
+            (None, Some(Body::Words { words, .. })) if words.iter().any(|word| self.encodings().any(|(field, _)| field == word.text)) => Some(Content::Selection(words)),
             (Some(Target::Handle | Target::Key(_)) | None, _) => None,
         }
     }
@@ -173,9 +163,9 @@ impl<'builders> Module<'builders> {
 
     // --- [ENCODINGS]
 
-    fn encodings(self) -> impl Iterator<Item = (&'builders str, &'builders str, Encoding)> {
-        self.annotations.outputs.values().flat_map(|Outputs { segment, fields }| fields.iter().map(move |(field, &encoding)| (segment.as_str(), field.as_str(), encoding)))
+    fn encodings(self) -> impl Iterator<Item = (&'builders str, Encoding)> {
+        self.annotations.outputs.values().flat_map(|outputs| &outputs.fields).map(|(field, &encoding)| (field.as_str(), encoding))
     }
 
-    fn is_public(self, field: &str) -> bool { self.encodings().filter(|(_, own, _)| *own == field).map(|(.., encoding)| encoding.is_public()).reduce(|one, other| one && other).unwrap_or_default() }
+    fn is_public(self, field: &str) -> bool { self.encodings().filter(|(own, _)| *own == field).map(|(_, encoding)| encoding.is_public()).reduce(|one, other| one && other).unwrap_or_default() }
 }

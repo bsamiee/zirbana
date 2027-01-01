@@ -8,9 +8,8 @@ use futures::future::join_all;
 use itertools::Itertools;
 use prost::Message;
 use prost_build::{Config, Module};
-use prost_types::FileDescriptorSet;
 use prost_types::compiler::CodeGeneratorResponse;
-use protox::Compiler;
+use protox::{Compiler, prost_reflect::DescriptorPool};
 use sha2::{Digest, Sha256};
 use walkdir::{DirEntry, WalkDir};
 use zirbana_bindings::pascal;
@@ -25,8 +24,7 @@ use crate::typescript::extension;
 #[derive(Debug)]
 pub(crate) struct Protos {
     pub(crate) sources: Vec<String>,
-    descriptors: FileDescriptorSet,
-    encoded: Vec<Vec<u8>>,
+    pub(crate) descriptors: DescriptorPool,
     pub(crate) digest: String,
 }
 
@@ -40,8 +38,7 @@ impl Protos {
         compiler.include_imports(true).include_source_info(true).open_files(files).map_err(broken)?;
         let protos = Self {
             sources: compiler.files().filter(|file| !file.is_import()).map(|file| file.name().to_owned()).collect(),
-            descriptors: compiler.file_descriptor_set(),
-            encoded: compiler.descriptor_pool().files().map(|file| file.encode_to_vec()).collect(),
+            descriptors: compiler.descriptor_pool(),
             digest: hex::encode(Sha256::digest(compiler.include_source_info(false).encode_file_descriptor_set())),
         };
         (!protos.services().is_empty()).ok_or_else(|| refused(folder, "holds no `.proto` file with a `service`, so there is nothing to call"))?;
@@ -49,12 +46,11 @@ impl Protos {
     }
 
     pub(crate) fn services(&self) -> Vec<Service> {
-        let own = self.descriptors.file.iter().filter(|file| self.sources.iter().any(|source| source == file.name()));
-        let own = own.flat_map(|file| file.service.iter().map(move |service| (file, service.name()))).collect_vec();
-        let services = own.iter().map(|&(file, name)| {
-            let address = [file.package(), name].into_iter().filter(|part| !part.is_empty()).join(".");
-            let is_unique = own.iter().filter(|(_, other)| *other == name).count() == 1;
-            Service { file: file.name().to_owned(), name: name.to_owned(), title: if is_unique { name.to_owned() } else { pascal(&address) }, address }
+        let own = self.descriptors.services().filter(|service| self.sources.iter().any(|source| source == service.parent_file().name())).collect_vec();
+        let services = own.iter().map(|service| {
+            let (name, address) = (service.name().to_owned(), service.full_name().to_owned());
+            let (file, is_unique) = (service.parent_file(), own.iter().filter(|other| other.name() == name).count() == 1);
+            Service { file: file.name().strip_suffix(".proto").unwrap_or(file.name()).to_owned(), title: if is_unique { name.clone() } else { pascal(&address) }, name, address }
         });
         services.collect()
     }
@@ -62,26 +58,18 @@ impl Protos {
     pub(crate) fn modules(&self) -> io::Result<BTreeMap<Vec<String>, String>> {
         let mut config = Config::new();
         config.service_generator(tonic_prost_build::configure().build_server(false).build_transport(false).service_generator());
-        let files = self.descriptors.file.iter().map(|file| (Module::from_protobuf_package_name(file.package()), file.clone()));
+        let files = self.descriptors.file_descriptor_protos().map(|file| (Module::from_protobuf_package_name(file.package()), file.clone()));
         Ok(config.generate(files.collect())?.into_iter().map(|(module, text)| (module.parts().map(str::to_owned).collect(), text)).collect())
     }
 
-    pub(crate) fn descriptors(&self) -> Vec<u8> { Descriptors { files: self.encoded.clone() }.encode_to_vec() }
-
-    fn request(&self, parameter: String) -> Vec<u8> { Request { sources: self.sources.clone(), parameter, files: self.encoded.clone() }.encode_to_vec() }
+    fn request(&self, parameter: String) -> Vec<u8> { Request { sources: self.sources.clone(), parameter, files: self.descriptors.files().map(|file| file.encode_to_vec()).collect() }.encode_to_vec() }
 }
 
 pub(crate) struct Service {
     pub(crate) file: String,
-    pub(crate) name: String,
     pub(crate) title: String,
+    pub(crate) name: String,
     pub(crate) address: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Descriptors {
-    #[prost(bytes = "vec", repeated, tag = "1")]
-    files: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -97,7 +85,7 @@ struct Request {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Workspace<'_> {
-    pub(crate) async fn stubs(&self, project: &Path, reader: &Reader, protos: &Protos, environment: &[(&str, &str)]) -> Result<Vec<(PathBuf, String)>, ProjectError> {
+    pub(crate) async fn stubs(&self, project: &Path, reader: &Reader, protos: &Protos, environment: &[(&str, String)]) -> Result<Vec<(PathBuf, String)>, ProjectError> {
         let plugins = match reader.language {
             Language::CSharp => return compile_protos(self, project, protos, environment).await,
             Language::Python => vec![("protoc-gen-py", String::new()), ("protoc-gen-connectrpc", String::new())],

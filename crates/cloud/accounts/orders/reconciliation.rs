@@ -1,7 +1,7 @@
 use core::{mem, time::Duration};
 use std::error::Report;
 
-use futures::{FutureExt, TryStreamExt, future::OptionFuture, stream};
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
 use tokio::time::Instant;
@@ -12,7 +12,7 @@ use crate::errors::{ProviderError, Refusal, Status};
 use crate::operations::{Operation, Progress};
 use crate::orders::{Act, Awaiting, Conclusion, Dispatch, Evidence, Intent, Journal, Order, Reply, Stage, Submission};
 use crate::polling::{Deadline, PollingBackoff};
-use crate::resource::{Lookup, ObjectReference, Observation, Ownership, Resource};
+use crate::resource::{Identity, Lookup, ObjectReference, Observation, Ownership, Resource};
 use crate::supplier::Supplier;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -102,14 +102,20 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
                 Err(error) if matches!(order.reply(), Some(Reply::Refused { .. })) && error.refusal() == Some(Refusal::Foreign) => None,
                 found => found?,
             },
-            Intent::Adopt { id, .. } => match order.target() {
-                Some(identity) => Some(supplier.require(&order.reference::<T>(identity.clone(), None)).await?),
-                None => Some(supplier.read(Lookup::Id(id)).await?.ok_or_else(|| supplier.provider().refuse(id, Refusal::Absent))?),
-            },
-            Intent::Release(object) => supplier.marked(object).await?,
+            Intent::Adopt { id, immutable, .. } => {
+                let known = order.target().cloned().or_else(|| Some(Identity { id: id.to_owned(), immutable: immutable?.to_owned() }));
+                let found = match known {
+                    Some(identity) => supplier.recorded(&order.reference::<T>(identity, None)).await?,
+                    None => supplier.read(Lookup::Id(id)).await?,
+                };
+                Some(found.ok_or_else(|| supplier.provider().refuse(id, Refusal::Absent))?)
+            }
+            Intent::Release(object) if object.owner.is_some() && supplier.guarantees().ownership == Ownership::Writable =>
+                supplier.lookup(object).await?.filter(|found| supplier.conflict(object, found).is_none()),
+            Intent::Release(_) => None,
             Intent::Change { object, .. } => Some(supplier.require(object).await?),
             Intent::Remove(object) => match supplier.recorded(object).await {
-                Err(error) if order.stage != Stage::Unsent && error.refusal() == Some(Refusal::Replaced) => None,
+                Err(error) if order.stage != Stage::Unsent && matches!(error.refusal(), Some(Refusal::Replaced | Refusal::Foreign)) => None,
                 found => found?,
             },
         };
@@ -125,7 +131,7 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
         let (supplier, order) = (self.supplier, &*self.order);
         let identified = if let Some(Evidence::Object(id)) = self.evidence { Some(id) } else { None };
         let found = match order.native_id().or(identified) {
-            None => supplier.recover(request, order.id).await?,
+            None => supplier.confirm(Lookup::Owner(order.id), supplier.find_order(request, order.id).await?)?,
             Some(id) => supplier.read(Lookup::Id(id)).await?.filter(|found| found.owner.is_some() || supplier.guarantees().ownership != Ownership::Writable),
         };
         found.map(|found| supplier.verify(&order.reference::<T>(found.identity.clone(), Some(order.id)), found)).transpose()
@@ -207,9 +213,6 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
         if progress.is_some() || is_shown {
             self.hear(now);
         }
-        if progress == Some(Progress::Ending) {
-            self.order.stage = Stage::Ended;
-        }
         (self.found, self.was_seen) = (found, self.was_seen || is_shown);
         let is_over = !is_creation && !self.order.is_open() && self.order.stage != Stage::Unsent;
         match (progress, comparison.status()) {
@@ -217,7 +220,7 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
             (Some(Progress::Failed { reason }), _) if is_creation => Next::End(Conclusion::Failed(reason)),
             (Some(Progress::Awaiting(step)), _) if is_shown => Next::End(Conclusion::Awaiting(step)),
             (_, SyncStatus::Synced) => Next::End(Conclusion::Settled(self.found.take())),
-            _ if is_over => Next::End(Conclusion::Settled(self.found.take())),
+            (..) if is_over => Next::End(Conclusion::Settled(self.found.take())),
             (Some(Progress::Failed { reason }), _) => Next::End(Conclusion::Failed(reason)),
             (Some(Progress::Awaiting(step)), _) => self.unseen(Conclusion::Awaiting(step)),
             (_, SyncStatus::Progressing) if is_creation && let Some(reason) = self.found.as_ref().and_then(Observation::failure) => Next::End(Conclusion::Failed(reason.to_owned())),
@@ -248,7 +251,6 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
             _ if self.is_recent(now) && (is_unknown || !self.order.is_unanswered()) => Next::Wait(None),
             Stage::Sent(Dispatch { reply: Some(Reply::Refused { reason }), .. }) => Next::End(Conclusion::Refused(ProviderError::sdk(self.supplier.provider(), "take the order")(reason.clone()))),
             Stage::Sent(_) if !self.was_seen => {
-                self.order.expire();
                 let overdue = self.overdue();
                 self.unseen(Conclusion::Unresolved(overdue))
             }
@@ -353,6 +355,9 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
     }
 
     fn overdue(&mut self) -> ProviderError {
+        if let Stage::Sent(dispatch) = &mut self.order.stage {
+            dispatch.is_overdue = true;
+        }
         let error = self.refusal.take().or_else(|| self.reason.take()).unwrap_or_else(|| self.refuse(Refusal::State(self.pending())));
         self.report(error)
     }
@@ -361,47 +366,56 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<T: Resource> dyn Supplier<T> + '_ {
-    pub async fn order<'input>(
-        &self,
-        request: &T::Request<'input>,
-        owner: Uuid,
-        earlier: Option<Duration>,
-        changes: &[T::Change<'input>],
-        within: Duration,
-    ) -> Result<(ObjectReference, Observation<T>), ProviderError> {
-        let deadline = Deadline::with(within, self.limits().pauses);
-        let (order, found) = self.complete(Intent::Create(request), owner, earlier, "provide the object", deadline).await?;
-        let reference = order.object().cloned().ok_or_else(|| ProviderError::incomplete(self.provider(), &found.identity.id).unconfirmed())?;
-        let completion = T::completion(request);
-        let settle =
-            |_, (index, change): (usize, _)| self.settle(&reference, change, Uuid::new_v5(&owner, &index.to_be_bytes()), deadline.left()).map(|settled| settled.map_err(ProviderError::unconfirmed));
-        let found = stream::iter(completion.iter().chain(changes).enumerate().map(Ok)).try_fold(found, settle).await?;
-        Ok((reference, found))
+    pub async fn order(&self, request: &T::Request<'_>, owner: Uuid, earlier: Option<Duration>, within: Duration) -> Result<(ObjectReference, Observation<T>), ProviderError> {
+        let deadline = Deadline::after(within);
+        let (object, found) = self.acquire(Intent::Create(request), owner, earlier, within).await?;
+        let Some(change) = T::completion(request) else { return Ok((object, found)) };
+        let completed = self.change(&object, &change, Uuid::new_v5(&owner, T::KIND.as_bytes()), deadline.left()).await.map_err(ProviderError::unconfirmed)?;
+        Ok((object, completed))
     }
 
-    pub async fn settle(&self, reference: &ObjectReference, change: &T::Change<'_>, request: Uuid, within: Duration) -> Result<Observation<T>, ProviderError> {
-        let intent = Intent::Change { object: reference, change, forced: None };
-        self.complete(intent, request, None, "change the resource", Deadline::with(within, self.limits().pauses)).await.map(|(_, found)| found)
+    pub async fn adopt(&self, found: &Observation<T>, owner: Uuid, lost: Option<Uuid>, within: Duration) -> Result<(ObjectReference, Observation<T>), ProviderError> {
+        let Identity { id, immutable } = &found.identity;
+        self.acquire(Intent::Adopt { id, immutable: Some(immutable), lost }, owner, None, within).await
+    }
+
+    pub async fn change(&self, object: &ObjectReference, change: &T::Change<'_>, request: Uuid, within: Duration) -> Result<Observation<T>, ProviderError> {
+        let (_, found) = self.complete(Intent::Change { object, change, forced: None }, request, None, within).await?;
+        found.ok_or_else(|| self.provider().refuse(&object.identity.id, Refusal::Absent).unconfirmed())
+    }
+
+    pub async fn release(&self, object: &ObjectReference, within: Duration) -> Result<(), ProviderError> { self.complete(Intent::Release(object), Uuid::new_v4(), None, within).await.map(drop) }
+
+    pub async fn remove(&self, object: &ObjectReference, request: Uuid, within: Duration) -> Result<Option<Observation<T>>, ProviderError> {
+        self.complete(Intent::Remove(object), request, None, within).await.map(|(_, found)| found)
     }
 
     pub async fn reconcile<J: Journal<T>>(&self, intent: Intent<'_, '_, T>, order: &mut Order, evidence: Option<Evidence<'_>>, journal: &mut J) -> Result<Conclusion<T>, J::Error> {
         Reconciliation::new(self, intent, order, evidence, journal.time_left()).run(journal).await
     }
 
-    async fn complete(&self, intent: Intent<'_, '_, T>, id: Uuid, earlier: Option<Duration>, action: &'static str, mut deadline: Deadline) -> Result<(Order, Observation<T>), ProviderError> {
-        let mut order = intent.order(id).map_err(ProviderError::sdk(self.provider(), action))?;
+    async fn acquire(&self, intent: Intent<'_, '_, T>, owner: Uuid, earlier: Option<Duration>, within: Duration) -> Result<(ObjectReference, Observation<T>), ProviderError> {
+        let (order, found) = self.complete(intent, owner, earlier, within).await?;
+        order.object().cloned().zip(found).ok_or_else(|| ProviderError::incomplete(self.provider(), format_args!("the {} of {owner}", T::KIND)).unconfirmed())
+    }
+
+    async fn complete(&self, intent: Intent<'_, '_, T>, id: Uuid, earlier: Option<Duration>, within: Duration) -> Result<(Order, Option<Observation<T>>), ProviderError> {
+        let (action, mut deadline) = (format!("{} the {}", Act::from(&intent), T::KIND), Deadline::after(within));
+        let mut order = intent.order(id).map_err(ProviderError::sdk(self.provider(), action.clone()))?;
         if let Some(elapsed) = earlier {
             let at = Timestamp::now().checked_sub(elapsed).unwrap_or(Timestamp::MIN);
             order.stage = Stage::Sent(Dispatch { at, differences: intent.compare(self, None, id).differences, .. });
         }
-        let mut reconciliation = Reconciliation::new(self, intent, &mut order, None, deadline.left());
+        let mut reconciliation = Reconciliation::new(self, intent, &mut order, None, within);
         match reconciliation.run(&mut deadline).await {
-            Ok(Conclusion::Settled(Some(found))) => Ok((order, found)),
-            Ok(Conclusion::Settled(None)) => Err(reconciliation.refuse(Refusal::Absent)),
+            Ok(Conclusion::Settled(found)) => match reconciliation.reason.take_if(|told| matches!(told.refusal(), Some(Refusal::State(_)))) {
+                Some(told) => Err(told),
+                None => Ok((order, found)),
+            },
             Ok(Conclusion::Refused(error) | Conclusion::Unresolved(error) | Conclusion::Unread(error)) => Err(error),
             Ok(Conclusion::Failed(reason) | Conclusion::Awaiting(reason)) => {
-                let object = order.object().map(|object| format!("{} {}: ", T::KIND, object.identity.id));
-                Err(ProviderError::sdk(self.provider(), action)(format!("{}{reason}", object.unwrap_or_default())).unconfirmed())
+                let action = [Some(action.as_str()), order.native_id()].into_iter().flatten().join(" ");
+                Err(ProviderError::sdk(self.provider(), action)(reason).unconfirmed())
             }
             Err(_) => Err(reconciliation.overdue()),
         }
@@ -414,7 +428,7 @@ impl Reply {
         let awaiting = match progress {
             Progress::Awaiting(step) => Some(awaiting.filter(|told| told.step == *step).unwrap_or_else(|| Awaiting { since: now, step: step.clone() })),
             Progress::Expired if id.is_none() => return None,
-            Progress::Finished | Progress::Expired | Progress::Ending => return Some(Self::Accepted { submission: Submission { id, operation: Operation::default() }, awaiting: None }),
+            Progress::Finished | Progress::Expired => return Some(Self::Accepted { submission: Submission { id, operation: Operation::default() }, awaiting: None }),
             Progress::Pending { .. } | Progress::Failed { .. } => None,
         };
         Some(Self::Accepted { submission: Submission { id, operation }, awaiting })

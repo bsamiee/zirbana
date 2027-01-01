@@ -10,10 +10,10 @@ use http::{Method, Response, StatusCode};
 use itertools::Itertools;
 use jiff::Timestamp;
 use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, reply};
-use zirbana_object_storage::servers::{Engine, Server};
 use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
+use zirbana_object_storage::{Engine, servers::Server};
 
-use crate::{BUCKET, KEY, STORE, asked, client};
+use crate::{BUCKET, KEY, STORE, client};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,6 +34,8 @@ pub(crate) struct Contents {
     pub(crate) unread: BTreeSet<&'static str>,
     pub(crate) replaced: Option<&'static str>,
     pub(crate) writes_left: Option<usize>,
+    pub(crate) tags: &'static str,
+    pub(crate) is_held: bool,
 }
 
 impl Contents {
@@ -153,11 +155,12 @@ impl Contents {
                 Ok(found(format!("<ListPartsResult><IsTruncated>false</IsTruncated>{part}</ListPartsResult>")))
             }
             ("DELETE", None) => self.delete(key, request.headers().get(IF_MATCH).and_then(|etag| etag.to_str().ok())).map(|()| reply(StatusCode::NO_CONTENT, "")),
-            (_, None) if asked(request, "tagging").is_some() => Ok(found("<Tagging><TagSet/></Tagging>")),
+            (_, None) if asked(request, "tagging").is_some() => Ok(found(format!("<Tagging><TagSet>{}</TagSet></Tagging>", self.tags))),
             (method, None) => {
                 self.objects.extend((method == "PUT").then(|| (key.to_owned(), "uploaded")));
                 let etag = self.objects.get(key).ok_or(Self::ABSENT)?;
                 let answer = Response::builder().header(CONTENT_LENGTH, 0).header(ETAG, format!("\"{etag}\"")).header(LAST_MODIFIED, "Sun, 06 Nov 1994 08:49:37 GMT").header("x-amz-version-id", "v1");
+                let answer = answer.header("x-amz-object-lock-legal-hold", if self.is_held { "ON" } else { "OFF" });
                 answer.body(Bytes::new()).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"))
             }
         }
@@ -200,5 +203,8 @@ impl Cloud for Store {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn found(body: impl Into<Bytes>) -> Reply { reply(StatusCode::OK, body) }
+fn asked<'request>(request: &'request Request<Bytes>, name: &str) -> Option<&'request str> {
+    request.uri().query()?.split('&').find_map(|pair| pair.strip_prefix(name)).map(|value| value.trim_start_matches('='))
+}
 fn text(request: &Request<Bytes>) -> &str { str::from_utf8(request.body()).unwrap_or_default() }
 fn element<'xml>(xml: &'xml str, name: &str) -> Option<&'xml str> { xml.split_once(&format!("<{name}>")).and_then(|(_, rest)| rest.split_once("</")).map(|(text, _)| text) }

@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Seek};
 use std::sync::Arc;
 
+use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use serde::Serialize;
@@ -12,6 +13,7 @@ use tempfile::NamedTempFile;
 use tokio::{sync::Semaphore, task::spawn_blocking, time::Instant};
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Status};
+use zirbana_object_storage::transfers::Uploaded;
 
 use crate::archives::{Archive, ArchiveId, Capture, Expiry, Listing, Selection, Subject, Unread};
 use crate::errors::{Problem, RepositoryError};
@@ -19,25 +21,24 @@ use crate::journal::Journal;
 use crate::keys::{Entry, Item, Keys};
 use crate::rehearsal::{Download, elapsed};
 use crate::retention::ABANDONED;
-use crate::stores::{Backend, Hold, ObjectVersion, Store, Upload, Versions, is_occupied, occupied};
+use crate::stores::{Backend, Hold, ObjectVersion, Store, Upload, Versions};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Repository {
     pub(crate) store: Arc<dyn Backend>,
-    pub(crate) concurrency: NonZero<usize>,
     pub(crate) keys: Keys,
     reads: Arc<Semaphore>,
 }
 
 impl Repository {
     pub fn new(Store(store): Store, prefix: &str) -> Self {
-        const CONCURRENCY: NonZero<usize> = NonZero::new(8).unwrap();
-        Self { store, concurrency: CONCURRENCY, keys: Keys::new(prefix), reads: Arc::new(Semaphore::new(CONCURRENCY.get())) }
+        const READS: usize = 8;
+        Self { store, keys: Keys::new(prefix), reads: Arc::new(Semaphore::new(READS)) }
     }
 
-    pub fn with_concurrency(self, concurrency: NonZero<usize>) -> Self { Self { concurrency, reads: Arc::new(Semaphore::new(concurrency.get())), ..self } }
+    pub fn with_concurrency(self, concurrency: NonZero<usize>) -> Self { Self { reads: Arc::new(Semaphore::new(concurrency.get())), ..self } }
 
     pub fn key(&self, subject: &Subject, id: Uuid) -> String { self.keys.address(subject, &id) }
 
@@ -69,14 +70,14 @@ impl Repository {
     }
 
     pub(crate) async fn describe(&self, archives: impl IntoIterator<Item = (Subject, ArchiveId)>) -> Result<Listing, RepositoryError> {
-        let reading = stream::iter(archives).map(async |(subject, id)| {
+        let reading = archives.into_iter().map(async |(subject, id)| {
             let _permit = self.reads.acquire().await;
             match self.read(&subject, &id).await {
                 Err(RepositoryError::Unread(unread)) => Ok(Some(Err(*unread))),
                 answer => answer.map(|archive| archive.map(Ok)),
             }
         });
-        Ok(reading.buffered(self.concurrency.get()).try_filter_map(async |object| Ok::<_, RepositoryError>(object)).try_collect::<Vec<_>>().await?.into_iter().collect())
+        join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
     }
 
     pub(crate) async fn read(&self, subject: &Subject, id: &ArchiveId) -> Result<Option<Archive>, RepositoryError> {
@@ -112,14 +113,15 @@ impl Repository {
         let archive = Archive { subject: subject.clone(), id: id.into(), captured, expiry, bytes, sha256, hold: retain_until.map(Hold::Until), description };
 
         let created = if stored.archives.contains_key(&id) {
-            Err(occupied(self.store.provider()))
+            Ok(Uploaded::PreconditionFailed)
         } else {
-            self.store.create(&self.key(subject, id), Upload { file, bytes, content_type, record: Some(archive.record()?), retain_until }).await
+            self.store.create_once(&self.key(subject, id), Upload { file, content_type, record: Some(archive.record()?), retain_until }).await
         };
         let saved = match created {
-            Ok(version) => Archive { id: ArchiveId { uuid: id, version }, ..archive },
-            Err(failure) if failure.is_rejected() && !is_occupied(&failure) => return Err(failure.into()),
-            Err(failure) => self.adopt(archive, failure).await?,
+            Ok(Uploaded::Stored { version }) => Archive { id: ArchiveId { uuid: id, version }, ..archive },
+            Ok(Uploaded::PreconditionFailed) => self.adopt(archive, None).await?,
+            Err(failure) if failure.is_rejected() => return Err(failure.into()),
+            Err(failure) => self.adopt(archive, Some(failure)).await?,
         };
         let journal = self.journal(subject).await?;
         journal.require_present(&saved.id)?;
@@ -141,12 +143,9 @@ impl Repository {
         }
     }
 
-    async fn adopt(&self, archive: Archive, failure: ProviderError) -> Result<Archive, RepositoryError> {
-        let stored = match self.read(&archive.subject, &archive.id).await {
-            Ok(Some(stored)) => stored,
-            Err(unread) if failure.is_rejected() => return Err(unread),
-            Ok(None) | Err(_) => return Err(failure.into()),
-        };
+    async fn adopt(&self, archive: Archive, unconfirmed: Option<ProviderError>) -> Result<Archive, RepositoryError> {
+        let found = self.read(&archive.subject, &archive.id).await.and_then(|stored| stored.ok_or_else(|| Problem::Missing.of(&archive.subject, archive.id.uuid)));
+        let stored = found.map_err(|unread| unconfirmed.map_or(unread, RepositoryError::from))?;
         let expected = Archive { id: stored.id.clone(), ..archive };
         stored.is_same_copy(&expected).ok_or_else(|| Problem::Conflict.of(&expected.subject, expected.id.uuid))?;
         drop(self.download(&stored, NamedTempFile::new()?).await?);
@@ -191,11 +190,7 @@ impl Repository {
 
     pub(crate) async fn write(&self, subject: &Subject, entry: &Entry) -> Result<(), RepositoryError> {
         let empty = NamedTempFile::new()?;
-        let upload = Upload { file: empty.path(), bytes: 0, content_type: "application/octet-stream", record: None, retain_until: None };
-        match self.store.create(&self.keys.address(subject, entry), upload).await {
-            Err(refusal) if !is_occupied(&refusal) => Err(refusal.into()),
-            Ok(_) | Err(_) => Ok(()),
-        }
+        Ok(self.store.create_once(&self.keys.address(subject, entry), Upload { file: empty.path(), .. }).await.map(drop)?)
     }
 
     pub(crate) async fn erase(&self, subject: &Subject, entries: &[Entry]) -> Result<(), ProviderError> {

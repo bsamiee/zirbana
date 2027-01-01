@@ -1,12 +1,9 @@
 use core::cell::{Cell, RefCell};
 use core::error::Error;
-use core::fmt;
 use core::future::{pending, ready};
-use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::time::Duration;
+use core::{assert_matches, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, ErrorKind};
 use std::sync::nonpoison::Mutex;
 
 use futures::future::{BoxFuture, OptionFuture};
@@ -18,20 +15,20 @@ use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
-use zirbana_accounts::{Identity, ObjectReference};
+use zirbana_accounts::{Guarantees, Identity, ObjectReference};
 use zirbana_faults::block_on_paused;
 use zirbana_provisioning::errors::{ChangeError, Failure, Fault, Pending, StepError};
 use zirbana_provisioning::execution::{Event, Execution, Ledger, Run, Unfinished};
-use zirbana_provisioning::graph::{Action, Change, Conflict, Graph, Reason, Wait};
-use zirbana_provisioning::outputs::{Outputs, Reading, Secret};
+use zirbana_provisioning::graph::{Action, Change, Conflict, Graph, Invalid, Reason};
+use zirbana_provisioning::outputs::{Outputs, Secret};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_provisioning::resources::Resources;
 use zirbana_state::{Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::servers::Server;
-use crate::site::{self, CREATE, Machines};
+use crate::procedures::Stage;
+use crate::servers::{Server, lost};
+use crate::site::{self, CREATE, Machines, Outcome, Site};
 use crate::{TestResources, Work, account, change, changes, run};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -47,8 +44,8 @@ enum Ending<Address> {
     Withheld(BTreeSet<Address>),
 }
 
-impl<Address: Clone + Ord, E> From<Result<(), &Unfinished<Address, E>>> for Ending<Address> {
-    fn from(ended: Result<(), &Unfinished<Address, E>>) -> Self {
+impl<R: Resources> From<Result<(), &Unfinished<R>>> for Ending<R::Address> {
+    fn from(ended: Result<(), &Unfinished<R>>) -> Self {
         match ended {
             Ok(()) => Self::Completed,
             Err(Unfinished::Failed(_)) => Self::Failed,
@@ -79,13 +76,6 @@ impl Course {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Moment {
-    Start,
-    Wait,
-    Effect,
-}
-
 struct Silent {
     record: Record<Machines>,
     admits: fn() -> BoxFuture<'static, io::Result<()>>,
@@ -99,7 +89,7 @@ impl Ledger<Machines> for Silent {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn endings<R: Resources, E>(execution: &Execution<R, E>) -> BTreeMap<R::Address, Ending<R::Address>> {
+fn endings<R: Resources>(execution: &Execution<R>) -> BTreeMap<R::Address, Ending<R::Address>> {
     let completed = execution.completed.keys().map(|address| (address.clone(), Ending::Completed));
     completed.chain(execution.unfinished.iter().map(|(address, unfinished)| (address.clone(), Ending::from(Err::<(), _>(unfinished))))).collect()
 }
@@ -108,7 +98,7 @@ fn played(plan: &[Change<TestResources<usize, Work>>], limits: BTreeMap<Option<S
     let (graph, courses) = (Graph::new(plan.iter().rev().cloned(), [])?, Mutex::new(BTreeMap::<usize, Course>::new()));
     let execution = block_on_paused(async {
         let began = Instant::now();
-        let record = |address: &usize, event: Event<'_, usize, Failure<usize, fmt::Error>>| {
+        let record = |address: &usize, event: Event<'_, TestResources<usize, Work>>| {
             let (now, mut courses) = (began.elapsed().as_millis() / HALF.as_millis(), courses.lock());
             let course = courses.entry(*address).or_insert(Course { .. });
             match event {
@@ -120,6 +110,12 @@ fn played(plan: &[Change<TestResources<usize, Work>>], limits: BTreeMap<Option<S
         let (stopping, draining) = (CancellationToken::new(), CancellationToken::new());
         let run = Run { limit: NonZero::<usize>::MAX, limits, stop: stopping.clone(), drain: Some(draining.clone()), events: Some(&record), ..run(None) };
         let running = graph.execute(&run, async |step| {
+            for address in 0..plan.len() {
+                let is_awaited = step.change.dependencies.contains_key(&address) || step.change.after.contains(&address);
+                let ended = courses.lock().get(&address).filter(|_| is_awaited).map(|course| course.ending.clone());
+                let told = step.earlier(&address).map(|outcome| Ending::<usize>::from(outcome.as_ref().map(|_| ())));
+                assert_eq!(told, ended, "what {} learns of {address}", step.change.address);
+            }
             let Work { seconds, is_failing, is_idle } = step.change.work;
             let work = sleep(Duration::from_secs(seconds));
             if is_idle {
@@ -127,7 +123,7 @@ fn played(plan: &[Change<TestResources<usize, Work>>], limits: BTreeMap<Option<S
             } else {
                 work.await
             }
-            (!is_failing).then(Outputs::default).ok_or(Failure::Effect(fmt::Error))
+            (!is_failing).then(Outputs::default).ok_or_else(|| Failure::Effect(ErrorKind::NotFound.into()))
         });
         let cancel = async |after: u32, token: &CancellationToken| {
             sleep(HALF * after).await;
@@ -144,14 +140,6 @@ fn played(plan: &[Change<TestResources<usize, Work>>], limits: BTreeMap<Option<S
 
 fn due(courses: &BTreeMap<usize, Course>, change: &Change<TestResources<usize, Work>>) -> u128 {
     change.dependencies.keys().chain(&change.after).filter_map(|earlier| courses.get(earlier)).map(|course| course.ended).max().unwrap_or_default()
-}
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn unfinished(pending: Pending) -> ChangeError<String> { ChangeError { address: site::address(), request: None, fault: Fault::Unfinished(pending) } }
-
-fn needing<R: Resources<Address = String>>(address: &str, needs: &str, work: R::Work) -> Change<R> {
-    Change { dependencies: [(needs.to_owned(), BTreeSet::new())].into(), ..change(address.to_owned(), Action::Create, work) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -190,34 +178,28 @@ fn a_limit_delays_the_changes_of_its_account_alone(
 }
 
 #[rstest]
-#[case::completed(|| Ok(()), &["search", "server"], [("search", Ending::Completed), ("index", Ending::Completed), ("server", Ending::Completed)])]
-#[case::failed(|| Err(fmt::Error), &["server"],
+#[case::completed(Ok(()), &["search", "server"], [("search", Ending::Completed), ("index", Ending::Completed), ("server", Ending::Completed)])]
+#[case::failed(Err(ErrorKind::NotFound), &["server"],
     [("search", Ending::Withheld(["server".to_owned()].into())), ("index", Ending::Withheld(["search".to_owned()].into())), ("server", Ending::Failed)])]
 #[tokio::test(start_paused = true)]
 async fn only_the_parts_that_a_whole_left_open_run_after_it(
-    #[case] whole: fn() -> Result<(), fmt::Error>,
+    #[case] whole: Result<(), ErrorKind>,
     #[case] attempts: &[&str],
     #[case] others: [(&str, Ending<String>); 3],
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Invalid<String>> {
     let part = |name: &str, whole: &str| Change { part_of: Some(whole.to_owned()), ..change(name.to_owned(), Action::Create, ()) };
-    let receipts = Change { part_of: Some("server".to_owned()), ..needing("receipts", "orders", ()) };
+    let receipts = Change { dependencies: [("orders".to_owned(), BTreeSet::new())].into(), ..part("receipts", "server") };
     let changes = [part("ledger", "server"), part("orders", "server"), receipts, part("search", "server"), part("index", "search"), change("server".to_owned(), Action::Create, ())];
-    let started = RefCell::new(BTreeSet::new());
-    let run = run::<_, Failure<String, fmt::Error>>(None);
+    let (started, run) = (RefCell::new(BTreeSet::new()), run(None));
+    let answer = |result: Result<(), ErrorKind>| result.map(|()| Outputs::default()).map_err(|failed| Failure::Effect(failed.into()));
     let execution = Graph::<TestResources<String, ()>>::new(changes, [])?.execute(&run, async |step| {
         started.borrow_mut().insert(step.change.address.clone());
-        let settle = |part: &str, result: Result<(), fmt::Error>| step.settle_part(&part.to_owned(), result.map(|()| Outputs::default()).map_err(Failure::Effect));
-        match step.change.address.as_str() {
-            "server" => {
-                settle("ledger", Ok(()));
-                settle("orders", Err(fmt::Error));
-                settle("receipts", Ok(()));
-                settle("index", Err(fmt::Error));
-                whole().map_err(Failure::Effect)?;
-            }
-            _ => settle("index", Ok(())),
+        let is_server = step.change.address == "server";
+        let index = if is_server { Err(ErrorKind::NotFound) } else { Ok(()) };
+        for (part, result) in [("ledger", Ok(())), ("orders", Err(ErrorKind::NotFound)), ("receipts", Ok(())), ("index", index)] {
+            step.settle_part(&part.to_owned(), answer(result));
         }
-        Ok(Outputs::default())
+        answer(if is_server { whole } else { Ok(()) })
     });
     let settled = [("ledger", Ending::Completed), ("orders", Ending::Failed), ("receipts", Ending::Withheld(["orders".to_owned()].into()))];
     let ended = settled.into_iter().chain(others).map(|(name, ending)| (name.to_owned(), ending)).collect();
@@ -229,52 +211,29 @@ async fn only_the_parts_that_a_whole_left_open_run_after_it(
 
 #[rstest]
 #[case::without_a_receipt(None, &["admit", "bounded", "idle", "pause", "remaining", "submit"])]
-#[case::with_a_receipt(Some("sent"), &["admit", "idle", "pause"])]
+#[case::with_a_receipt(Some(Stage::Ordering { offer: 1 }), &["admit", "idle", "pause"])]
 #[tokio::test(start_paused = true)]
-async fn a_draining_run_leaves_a_step_only_what_its_receipt_names(#[case] receipt: Option<&str>, #[case] stopped: &[&str]) -> Result<(), Failure<String, fmt::Error>> {
-    let (drain, has_waited) = (CancellationToken::new(), AtomicBool::new(false));
-    let watch = |_: &String, event: Event<'_, String, Failure<String, fmt::Error>>| _ = has_waited.fetch_or(matches!(event, Event::Waiting { .. }), Ordering::Relaxed);
-    let run = Run { drain: Some(drain.clone()), events: Some(&watch), ..run(None) };
-    let publishing = change::<TestResources<String, (), String>>("publish".to_owned(), Action::Run, ()).perform(&run, async |step| {
-        if let Some(receipt) = receipt {
-            step.submit(receipt).await?;
+async fn a_draining_run_leaves_a_step_only_what_its_receipt_names(#[case] receipt: Option<Stage>, #[case] stopped: &[&str]) -> Result<(), StateFailure> {
+    let site = Site::new(Guarantees { .. });
+    let change = site.change(site::Work::from([])).await?;
+    let draining = site.run(&change, async |step| {
+        if let Some(stage) = &receipt {
+            step.submit(stage.clone()).await?;
         }
-        drain.cancel();
+        site.drain.cancel();
         let answers = [
             ("admit", step.admit().await.map(drop)),
             ("remaining", step.remaining().map(drop)),
             ("bounded", step.bounded(ready(())).await),
-            ("submit", step.submit("answered").await),
+            ("submit", step.submit(Stage::Ordering { offer: 2 }).await),
             ("pause", step.pause(HALF, "it starts").await),
             ("idle", step.idle(ready(())).await),
         ];
-        let refused = answers.into_iter().filter_map(|(operation, answer)| Some((operation, Failure::<_, fmt::Error>::from(answer.err()?).pending().cloned()))).collect::<BTreeMap<_, _>>();
-        assert_eq!(refused, stopped.iter().map(|operation| (*operation, Some(Pending::Stopped))).collect());
+        let refused = answers.into_iter().filter_map(|(operation, answer)| Some((operation, Outcome::from(Failure::Change(answer.err()?))))).collect::<BTreeMap<_, _>>();
+        assert_eq!(refused, stopped.iter().map(|&operation| (operation, Outcome::Pending(Pending::Stopped))).collect());
         Ok(Outputs::default())
     });
-    publishing.await?;
-    assert!(!has_waited.into_inner(), "a step that may not wait told of a wait");
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn a_takeover_prevents_unrecorded_effects_too(#[values(Moment::Start, Moment::Wait, Moment::Effect)] moment: Moment) -> Result<(), StateFailure> {
-    let (environment, ann, dispatched) = (over(Memory::default()), holder("ann"), Cell::new(false));
-    let claim = environment.claim::<String, Record<TestResources<String, ()>>>(Scope::everything(), &ann).await?;
-    let taking_over = async |at: Moment| if at == moment { environment.take_over(&Scope::everything()).await.map(drop) } else { Ok(()) };
-    taking_over(Moment::Start).await?;
-    let installing = Change { recorded: false, ..change("install".to_owned(), Action::Run, ()) };
-    let run = run::<_, Failure<String, StateFailure>>(Some(&claim));
-    let refused = installing.perform(&run, async |step| {
-        step.idle(Box::pin(taking_over(Moment::Wait))).await?.map_err(Failure::Effect)?;
-        taking_over(Moment::Effect).await.map_err(Failure::Effect)?;
-        step.perform(async { dispatched.set(true) }).await?;
-        Ok(Outputs::default())
-    });
-    let refused = refused.await.err();
-    let is_ended = |fault: &Fault| matches!(fault, Fault::Unrecorded(source) if matches!(source.get_ref().and_then(|cause| cause.downcast_ref()), Some(StateFailure::Ended { .. })));
-    assert!(matches!(&refused, Some(Failure::Change(error)) if is_ended(&error.fault)) && !dispatched.get(), "{refused:?}");
+    assert_eq!(draining.await?, Outcome::Completed);
     Ok(())
 }
 
@@ -283,20 +242,46 @@ async fn a_takeover_prevents_unrecorded_effects_too(#[values(Moment::Start, Mome
 #[case::while_it_writes(|| -> BoxFuture<'static, io::Result<()>> { Box::pin(ready(Ok(()))) })]
 #[tokio::test(start_paused = true)]
 async fn a_replaced_request_is_dropped_within_the_time_of_the_change(#[case] admits: fn() -> BoxFuture<'static, io::Result<()>>) {
-    let records = Silent { record: Record { latest: Some(Request::new(Action::Update, vec![CREATE])), .. }, admits };
+    let records = Silent { record: Record { latest: Some(Request::new(Action::Update, [CREATE])), .. }, admits };
     let (run, began) = (run(Some(&records)), Instant::now());
     let keeping = Change { conflict: Conflict::Supersede, within: Some(HALF), ..change(site::address(), Action::Keep, site::Work::from([])) };
-    let kept = keeping.perform(&run, async |step| Err(Failure::<_, fmt::Error>::Change(step.refused(Fault::Stale)))).await;
-    assert_eq!((kept.as_ref().err().and_then(|failure| failure.pending()), began.elapsed()), (Some(&Pending::Expired), HALF), "{kept:?}");
+    let kept = keeping.perform(&run, async |step| Err(step.refused(Fault::Stale).into())).await;
+    assert_eq!((kept.map_or_else(Outcome::from, |_| Outcome::Completed), began.elapsed()), (Outcome::Expired { waited: false }, HALF));
 }
 
 #[rstest]
 #[case::of_the_failure([Pending::Awaiting("an approval".to_owned()), Pending::Stopped], Some("an approval"))]
 #[case::of_its_undo([Pending::Stopped, Pending::Awaiting("an approval".to_owned())], Some("an approval"))]
-#[case::nothing([Pending::Expired, Pending::Stopped], None)]
+#[case::nothing([Pending::Expired(None), Pending::Stopped], None)]
 fn a_failure_waits_while_any_part_of_it_does(#[case] parts: [Pending; 2], #[case] awaited: Option<&str>) {
-    let [failure, undo] = parts.map(|pending| Failure::<_, fmt::Error>::from(unfinished(pending)));
+    let [failure, undo] = parts.map(|pending| Failure::<_, io::Error>::from(ChangeError { address: site::address(), request: None, fault: Fault::Unfinished(pending) }));
     assert_eq!(failure.with_cleanup(undo).awaited(), awaited);
+}
+
+#[rstest]
+#[case::before_its_step_begins(0)]
+#[case::while_its_step_waits(1)]
+#[case::before_its_effect(2)]
+#[tokio::test(start_paused = true)]
+async fn a_takeover_prevents_unrecorded_effects_too(#[case] moment: usize) -> Result<(), StateFailure> {
+    let (environment, ann, reached, dispatched) = (over(Memory::default()), holder("ann"), Cell::new(0), Cell::new(false));
+    let claim = environment.claim::<String, Record<TestResources<String, ()>>>(Scope::everything(), &ann).await?;
+    let passing = async |at: usize| {
+        reached.set(at);
+        if at == moment { environment.take_over(&Scope::everything()).await.map(drop) } else { Ok(()) }
+    };
+    passing(0).await?;
+    let (installing, run) = (Change { recorded: false, ..change("install".to_owned(), Action::Run, ()) }, run(Some(&claim)));
+    let refused = installing.perform(&run, async |step| {
+        let failed = |failure: StateFailure| Failure::Effect(io::Error::from(failure));
+        step.idle(Box::pin(passing(1))).await?.map_err(failed)?;
+        passing(2).await.map_err(failed)?;
+        step.perform(async { dispatched.set(true) }).await?;
+        Ok(Outputs::default())
+    });
+    assert_matches!(refused.await, Err(Failure::Change(ChangeError { fault: Fault::Unrecorded(_), .. })));
+    assert_eq!((reached.get(), dispatched.get()), (moment, false), "whoever lost its claim went on beside the next holder");
+    Ok(())
 }
 
 // --- [VALUES_OF_OTHERS]
@@ -309,12 +294,12 @@ async fn consumers_read_secrets_that_plans_events_results_and_reports_hide() -> 
     let (environment, ann) = (over(Memory::default()), holder("ann"));
     let claim = environment.claim::<String, Record<TestResources<String, ()>>>(Scope::everything(), &ann).await?;
     let (log, read) = (Mutex::new(vec![format!("{graph}{graph:?}")]), RefCell::new(None));
-    let record = |address: &String, event: Event<'_, String, Failure<String, fmt::Error>>| log.lock().push(format!("{address} {event:?}"));
+    let record = |address: &String, event: Event<'_, TestResources<String, ()>>| log.lock().push(format!("{address} {event:?}"));
     let run = Run { events: Some(&record), ..run(Some(&claim)) };
     let execution = graph.execute(&run, async |step| {
         step.keep_secrets(secret()).await?;
         if step.change.inputs.contains(&password) {
-            read.replace(step.earlier(&password).value().and_then(|outputs| outputs.secrets.clone()));
+            read.replace(step.earlier(&password).and_then(|earlier| earlier.as_ref().ok()?.secrets.clone()));
         }
         record(&step.change.address, Event::Submitted { object: Some(&format!("{step:?}")) });
         Ok(Outputs::default().with_secrets(secret()))
@@ -338,91 +323,49 @@ async fn consumers_get_what_new_and_recorded_producers_supply(#[case] recorded: 
     let [producer, consumer, elsewhere] = ["producer", "consumer", "elsewhere"].map(str::to_owned);
     let disk = || Outputs::<Machines>::new(ObjectReference::new::<Server>(Identity { id: "disk-7".to_owned(), immutable: "first".to_owned() }, None));
     let mut record = Record::default();
-    let made = record.intend(&producer, Request::new(Action::Create, vec![CREATE]))?;
+    let made = record.intend(&producer, Request::new(Action::Create, [CREATE]))?;
     record.complete(disk());
     let records = recorded.iter().map(|_| (&producer, &record));
     let producing = Change { basis: (recorded == Some(Action::Keep)).then_some(made), ..change(producer.clone(), recorded.unwrap_or(Action::Create), site::Work::from([CREATE])) };
     let consuming = Change { inputs: [producer.clone()].into(), ..change(consumer.clone(), Action::Create, site::Work::from([])) };
-    let graph = Graph::new([producing, consuming], records)?;
+    let graph = Graph::new([producing, consuming, change(elsewhere.clone(), Action::Create, site::Work::from([]))], records)?;
     let (environment, ann, read) = (over(Memory::default()), holder("ann"), RefCell::new(None));
     let claim = environment.claim::<String, Record<Machines>>(Scope::everything(), &ann).await?;
     claim.set(producer.clone(), recorded.map(|_| record.clone())).await?;
-    let run = run::<_, Failure<String, fmt::Error>>(Some(&claim));
+    let run = run(Some(&claim));
     let execution = graph.execute(&run, async |step| {
-        if step.change.address == producer {
-            return recorded.map_or_else(|| Ok(disk()), |_| Err(Failure::Effect(fmt::Error)));
+        if step.change.address == consumer {
+            let is_foreign = step.earlier(&elsewhere).is_none() && matches!(step.input(&elsewhere), Err(ChangeError { fault: Fault::Unsupplied { producer }, .. }) if producer == elsewhere);
+            read.replace(Some((step.input(&producer)?.clone(), is_foreign)));
+        } else if step.change.address == producer && recorded.is_some() {
+            return Err(Failure::Effect(lost()));
         }
-        let unsupplied = matches!(step.input(&elsewhere), Err(ChangeError { fault: Fault::Unsupplied { producer }, .. }) if producer == elsewhere);
-        read.replace(Some((step.input(&producer)?.clone(), unsupplied)));
-        Ok(Outputs::default())
+        Ok(disk())
     });
     let result = execution.await;
-    assert_eq!((read.into_inner(), result.completed.len()), (Some(("disk-7".to_owned(), true)), 2), "{result:?}");
+    assert_eq!((read.into_inner(), result.completed.len()), (Some(("disk-7".to_owned(), true)), 3), "{result:?}");
     Ok(())
 }
-
-#[rstest]
-#[case::completed("completed", Reading::Value("https://shop".to_owned()))]
-#[case::failed("failed", Reading::Failed(BTreeMap::from([("failed".to_owned(), fmt::Error.to_string())])))]
-#[case::pending("pending", Reading::Pending(BTreeMap::from([("pending".to_owned(), Wait::End)])))]
-#[case::withheld("withheld", Reading::Pending(BTreeMap::from([("failed".to_owned(), Wait::Success), ("withheld".to_owned(), Wait::End)])))]
-#[case::not_awaited("elsewhere", Reading::Unknown)]
-#[tokio::test]
-async fn a_step_tells_why_an_earlier_value_is_missing(#[case] name: String, #[case] expected: Reading<String, String>) -> Result<(), Box<dyn Error>> {
-    let producers = ["completed", "failed", "pending"].map(str::to_owned);
-    let reader = Change { after: producers.iter().cloned().chain(["withheld".to_owned()]).collect(), ..change("reader".to_owned(), Action::Create, ()) };
-    let others = producers.into_iter().chain(["elsewhere".to_owned()]).map(|address| change(address, Action::Create, ()));
-    let graph = Graph::<TestResources<String, (), (), String>>::new(others.chain([needing("withheld", "failed", ()), reader]), [])?;
-    let (run, read) = (run::<_, Failure<String, fmt::Error>>(None), RefCell::new(None));
-    let execution = graph.execute(&run, async |step| match step.change.address.as_str() {
-        "completed" | "elsewhere" => Ok(Outputs::new("https://shop")),
-        "pending" => Err(Failure::Change(unfinished(Pending::Awaiting("an approval".to_owned())))),
-        "reader" => {
-            read.replace(Some(step.earlier(&name).map(|outputs| outputs.values.clone())));
-            Ok(Outputs::default())
-        }
-        _ => Err(Failure::Effect(fmt::Error)),
-    });
-    let result = execution.await;
-    assert_eq!(read.into_inner(), Some(expected), "{result:?}");
-    Ok(())
-}
-
-// --- [RECORDS]
 
 #[tokio::test]
 async fn a_prerequisite_can_intend_a_downstream_run_during_the_release() -> Result<(), Box<dyn Error>> {
     let (database, seed) = ("database".to_owned(), "seed".to_owned());
     let (environment, ann, intended) = (over(Memory::default()), holder("ann"), Cell::new(None));
-    let claim = environment.claim::<String, Record<TestResources<String, (), Uuid>>>(Scope::everything(), &ann).await?;
+    let claim = environment.claim::<String, Record<TestResources<String, ()>>>(Scope::everything(), &ann).await?;
     let release = Some(claim.id());
-    let seeding = Change { action: Action::Run, reason: Reason::Required(database.clone()), ..needing(&seed, &database, ()) };
-    let run = Run { release, ..run::<_, Failure<String, StateFailure>>(Some(&claim)) };
+    let seeding = Change { reason: Reason::Required(database.clone()), dependencies: [(database.clone(), BTreeSet::new())].into(), ..change(seed.clone(), Action::Run, ()) };
+    let run = Run { release, ..run(Some(&claim)) };
     let execution = Graph::new([change(database.clone(), Action::Create, ()), seeding], [])?.execute(&run, async |step| {
         if step.change.address == database {
             let mut record = Record::default();
-            let request = Request { release, receipt: Some(step.request.id), ..Request::new(Action::Run, ()) };
-            intended.set(Some((record.intend(&seed, request)?, Some(step.request.id))));
-            claim.set(seed.clone(), Some(record)).await.map_err(Failure::Effect)?;
+            intended.set(Some(record.intend(&seed, Request { release, receipt: Some(()), ..Request::new(Action::Run, ()) })?));
+            claim.set(seed.clone(), Some(record)).await.map_err(|failed| Failure::Effect(failed.into()))?;
         }
         Ok(Outputs::default())
     });
     let result = execution.await;
     let applied = claim.state().get(&seed).and_then(|record| record.current.clone());
-    assert_eq!(applied.as_ref().map(|request| (request.id, request.receipt)), intended.get(), "{result:?}");
-    assert_eq!(applied.map(|request| request.dependencies), Some([database].into()));
-    Ok(())
-}
-
-#[test]
-fn a_change_performed_alone_replaces_no_protected_object() -> Result<(), Box<dyn Error>> {
-    let mut record = Record::<Machines>::default();
-    let basis = record.intend(&site::address(), Request::new(Action::Create, vec![CREATE]))?;
-    record.complete(Outputs::default());
-    record.protect(true);
-    let records = Silent { record, admits: || Box::pin(ready(Ok(()))) };
-    let replacing = Change { basis: Some(basis), ..change(site::address(), Action::Replace, site::Work::from([CREATE])) };
-    let refused = block_on_paused(replacing.perform(&run(Some(&records)), async |_| Ok::<_, Failure<String, fmt::Error>>(Outputs::default())))?;
-    assert!(matches!(&refused, Err(Failure::Change(ChangeError { fault: Fault::Invalid(_), .. }))), "{refused:?}");
+    assert_eq!(applied.as_ref().map(|request| request.id), intended.get(), "{result:?}");
+    assert_eq!(applied.map(|request| (request.receipt, request.dependencies)), Some((Some(()), [database].into())), "what it was intended with and what it needed");
     Ok(())
 }

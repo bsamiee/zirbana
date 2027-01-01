@@ -16,11 +16,7 @@ pub struct Answer {
 
 impl fmt::Debug for Answer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Answer")
-            .field("status", &self.status)
-            .field("body", &String::from_utf8_lossy(&self.body))
-            .finish_non_exhaustive()
+        formatter.debug_struct("Answer").field("status", &self.status).field("body", &String::from_utf8_lossy(&self.body)).finish_non_exhaustive()
     }
 }
 
@@ -34,18 +30,13 @@ pub struct Event<T> {
 #[derive(Debug)]
 pub enum CallError<Failure = !> {
     Documented(StatusCode, Failure),
-    Unexpected {
-        answer: Box<Answer>,
-        source: Option<Cause>,
-    },
+    Unexpected { answer: Box<Answer>, source: Option<Cause> },
     Request(Cause),
     Transport(reqwest::Error),
 }
 
 impl<Failure> From<Cause> for CallError<Failure> {
-    fn from(cause: Cause) -> Self {
-        Self::Request(cause)
-    }
+    fn from(cause: Cause) -> Self { Self::Request(cause) }
 }
 
 impl<Failure: fmt::Debug> fmt::Display for CallError<Failure> {

@@ -33,57 +33,6 @@ public sealed class Admission : Choice
     public static implicit operator Admission(string value) => new((object)value);
 }
 
-/// <summary>Transport used to send alert notifications.</summary>
-public sealed class AlertTransport : Choice
-{
-    private AlertTransport(object value) : base(value) { }
-
-    public static implicit operator AlertTransport(AlertWebhook value) => new((object)value);
-
-    public static implicit operator AlertTransport(AlertSlack value) => new((object)value);
-
-    public static implicit operator AlertTransport(AlertPagerDuty value) => new((object)value);
-
-    public static implicit operator AlertTransport(AlertMail value) => new((object)value);
-}
-
-/// <summary>Description of what a process answers.</summary>
-public sealed class Api : Choice
-{
-    private Api(object value) : base(value) { }
-
-    public static implicit operator Api(Openapi value) => new((object)value);
-
-    public static implicit operator Api(Grpc value) => new((object)value);
-}
-
-public sealed class AppResourcesValue : Choice
-{
-    private AppResourcesValue(object value) : base(value) { }
-
-    public static implicit operator AppResourcesValue(Request value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Postgres value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Bucket value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Cache value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Kv value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Stream value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Queue value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Receive value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(Identity value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(App value) => new((object)value);
-
-    public static implicit operator AppResourcesValue(ProcessHandle value) => new((object)value);
-}
-
 public sealed record ArchiveDeletion : IFields
 {
     /// <summary>Credential variable prefix for deletion. The writer uses a different credential.</summary>
@@ -142,20 +91,6 @@ public sealed record Bake : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("time", Time), ("limits", Limits), ("within", Within)];
 }
 
-/// <summary>Source project built with its language toolchain and package manager.</summary>
-public sealed class Base : Choice
-{
-    private Base(object value) : base(value) { }
-
-    public static implicit operator Base(Node value) => new((object)value);
-
-    public static implicit operator Base(Python value) => new((object)value);
-
-    public static implicit operator Base(Dotnet value) => new((object)value);
-
-    public static implicit operator Base(Rust value) => new((object)value);
-}
-
 /// <summary>How often whole PostgreSQL servers are copied. Most copies hold only what changed since the one before.</summary>
 public sealed record BaseBackups : IFields
 {
@@ -165,17 +100,6 @@ public sealed record BaseBackups : IFields
     public string? Full { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("every", Every), ("full", Full)];
-}
-
-/// <summary>Source of the daemon executable.</summary>
-public sealed class Binary : Choice
-{
-    private Binary(object value) : base(value) { }
-
-    /// <summary>Use an executable already installed on the host.</summary>
-    public static Binary Present { get; } = new("present");
-
-    public static implicit operator Binary(BinaryFile value) => new((object)value);
 }
 
 /// <summary>Object that satisfies a request: <c>existing</c> or <c>adopt</c> names one on the server that serves the app, <c>granted</c> one another environment grants, <c>endpoint</c> one elsewhere.</summary>
@@ -189,11 +113,13 @@ public sealed class Binding : Choice
     /// <summary>Database or bucket on that server to take over. The engine then manages it as one it created.</summary>
     public static Binding Adopt(string adopt) => new(new Fields(("adopt", adopt)));
 
-    /// <summary>Object another environment grants to this one, at the revision you reviewed: <c>&lt;backend>/&lt;environment>/&lt;address>@&lt;revision></c>.</summary>
-    public static Binding Granted(string granted) => new(new Fields(("granted", granted)));
-
     /// <summary>Endpoint of an object nobody manages here.</summary>
     public static Binding Endpoint(ExternalEndpoint endpoint) => new(new Fields(("endpoint", endpoint)));
+
+    public static implicit operator Binding(GrantedBucket value) => new((object)value);
+    public static implicit operator Binding(GrantedCache value) => new((object)value);
+    public static implicit operator Binding(GrantedDatabase value) => new((object)value);
+    public static implicit operator Binding(GrantedKv value) => new((object)value);
 }
 
 /// <summary>Capacity and optional provider disk type for the boot disk of a new machine.</summary>
@@ -289,26 +215,6 @@ public sealed record BurnRate : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("name", Name), ("budget", Budget), ("short", Short), ("long", Long), ("severity", Severity)];
 }
 
-/// <summary>Server at a provider, or an existing machine reached over SSH.</summary>
-public sealed class Capacity : Choice
-{
-    private Capacity(object value) : base(value) { }
-
-    public static implicit operator Capacity(Ssh value) => new((object)value);
-
-    public static implicit operator Capacity(DigitaloceanDroplet value) => new((object)value);
-
-    public static implicit operator Capacity(AwsEc2 value) => new((object)value);
-
-    public static implicit operator Capacity(AzureVirtualMachine value) => new((object)value);
-
-    public static implicit operator Capacity(GoogleCompute value) => new((object)value);
-
-    public static implicit operator Capacity(HostingerVps value) => new((object)value);
-
-    public static implicit operator Capacity(IncusMachine value) => new((object)value);
-}
-
 /// <summary>Certificate authority that issues over ACME, in place of Let's Encrypt.</summary>
 public sealed record CertificateAuthority : IFields
 {
@@ -332,28 +238,6 @@ public sealed class Challenge : Choice
     public static Challenge Dns { get; } = new("dns");
 
     public static implicit operator Challenge(Zone value) => new((object)value);
-
-    public static implicit operator Challenge(CloudflareZone value) => new((object)value);
-
-    public static implicit operator Challenge(DigitaloceanZone value) => new((object)value);
-
-    public static implicit operator Challenge(AwsRoute53 value) => new((object)value);
-
-    public static implicit operator Challenge(GoogleDns value) => new((object)value);
-
-    public static implicit operator Challenge(AzureDns value) => new((object)value);
-
-    public static implicit operator Challenge(ExternalZone value) => new((object)value);
-}
-
-/// <summary>Cluster your team runs, or K3s that the engine installs.</summary>
-public sealed class ClusterDistribution : Choice
-{
-    private ClusterDistribution(object value) : base(value) { }
-
-    public static implicit operator ClusterDistribution(Kubernetes value) => new((object)value);
-
-    public static implicit operator ClusterDistribution(K3s value) => new((object)value);
 }
 
 /// <summary>Run continuously or create a fresh container on request.</summary>
@@ -414,24 +298,13 @@ public enum DiskFilesystem
     [JsonStringEnumMemberName("xfs")] Xfs,
 }
 
-/// <summary>Azure resource group or Incus storage pool that holds the disk.</summary>
-public sealed class DiskPlacement : Choice
-{
-    private DiskPlacement(object value) : base(value) { }
-
-    public static DiskPlacement ResourceGroup(string resourceGroup) => new(new Fields(("resourceGroup", resourceGroup)));
-
-    public static DiskPlacement StoragePool(string storagePool) => new(new Fields(("storagePool", storagePool)));
-}
-
-/// <summary>Position at which the provider attaches the disk.</summary>
+/// <summary>Position at which the provider attaches the disk: a LUN at Azure, such as <c>1</c>, and elsewhere a device name, such as <c>/dev/sdf</c>.</summary>
 public sealed class DiskSlot : Choice
 {
     private DiskSlot(object value) : base(value) { }
 
-    public static DiskSlot Device(string device) => new(new Fields(("device", device)));
-
-    public static DiskSlot Lun(long lun) => new(new Fields(("lun", lun)));
+    public static implicit operator DiskSlot(long value) => new((object)value);
+    public static implicit operator DiskSlot(string value) => new((object)value);
 }
 
 /// <summary>Configuration for Docker on the development computer.</summary>
@@ -463,6 +336,18 @@ public sealed record DockerfileDevelopment : IFields
     public string? Target { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("sync", Sync), ("target", Target)];
+}
+
+/// <summary>Who a route answers, and how.</summary>
+public sealed class Exposure : Choice
+{
+    private Exposure(object value) : base(value) { }
+
+    public static Exposure Public { get; } = new("public");
+
+    public static Exposure Private { get; } = new("private");
+
+    public static implicit operator Exposure(CloudflareTunnel value) => new((object)value);
 }
 
 /// <summary>An extension name from the server catalog, optionally pinned to one of its versions.</summary>
@@ -563,30 +448,10 @@ public sealed class FileContent : ExpressionChoice
     private FileContent(object value) : base(value) { }
 
     public static implicit operator FileContent(ProgramFile value) => new((object)value);
-
     public static implicit operator FileContent(string value) => new((object)value);
-
     public static implicit operator FileContent(long value) => new((object)value);
-
     public static implicit operator FileContent(bool value) => new((object)value);
-
     public static implicit operator FileContent(Expression value) => new((object)value);
-}
-
-/// <summary>Where a shared filesystem keeps its files.</summary>
-public sealed class FilesystemSource : Choice
-{
-    private FilesystemSource(object value) : base(value) { }
-
-    public static implicit operator FilesystemSource(Nfs value) => new((object)value);
-
-    public static implicit operator FilesystemSource(NfsExport value) => new((object)value);
-
-    public static implicit operator FilesystemSource(AwsEfs value) => new((object)value);
-
-    public static implicit operator FilesystemSource(AzureFiles value) => new((object)value);
-
-    public static implicit operator FilesystemSource(GoogleFilestore value) => new((object)value);
 }
 
 /// <summary>Database, cache, key-value store or bucket of an app, a shared bucket, or a process, container or machine.</summary>
@@ -595,27 +460,16 @@ public sealed class GrantFrom : Choice
     private GrantFrom(object value) : base(value) { }
 
     public static implicit operator GrantFrom(Postgres value) => new((object)value);
-
     public static implicit operator GrantFrom(Bucket value) => new((object)value);
-
     public static implicit operator GrantFrom(Cache value) => new((object)value);
-
     public static implicit operator GrantFrom(Kv value) => new((object)value);
-
     public static implicit operator GrantFrom(Stream value) => new((object)value);
-
     public static implicit operator GrantFrom(Queue value) => new((object)value);
-
     public static implicit operator GrantFrom(Receive value) => new((object)value);
-
     public static implicit operator GrantFrom(Identity value) => new((object)value);
-
     public static implicit operator GrantFrom(App value) => new((object)value);
-
     public static implicit operator GrantFrom(ProcessHandle value) => new((object)value);
-
     public static implicit operator GrantFrom(Container value) => new((object)value);
-
     public static implicit operator GrantFrom(Machine value) => new((object)value);
 }
 
@@ -651,46 +505,12 @@ public sealed class HostIdentity : Choice
     public static HostIdentity HostAuthority(string hostAuthority) => new(new Fields(("hostAuthority", hostAuthority)));
 }
 
-/// <summary>Hosted service for a resource category. Regional offerings specify their own provider and region.</summary>
-public sealed class HostedService : Choice
-{
-    private HostedService(object value) : base(value) { }
-
-    public static implicit operator HostedService(AwsRds value) => new((object)value);
-
-    public static implicit operator HostedService(AzureFlexibleServer value) => new((object)value);
-
-    public static implicit operator HostedService(GoogleCloudSql value) => new((object)value);
-
-    public static implicit operator HostedService(DigitaloceanPostgres value) => new((object)value);
-
-    public static implicit operator HostedService(NeonPostgres value) => new((object)value);
-
-    public static implicit operator HostedService(AwsObjectStorage value) => new((object)value);
-
-    public static implicit operator HostedService(DigitaloceanSpaces value) => new((object)value);
-
-    public static implicit operator HostedService(CloudflareObjectStorage value) => new((object)value);
-}
-
-/// <summary>Answers that an objective counts.</summary>
-public sealed class Indicator : Choice
-{
-    private Indicator(object value) : base(value) { }
-
-    public static implicit operator Indicator(Probe value) => new((object)value);
-
-    public static implicit operator Indicator(Requests value) => new((object)value);
-}
-
 public sealed class IndicatorRequestsFieldsTo : Choice
 {
     private IndicatorRequestsFieldsTo(object value) : base(value) { }
 
     public static implicit operator IndicatorRequestsFieldsTo(App value) => new((object)value);
-
     public static implicit operator IndicatorRequestsFieldsTo(ProcessHandle value) => new((object)value);
-
     public static implicit operator IndicatorRequestsFieldsTo(Container value) => new((object)value);
 }
 
@@ -699,9 +519,7 @@ public sealed class IngressEntrancesItem : Choice
     private IngressEntrancesItem(object value) : base(value) { }
 
     public static implicit operator IngressEntrancesItem(Machine value) => new((object)value);
-
     public static implicit operator IngressEntrancesItem(Entrance value) => new((object)value);
-
     public static implicit operator IngressEntrancesItem(Gateway value) => new((object)value);
 }
 
@@ -710,7 +528,6 @@ public sealed class InstanceServesItem : Choice
     private InstanceServesItem(object value) : base(value) { }
 
     public static implicit operator InstanceServesItem(App value) => new((object)value);
-
     public static implicit operator InstanceServesItem(Queue value) => new((object)value);
 }
 
@@ -724,32 +541,34 @@ public enum Ipv6Access
     [JsonStringEnumMemberName("external")] External,
 }
 
-/// <summary>Readiness, liveness and shutdown settings for an application process or container.</summary>
+/// <summary>Readiness, liveness and shutdown settings for a process, container or daemon.</summary>
 public sealed record Lifecycle : IFields
 {
     /// <summary>Time that open connections, such as WebSockets, may go on after a copy gets no new requests and before it is told to stop. It ends early once none is left. Defaults to the grace period of <c>stop</c>.</summary>
     public string? Drain { get; init; }
-    /// <summary>Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the copies when the database is down, and belongs in <c>ready</c>. Local runs do not probe.</summary>
+    /// <summary>Liveness probe. Its machine restarts the program after failures in a row, once its start is over. A probe that never passed restarts nothing. Ask the program alone. A probe that asks a database restarts the program when the database is down, and belongs in <c>ready</c>. Local runs do not probe.</summary>
     public Live? Live { get; init; }
-    /// <summary>Readiness probe. By default the health check of the image decides, then a connection to <c>port</c>. Without either, it is ready once it runs.</summary>
+    /// <summary>Readiness probe. By default the health check of the image decides, then a connection to <c>port</c>. Without either, and for a daemon, it is ready once it runs.</summary>
     public Ready? Ready { get; init; }
     /// <summary>How the program takes up a file whose <c>change</c> is <c>reload</c>. By default it gets the signal <c>HUP</c>.</summary>
     public Reload? Reload { get; init; }
+    /// <summary>Time to become ready after a start. Defaults to <c>1m</c>.</summary>
+    public string? StartTimeout { get; init; }
     /// <summary>Shutdown signal and grace period.</summary>
     public Stop? Stop { get; init; }
 
-    IEnumerable<(string Key, object? Value)> IFields.Fields => [("drain", Drain), ("live", Live), ("ready", Ready), ("reload", Reload), ("stop", Stop)];
+    IEnumerable<(string Key, object? Value)> IFields.Fields => [("drain", Drain), ("live", Live), ("ready", Ready), ("reload", Reload), ("startTimeout", StartTimeout), ("stop", Stop)];
 }
 
-/// <summary>When the engine removes a container.</summary>
-public sealed class Lifetime : Choice
+/// <summary>How long a temporary container exists.</summary>
+public sealed record Lifetime : IFields
 {
-    private Lifetime(object value) : base(value) { }
+    /// <summary>Time from the start of the container to its removal.</summary>
+    public required string Time { get; init; }
+    /// <summary>Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.</summary>
+    public bool? Renew { get; init; }
 
-    /// <summary>Keep until explicitly removed.</summary>
-    public static Lifetime Stable { get; } = new("stable");
-
-    public static implicit operator Lifetime(Expiring value) => new((object)value);
+    IEnumerable<(string Key, object? Value)> IFields.Fields => [("time", Time), ("renew", Renew)];
 }
 
 /// <summary>Resource limits for a native service.</summary>
@@ -765,7 +584,7 @@ public sealed record Limits : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("cpus", Cpus), ("files", Files), ("memory", Memory)];
 }
 
-/// <summary>The workload is restarted once the probe has failed this many times in a row.</summary>
+/// <summary>The program is restarted once the probe has failed this many times in a row.</summary>
 public sealed class Live : Choice
 {
     private Live(object value) : base(value) { }
@@ -793,16 +612,6 @@ public sealed class Live : Choice
     /// <param name="failures">Failures in a row before the restart. Defaults to 3.</param>
     /// <param name="within">Time one probe has to pass. Defaults to <c>2s</c>.</param>
     public static Live Exec(IEnumerable<string> exec, string? every = null, long? failures = null, string? within = null) => new(new Fields(("exec", exec), ("every", every), ("failures", failures), ("within", within)));
-}
-
-public sealed class Liveness : Choice
-{
-    private Liveness(object value) : base(value) { }
-
-    /// <summary>Longest time between two <c>WATCHDOG=1</c> messages of the daemon to systemd, which restarts it after a longer silence.</summary>
-    public static Liveness Notify(string notify) => new(new Fields(("notify", notify)));
-
-    public static implicit operator Liveness(Live value) => new((object)value);
 }
 
 /// <summary>Log file limits for a Docker container or a launchd job.</summary>
@@ -851,7 +660,6 @@ public sealed class MachineReference : Choice
     private MachineReference(object value) : base(value) { }
 
     public static implicit operator MachineReference(Machine value) => new((object)value);
-
     public static implicit operator MachineReference(MachinePool value) => new((object)value);
 }
 
@@ -866,18 +674,6 @@ public sealed record Maintenance : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("opens", Opens), ("within", Within)];
 }
 
-/// <summary>Encrypted network that connects the machines of an environment across suppliers.</summary>
-public sealed class Mesh : Choice
-{
-    private Mesh(object value) : base(value) { }
-
-    public static implicit operator Mesh(TailscaleTailnet value) => new((object)value);
-
-    public static implicit operator Mesh(NetbirdNetwork value) => new((object)value);
-
-    public static implicit operator Mesh(WireguardNetwork value) => new((object)value);
-}
-
 [JsonConverter(typeof(JsonStringEnumConverter<MissedTimes>))]
 public enum MissedTimes
 {
@@ -886,18 +682,14 @@ public enum MissedTimes
     [JsonStringEnumMemberName("skip")] Skip,
 }
 
-/// <summary>Cloud provider, account, and location of the private network.</summary>
-public sealed class NetworkProvider : Choice
+/// <summary>Which messages of a daemon systemd waits for.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Notify>))]
+public enum Notify
 {
-    private NetworkProvider(object value) : base(value) { }
-
-    public static implicit operator NetworkProvider(AwsVpc value) => new((object)value);
-
-    public static implicit operator NetworkProvider(AzureVirtualNetwork value) => new((object)value);
-
-    public static implicit operator NetworkProvider(DigitaloceanVpc value) => new((object)value);
-
-    public static implicit operator NetworkProvider(GoogleVpc value) => new((object)value);
+    /// <summary><c>READY=1</c> once the daemon has started.</summary>
+    [JsonStringEnumMemberName("ready")] Ready,
+    /// <summary><c>READY=1</c> once it has started, and again after each reload, which systemd asks for with a signal.</summary>
+    [JsonStringEnumMemberName("reload")] Reload,
 }
 
 /// <summary>What a program needs when this file alone changes.</summary>
@@ -928,21 +720,6 @@ public enum Overlap
     [JsonStringEnumMemberName("allow")] Allow,
 }
 
-public sealed class OverrideResourcesValue : Choice
-{
-    private OverrideResourcesValue(object value) : base(value) { }
-
-    public static implicit operator OverrideResourcesValue(Binding value) => new((object)value);
-
-    public static implicit operator OverrideResourcesValue(GrantedBucket value) => new((object)value);
-
-    public static implicit operator OverrideResourcesValue(GrantedCache value) => new((object)value);
-
-    public static implicit operator OverrideResourcesValue(GrantedDatabase value) => new((object)value);
-
-    public static implicit operator OverrideResourcesValue(GrantedKv value) => new((object)value);
-}
-
 public sealed class Partitioning : Choice
 {
     private Partitioning(object value) : base(value) { }
@@ -965,11 +742,8 @@ public sealed class PlaceOnItem : Choice
     private PlaceOnItem(object value) : base(value) { }
 
     public static implicit operator PlaceOnItem(MachineReference value) => new((object)value);
-
     public static implicit operator PlaceOnItem(Machine value) => new((object)value);
-
     public static implicit operator PlaceOnItem(MachinePool value) => new((object)value);
-
     public static implicit operator PlaceOnItem(Cluster value) => new((object)value);
 }
 
@@ -979,17 +753,11 @@ public sealed class PlaceWorkload : Choice
     private PlaceWorkload(object value) : base(value) { }
 
     public static implicit operator PlaceWorkload(ResourceKind value) => new((object)value);
-
     public static implicit operator PlaceWorkload(App value) => new((object)value);
-
     public static implicit operator PlaceWorkload(ProcessHandle value) => new((object)value);
-
     public static implicit operator PlaceWorkload(Container value) => new((object)value);
-
     public static implicit operator PlaceWorkload(Daemon value) => new((object)value);
-
     public static implicit operator PlaceWorkload(Instance value) => new((object)value);
-
     public static implicit operator PlaceWorkload(Volume value) => new((object)value);
 }
 
@@ -1023,7 +791,6 @@ public sealed class PostgresStructure : Choice
     private PostgresStructure(object value) : base(value) { }
 
     public static implicit operator PostgresStructure(Structure value) => new((object)value);
-
     public static implicit operator PostgresStructure(string value) => new((object)value);
 }
 
@@ -1064,16 +831,6 @@ public sealed record Process : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("after", After), ("api", Api), ("cpus", Cpus), ("develop", Develop), ("entry", Entry), ("env", Env), ("files", Files), ("gpus", Gpus), ("inputs", Inputs), ("keep", Keep), ("memory", Memory), ("mounts", Mounts), ("port", Port), ("run", Run), ("timeout", Timeout)];
 }
 
-/// <summary>Address of an app's process, such as <c>app:shop/process:web</c>.</summary>
-public sealed class ProcessReference : Choice
-{
-    private ProcessReference(object value) : base(value) { }
-
-    public static implicit operator ProcessReference(App value) => new((object)value);
-
-    public static implicit operator ProcessReference(ProcessHandle value) => new((object)value);
-}
-
 /// <summary>Run continuously, once per release, as a seed for a new database, on a schedule, or on request.</summary>
 public sealed class ProcessRun : Choice
 {
@@ -1111,11 +868,8 @@ public sealed class ProgramReference : Choice
     private ProgramReference(object value) : base(value) { }
 
     public static implicit operator ProgramReference(App value) => new((object)value);
-
     public static implicit operator ProgramReference(ProcessHandle value) => new((object)value);
-
     public static implicit operator ProgramReference(Container value) => new((object)value);
-
     public static implicit operator ProgramReference(Daemon value) => new((object)value);
 }
 
@@ -1216,36 +970,22 @@ public enum RatePeriod
     [JsonStringEnumMemberName("year")] Year,
 }
 
-public sealed class Readiness : Choice
-{
-    private Readiness(object value) : base(value) { }
-
-    /// <summary>The daemon notifies systemd when it is ready.</summary>
-    public static Readiness Notify { get; } = new("notify");
-
-    public static implicit operator Readiness(Ready value) => new((object)value);
-}
-
-/// <summary>The workload is ready once the probe answers.</summary>
+/// <summary>The program is ready once the probe passes.</summary>
 public sealed class Ready : Choice
 {
     private Ready(object value) : base(value) { }
 
     /// <summary>Passes once an HTTP request answers.</summary>
-    /// <param name="within">Time to become ready after a start. Defaults to <c>1m</c>.</param>
-    public static Ready Http(string http, string? within = null) => new(new Fields(("http", http), ("within", within)));
+    public static Ready Http(string http) => new(new Fields(("http", http)));
 
     /// <summary>Passes once the gRPC health service of the server answers <c>SERVING</c>.</summary>
-    /// <param name="within">Time to become ready after a start. Defaults to <c>1m</c>.</param>
-    public static Ready Grpc(string grpc, string? within = null) => new(new Fields(("grpc", grpc), ("within", within)));
+    public static Ready Grpc(string grpc) => new(new Fields(("grpc", grpc)));
 
     /// <summary>Passes once a port accepts a connection.</summary>
-    /// <param name="within">Time to become ready after a start. Defaults to <c>1m</c>.</param>
-    public static Ready Tcp(long tcp, string? within = null) => new(new Fields(("tcp", tcp), ("within", within)));
+    public static Ready Tcp(long tcp) => new(new Fields(("tcp", tcp)));
 
     /// <summary>Passes once a command exits with success.</summary>
-    /// <param name="within">Time to become ready after a start. Defaults to <c>1m</c>.</param>
-    public static Ready Exec(IEnumerable<string> exec, string? within = null) => new(new Fields(("exec", exec), ("within", within)));
+    public static Ready Exec(IEnumerable<string> exec) => new(new Fields(("exec", exec)));
 }
 
 /// <summary>What controllers do when a machine is lost. By default they recover it as far as its supplier, its data and its price allow.</summary>
@@ -1331,7 +1071,6 @@ public sealed class Replicas : Choice
     public static Replicas Each { get; } = new("each");
 
     public static implicit operator Replicas(Autoscale value) => new((object)value);
-
     public static implicit operator Replicas(long value) => new((object)value);
 }
 
@@ -1340,24 +1079,16 @@ public sealed class Request : Choice
 {
     private Request(object value) : base(value) { }
 
-    /// <summary>Another app's process, reached through its address.</summary>
-    public static Request Process(ProcessReference process) => new(new Fields(("process", process)));
-
     public static implicit operator Request(Postgres value) => new((object)value);
-
     public static implicit operator Request(Bucket value) => new((object)value);
-
     public static implicit operator Request(Cache value) => new((object)value);
-
     public static implicit operator Request(Kv value) => new((object)value);
-
     public static implicit operator Request(Stream value) => new((object)value);
-
     public static implicit operator Request(Queue value) => new((object)value);
-
     public static implicit operator Request(Receive value) => new((object)value);
-
     public static implicit operator Request(Identity value) => new((object)value);
+    public static implicit operator Request(App value) => new((object)value);
+    public static implicit operator Request(ProcessHandle value) => new((object)value);
 }
 
 /// <summary>Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category.</summary>
@@ -1411,9 +1142,7 @@ public sealed class RouteTarget : Choice
     public static RouteTarget Identity { get; } = new("identity");
 
     public static implicit operator RouteTarget(App value) => new((object)value);
-
     public static implicit operator RouteTarget(ProcessHandle value) => new((object)value);
-
     public static implicit operator RouteTarget(Container value) => new((object)value);
 }
 
@@ -1478,26 +1207,6 @@ public sealed class SealedFileIdentity : Choice
     public static implicit operator SealedFileIdentity(string value) => new((object)value);
 }
 
-/// <summary>Existing source of named secret values. The definition holds locations and credential variable names.</summary>
-public sealed class SecretSource : Choice
-{
-    private SecretSource(object value) : base(value) { }
-
-    public static implicit operator SecretSource(EnvironmentSecrets value) => new((object)value);
-
-    public static implicit operator SecretSource(SealedFile value) => new((object)value);
-
-    public static implicit operator SecretSource(DopplerProject value) => new((object)value);
-
-    public static implicit operator SecretSource(AwsSecretsManager value) => new((object)value);
-
-    public static implicit operator SecretSource(GoogleSecretManager value) => new((object)value);
-
-    public static implicit operator SecretSource(AzureKeyVault value) => new((object)value);
-
-    public static implicit operator SecretSource(OpenBao value) => new((object)value);
-}
-
 /// <summary>Independent sources for application values and for the credentials of suppliers, state and exchange. Omitted environment fields inherit the backend's choice.</summary>
 public sealed record SecretSources : IFields
 {
@@ -1523,26 +1232,13 @@ public enum SelfHostedService
     [JsonStringEnumMemberName("rustfs")] Rustfs,
 }
 
-/// <summary>How a daemon takes up a changed file while it runs.</summary>
-public sealed class ServiceReload : Choice
-{
-    private ServiceReload(object value) : base(value) { }
-
-    /// <summary>Reload protocol of systemd 253 or later: <c>HUP</c>, answered by <c>RELOADING=1</c> and <c>READY=1</c>.</summary>
-    public static ServiceReload Notify { get; } = new("notify");
-
-    public static implicit operator ServiceReload(Reload value) => new((object)value);
-}
-
 /// <summary>Text, a whole number or a boolean.</summary>
 public sealed class SettingValue : Choice
 {
     private SettingValue(object value) : base(value) { }
 
     public static implicit operator SettingValue(string value) => new((object)value);
-
     public static implicit operator SettingValue(long value) => new((object)value);
-
     public static implicit operator SettingValue(bool value) => new((object)value);
 }
 
@@ -1596,7 +1292,6 @@ public sealed class SnapshotSource : Choice
     private SnapshotSource(object value) : base(value) { }
 
     public static implicit operator SnapshotSource(Disk value) => new((object)value);
-
     public static implicit operator SnapshotSource(Machine value) => new((object)value);
 }
 
@@ -1606,20 +1301,9 @@ public sealed class Source : Choice
     private Source(object value) : base(value) { }
 
     public static implicit operator Source(Files value) => new((object)value);
-
     public static implicit operator Source(Dockerfile value) => new((object)value);
-
     public static implicit operator Source(Image value) => new((object)value);
-
     public static implicit operator Source(Base value) => new((object)value);
-
-    public static implicit operator Source(Node value) => new((object)value);
-
-    public static implicit operator Source(Python value) => new((object)value);
-
-    public static implicit operator Source(Dotnet value) => new((object)value);
-
-    public static implicit operator Source(Rust value) => new((object)value);
 }
 
 /// <summary>SSH algorithm preferences by category. Empty lists use the engine defaults.</summary>
@@ -1632,16 +1316,6 @@ public sealed record SshAlgorithms : IFields
     public IEnumerable<string>? Mac { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("cipher", Cipher), ("compression", Compression), ("hostKey", HostKey), ("keyExchange", KeyExchange), ("mac", Mac)];
-}
-
-/// <summary>Alternative SSH credentials for signing in to the machine.</summary>
-public sealed class SshIdentity : Choice
-{
-    private SshIdentity(object value) : base(value) { }
-
-    public static implicit operator SshIdentity(SshAgent value) => new((object)value);
-
-    public static implicit operator SshIdentity(SshCertificate value) => new((object)value);
 }
 
 /// <summary>PostgreSQL servers that repeat every change of the writer, the one server that apps write to. Each holds all of its data, on a machine of its own.</summary>
@@ -1685,26 +1359,6 @@ public enum StorageDisposition
     [JsonStringEnumMemberName("delete")] Delete,
 }
 
-/// <summary>Existing store for remote state or backups.</summary>
-public sealed class Store : Choice
-{
-    private Store(object value) : base(value) { }
-
-    public static implicit operator Store(AwsS3 value) => new((object)value);
-
-    public static implicit operator Store(CloudflareR2 value) => new((object)value);
-
-    public static implicit operator Store(BackblazeB2 value) => new((object)value);
-
-    public static implicit operator Store(GoogleStorage value) => new((object)value);
-
-    public static implicit operator Store(AzureBlob value) => new((object)value);
-
-    public static implicit operator Store(S3Compatible value) => new((object)value);
-
-    public static implicit operator Store(PostgresStore value) => new((object)value);
-}
-
 /// <summary>SQL schema directory and reconciliation options.</summary>
 public sealed record Structure : IFields
 {
@@ -1737,27 +1391,6 @@ public sealed record StructureAllow : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("alter-column-type", AlterColumnType), ("drop-column", DropColumn), ("drop-schema", DropSchema), ("drop-sequence", DropSequence), ("drop-table", DropTable), ("drop-type", DropType), ("expose-rows", ExposeRows), ("restart-sequence", RestartSequence)];
 }
 
-/// <summary>Startup, restart, readiness, liveness and shutdown settings for a daemon.</summary>
-public sealed record Supervision : IFields
-{
-    /// <summary>Maximum number of start attempts. Unlimited by default.</summary>
-    public Attempts? Attempts { get; init; }
-    /// <summary>How its machine tells that the daemon hangs, and restarts it: a probe that has passed before, or the time after which systemd misses its notification. Ask the program alone, as a probe that asks a database restarts the daemon when the database is down. Local runs do not probe.</summary>
-    public Liveness? Live { get; init; }
-    /// <summary>Readiness probe. A daemon is ready at startup by default.</summary>
-    public Readiness? Ready { get; init; }
-    /// <summary>How the daemon takes up a file whose <c>change</c> is <c>reload</c>. By default it gets the signal <c>HUP</c>. <c>notify</c> needs <c>ready</c> to be <c>notify</c> as well.</summary>
-    public ServiceReload? Reload { get; init; }
-    /// <summary>Restart policy after exit. Daemons restart after failure by default.</summary>
-    public Restart? Restart { get; init; }
-    /// <summary>When it starts. Defaults to <c>automatic</c>, which is at login for user daemons and at boot for system daemons.</summary>
-    public Start? Start { get; init; }
-    /// <summary>Shutdown signal and grace period.</summary>
-    public Stop? Stop { get; init; }
-
-    IEnumerable<(string Key, object? Value)> IFields.Fields => [("attempts", Attempts), ("live", Live), ("ready", Ready), ("reload", Reload), ("restart", Restart), ("start", Start), ("stop", Stop)];
-}
-
 public sealed record SystemPackages : IFields
 {
     public IEnumerable<string>? Builder { get; init; }
@@ -1781,13 +1414,6 @@ public sealed record Upkeep : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("files", Files), ("firewall", Firewall), ("packages", Packages), ("sysctls", Sysctls)];
 }
 
-[JsonConverter(typeof(JsonStringEnumConverter<Visibility>))]
-public enum Visibility
-{
-    [JsonStringEnumMemberName("public")] Public,
-    [JsonStringEnumMemberName("private")] Private,
-}
-
 /// <summary>Machines that can mount a volume at one time.</summary>
 public sealed class VolumeAccess : Choice
 {
@@ -1809,7 +1435,6 @@ public sealed class VolumeStorage : Choice
     private VolumeStorage(object value) : base(value) { }
 
     public static implicit operator VolumeStorage(Disk value) => new((object)value);
-
     public static implicit operator VolumeStorage(SharedFilesystem value) => new((object)value);
 }
 
@@ -1822,24 +1447,6 @@ public sealed record VolumeVersions : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("keep", Keep)];
 }
 
-/// <summary>DNS zone at its provider. Without <c>existing</c> or <c>adopt</c>, the engine reads the one public zone the account holds for this domain.</summary>
-public sealed class Zone : Choice
-{
-    private Zone(object value) : base(value) { }
-
-    public static implicit operator Zone(CloudflareZone value) => new((object)value);
-
-    public static implicit operator Zone(DigitaloceanZone value) => new((object)value);
-
-    public static implicit operator Zone(AwsRoute53 value) => new((object)value);
-
-    public static implicit operator Zone(GoogleDns value) => new((object)value);
-
-    public static implicit operator Zone(AzureDns value) => new((object)value);
-
-    public static implicit operator Zone(ExternalZone value) => new((object)value);
-}
-
 /// <summary>One <c>SettingValue</c>, or several.</summary>
 [CollectionBuilder(typeof(SettingValues), nameof(SettingValues.Create))]
 public sealed class SettingValues : OneOrMany<SettingValue>
@@ -1849,11 +1456,8 @@ public sealed class SettingValues : OneOrMany<SettingValue>
     public static SettingValues Create(ReadOnlySpan<SettingValue> items) => new(items.ToArray());
 
     public static implicit operator SettingValues(SettingValue value) => new((SettingValue)value);
-
     public static implicit operator SettingValues(string value) => new((SettingValue)value);
-
     public static implicit operator SettingValues(long value) => new((SettingValue)value);
-
     public static implicit operator SettingValues(bool value) => new((SettingValue)value);
 }
 
@@ -1866,11 +1470,8 @@ public sealed class IngressEntrancesItems : OneOrMany<IngressEntrancesItem>
     public static IngressEntrancesItems Create(ReadOnlySpan<IngressEntrancesItem> items) => new(items.ToArray());
 
     public static implicit operator IngressEntrancesItems(IngressEntrancesItem value) => new((IngressEntrancesItem)value);
-
     public static implicit operator IngressEntrancesItems(Machine value) => new((IngressEntrancesItem)value);
-
     public static implicit operator IngressEntrancesItems(Entrance value) => new((IngressEntrancesItem)value);
-
     public static implicit operator IngressEntrancesItems(Gateway value) => new((IngressEntrancesItem)value);
 }
 
@@ -1883,18 +1484,26 @@ public sealed class PlaceOnItems : OneOrMany<PlaceOnItem>
     public static PlaceOnItems Create(ReadOnlySpan<PlaceOnItem> items) => new(items.ToArray());
 
     public static implicit operator PlaceOnItems(PlaceOnItem value) => new((PlaceOnItem)value);
-
     public static implicit operator PlaceOnItems(MachineReference value) => new((PlaceOnItem)value);
-
     public static implicit operator PlaceOnItems(Machine value) => new((PlaceOnItem)value);
-
     public static implicit operator PlaceOnItems(MachinePool value) => new((PlaceOnItem)value);
-
     public static implicit operator PlaceOnItems(Cluster value) => new((PlaceOnItem)value);
 }
 
 /// <summary>Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.</summary>
 public interface IRequest;
+
+/// <summary>What <c>Backend</c> holds, as the builders return it: <c>App</c>, <c>Environment</c>, <c>Local</c>, <c>Telemetry</c>.</summary>
+public interface IBackendPart;
+
+/// <summary>What <c>Environment</c> holds, as the builders return it: <c>ReservedAddress</c>, <c>Alert</c>, <c>Backups</c>, <c>Cluster</c>, <c>Collection</c>, <c>Container</c>, <c>Daemon</c>, <c>Disk</c>, <c>Grant</c>, <c>MachineImage</c>, <c>Ingress</c>, <c>Instance</c>, <c>MachinePool</c>, <c>Machine</c>, <c>Monitoring</c>, <c>Vpc</c>, <c>Objective</c>, <c>Override</c>, <c>Place</c>, <c>Scrape</c>, <c>AlertReceiver</c>, <c>RetireMachine</c>, <c>Route</c>, <c>SharedFilesystem</c>, <c>DiskSnapshot</c>, <c>Telemetry</c>, <c>Volume</c>.</summary>
+public interface IEnvironmentPart;
+
+/// <summary>What <c>Local</c> holds, as the builders return it: <c>Container</c>, <c>Daemon</c>, <c>Instance</c>, <c>Override</c>, <c>Volume</c>.</summary>
+public interface ILocalPart;
+
+/// <summary>What <c>Subnet</c> holds, as the builders return it: <c>Nat</c>, <c>StaticRoute</c>.</summary>
+public interface ISubnetPart;
 
 /// <summary>One of the processes of <c>App()</c>, for builders that take one.</summary>
 public sealed partial class ProcessHandle : Declaration
@@ -1904,11 +1513,8 @@ public sealed partial class ProcessHandle : Declaration
     internal override string? Segment => "process";
 
     public Output Host => Field("host");
-
     public Output Port => Field("port");
-
     public Output PublicUrl => Field("publicUrl");
-
     public Output Url => Field("url");
 }
 
@@ -1919,57 +1525,33 @@ public sealed partial class Acme : Declaration
 }
 
 /// <summary>Limit on a stored metric of this environment, which <c>telemetry alert</c> judges for each series of the metric.</summary>
-public sealed partial class Alert : Declaration
+public sealed partial class Alert : Declaration, IEnvironmentPart
 {
     internal Alert(Call call) : base(call) { }
 }
 
 /// <summary>Named destination for firing alerts and their recoveries.</summary>
-public sealed partial class AlertReceiver : Declaration
+public sealed partial class AlertReceiver : Declaration, IEnvironmentPart
 {
     internal AlertReceiver(Call call) : base(call) { }
 }
 
-/// <summary>POST a JSON notification to an HTTP or HTTPS receiver.</summary>
-public sealed partial class AlertWebhook : Declaration
+/// <summary>Transport used to send alert notifications.</summary>
+public sealed partial class AlertTransport : Declaration
 {
-    internal AlertWebhook(Call call) : base(call) { }
+    internal AlertTransport(Call call) : base(call) { }
 }
 
-/// <summary>Post firing and recovery messages through a Slack incoming webhook.</summary>
-public sealed partial class AlertSlack : Declaration
+/// <summary>Description of what a process answers.</summary>
+public sealed partial class Api : Declaration
 {
-    internal AlertSlack(Call call) : base(call) { }
-}
-
-/// <summary>Trigger and resolve through the PagerDuty Events API v2 integration.</summary>
-public sealed partial class AlertPagerDuty : Declaration
-{
-    internal AlertPagerDuty(Call call) : base(call) { }
-}
-
-/// <summary>Send a message through an SMTP relay for each firing alert and its recovery.</summary>
-public sealed partial class AlertMail : Declaration
-{
-    internal AlertMail(Call call) : base(call) { }
-}
-
-/// <summary>HTTP operations of an OpenAPI document, version 3.0 to 3.2.</summary>
-public sealed partial class Openapi : Declaration
-{
-    internal Openapi(Call call) : base(call) { }
-}
-
-/// <summary>gRPC services of <c>.proto</c> files. The proxy and the readiness probe speak HTTP/2 without TLS to the process then.</summary>
-public sealed partial class Grpc : Declaration
-{
-    internal Grpc(Call call) : base(call) { }
+    internal Api(Call call) : base(call) { }
 }
 
 /// <summary>Deployable application with a source, processes, resource requests, and settings.</summary>
-public sealed partial class App : Declaration
+public sealed partial class App : Declaration, IBackendPart
 {
-    internal App(Call call, IReadOnlyDictionary<string, ProcessHandle> children) : base(call) => Processes = children;
+    internal App(Call call) : base(call) => Processes = Children("processes", "process", "web", static call => new ProcessHandle(call));
 
     /// <summary>The processes by name. Without any stated, the only one is <c>web</c>.</summary>
     public IReadOnlyDictionary<string, ProcessHandle> Processes { get; }
@@ -1980,10 +1562,10 @@ public sealed partial class App : Declaration
     public T Resource<T>(T resource) where T : Declaration, IRequest => Select(resource);
 
     /// <summary>Select a setting by its declaration, to read its outputs elsewhere.</summary>
-    public Setting Setting(Setting setting) => Select(setting);
+    public Setting Setting(Setting setting) => new(Select(setting.Producer));
 
     /// <summary>Select a setting by its declaration, to read its outputs elsewhere.</summary>
-    public PrivateSetting Setting(PrivateSetting setting) => new(Select(setting.Setting));
+    public PrivateSetting Setting(PrivateSetting setting) => new(Setting(setting.Setting));
 }
 
 /// <summary>Backend definition containing apps, environments, and defaults shared across deployments.</summary>
@@ -1993,95 +1575,68 @@ public sealed partial class Backend : Declaration
 }
 
 /// <summary>Store and policy for recovery copies of durable data.</summary>
-public sealed partial class Backups : Declaration
+public sealed partial class Backups : Declaration, IEnvironmentPart
 {
     internal Backups(Call call) : base(call) { }
 }
 
-/// <summary>A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an <c>entry</c> runs <c>npm start</c>.</summary>
-public sealed partial class Node : Declaration
+/// <summary>Source project built with its language toolchain and package manager.</summary>
+public sealed partial class Base : Declaration
 {
-    internal Node(Call call) : base(call) { }
+    internal Base(Call call) : base(call) { }
 }
 
-/// <summary>A Python project folder locked by uv, Poetry or pip. Each process states its <c>entry</c>.</summary>
-public sealed partial class Python : Declaration
+/// <summary>Server at a provider, or an existing machine reached over SSH.</summary>
+public sealed partial class Capacity : Declaration
 {
-    internal Python(Call call) : base(call) { }
-}
-
-/// <summary>A .NET project file. A process without an <c>entry</c> runs the executable named after the file, unless <c>build</c> replaces the build.</summary>
-public sealed partial class Dotnet : Declaration
-{
-    internal Dotnet(Call call) : base(call) { }
-}
-
-/// <summary>A crate folder of a Cargo workspace. A process without an <c>entry</c> runs <c>bin</c>, unless <c>build</c> replaces the build.</summary>
-public sealed partial class Rust : Declaration
-{
-    internal Rust(Call call) : base(call) { }
-}
-
-/// <summary>Upload an executable from a path relative to the project. It gets the name the daemon's command starts with.</summary>
-public sealed partial class BinaryFile : Declaration
-{
-    internal BinaryFile(Call call) : base(call) { }
-}
-
-/// <summary>Existing machine reached over SSH.</summary>
-public sealed partial class Ssh : Declaration
-{
-    internal Ssh(Call call) : base(call) { }
+    internal Capacity(Call call) : base(call) { }
 }
 
 /// <summary>Kubernetes cluster that can run apps of this environment, with their tasks and volumes. Select it with a placement rule.</summary>
-public sealed partial class Cluster : Declaration
+public sealed partial class Cluster : Declaration, IEnvironmentPart
 {
     internal Cluster(Call call) : base(call) { }
 }
 
-/// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME>_KUBECONFIG</c>.</summary>
-public sealed partial class Kubernetes : Declaration
+/// <summary>Cluster your team runs, or K3s that the engine installs.</summary>
+public sealed partial class ClusterDistribution : Declaration
 {
-    internal Kubernetes(Call call) : base(call) { }
-}
-
-/// <summary>K3s on machines of this environment. The engine installs its members, upgrades and replaces them one at a time and keeps the quorum of its control plane.</summary>
-public sealed partial class K3s : Declaration
-{
-    internal K3s(Call call) : base(call) { }
+    internal ClusterDistribution(Call call) : base(call) { }
 }
 
 /// <summary>Continuous collection on the machines of an environment.</summary>
-public sealed partial class Collection : Declaration
+public sealed partial class Collection : Declaration, IEnvironmentPart
 {
     internal Collection(Call call) : base(call) { }
 }
 
 /// <summary>Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request.</summary>
-public sealed partial class Container : Declaration
+public sealed partial class Container : Declaration, IEnvironmentPart, ILocalPart
 {
     internal Container(Call call) : base(call) { }
 
     internal override string? Segment => "container";
 
     public Output Host => Field("host");
-
     public Output Port => Field("port");
-
     public Output PublicUrl => Field("publicUrl");
-
     public Output Url => Field("url");
 }
 
 /// <summary>Native service managed by launchd on macOS or systemd on Linux.</summary>
-public sealed partial class Daemon : Declaration
+public sealed partial class Daemon : Declaration, IEnvironmentPart, ILocalPart
 {
     internal Daemon(Call call) : base(call) { }
 }
 
+/// <summary>How a code host promotes revisions and manages previews of a backend.</summary>
+public sealed partial class Delivery : Declaration
+{
+    internal Delivery(Call call) : base(call) { }
+}
+
 /// <summary>Block storage that outlives its machine.</summary>
-public sealed partial class Disk : Declaration
+public sealed partial class Disk : Declaration, IEnvironmentPart
 {
     internal Disk(Call call) : base(call) { }
 }
@@ -2093,7 +1648,7 @@ public sealed partial class DiskKind : Declaration
 }
 
 /// <summary>Point-in-time copy of a disk.</summary>
-public sealed partial class DiskSnapshot : Declaration
+public sealed partial class DiskSnapshot : Declaration, IEnvironmentPart
 {
     internal DiskSnapshot(Call call) : base(call) { }
 }
@@ -2105,21 +1660,15 @@ public sealed partial class Entrance : Declaration
 }
 
 /// <summary>Deployment environment with its own machines, services, application settings, and routes.</summary>
-public sealed partial class Environment : Declaration
+public sealed partial class Environment : Declaration, IBackendPart
 {
     internal Environment(Call call) : base(call) { }
 }
 
-/// <summary>Disk whose files the engine serves over NFS from the machine it is attached to.</summary>
-public sealed partial class Nfs : Declaration
+/// <summary>Where a shared filesystem keeps its files.</summary>
+public sealed partial class FilesystemSource : Declaration
 {
-    internal Nfs(Call call) : base(call) { }
-}
-
-/// <summary>Directory that an NFS server outside this environment exports.</summary>
-public sealed partial class NfsExport : Declaration
-{
-    internal NfsExport(Call call) : base(call) { }
+    internal FilesystemSource(Call call) : base(call) { }
 }
 
 /// <summary>Gateway of a Kubernetes cluster that answers public routes, as the Gateway API declares it. Your team runs it with its addresses, certificates and trusted proxies. DNS records lead to the addresses it reports.</summary>
@@ -2129,49 +1678,43 @@ public sealed partial class Gateway : Declaration
 }
 
 /// <summary>Object of this environment that environments of other backends can use. Each gets a login of its own.</summary>
-public sealed partial class Grant : Declaration
+public sealed partial class Grant : Declaration, IEnvironmentPart
 {
     internal Grant(Call call) : base(call) { }
 }
 
-/// <summary>Checks of an endpoint, one in each interval. Any failure in an interval counts once.</summary>
-public sealed partial class Probe : Declaration
+/// <summary>Hosted service for a resource category. Regional offerings specify their own provider and region.</summary>
+public sealed partial class HostedService : Declaration
 {
-    internal Probe(Call call) : base(call) { }
+    internal HostedService(Call call) : base(call) { }
 }
 
-/// <summary>Requests that visitors send to a process or container over its routes, counted by the proxy. An answer with status 500 or above is bad.</summary>
-public sealed partial class Requests : Declaration
+/// <summary>Answers that an objective counts.</summary>
+public sealed partial class Indicator : Declaration
 {
-    internal Requests(Call call) : base(call) { }
+    internal Indicator(Call call) : base(call) { }
 }
 
 /// <summary>Entrances that receive the requests for every route, and what holds for all of them.</summary>
-public sealed partial class Ingress : Declaration
+public sealed partial class Ingress : Declaration, IEnvironmentPart
 {
     internal Ingress(Call call) : base(call) { }
 }
 
 /// <summary>Named service instance. Assign resources to it with <c>serves</c> and select its machine with a placement rule.</summary>
-public sealed partial class Instance : Declaration
+public sealed partial class Instance : Declaration, IEnvironmentPart, ILocalPart
 {
     internal Instance(Call call) : base(call) { }
 }
 
-/// <summary>Remove once the time has passed.</summary>
-public sealed partial class Expiring : Declaration
-{
-    internal Expiring(Call call) : base(call) { }
-}
-
 /// <summary>Development configuration for the computer running the engine.</summary>
-public sealed partial class Local : Declaration
+public sealed partial class Local : Declaration, IBackendPart
 {
     internal Local(Call call) : base(call) { }
 }
 
 /// <summary>Machine available for deployment in an environment.</summary>
-public sealed partial class Machine : Declaration
+public sealed partial class Machine : Declaration, IEnvironmentPart
 {
     internal Machine(Call call) : base(call) { }
 
@@ -2181,31 +1724,43 @@ public sealed partial class Machine : Declaration
 }
 
 /// <summary>Machine image captured from a boot disk.</summary>
-public sealed partial class MachineImage : Declaration
+public sealed partial class MachineImage : Declaration, IEnvironmentPart
 {
     internal MachineImage(Call call) : base(call) { }
 }
 
 /// <summary>Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as <c>machine:burst-1</c>.</summary>
-public sealed partial class MachinePool : Declaration
+public sealed partial class MachinePool : Declaration, IEnvironmentPart
 {
     internal MachinePool(Call call) : base(call) { }
 }
 
+/// <summary>Encrypted network that connects the machines of an environment across suppliers.</summary>
+public sealed partial class Mesh : Declaration
+{
+    internal Mesh(Call call) : base(call) { }
+}
+
 /// <summary>Unattended alert policy and placement.</summary>
-public sealed partial class Monitoring : Declaration
+public sealed partial class Monitoring : Declaration, IEnvironmentPart
 {
     internal Monitoring(Call call) : base(call) { }
 }
 
 /// <summary>Gateway through which machines without a public address reach the internet.</summary>
-public sealed partial class Nat : Declaration
+public sealed partial class Nat : Declaration, ISubnetPart
 {
     internal Nat(Call call) : base(call) { }
 }
 
+/// <summary>Cloud provider, account, and location of the private network.</summary>
+public sealed partial class NetworkProvider : Declaration
+{
+    internal NetworkProvider(Call call) : base(call) { }
+}
+
 /// <summary>Share of answers that has to be good, with error budget thresholds.</summary>
-public sealed partial class Objective : Declaration
+public sealed partial class Objective : Declaration, IEnvironmentPart
 {
     internal Objective(Call call) : base(call) { }
 }
@@ -2223,13 +1778,13 @@ public sealed partial class Otlp : Declaration
 }
 
 /// <summary>What differs for one app where it runs.</summary>
-public sealed partial class Override : Declaration
+public sealed partial class Override : Declaration, IEnvironmentPart, ILocalPart
 {
     internal Override(Call call) : base(call) { }
 }
 
 /// <summary>Placement rule for a workload or service instance, including where it can run, its replica count and process size.</summary>
-public sealed partial class Place : Declaration
+public sealed partial class Place : Declaration, IEnvironmentPart
 {
     internal Place(Call call) : base(call) { }
 }
@@ -2248,23 +1803,14 @@ public sealed partial class Postgres : Declaration, IRequest
     internal override string? Segment => "database";
 
     public Output Authority => Field("authority");
-
     public Output Database => Field("database");
-
     public Output Host => Field("host");
-
     public PrivateExpression Password => PrivateField("password");
-
     public PrivateExpression PoolUrl => PrivateField("poolUrl");
-
     public Output Port => Field("port");
-
     public PrivateExpression ReadUrl => PrivateField("readUrl");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
-
     public Output User => Field("user");
 }
 
@@ -2276,21 +1822,13 @@ public sealed partial class Bucket : Declaration, IRequest
     internal override string? Segment => "bucket";
 
     public Output AccessKeyId => Field("accessKeyId");
-
     public Output Authority => Field("authority");
-
     public Output BucketValue => Field("bucket");
-
     public Output Endpoint => Field("endpoint");
-
     public Output ForcePathStyle => Field("forcePathStyle");
-
     public Output Region => Field("region");
-
     public Output RequestChecksumCalculation => Field("requestChecksumCalculation");
-
     public PrivateExpression SecretAccessKey => PrivateField("secretAccessKey");
-
     public Output Tls => Field("tls");
 }
 
@@ -2302,19 +1840,12 @@ public sealed partial class Cache : Declaration, IRequest
     internal override string? Segment => "cache";
 
     public Output Authority => Field("authority");
-
     public Output Host => Field("host");
-
     public PrivateExpression Password => PrivateField("password");
-
     public Output Port => Field("port");
-
     public Output Prefix => Field("prefix");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
-
     public Output User => Field("user");
 }
 
@@ -2326,19 +1857,12 @@ public sealed partial class Kv : Declaration, IRequest
     internal override string? Segment => "kv";
 
     public Output Authority => Field("authority");
-
     public Output Host => Field("host");
-
     public PrivateExpression Password => PrivateField("password");
-
     public Output Port => Field("port");
-
     public Output Prefix => Field("prefix");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
-
     public Output User => Field("user");
 }
 
@@ -2350,15 +1874,10 @@ public sealed partial class Stream : Declaration, IRequest
     internal override string? Segment => "stream";
 
     public Output App => Field("app");
-
     public Output Name => Field("name");
-
     public PrivateExpression PoolUrl => PrivateField("poolUrl");
-
     public Output Store => Field("store");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
 }
 
@@ -2370,13 +1889,9 @@ public sealed partial class Queue : Declaration, IRequest
     internal override string? Segment => "queue";
 
     public Output Name => Field("name");
-
     public PrivateExpression PoolUrl => PrivateField("poolUrl");
-
     public Output Store => Field("store");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
 }
 
@@ -2388,13 +1903,9 @@ public sealed partial class Receive : Declaration, IRequest
     internal override string? Segment => "queue";
 
     public Output Name => Field("name");
-
     public PrivateExpression PoolUrl => PrivateField("poolUrl");
-
     public Output Store => Field("store");
-
     public Output Tls => Field("tls");
-
     public PrivateExpression Url => PrivateField("url");
 }
 
@@ -2406,68 +1917,48 @@ public sealed partial class Identity : Declaration, IRequest
     internal override string? Segment => "identity";
 
     public Output Audience => Field("audience");
-
     public Output Callback => Field("callback");
-
     public Output ClientId => Field("clientId");
-
     public PrivateExpression ClientSecret => PrivateField("clientSecret");
-
     public Output DiscoveryUrl => Field("discoveryUrl");
-
     public Output Issuer => Field("issuer");
-
     public Output JwksUrl => Field("jwksUrl");
-
     public Output Scopes => Field("scopes");
-
     public Output Tls => Field("tls");
 }
 
 /// <summary>Public address that outlives its machine.</summary>
-public sealed partial class ReservedAddress : Declaration
+public sealed partial class ReservedAddress : Declaration, IEnvironmentPart
 {
     internal ReservedAddress(Call call) : base(call) { }
 }
 
-/// <summary>Server to remove from its provider account, declared where its machine was.</summary>
-public sealed partial class RetireMachine : Declaration
+/// <summary>Server to remove from its provider account, declared where its machine was. The environment has to manage it.</summary>
+public sealed partial class RetireMachine : Declaration, IEnvironmentPart
 {
     internal RetireMachine(Call call) : base(call) { }
 }
 
 /// <summary>Map a hostname and path to an app process, container, or identity endpoint.</summary>
-public sealed partial class Route : Declaration
+public sealed partial class Route : Declaration, IEnvironmentPart
 {
     internal Route(Call call) : base(call) { }
 }
 
 /// <summary>An application or service endpoint that publishes Prometheus metrics in this environment.</summary>
-public sealed partial class Scrape : Declaration
+public sealed partial class Scrape : Declaration, IEnvironmentPart
 {
     internal Scrape(Call call) : base(call) { }
 }
 
-/// <summary>Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity.</summary>
-public sealed partial class EnvironmentSecrets : Declaration
+/// <summary>Existing source of named secret values. The definition holds locations and credential variable names.</summary>
+public sealed partial class SecretSource : Declaration
 {
-    internal EnvironmentSecrets(Call call) : base(call) { }
-}
-
-/// <summary>An age file relative to the project folder, holding a JSON object of string values.</summary>
-public sealed partial class SealedFile : Declaration
-{
-    internal SealedFile(Call call) : base(call) { }
-}
-
-/// <summary>An OpenBao KV v2 entry holding string values.</summary>
-public sealed partial class OpenBao : Declaration
-{
-    internal OpenBao(Call call) : base(call) { }
+    internal SecretSource(Call call) : base(call) { }
 }
 
 /// <summary>Filesystem that several machines mount over NFS. State it as <c>storage</c> of a volume.</summary>
-public sealed partial class SharedFilesystem : Declaration
+public sealed partial class SharedFilesystem : Declaration, IEnvironmentPart
 {
     internal SharedFilesystem(Call call) : base(call) { }
 }
@@ -2490,34 +1981,22 @@ public sealed partial class Image : Declaration
     internal Image(Call call) : base(call) { }
 }
 
-/// <summary>Authenticate through a local SSH agent.</summary>
-public sealed partial class SshAgent : Declaration
+/// <summary>Alternative SSH credentials for signing in to the machine.</summary>
+public sealed partial class SshIdentity : Declaration
 {
-    internal SshAgent(Call call) : base(call) { }
-}
-
-/// <summary>OpenSSH user certificate for the private key stored under the machine name.</summary>
-public sealed partial class SshCertificate : Declaration
-{
-    internal SshCertificate(Call call) : base(call) { }
+    internal SshIdentity(Call call) : base(call) { }
 }
 
 /// <summary>Range of addresses that a subnet reaches through a machine of its network.</summary>
-public sealed partial class StaticRoute : Declaration
+public sealed partial class StaticRoute : Declaration, ISubnetPart
 {
     internal StaticRoute(Call call) : base(call) { }
 }
 
-/// <summary>Existing S3-compatible bucket. Remote state requires conditional <c>PutObject</c> with <c>If-Match</c> and <c>If-None-Match</c>.</summary>
-public sealed partial class S3Compatible : Declaration
+/// <summary>Existing store for remote state or backups.</summary>
+public sealed partial class Store : Declaration
 {
-    internal S3Compatible(Call call) : base(call) { }
-}
-
-/// <summary>Existing PostgreSQL database for remote state. The engine keeps it in the table <c>state_records</c>.</summary>
-public sealed partial class PostgresStore : Declaration
-{
-    internal PostgresStore(Call call) : base(call) { }
+    internal Store(Call call) : base(call) { }
 }
 
 /// <summary>Address range of a network, with the machines and routes in it.</summary>
@@ -2527,127 +2006,27 @@ public sealed partial class Subnet : Declaration
 }
 
 /// <summary>OpenTelemetry collector that receives the metrics, logs and traces of every app.</summary>
-public sealed partial class Telemetry : Declaration
+public sealed partial class Telemetry : Declaration, IBackendPart, IEnvironmentPart
 {
     internal Telemetry(Call call) : base(call) { }
 }
 
 /// <summary>Named storage that outlives the workloads mounting it.</summary>
-public sealed partial class Volume : Declaration
+public sealed partial class Volume : Declaration, IEnvironmentPart, ILocalPart
 {
     internal Volume(Call call) : base(call) { }
 }
 
 /// <summary>Private address space with its subnets and routes.</summary>
-public sealed partial class Vpc : Declaration
+public sealed partial class Vpc : Declaration, IEnvironmentPart
 {
     internal Vpc(Call call) : base(call) { }
 }
 
-/// <summary>Domain managed outside the engine. DNS records are observed through DNS queries.</summary>
-public sealed partial class ExternalZone : Declaration
+/// <summary>DNS zone at its provider. Without <c>existing</c> or <c>adopt</c>, the engine reads the one public zone the account holds for this domain.</summary>
+public sealed partial class Zone : Declaration
 {
-    internal ExternalZone(Call call) : base(call) { }
-}
-
-/// <summary>What <c>Backend</c> holds, as the builders return it: <c>App</c>, <c>Environment</c>, <c>Local</c>, <c>Telemetry</c>.</summary>
-public sealed class BackendPart : Part
-{
-    private BackendPart(string field, Declaration value, bool isSingle) : base(field, value, isSingle) { }
-
-    public static implicit operator BackendPart(App value) => new("apps", value, false);
-
-    public static implicit operator BackendPart(Environment value) => new("environments", value, false);
-
-    public static implicit operator BackendPart(Local value) => new("local", value, true);
-
-    public static implicit operator BackendPart(Telemetry value) => new("telemetry", value, true);
-}
-
-/// <summary>What <c>Environment</c> holds, as the builders return it: <c>ReservedAddress</c>, <c>Alert</c>, <c>Backups</c>, <c>Cluster</c>, <c>Collection</c>, <c>Container</c>, <c>Daemon</c>, <c>Disk</c>, <c>Grant</c>, <c>MachineImage</c>, <c>Ingress</c>, <c>Instance</c>, <c>MachinePool</c>, <c>Machine</c>, <c>Monitoring</c>, <c>Vpc</c>, <c>Objective</c>, <c>Override</c>, <c>Place</c>, <c>Scrape</c>, <c>AlertReceiver</c>, <c>RetireMachine</c>, <c>Route</c>, <c>SharedFilesystem</c>, <c>DiskSnapshot</c>, <c>Telemetry</c>, <c>Volume</c>.</summary>
-public sealed class EnvironmentPart : Part
-{
-    private EnvironmentPart(string field, Declaration value, bool isSingle) : base(field, value, isSingle) { }
-
-    public static implicit operator EnvironmentPart(ReservedAddress value) => new("addresses", value, false);
-
-    public static implicit operator EnvironmentPart(Alert value) => new("alerts", value, false);
-
-    public static implicit operator EnvironmentPart(Backups value) => new("backup", value, true);
-
-    public static implicit operator EnvironmentPart(Cluster value) => new("clusters", value, false);
-
-    public static implicit operator EnvironmentPart(Collection value) => new("collection", value, true);
-
-    public static implicit operator EnvironmentPart(Container value) => new("containers", value, false);
-
-    public static implicit operator EnvironmentPart(Daemon value) => new("daemons", value, false);
-
-    public static implicit operator EnvironmentPart(Disk value) => new("disks", value, false);
-
-    public static implicit operator EnvironmentPart(Grant value) => new("grants", value, false);
-
-    public static implicit operator EnvironmentPart(MachineImage value) => new("images", value, false);
-
-    public static implicit operator EnvironmentPart(Ingress value) => new("ingress", value, true);
-
-    public static implicit operator EnvironmentPart(Instance value) => new("instances", value, false);
-
-    public static implicit operator EnvironmentPart(MachinePool value) => new("machinePools", value, false);
-
-    public static implicit operator EnvironmentPart(Machine value) => new("machines", value, false);
-
-    public static implicit operator EnvironmentPart(Monitoring value) => new("monitoring", value, true);
-
-    public static implicit operator EnvironmentPart(Vpc value) => new("networks", value, false);
-
-    public static implicit operator EnvironmentPart(Objective value) => new("objectives", value, false);
-
-    public static implicit operator EnvironmentPart(Override value) => new("overrides", value, false);
-
-    public static implicit operator EnvironmentPart(Place value) => new("place", value, false);
-
-    public static implicit operator EnvironmentPart(Scrape value) => new("prometheus", value, false);
-
-    public static implicit operator EnvironmentPart(AlertReceiver value) => new("receivers", value, false);
-
-    public static implicit operator EnvironmentPart(RetireMachine value) => new("retireMachines", value, false);
-
-    public static implicit operator EnvironmentPart(Route value) => new("routes", value, false);
-
-    public static implicit operator EnvironmentPart(SharedFilesystem value) => new("sharedFilesystems", value, false);
-
-    public static implicit operator EnvironmentPart(DiskSnapshot value) => new("snapshots", value, false);
-
-    public static implicit operator EnvironmentPart(Telemetry value) => new("telemetry", value, true);
-
-    public static implicit operator EnvironmentPart(Volume value) => new("volumes", value, false);
-}
-
-/// <summary>What <c>Local</c> holds, as the builders return it: <c>Container</c>, <c>Daemon</c>, <c>Instance</c>, <c>Override</c>, <c>Volume</c>.</summary>
-public sealed class LocalPart : Part
-{
-    private LocalPart(string field, Declaration value, bool isSingle) : base(field, value, isSingle) { }
-
-    public static implicit operator LocalPart(Container value) => new("containers", value, false);
-
-    public static implicit operator LocalPart(Daemon value) => new("daemons", value, false);
-
-    public static implicit operator LocalPart(Instance value) => new("instances", value, false);
-
-    public static implicit operator LocalPart(Override value) => new("overrides", value, false);
-
-    public static implicit operator LocalPart(Volume value) => new("volumes", value, false);
-}
-
-/// <summary>What <c>Subnet</c> holds, as the builders return it: <c>Nat</c>, <c>StaticRoute</c>.</summary>
-public sealed class SubnetPart : Part
-{
-    private SubnetPart(string field, Declaration value, bool isSingle) : base(field, value, isSingle) { }
-
-    public static implicit operator SubnetPart(Nat value) => new("nat", value, true);
-
-    public static implicit operator SubnetPart(StaticRoute value) => new("routes", value, false);
+    internal Zone(Call call) : base(call) { }
 }
 
 [System.Diagnostics.StackTraceHidden]
@@ -2678,34 +2057,34 @@ public static partial class Builders
 
     /// <summary>POST a JSON notification to an HTTP or HTTPS receiver.</summary>
     /// <param name="headers">Request headers and the variable names that supply their values.</param>
-    public static AlertWebhook AlertWebhook(string endpoint, Dictionary<string, string>? headers = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static AlertTransport AlertWebhook(string endpoint, Dictionary<string, string>? headers = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("AlertWebhook", new(sourceFilePath, sourceLineNumber)) { Tag = "alertWebhook", Fields = [("endpoint", endpoint), ("headers", headers)] });
 
     /// <summary>Post firing and recovery messages through a Slack incoming webhook.</summary>
     /// <param name="url">Variable holding the complete Slack incoming webhook URL.</param>
-    public static AlertSlack AlertSlack(string url, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static AlertTransport AlertSlack(string url, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("AlertSlack", new(sourceFilePath, sourceLineNumber)) { Tag = "alertSlack", Fields = [("url", url)] });
 
     /// <summary>Trigger and resolve through the PagerDuty Events API v2 integration.</summary>
     /// <param name="routingKey">Variable holding the Events API v2 integration key.</param>
     /// <param name="endpoint">Override the PagerDuty Events API v2 enqueue URL.</param>
-    public static AlertPagerDuty AlertPagerDuty(string routingKey, string? endpoint = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static AlertTransport AlertPagerDuty(string routingKey, string? endpoint = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("AlertPagerDuty", new(sourceFilePath, sourceLineNumber)) { Tag = "alertPagerDuty", Fields = [("routingKey", routingKey), ("endpoint", endpoint)] });
 
     /// <summary>Send a message through an SMTP relay for each firing alert and its recovery.</summary>
     /// <param name="relay">Variable holding the SMTP relay URL, including credentials when required.</param>
-    public static AlertMail AlertMail(string relay, string from, string to, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static AlertTransport AlertMail(string relay, string from, string to, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("AlertMail", new(sourceFilePath, sourceLineNumber)) { Tag = "alertMail", Fields = [("relay", relay), ("from", from), ("to", to)] });
 
     /// <summary>HTTP operations of an OpenAPI document, version 3.0 to 3.2.</summary>
     /// <param name="document">Document as JSON or YAML, relative to the app's folder. Files it refers to stand in that folder too.</param>
     /// <param name="print">Command that prints the document as JSON. It runs on your computer in the app's folder with the settings of the process, and <c>generate</c> writes what it prints into <c>document</c>. By default the file stays as you wrote it.</param>
-    public static Openapi Openapi(string document, IEnumerable<string>? print = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Api Openapi(string document, IEnumerable<string>? print = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Openapi", new(sourceFilePath, sourceLineNumber)) { Tag = "openapi", Fields = [("document", document), ("print", print)] });
 
     /// <summary>gRPC services of <c>.proto</c> files. The proxy and the readiness probe speak HTTP/2 without TLS to the process then.</summary>
     /// <param name="protos">Folder of the <c>.proto</c> files, relative to the app's folder. Their imports start there.</param>
-    public static Grpc Grpc(string protos, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Api Grpc(string protos, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Grpc", new(sourceFilePath, sourceLineNumber)) { Tag = "grpc", Fields = [("protos", protos)] });
 
     /// <summary>Deployable application with a source, processes, resource requests, and settings.</summary>
@@ -2718,8 +2097,8 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="resources">Resource and process requests keyed by the names the app uses to access them.</param>
     /// <param name="settings">Values the app reads by key, each with the type of its value. An environment can override them.</param>
-    public static App App(string name, Source source, IEnumerable<string>? aliases = null, Variables? env = null, Dictionary<string, FileContent>? files = null, Dictionary<string, Process>? processes = null, bool? protect = null, Dictionary<string, AppResourcesValue>? resources = null, Dictionary<string, Expression>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("App", new(sourceFilePath, sourceLineNumber)) { Reference = $"app:{name}", Fields = [("id", $"app:{name}"), ("source", source), ("aliases", aliases), ("env", env), ("files", files), ("processes", processes), ("protect", protect), ("resources", Declaration.Linked(resources, "process")), ("settings", Owned.Of(settings))] }, Declaration.Children($"app:{name}", "process", "web", processes?.Keys, static call => new ProcessHandle(call)));
+    public static App App(string name, Source source, IEnumerable<string>? aliases = null, Variables? env = null, Dictionary<string, FileContent>? files = null, Dictionary<string, Process>? processes = null, bool? protect = null, Dictionary<string, Request>? resources = null, Dictionary<string, Expression>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("App", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"app:{name}"), ("source", source), ("aliases", aliases), ("env", env), ("files", files), ("processes", processes), ("protect", protect), ("resources", Declaration.Linked(resources, "process")), ("settings", Owned.Of(settings))] });
 
     /// <summary>Backend definition containing apps, environments, and defaults shared across deployments.</summary>
     /// <param name="backend">Backend name used to identify its deployments and resources.</param>
@@ -2734,8 +2113,8 @@ public static partial class Builders
     /// <param name="state">Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.</param>
     /// <param name="timeout">Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.</param>
     /// <param name="parts">What it holds, as the builders return it, in any order.</param>
-    public static Backend Backend(string backend, IEnumerable<BackendPart>? parts = null, Builds? builds = null, GithubDelivery? delivery = null, Store? exchange = null, IEnumerable<HostedService>? hosted = null, Mesh? mesh = null, Dictionary<string, RegistryConnection>? registries = null, string? registry = null, SecretSources? secrets = null, Store? state = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Backend", new(sourceFilePath, sourceLineNumber)) { Fields = [("backend", backend), ("builds", builds), ("delivery", delivery), ("exchange", exchange), ("hosted", hosted), ("mesh", mesh), ("registries", registries), ("registry", registry), ("secrets", secrets), ("state", state), ("timeout", timeout), ("schema", "0.0.0"), .. Part.Fields("Backend", parts)] });
+    public static Backend Backend(string backend, IEnumerable<IBackendPart>? parts = null, Builds? builds = null, Delivery? delivery = null, Store? exchange = null, IEnumerable<HostedService>? hosted = null, Mesh? mesh = null, Dictionary<string, RegistryConnection>? registries = null, string? registry = null, SecretSources? secrets = null, Store? state = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Backend", new(sourceFilePath, sourceLineNumber)) { Fields = [("backend", backend), ("builds", builds), ("delivery", delivery), ("exchange", exchange), ("hosted", hosted), ("mesh", mesh), ("registries", registries), ("registry", registry), ("secrets", secrets), ("state", state), ("timeout", timeout), ("schema", "0.0.0"), .. Declaration.Parts("Backend", parts, ("apps", typeof(App), false), ("environments", typeof(Environment), false), ("local", typeof(Local), true), ("telemetry", typeof(Telemetry), true))] });
 
     /// <summary>Store and policy for recovery copies of durable data.</summary>
     /// <param name="store">Existing bucket, separate from the backend's state.</param>
@@ -2743,10 +2122,11 @@ public static partial class Builders
     /// <param name="continuous">Archive every change of each PostgreSQL server on your machines, to return to any moment within <c>keep</c>. State <c>schedule</c> beside it, as sanitized archives and moves to another major version or supplier start from copies of single databases. Hosted servers have the recovery of their supplier. Omit to return to scheduled and requested copies alone.</param>
     /// <param name="deletion">Distinct credential used to remove expired archives and unfinished uploads. Omit to keep them all.</param>
     /// <param name="lock">Duration of the object lock placed on every completed archive, starting at upload. It leaves out the files of <c>continuous</c>, as pgBackRest locks none. A default retention of the bucket locks those too.</param>
+    /// <param name="rehearsals">Restore scheduled copies into disposable instances, and with <c>continuous</c> replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.</param>
     /// <param name="sanitized">Sanitized archives to make while the engine keeps running, from which checkouts and previews start. They hold the resources that state <c>copies</c>. Machines make those of their own data, and a controller those of PostgreSQL at a supplier, on a temporary copy of the server there. Omit to make them on request.</param>
     /// <param name="schedule">Copies to take while the engine keeps running, one of each database, key-value store, bucket and volume. Omit to take copies on request.</param>
-    public static Backups Backups(Store store, HostedService? branches = null, ContinuousArchiving? continuous = null, ArchiveDeletion? deletion = null, string? @lock = null, BackupSchedule? sanitized = null, BackupSchedule? schedule = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Backups", new(sourceFilePath, sourceLineNumber)) { Fields = [("store", store), ("branches", branches), ("continuous", continuous), ("deletion", deletion), ("lock", @lock), ("sanitized", sanitized), ("schedule", schedule)] });
+    public static Backups Backups(Store store, HostedService? branches = null, ContinuousArchiving? continuous = null, ArchiveDeletion? deletion = null, string? @lock = null, Rehearsals? rehearsals = null, BackupSchedule? sanitized = null, BackupSchedule? schedule = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Backups", new(sourceFilePath, sourceLineNumber)) { Fields = [("store", store), ("branches", branches), ("continuous", continuous), ("deletion", deletion), ("lock", @lock), ("rehearsals", rehearsals), ("sanitized", sanitized), ("schedule", schedule)] });
 
     /// <summary>A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an <c>entry</c> runs <c>npm start</c>.</summary>
     /// <param name="path">Path of the project relative to the repository root.</param>
@@ -2758,7 +2138,7 @@ public static partial class Builders
     /// <param name="inputs">Files and folders the build reads besides the app and its local packages, relative to the repository root, such as <c>schemas</c>. Without them, a <c>build</c> of your own reads the whole project, and every edit there builds the app again.</param>
     /// <param name="packages">Debian packages installed in the builder or runtime image.</param>
     /// <param name="secrets">Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A <c>secret</c> without a name reads the entry with the name of the variable.</param>
-    public static Node Node(string path, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, bool? includeWorkspaceRoot = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Base Node(string path, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, bool? includeWorkspaceRoot = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Node", new(sourceFilePath, sourceLineNumber)) { Tag = "node", Fields = [("path", path), ("build", build), ("cache", cache), ("env", env), ("images", images), ("includeWorkspaceRoot", includeWorkspaceRoot), ("inputs", inputs), ("packages", packages), ("secrets", secrets)] });
 
     /// <summary>A Python project folder locked by uv, Poetry or pip. Each process states its <c>entry</c>.</summary>
@@ -2770,7 +2150,7 @@ public static partial class Builders
     /// <param name="inputs">Files and folders the build reads besides the app and its local packages, relative to the repository root, such as <c>schemas</c>. Without them, a <c>build</c> of your own reads the whole project, and every edit there builds the app again.</param>
     /// <param name="packages">Debian packages installed in the builder or runtime image.</param>
     /// <param name="secrets">Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A <c>secret</c> without a name reads the entry with the name of the variable.</param>
-    public static Python Python(string path, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Base Python(string path, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Python", new(sourceFilePath, sourceLineNumber)) { Tag = "python", Fields = [("path", path), ("build", build), ("cache", cache), ("env", env), ("images", images), ("inputs", inputs), ("packages", packages), ("secrets", secrets)] });
 
     /// <summary>A .NET project file. A process without an <c>entry</c> runs the executable named after the file, unless <c>build</c> replaces the build.</summary>
@@ -2782,7 +2162,7 @@ public static partial class Builders
     /// <param name="inputs">Files and folders the build reads besides the app and its local packages, relative to the repository root, such as <c>schemas</c>. Without them, a <c>build</c> of your own reads the whole project, and every edit there builds the app again.</param>
     /// <param name="packages">Debian packages installed in the builder or runtime image.</param>
     /// <param name="secrets">Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A <c>secret</c> without a name reads the entry with the name of the variable.</param>
-    public static Dotnet Dotnet(string path, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Base Dotnet(string path, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Dotnet", new(sourceFilePath, sourceLineNumber)) { Tag = "dotnet", Fields = [("path", path), ("build", build), ("cache", cache), ("env", env), ("images", images), ("inputs", inputs), ("packages", packages), ("secrets", secrets)] });
 
     /// <summary>A crate folder of a Cargo workspace. A process without an <c>entry</c> runs <c>bin</c>, unless <c>build</c> replaces the build.</summary>
@@ -2795,18 +2175,14 @@ public static partial class Builders
     /// <param name="inputs">Files and folders the build reads besides the app and its local packages, relative to the repository root, such as <c>schemas</c>. Without them, a <c>build</c> of your own reads the whole project, and every edit there builds the app again.</param>
     /// <param name="packages">Debian packages installed in the builder or runtime image.</param>
     /// <param name="secrets">Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A <c>secret</c> without a name reads the entry with the name of the variable.</param>
-    public static Rust Rust(string path, string? bin = null, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Base Rust(string path, string? bin = null, IEnumerable<string>? build = null, IEnumerable<string>? cache = null, Dictionary<string, PublicExpression>? env = null, BuildImages? images = null, IEnumerable<string>? inputs = null, SystemPackages? packages = null, Dictionary<string, Expression>? secrets = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Rust", new(sourceFilePath, sourceLineNumber)) { Tag = "rust", Fields = [("path", path), ("bin", bin), ("build", build), ("cache", cache), ("env", env), ("images", images), ("inputs", inputs), ("packages", packages), ("secrets", secrets)] });
-
-    /// <summary>Upload an executable from a path relative to the project. It gets the name the daemon's command starts with.</summary>
-    public static BinaryFile Binary(string file, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Binary", new(sourceFilePath, sourceLineNumber)) { Fields = [("file", file)] });
 
     /// <summary>Existing machine reached over SSH.</summary>
     /// <param name="host">Hostname or IP address of the SSH server.</param>
     /// <param name="port">SSH port. Defaults to 22.</param>
     /// <param name="user">SSH username. Defaults to <c>root</c>.</param>
-    public static Ssh Ssh(string host, long? port = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Capacity Ssh(string host, long? port = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Ssh", new(sourceFilePath, sourceLineNumber)) { Tag = "ssh", Fields = [("host", host), ("port", port), ("user", user)] });
 
     /// <summary>Kubernetes cluster that can run apps of this environment, with their tasks and volumes. Select it with a placement rule.</summary>
@@ -2816,12 +2192,12 @@ public static partial class Builders
     /// <param name="namespace">Existing namespace for the objects of this environment. Omit to create one named after the backend and the environment.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     public static Cluster Cluster(string name, ClusterDistribution distribution, IEnumerable<string>? aliases = null, string? @namespace = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Cluster", new(sourceFilePath, sourceLineNumber)) { Reference = $"cluster:{name}", Fields = [("id", $"cluster:{name}"), ("distribution", distribution), ("aliases", aliases), ("namespace", @namespace), ("protect", protect)] });
+        new(new Call("Cluster", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"cluster:{name}"), ("distribution", distribution), ("aliases", aliases), ("namespace", @namespace), ("protect", protect)] });
 
     /// <summary>Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as <c>ZIRBANA_CLUSTER_&lt;NAME>_KUBECONFIG</c>.</summary>
     /// <param name="context">Context of the kubeconfig. Omit to use its current context.</param>
     /// <param name="egress">Source ranges of connections that leave the cluster. Databases and firewalls outside it admit these ranges. With a range of a declared network, its programs reach the machines there at private addresses.</param>
-    public static Kubernetes Kubernetes(string? context = null, IEnumerable<string>? egress = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static ClusterDistribution Kubernetes(string? context = null, IEnumerable<string>? egress = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Kubernetes", new(sourceFilePath, sourceLineNumber)) { Tag = "kubernetes", Fields = [("context", context), ("egress", egress)] });
 
     /// <summary>K3s on machines of this environment. The engine installs its members, upgrades and replaces them one at a time and keeps the quorum of its control plane.</summary>
@@ -2831,7 +2207,7 @@ public static partial class Builders
     /// <param name="pods">IPv4 range of the pods, of which each member takes a <c>/24</c>. It overlaps no network that the members reach. A cluster keeps the range it started with.</param>
     /// <param name="services">IPv4 range of the services. It overlaps no network that the members reach. A cluster keeps the range it started with.</param>
     /// <param name="settings">Further options of K3s for every member, by their names in its configuration file, such as <c>kube-apiserver-arg</c>. K3s checks their values when a member starts, and only logs a warning for a name it does not know. The engine refuses the options it sets itself. By default, <c>disable</c> leaves out Traefik and the load balancer of K3s.</param>
-    public static K3s K3s(string version, IEnumerable<Machine> servers, IEnumerable<Machine>? agents = null, string? pods = null, string? services = null, Dictionary<string, SettingValues>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static ClusterDistribution K3s(string version, IEnumerable<Machine> servers, IEnumerable<Machine>? agents = null, string? pods = null, string? services = null, Dictionary<string, SettingValues>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("K3s", new(sourceFilePath, sourceLineNumber)) { Tag = "k3s", Fields = [("version", version), ("servers", servers), ("agents", agents), ("pods", pods), ("services", services), ("settings", settings)] });
 
     /// <summary>Continuous collection on the machines of an environment.</summary>
@@ -2853,7 +2229,7 @@ public static partial class Builders
     /// <param name="files">Files for the container, by absolute path. State the contents alone, or beside an owner and a mode.</param>
     /// <param name="keep">Readiness and shutdown settings.</param>
     /// <param name="keepRunning">Refuse a routed replacement that would have to stop the running container before its successor is ready.</param>
-    /// <param name="lifetime">Container removal policy. Defaults to <c>stable</c>.</param>
+    /// <param name="lifetime">Time after which the engine removes the container. Omit to keep it until it leaves the definition.</param>
     /// <param name="logs">Rotation policy for Docker's <c>json-file</c> logging driver.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="memory">Memory requested and limited for this container. Omit for no limit.</param>
@@ -2863,7 +2239,7 @@ public static partial class Builders
     /// <param name="run">Run continuously or create a fresh container on request.</param>
     /// <param name="timeout">Time an on-demand container may run before it is stopped.</param>
     public static Container Container(string name, string image, string? adopt = null, IEnumerable<ProgramReference>? after = null, IEnumerable<string>? aliases = null, IEnumerable<string>? command = null, double? cpus = null, Variables? env = null, string? existing = null, Dictionary<string, FileContent>? files = null, Lifecycle? keep = null, bool? keepRunning = null, Lifetime? lifetime = null, Logs? logs = null, string? mark = null, string? memory = null, Dictionary<string, Volume>? mounts = null, long? port = null, bool? protect = null, ContainerRun? run = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Container", new(sourceFilePath, sourceLineNumber)) { Reference = $"container:{name}", Fields = [("id", $"container:{name}"), ("image", image), ("adopt", adopt), ("after", after), ("aliases", aliases), ("command", command), ("cpus", cpus), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("keepRunning", keepRunning), ("lifetime", lifetime), ("logs", logs), ("mark", mark), ("memory", memory), ("mounts", mounts), ("port", port), ("protect", protect), ("run", run), ("timeout", timeout)] });
+        new(new Call("Container", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"container:{name}"), ("image", image), ("adopt", adopt), ("after", after), ("aliases", aliases), ("command", command), ("cpus", cpus), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("keepRunning", keepRunning), ("lifetime", lifetime), ("logs", logs), ("mark", mark), ("memory", memory), ("mounts", mounts), ("port", port), ("protect", protect), ("run", run), ("timeout", timeout)] });
 
     /// <summary>Native service managed by launchd on macOS or systemd on Linux.</summary>
     /// <param name="name">Unique daemon name within its environment. The document writes it as <c>daemon:&lt;name></c>.</param>
@@ -2871,22 +2247,27 @@ public static partial class Builders
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="after">Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and <c>apply</c> waits for the rest.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
-    /// <param name="binary">Executable source. Defaults to a program already installed on the host.</param>
+    /// <param name="attempts">Maximum number of start attempts. Unlimited by default.</param>
+    /// <param name="binary">Executable to upload, by its path relative to the project. It gets the name the command starts with. Omit for a program already installed on the host.</param>
     /// <param name="cwd">Working directory. Defaults to the engine directory for the service's scope.</param>
     /// <param name="env">Process environment. The default <c>PATH</c> is used unless overridden here.</param>
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="files">Files for the daemon, by absolute path on its host or by a path from <c>~/</c> in user scope. State the contents alone, or beside an owner, a mode and a change.</param>
-    /// <param name="keep">Startup, restart, readiness, liveness and shutdown settings.</param>
+    /// <param name="keep">Readiness, liveness and shutdown settings.</param>
     /// <param name="limits">Resource limits for the daemon.</param>
     /// <param name="logs">File limits for launchd on macOS. Omit on Linux, where the journal controls retention.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
+    /// <param name="notify">What the daemon tells systemd with <c>sd_notify</c>, in place of a probe in <c>keep.ready</c>.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
+    /// <param name="restart">Restart policy after exit. Daemons restart after failure by default.</param>
     /// <param name="schedule">Run the command to completion on a calendar instead of running as a continuous service.</param>
     /// <param name="scope">Service manager scope. Defaults to the user scope locally and system scope in named environments.</param>
+    /// <param name="start">When it starts. Defaults to <c>automatic</c>, which is at login for user daemons and at boot for system daemons.</param>
     /// <param name="timeout">Time a scheduled command may run before it is stopped.</param>
     /// <param name="user">Username for a system service. Defaults to <c>root</c>.</param>
-    public static Daemon Daemon(string name, IEnumerable<string> command, string? adopt = null, IEnumerable<ProgramReference>? after = null, IEnumerable<string>? aliases = null, Binary? binary = null, string? cwd = null, Variables? env = null, string? existing = null, Dictionary<string, FileContent>? files = null, Supervision? keep = null, Limits? limits = null, Logs? logs = null, string? mark = null, bool? protect = null, Schedule? schedule = null, Scope? scope = null, string? timeout = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Daemon", new(sourceFilePath, sourceLineNumber)) { Reference = $"daemon:{name}", Fields = [("id", $"daemon:{name}"), ("command", command), ("adopt", adopt), ("after", after), ("aliases", aliases), ("binary", binary), ("cwd", cwd), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("limits", limits), ("logs", logs), ("mark", mark), ("protect", protect), ("schedule", schedule), ("scope", scope), ("timeout", timeout), ("user", user)] });
+    /// <param name="watchdog">Longest time between two <c>WATCHDOG=1</c> messages of the daemon to systemd, which restarts it after a longer silence.</param>
+    public static Daemon Daemon(string name, IEnumerable<string> command, string? adopt = null, IEnumerable<ProgramReference>? after = null, IEnumerable<string>? aliases = null, Attempts? attempts = null, string? binary = null, string? cwd = null, Variables? env = null, string? existing = null, Dictionary<string, FileContent>? files = null, Lifecycle? keep = null, Limits? limits = null, Logs? logs = null, string? mark = null, Notify? notify = null, bool? protect = null, Restart? restart = null, Schedule? schedule = null, Scope? scope = null, Start? start = null, string? timeout = null, string? user = null, string? watchdog = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Daemon", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"daemon:{name}"), ("command", command), ("adopt", adopt), ("after", after), ("aliases", aliases), ("attempts", attempts), ("binary", binary), ("cwd", cwd), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("limits", limits), ("logs", logs), ("mark", mark), ("notify", notify), ("protect", protect), ("restart", restart), ("schedule", schedule), ("scope", scope), ("start", start), ("timeout", timeout), ("user", user), ("watchdog", watchdog)] });
 
     /// <summary>Block storage that outlives its machine.</summary>
     /// <param name="name">Unique disk name within its environment. The document writes it as <c>disk:&lt;name></c>.</param>
@@ -2898,11 +2279,12 @@ public static partial class Builders
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
     /// <param name="filesystem">Filesystem to mount at boot and grow on the attached Linux machine. A blank new disk gets this filesystem. An existing filesystem keeps its data and must have this type.</param>
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
+    /// <param name="placement">Azure resource group or Incus storage pool that holds the disk. Omit to use the one of the machine.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="size">Capacity. Required for a new disk. A larger size grows the disk.</param>
     /// <param name="snapshot">Snapshot whose contents a new disk starts with.</param>
-    public static Disk Disk(string name, Machine on, DiskKind? kind = null, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, bool? detached = null, string? existing = null, DiskFilesystem? filesystem = null, string? mark = null, DiskPlacement? placement = null, bool? protect = null, string? size = null, DiskSlot? slot = null, DiskSnapshot? snapshot = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Disk", new(sourceFilePath, sourceLineNumber)) { Reference = $"disk:{name}", Fields = [("id", $"disk:{name}"), ("on", on), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("detached", detached), ("existing", existing), ("filesystem", filesystem), ("mark", mark), ("placement", placement), ("protect", protect), ("size", size), ("slot", slot), ("snapshot", snapshot), ("kind", kind)] });
+    public static Disk Disk(string name, Machine on, DiskKind? kind = null, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, bool? detached = null, string? existing = null, DiskFilesystem? filesystem = null, string? mark = null, string? placement = null, bool? protect = null, string? size = null, DiskSlot? slot = null, DiskSnapshot? snapshot = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Disk", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"disk:{name}"), ("on", on), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("detached", detached), ("existing", existing), ("filesystem", filesystem), ("mark", mark), ("placement", placement), ("protect", protect), ("size", size), ("slot", slot), ("snapshot", snapshot), ("kind", kind)] });
 
     /// <summary>Type and speed of a disk at AWS, Azure or Google Cloud.</summary>
     /// <param name="name">Name of the type at the provider, such as <c>io2</c>, <c>Premium_LRS</c> or <c>pd-ssd</c>.</param>
@@ -2920,7 +2302,7 @@ public static partial class Builders
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     public static DiskSnapshot DiskSnapshot(string name, SnapshotSource source, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("DiskSnapshot", new(sourceFilePath, sourceLineNumber)) { Reference = $"snapshot:{name}", Fields = [("id", $"snapshot:{name}"), ("source", source), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
+        new(new Call("DiskSnapshot", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"snapshot:{name}"), ("source", source), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("existing", existing), ("mark", mark), ("protect", protect)] });
 
     /// <summary>Machine that receives requests at addresses other than its own, as behind address translation or a load balancer.</summary>
     /// <param name="addresses">Stable IPv4 and IPv6 addresses that DNS records lead to, in place of the public addresses of the machine.</param>
@@ -2944,8 +2326,8 @@ public static partial class Builders
     /// <param name="selfHosted">Overrides for default self-hosted service implementations.</param>
     /// <param name="zone">Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it.</param>
     /// <param name="parts">What it holds, as the builders return it, in any order.</param>
-    public static Environment Environment(string name, IEnumerable<EnvironmentPart>? parts = null, IEnumerable<App>? apps = null, Dictionary<string, string>? billingExports = null, Builds? builds = null, IEnumerable<HostedService>? hosted = null, string? label = null, Maintenance? maintenance = null, Mesh? mesh = null, IEnumerable<string>? operators = null, Dictionary<string, SettingValue>? postgres = null, Recovery? recovery = null, string? registry = null, SecretSources? secrets = null, IEnumerable<SelfHostedService>? selfHosted = null, Zone? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Environment", new(sourceFilePath, sourceLineNumber)) { Reference = $"environment:{name}", Fields = [("id", $"environment:{name}"), ("apps", apps), ("billingExports", billingExports), ("builds", builds), ("hosted", hosted), ("label", label), ("maintenance", maintenance), ("mesh", mesh), ("operators", operators), ("postgres", postgres), ("recovery", recovery), ("registry", registry), ("secrets", secrets), ("selfHosted", selfHosted), ("zone", zone), .. Part.Fields("Environment", parts)] });
+    public static Environment Environment(string name, IEnumerable<IEnvironmentPart>? parts = null, IEnumerable<App>? apps = null, Dictionary<string, string>? billingExports = null, Builds? builds = null, IEnumerable<HostedService>? hosted = null, string? label = null, Maintenance? maintenance = null, Mesh? mesh = null, IEnumerable<string>? operators = null, Dictionary<string, SettingValue>? postgres = null, Recovery? recovery = null, string? registry = null, SecretSources? secrets = null, IEnumerable<SelfHostedService>? selfHosted = null, Zone? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Environment", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"environment:{name}"), ("apps", apps), ("billingExports", billingExports), ("builds", builds), ("hosted", hosted), ("label", label), ("maintenance", maintenance), ("mesh", mesh), ("operators", operators), ("postgres", postgres), ("recovery", recovery), ("registry", registry), ("secrets", secrets), ("selfHosted", selfHosted), ("zone", zone), .. Declaration.Parts("Environment", parts, ("addresses", typeof(ReservedAddress), false), ("alerts", typeof(Alert), false), ("backup", typeof(Backups), true), ("clusters", typeof(Cluster), false), ("collection", typeof(Collection), true), ("containers", typeof(Container), false), ("daemons", typeof(Daemon), false), ("disks", typeof(Disk), false), ("grants", typeof(Grant), false), ("images", typeof(MachineImage), false), ("ingress", typeof(Ingress), true), ("instances", typeof(Instance), false), ("machinePools", typeof(MachinePool), false), ("machines", typeof(Machine), false), ("monitoring", typeof(Monitoring), true), ("networks", typeof(Vpc), false), ("objectives", typeof(Objective), false), ("overrides", typeof(Override), false), ("place", typeof(Place), false), ("prometheus", typeof(Scrape), false), ("receivers", typeof(AlertReceiver), false), ("retireMachines", typeof(RetireMachine), false), ("routes", typeof(Route), false), ("sharedFilesystems", typeof(SharedFilesystem), false), ("snapshots", typeof(DiskSnapshot), false), ("telemetry", typeof(Telemetry), true), ("volumes", typeof(Volume), false))] });
 
     /// <summary>Field of a declared object, resolved for the program that reads it.</summary>
     /// <param name="from">Object that supplies the value, such as <c>app:shop/database:db</c>, <c>app:shop/process:web</c> or <c>machine:web</c>.</param>
@@ -3022,11 +2404,11 @@ public static partial class Builders
 
     /// <summary>Disk whose files the engine serves over NFS from the machine it is attached to.</summary>
     /// <param name="disk">Disk that holds the files. It needs a <c>filesystem</c>.</param>
-    public static Nfs Nfs(Disk disk, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static FilesystemSource Nfs(Disk disk, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Nfs", new(sourceFilePath, sourceLineNumber)) { Tag = "nfs", Fields = [("disk", disk)] });
 
     /// <summary>Directory that an NFS server outside this environment exports.</summary>
-    public static NfsExport NfsExport(string location, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static FilesystemSource NfsExport(string location, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("NfsExport", new(sourceFilePath, sourceLineNumber)) { Tag = "nfsExport", Fields = [("location", location)] });
 
     /// <summary>Gateway of a Kubernetes cluster that answers public routes, as the Gateway API declares it. Your team runs it with its addresses, certificates and trusted proxies. DNS records lead to the addresses it reports.</summary>
@@ -3048,12 +2430,12 @@ public static partial class Builders
     /// <param name="endpoint">An HTTP, HTTPS, TCP, or TLS endpoint, or one of the gRPC health protocol such as <c>grpcs://api.example.com/shop.Orders</c>. TCP endpoints include the port.</param>
     /// <param name="on">Machine that runs this probe. Defaults to the machine that probes routes.</param>
     /// <param name="timeout">Maximum time to wait for an answer. Defaults to the check interval.</param>
-    public static Probe Probe(string endpoint, string every, Machine? on = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Indicator Probe(string endpoint, string every, Machine? on = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Probe", new(sourceFilePath, sourceLineNumber)) { Tag = "probe", Fields = [("endpoint", endpoint), ("every", every), ("on", on), ("timeout", timeout)] });
 
     /// <summary>Requests that visitors send to a process or container over its routes, counted by the proxy. An answer with status 500 or above is bad.</summary>
     /// <param name="within">Time within which an answer is good, such as <c>300ms</c>. Omit to count failures alone.</param>
-    public static Requests Requests(IndicatorRequestsFieldsTo to, string? within = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Indicator Requests(IndicatorRequestsFieldsTo to, string? within = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Requests", new(sourceFilePath, sourceLineNumber)) { Tag = "requests", Fields = [("to", Declaration.SoleOf(to)), ("within", within)] });
 
     /// <summary>Entrances that receive the requests for every route, and what holds for all of them.</summary>
@@ -3080,13 +2462,7 @@ public static partial class Builders
     /// <param name="standbys">More PostgreSQL servers that repeat every change of this one. One of them can take its place when it is lost, and they answer the reads of apps that state <c>maxStaleness</c>. Each keeps its data on a machine of its own, so leave out <c>hosted</c> and <c>volume</c>. A development computer runs one server without them. Omit to run one server.</param>
     /// <param name="volume">Named volume for the self-hosted server's data directory.</param>
     public static Instance Instance(ResourceKind service, string name, string? adopt = null, IEnumerable<string>? aliases = null, double? cpus = null, string? existing = null, HostedService? hosted = null, long? major = null, string? mark = null, string? memory = null, bool? protect = null, IEnumerable<InstanceServesItem>? serves = null, Dictionary<string, SettingValue>? settings = null, Standbys? standbys = null, Volume? volume = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Instance", new(sourceFilePath, sourceLineNumber)) { Reference = $"instance:{name}", Fields = [("service", service), ("id", $"instance:{name}"), ("adopt", adopt), ("aliases", aliases), ("cpus", cpus), ("existing", existing), ("hosted", hosted), ("major", major), ("mark", mark), ("memory", memory), ("protect", protect), ("serves", serves), ("settings", settings), ("standbys", standbys), ("volume", volume)] });
-
-    /// <summary>Remove once the time has passed.</summary>
-    /// <param name="time">Lifetime before automatic removal.</param>
-    /// <param name="renew">Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.</param>
-    public static Expiring Expiring(string time, bool? renew = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Expiring", new(sourceFilePath, sourceLineNumber)) { Tag = "expiring", Fields = [("time", time), ("renew", renew)] });
+        new(new Call("Instance", new(sourceFilePath, sourceLineNumber)) { Fields = [("service", service), ("id", $"instance:{name}"), ("adopt", adopt), ("aliases", aliases), ("cpus", cpus), ("existing", existing), ("hosted", hosted), ("major", major), ("mark", mark), ("memory", memory), ("protect", protect), ("serves", serves), ("settings", settings), ("standbys", standbys), ("volume", volume)] });
 
     /// <summary>Development configuration for the computer running the engine.</summary>
     /// <param name="docker">Docker startup and macOS Linux guest settings.</param>
@@ -3094,8 +2470,8 @@ public static partial class Builders
     /// <param name="secrets">Source of application values on this computer. Omit to inherit the backend's application source.</param>
     /// <param name="selfHosted">Overrides for default self-hosted service implementations on the development computer.</param>
     /// <param name="parts">What it holds, as the builders return it, in any order.</param>
-    public static Local Local(IEnumerable<LocalPart>? parts = null, Docker? docker = null, Dictionary<string, SettingValue>? postgres = null, SecretSource? secrets = null, IEnumerable<SelfHostedService>? selfHosted = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Local", new(sourceFilePath, sourceLineNumber)) { Fields = [("docker", docker), ("postgres", postgres), ("secrets", secrets), ("selfHosted", selfHosted), .. Part.Fields("Local", parts)] });
+    public static Local Local(IEnumerable<ILocalPart>? parts = null, Docker? docker = null, Dictionary<string, SettingValue>? postgres = null, SecretSource? secrets = null, IEnumerable<SelfHostedService>? selfHosted = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Local", new(sourceFilePath, sourceLineNumber)) { Fields = [("docker", docker), ("postgres", postgres), ("secrets", secrets), ("selfHosted", selfHosted), .. Declaration.Parts("Local", parts, ("containers", typeof(Container), false), ("daemons", typeof(Daemon), false), ("instances", typeof(Instance), false), ("overrides", typeof(Override), false), ("volumes", typeof(Volume), false))] });
 
     /// <summary>Machine available for deployment in an environment.</summary>
     /// <param name="name">Unique machine name within the backend. The document writes it as <c>machine:&lt;name></c>.</param>
@@ -3109,7 +2485,7 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="site">Place that fails as a whole, such as a building or a rack. Copies and standbys are spread over machines whose sites differ. Defaults to the zone or region that the supplier names. Over SSH it is unknown until you state it.</param>
     public static Machine Machine(string name, Capacity capacity, string? adopt = null, IEnumerable<string>? aliases = null, BootDisk? boot = null, MachineConnection? connection = null, string? existing = null, string? mark = null, bool? protect = null, string? site = null, Upkeep? upkeep = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Machine", new(sourceFilePath, sourceLineNumber)) { Reference = $"machine:{name}", Fields = [("id", $"machine:{name}"), ("capacity", capacity), ("adopt", adopt), ("aliases", aliases), ("boot", boot), ("connection", connection), ("existing", existing), ("mark", mark), ("protect", protect), ("site", site), ("upkeep", upkeep)] });
+        new(new Call("Machine", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"machine:{name}"), ("capacity", capacity), ("adopt", adopt), ("aliases", aliases), ("boot", boot), ("connection", connection), ("existing", existing), ("mark", mark), ("protect", protect), ("site", site), ("upkeep", upkeep)] });
 
     /// <summary>Machine image captured from a boot disk.</summary>
     /// <param name="name">Unique image name within its environment. The document writes it as <c>image:&lt;name></c>.</param>
@@ -3120,7 +2496,7 @@ public static partial class Builders
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     public static MachineImage MachineImage(string name, Machine machine, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("MachineImage", new(sourceFilePath, sourceLineNumber)) { Reference = $"image:{name}", Fields = [("id", $"image:{name}"), ("machine", machine), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("mark", mark), ("protect", protect)] });
+        new(new Call("MachineImage", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"image:{name}"), ("machine", machine), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("mark", mark), ("protect", protect)] });
 
     /// <summary>Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as <c>machine:burst-1</c>.</summary>
     /// <param name="name">Unique machine-pool name within the backend. The document writes it as <c>machine-pool:&lt;name></c>.</param>
@@ -3135,16 +2511,15 @@ public static partial class Builders
     /// <param name="spend">Most that all members may cost together. The engine then orders no member without a known price in this currency. Omit to limit their number alone.</param>
     /// <param name="stabilization">Time for which the work has to fit without a member before it leaves. Defaults to 10 minutes.</param>
     public static MachinePool MachinePool(string name, Capacity capacity, long max, IEnumerable<string>? aliases = null, BootDisk? boot = null, MachineConnection? connection = null, long? min = null, bool? protect = null, string? site = null, Rate? spend = null, string? stabilization = null, Upkeep? upkeep = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("MachinePool", new(sourceFilePath, sourceLineNumber)) { Reference = $"machine-pool:{name}", Fields = [("id", $"machine-pool:{name}"), ("capacity", capacity), ("max", max), ("aliases", aliases), ("boot", boot), ("connection", connection), ("min", min), ("protect", protect), ("site", site), ("spend", spend), ("stabilization", stabilization), ("upkeep", upkeep)] });
+        new(new Call("MachinePool", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"machine-pool:{name}"), ("capacity", capacity), ("max", max), ("aliases", aliases), ("boot", boot), ("connection", connection), ("min", min), ("protect", protect), ("site", site), ("spend", spend), ("stabilization", stabilization), ("upkeep", upkeep)] });
 
     /// <summary>Unattended alert policy and placement.</summary>
     /// <param name="disabled">Default rules to disable. A metric alert can also replace a default rule by name.</param>
     /// <param name="heartbeat">Ping an external uptime receiver after a successful evaluation.</param>
     /// <param name="keep">Time to keep recovered alerts and their evidence. Omit for 90 days.</param>
     /// <param name="probeFrom">Machine that probes routes and objectives from outside their entrances. Omit to use the first shared store that is no entrance and answers, or the first other machine in name order.</param>
-    /// <param name="rehearsals">Restore scheduled copies into disposable instances, and with <c>continuous</c> replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.</param>
-    public static Monitoring Monitoring(IEnumerable<DefaultAlert>? disabled = null, Heartbeat? heartbeat = null, string? keep = null, Machine? probeFrom = null, Rehearsals? rehearsals = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Monitoring", new(sourceFilePath, sourceLineNumber)) { Fields = [("disabled", disabled), ("heartbeat", heartbeat), ("keep", keep), ("probeFrom", probeFrom), ("rehearsals", rehearsals)] });
+    public static Monitoring Monitoring(IEnumerable<DefaultAlert>? disabled = null, Heartbeat? heartbeat = null, string? keep = null, Machine? probeFrom = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Monitoring", new(sourceFilePath, sourceLineNumber)) { Fields = [("disabled", disabled), ("heartbeat", heartbeat), ("keep", keep), ("probeFrom", probeFrom)] });
 
     /// <summary>Gateway through which machines without a public address reach the internet.</summary>
     /// <param name="addresses">Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose.</param>
@@ -3182,7 +2557,7 @@ public static partial class Builders
     /// <param name="resources">Objects this backend does not create, by the app's resource key: one on the server that serves the app, one another environment grants, or an endpoint elsewhere.</param>
     /// <param name="rollout">How a new release takes over from the one that runs. By default all its copies start, get every visitor once they are ready, and the former ones stop.</param>
     /// <param name="settings">Values that replace those of the app's settings under the same keys, each of the same type.</param>
-    public static Override Override(App app, Dictionary<string, OverrideResourcesValue>? resources = null, Rollout? rollout = null, Variables? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Override Override(App app, Dictionary<string, Binding>? resources = null, Rollout? rollout = null, Variables? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Override", new(sourceFilePath, sourceLineNumber)) { Fields = [("app", app), ("resources", Declaration.Linked(resources, "granted")), ("rollout", rollout), ("settings", settings)] });
 
     /// <summary>Placement rule for a workload or service instance, including where it can run, its replica count and process size.</summary>
@@ -3227,7 +2602,7 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="public">Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to <c>false</c>.</param>
     public static Bucket Bucket(string? name = null, IEnumerable<string>? aliases = null, Copies? copies = null, string? expire = null, bool? @lock = null, IEnumerable<string>? origins = null, bool? protect = null, bool? @public = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Bucket", new(sourceFilePath, sourceLineNumber)) { Tag = "bucket", Reference = name is null ? null : $"bucket:{name}", Fields = [("name", name), ("aliases", aliases), ("copies", copies), ("expire", expire), ("lock", @lock), ("origins", origins), ("protect", protect), ("public", @public)] });
+        new(new Call("Bucket", new(sourceFilePath, sourceLineNumber)) { Tag = "bucket", Fields = [("name", name), ("aliases", aliases), ("copies", copies), ("expire", expire), ("lock", @lock), ("origins", origins), ("protect", protect), ("public", @public)] });
 
     /// <summary>Cache with isolated keys and pub/sub channels. The server can evict cached keys.</summary>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
@@ -3261,7 +2636,7 @@ public static partial class Builders
     /// <param name="message">Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     public static Queue Queue(string? name = null, IEnumerable<string>? aliases = null, Key<Postgres>? database = null, string? keep = null, System.Text.Json.Nodes.JsonNode? message = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Queue", new(sourceFilePath, sourceLineNumber)) { Tag = "queue", Reference = name is null ? null : $"queue:{name}", Fields = [("name", name), ("aliases", aliases), ("database", database), ("keep", keep), ("message", message), ("protect", protect)] });
+        new(new Call("Queue", new(sourceFilePath, sourceLineNumber)) { Tag = "queue", Fields = [("name", name), ("aliases", aliases), ("database", database), ("keep", keep), ("message", message), ("protect", protect)] });
 
     /// <summary>Receive and process jobs from a named queue. Exactly one app can receive from each named queue.</summary>
     /// <param name="queue">Named queue this app receives from.</param>
@@ -3288,27 +2663,25 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="resourceGroup">Azure resource group for the public address. Omit elsewhere.</param>
     public static ReservedAddress ReservedAddress(string name, Machine on, string? adopt = null, IEnumerable<string>? aliases = null, string? credential = null, bool? detached = null, string? existing = null, AddressFamily? family = null, string? @interface = null, string? mark = null, bool? protect = null, string? resourceGroup = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("ReservedAddress", new(sourceFilePath, sourceLineNumber)) { Reference = $"address:{name}", Fields = [("id", $"address:{name}"), ("on", on), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("detached", detached), ("existing", existing), ("family", family), ("interface", @interface), ("mark", mark), ("protect", protect), ("resourceGroup", resourceGroup)] });
+        new(new Call("ReservedAddress", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"address:{name}"), ("on", on), ("adopt", adopt), ("aliases", aliases), ("credential", credential), ("detached", detached), ("existing", existing), ("family", family), ("interface", @interface), ("mark", mark), ("protect", protect), ("resourceGroup", resourceGroup)] });
 
-    /// <summary>Server to remove from its provider account, declared where its machine was.</summary>
-    /// <param name="capacity">Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.</param>
-    /// <param name="providerId">Provider-assigned ID of the server to retire. The environment must already manage it.</param>
+    /// <summary>Server to remove from its provider account, declared where its machine was. The environment has to manage it.</summary>
+    /// <param name="machine">Address of the former machine, such as <c>machine:web</c>. At Hostinger, the renewal of its server ends, and it runs until its paid term is over.</param>
     /// <param name="storage">What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state <c>delete</c> there.</param>
-    public static RetireMachine RetireMachine(Machine machine, Capacity capacity, string providerId, StorageDisposition? storage = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("RetireMachine", new(sourceFilePath, sourceLineNumber)) { Fields = [("machine", machine), ("capacity", capacity), ("providerId", providerId), ("storage", storage)] });
+    public static RetireMachine RetireMachine(string machine, StorageDisposition? storage = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("RetireMachine", new(sourceFilePath, sourceLineNumber)) { Fields = [("machine", machine), ("storage", storage)] });
 
     /// <summary>Map a hostname and path to an app process, container, or identity endpoint.</summary>
     /// <param name="target">Process, container, or identity endpoint that receives matching requests.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
-    /// <param name="edge">Edge network that publishes the route without opening a port of an entrance. Every public route of one hostname states the same edge.</param>
+    /// <param name="exposure">Who the route answers, and how. <c>public</c> publishes its hostname in the DNS zone. <c>private</c> answers over HTTPS at port 8443 of the addresses the entrances have in the environment's networks, and a DNS zone at its provider leads the hostname there. A <c>cloudflare.tunnel</c> publishes it without opening a port of an entrance. Every public route of one hostname states the same.</param>
     /// <param name="path">URL path prefix that matches the path and its descendants. Defaults to <c>/</c>.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="subdomain">Subdomain within the DNS zone. <c>*</c> answers for every name one level below the zone that no other route names, and <c>*.eu</c> for those below <c>eu</c>. Defaults to the zone apex for workloads and <c>auth</c> for identity.</param>
     /// <param name="timeout">Time the reverse proxy waits for an upstream response. Omit for no limit.</param>
-    /// <param name="visibility">Who the route answers. <c>public</c> publishes its hostname in the DNS zone. <c>private</c> answers over HTTPS at port 8443 of the addresses the entrances have in the environment's networks, and a DNS zone at its provider leads the hostname there.</param>
     /// <param name="zone">DNS zone override for this route. Defaults to the environment's zone.</param>
-    public static Route Route(RouteTarget target, IEnumerable<string>? aliases = null, CloudflareTunnel? edge = null, string? path = null, bool? protect = null, string? subdomain = null, string? timeout = null, Visibility? visibility = null, Zone? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Route", new(sourceFilePath, sourceLineNumber)) { Fields = [("target", Declaration.SoleOf(target)), ("aliases", aliases), ("edge", edge), ("path", path), ("protect", protect), ("subdomain", subdomain), ("timeout", timeout), ("visibility", visibility), ("zone", zone)] });
+    public static Route Route(RouteTarget target, IEnumerable<string>? aliases = null, Exposure? exposure = null, string? path = null, bool? protect = null, string? subdomain = null, string? timeout = null, Zone? zone = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Route", new(sourceFilePath, sourceLineNumber)) { Fields = [("target", Declaration.SoleOf(target)), ("aliases", aliases), ("exposure", exposure), ("path", path), ("protect", protect), ("subdomain", subdomain), ("timeout", timeout), ("zone", zone)] });
 
     /// <summary>An application or service endpoint that publishes Prometheus metrics in this environment.</summary>
     /// <param name="endpoint">Exact HTTP or HTTPS metrics endpoint, including its path.</param>
@@ -3320,18 +2693,18 @@ public static partial class Builders
         new(new Call("Scrape", new(sourceFilePath, sourceLineNumber)) { Fields = [("endpoint", endpoint), ("service", service), ("instance", instance), ("maximum", maximum), ("timeout", timeout)] });
 
     /// <summary>Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity.</summary>
-    public static EnvironmentSecrets EnvironmentSecrets([CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SecretSource EnvironmentSecrets([CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("EnvironmentSecrets", new(sourceFilePath, sourceLineNumber)) { Tag = "environmentSecrets", Fields = [] });
 
     /// <summary>An age file relative to the project folder, holding a JSON object of string values.</summary>
-    public static SealedFile SealedFile(string file, SealedFileIdentity identity, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SecretSource SealedFile(string file, SealedFileIdentity identity, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("SealedFile", new(sourceFilePath, sourceLineNumber)) { Tag = "sealedFile", Fields = [("file", file), ("identity", identity)] });
 
     /// <summary>An OpenBao KV v2 entry holding string values.</summary>
     /// <param name="namespace">Namespace containing the mount.</param>
     /// <param name="token">Variable holding the OpenBao token. Omit to read <c>BAO_TOKEN</c>.</param>
     /// <param name="version">Version number. Omit to read the current entry.</param>
-    public static OpenBao OpenBao(string endpoint, string mount, string path, string? @namespace = null, string? token = null, long? version = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SecretSource OpenBao(string endpoint, string mount, string path, string? @namespace = null, string? token = null, long? version = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("OpenBao", new(sourceFilePath, sourceLineNumber)) { Tag = "openBao", Fields = [("endpoint", endpoint), ("mount", mount), ("path", path), ("namespace", @namespace), ("token", token), ("version", version)] });
 
     /// <summary>Filesystem that several machines mount over NFS. State it as <c>storage</c> of a volume.</summary>
@@ -3340,7 +2713,7 @@ public static partial class Builders
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     public static SharedFilesystem SharedFilesystem(string name, FilesystemSource source, IEnumerable<string>? aliases = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("SharedFilesystem", new(sourceFilePath, sourceLineNumber)) { Reference = $"shared-filesystem:{name}", Fields = [("id", $"shared-filesystem:{name}"), ("source", source), ("aliases", aliases), ("protect", protect)] });
+        new(new Call("SharedFilesystem", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"shared-filesystem:{name}"), ("source", source), ("aliases", aliases), ("protect", protect)] });
 
     /// <summary>Static files served directly or produced by an app build.</summary>
     /// <param name="folder">Directory to serve, relative to the repository root or the project built by <c>from</c>.</param>
@@ -3367,12 +2740,12 @@ public static partial class Builders
     /// <summary>Authenticate through a local SSH agent.</summary>
     /// <param name="key">OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent.</param>
     /// <param name="socket">SSH agent socket path. Defaults to <c>SSH_AUTH_SOCK</c>.</param>
-    public static SshAgent SshAgent(string? key = null, string? socket = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SshIdentity SshAgent(string? key = null, string? socket = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("SshAgent", new(sourceFilePath, sourceLineNumber)) { Tag = "sshAgent", Fields = [("key", key), ("socket", socket)] });
 
     /// <summary>OpenSSH user certificate for the private key stored under the machine name.</summary>
     /// <param name="certificate">Contents of the OpenSSH user certificate file, usually named <c>-cert.pub</c>.</param>
-    public static SshCertificate SshCertificate(string certificate, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static SshIdentity SshCertificate(string certificate, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("SshCertificate", new(sourceFilePath, sourceLineNumber)) { Tag = "sshCertificate", Fields = [("certificate", certificate)] });
 
     /// <summary>Range of addresses that a subnet reaches through a machine of its network.</summary>
@@ -3384,12 +2757,13 @@ public static partial class Builders
     /// <param name="endpoint">URL of the S3 API without the bucket, such as <c>https://fra1.digitaloceanspaces.com</c>.</param>
     /// <param name="region">Region that signs the requests, as the store documents it.</param>
     /// <param name="credential">Credential variable prefix for the S3-compatible store.</param>
-    public static S3Compatible S3Compatible(string bucket, string endpoint, string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Store S3Compatible(string bucket, string endpoint, string region, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("S3Compatible", new(sourceFilePath, sourceLineNumber)) { Tag = "s3Compatible", Fields = [("bucket", bucket), ("endpoint", endpoint), ("region", region), ("credential", credential)] });
 
     /// <summary>Existing PostgreSQL database for remote state. The engine keeps it in the table <c>state_records</c>.</summary>
+    /// <param name="url">PostgreSQL connection URI without a password, such as <c>postgresql://zirbana@state.internal/deployments?sslmode=verify-full</c>.</param>
     /// <param name="credential">Credential variable prefix for the login's password.</param>
-    public static PostgresStore PostgresStore(string url, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Store PostgresStore(string url, string? credential = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("PostgresStore", new(sourceFilePath, sourceLineNumber)) { Tag = "postgresStore", Fields = [("url", url), ("credential", credential)] });
 
     /// <summary>Address range of a network, with the machines and routes in it.</summary>
@@ -3403,8 +2777,8 @@ public static partial class Builders
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="parts">What it holds, as the builders return it, in any order.</param>
-    public static Subnet Subnet(string cidr, IEnumerable<SubnetPart>? parts = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, Ipv6Access? ipv6 = null, string? location = null, IEnumerable<MachineReference>? machines = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Subnet", new(sourceFilePath, sourceLineNumber)) { Fields = [("cidr", cidr), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("location", location), ("machines", machines), ("mark", mark), ("protect", protect), .. Part.Fields("Subnet", parts)] });
+    public static Subnet Subnet(string cidr, IEnumerable<ISubnetPart>? parts = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, Ipv6Access? ipv6 = null, string? location = null, IEnumerable<MachineReference>? machines = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+        new(new Call("Subnet", new(sourceFilePath, sourceLineNumber)) { Fields = [("cidr", cidr), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("location", location), ("machines", machines), ("mark", mark), ("protect", protect), .. Declaration.Parts("Subnet", parts, ("nat", typeof(Nat), true), ("routes", typeof(StaticRoute), false))] });
 
     /// <summary>OpenTelemetry collector that receives the metrics, logs and traces of every app.</summary>
     /// <param name="endpoint">Collector base URL. HTTP exporters append the path for each signal.</param>
@@ -3428,7 +2802,7 @@ public static partial class Builders
     /// <param name="size">Space for everything the volume holds: all versions it keeps, and a restore beside the present data. A cluster requests it for the volume's claim, and grows it when you raise it. Docker sets no limit on a machine. Leave it out beside <c>storage</c>.</param>
     /// <param name="storage">Disk or shared filesystem that holds the volume. Omit to keep it where its programs run: in Docker on their machine, or in the default storage of their cluster.</param>
     public static Volume Volume(string name, VolumeAccess? access = null, IEnumerable<string>? aliases = null, string? mode = null, string? owner = null, bool? protect = null, string? size = null, VolumeStorage? storage = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Volume", new(sourceFilePath, sourceLineNumber)) { Reference = $"volume:{name}", Fields = [("id", $"volume:{name}"), ("access", access), ("aliases", aliases), ("mode", mode), ("owner", owner), ("protect", protect), ("size", size), ("storage", storage)] });
+        new(new Call("Volume", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"volume:{name}"), ("access", access), ("aliases", aliases), ("mode", mode), ("owner", owner), ("protect", protect), ("size", size), ("storage", storage)] });
 
     /// <summary>Private address space with its subnets and routes.</summary>
     /// <param name="name">Unique network name within its environment. The document writes it as <c>network:&lt;name></c>.</param>
@@ -3443,10 +2817,10 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="provider">Provider, account and location of the network. Omit it for a private network that already connects the machines.</param>
     public static Vpc Vpc(string name, IEnumerable<string> blocks, IEnumerable<Subnet>? subnets = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, bool? ipv6 = null, string? mark = null, IEnumerable<string>? operators = null, IEnumerable<Vpc>? peers = null, bool? protect = null, NetworkProvider? provider = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
-        new(new Call("Vpc", new(sourceFilePath, sourceLineNumber)) { Reference = $"network:{name}", Fields = [("id", $"network:{name}"), ("blocks", blocks), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("mark", mark), ("operators", operators), ("peers", peers), ("protect", protect), ("provider", provider), ("subnets", Owned.Of(subnets))] });
+        new(new Call("Vpc", new(sourceFilePath, sourceLineNumber)) { Fields = [("id", $"network:{name}"), ("blocks", blocks), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("mark", mark), ("operators", operators), ("peers", peers), ("protect", protect), ("provider", provider), ("subnets", Owned.Of(subnets))] });
 
     /// <summary>Domain managed outside the engine. DNS records are observed through DNS queries.</summary>
     /// <param name="domain">Domain of the zone. The document writes it as <c>zone:&lt;domain></c>.</param>
-    public static ExternalZone ExternalZone(string domain, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Zone ExternalZone(string domain, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("ExternalZone", new(sourceFilePath, sourceLineNumber)) { Tag = "externalZone", Fields = [("id", $"zone:{domain}")] });
 }

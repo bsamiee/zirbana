@@ -14,7 +14,7 @@ use zirbana_accounts::{Limits, Lookup, Observation, PollingBackoff, Refusal};
 
 use crate::capabilities::Capabilities;
 use crate::changes::RecordChange;
-use crate::delegation::{Delegation, Referrals, Share};
+use crate::delegation::{Delegation, Share};
 use crate::errors::DnsError;
 use crate::name_servers::{Servers, resolver};
 use crate::propagation::Expectation;
@@ -51,17 +51,16 @@ pub enum DelegationSigner {
 }
 
 impl DelegationSigner {
-    fn observe(self, delegation: &Delegation, now: Timestamp) -> Result<Self, DnsError> {
-        let ttl = delegation.ds_ttl.as_ref().map_err(|reason| DnsError::protocol(format_args!("read whether a DS record signs {}", delegation.referrals.apex))(reason.clone()))?;
-        Ok(match (self, *ttl) {
+    fn observe(self, ttl: Option<u32>, now: Timestamp) -> Self {
+        match (self, ttl) {
             (_, Some(ttl)) => Self::Present { ttl },
             (Self::Present { ttl }, None) => Self::Expiring { until: now + Duration::from_secs(ttl.into()) },
             (Self::Expiring { until }, None) if until > now => self,
             (Self::Absent | Self::Expiring { .. }, None) => Self::Absent,
-        })
+        }
     }
 
-    fn obstacle(self, Referrals { apex, parent, .. }: &Referrals, is_signed: bool) -> Option<DnsError> {
+    fn obstacle(self, Delegation { apex, parent, .. }: &Delegation, is_signed: bool) -> Option<DnsError> {
         match self {
             Self::Present { ttl } => Some(DnsError::refused(format_args!("{apex} with a DS record in {parent} (TTL {ttl})"), SIGNED)),
             Self::Expiring { until } => Some(DnsError::Held { zone: apex.to_string(), kind: RecordType::DS, until }),
@@ -120,7 +119,7 @@ impl Move {
 
     fn undelegated(&self, delegation: Delegation) -> DnsError {
         let own = self.zones.source.observed.servers().unwrap_or_default();
-        if delegation.referrals.by_server.values().flatten().any(|referral| referral.serves_zone && !referral.servers.is_disjoint(&own)) {
+        if delegation.by_server.values().flatten().any(|referral| referral.serves_zone && !referral.servers.is_disjoint(&own)) {
             let reason = "the name servers of its parent zone hold the source too and answer from it, whatever the parent zone delegates. Delete the source once the parent zone names the destination";
             return DnsError::refused(self.domain(), reason);
         }
@@ -214,6 +213,7 @@ impl MoveClient {
             match progress {
                 Progress::Stage => (),
                 Progress::Wait { after, .. } => sleep(after.unwrap_or(pause)).await,
+                Progress::Rejected(reason) => return Err(reason.into()),
                 Progress::Done => return Ok(next),
             }
             current = next;
@@ -277,7 +277,7 @@ impl MoveClient {
         let (stage, lifetime) = if was_delegated {
             match (shares.source, self.zone_clients(&record).destination.found().await?) {
                 (_, None) => (Stage::Delegating, delegation.referral_lifetime().unwrap_or(record.lifetime)),
-                (Ok(Share::Whole), former @ Some(_)) => (Stage::Delegating, lifetime(&delegation, true, former.as_ref()).await?),
+                (Ok(Share::Whole), former @ Some(_)) => (Stage::Delegating, self.lifetime(&delegation, true, former.as_ref()).await?),
                 (Ok(Share::Part | Share::None) | Err(_), Some(_)) => (Stage::Staging, Duration::ZERO),
             }
         } else {
@@ -327,26 +327,26 @@ impl MoveClient {
             (Stage::Delegating | Stage::Draining { .. } | Stage::Left, _) => false,
         };
         let (visited, is_former) = (shares.destination.as_ref().copied().unwrap_or(Share::Part), matches!(shares.source, Ok(Share::Whole)));
-        let read = record.signer.observe(&delegation, at);
+        let read = delegation.ds_ttl(&self.resolver).await.map(|ttl| record.signer.observe(ttl, at));
         let signer = read.as_ref().copied().unwrap_or(record.signer);
-        let signature = signer.obstacle(&delegation.referrals, is_signed);
+        let signature = signer.obstacle(&delegation, is_signed);
 
         let (stage, lifetime, referral, next) = match record.stage {
             Stage::Staging => {
-                let present = lifetime(&delegation, is_former, source.as_ref()).await;
+                let present = self.lifetime(&delegation, is_former, source.as_ref()).await;
                 (record.stage, present.as_ref().copied().unwrap_or(record.lifetime), Ok(None), read.and(present).map(|_| Stage::Delegating))
             }
             Stage::Delegating if visited == Share::None => {
-                let present = lifetime(&delegation, is_former, source.as_ref()).await.map_or(record.lifetime, |present| present.max(record.lifetime));
+                let present = self.lifetime(&delegation, is_former, source.as_ref()).await.map_or(record.lifetime, |present| present.max(record.lifetime));
                 let (referral, reason) = match read {
-                    Ok(_) => (self.redelegation(&record, &delegation.referrals.parent).await, record.undelegated(delegation)),
+                    Ok(_) => (self.redelegation(&record, &delegation.parent).await, record.undelegated(delegation)),
                     Err(unread) => (Ok(None), unread),
                 };
                 (record.stage, present, referral, Err(reason))
             }
             Stage::Delegating => (record.stage, record.lifetime, Ok(None), shares.destination.map(|_| Stage::Draining { until: None })),
             Stage::Draining { until } => {
-                let referral = self.redelegation(&record, &delegation.referrals.parent).await;
+                let referral = self.redelegation(&record, &delegation.parent).await;
                 let until = match (&referral, &shares.source, &shares.destination) {
                     (Ok(Some(_)) | Err(DnsError::Refused { .. }), ..) | (Ok(None), Ok(Share::Part | Share::Whole), _) | (Ok(None), _, Ok(Share::None)) => None,
                     (Ok(None), _, Ok(Share::Whole)) => until.or(Some(at + record.lifetime)),
@@ -371,6 +371,18 @@ impl MoveClient {
         let delegation = Delegation::read(&self.resolver, &source.domain).await?;
         let (source, destination) = join(delegation.share(&self.resolver, source), delegation.share(&self.resolver, destination)).await;
         Ok((delegation, Copies { source, destination }))
+    }
+
+    async fn lifetime(&self, delegation: &Delegation, is_whole: bool, former: Option<&ZoneClient>) -> Result<Duration, DnsError> {
+        let referred = delegation.referral_lifetime()?;
+        let Some(former) = former else { return Ok(referred) };
+        let unlisted = || DnsError::refused(&former.zone.observed.domain, "its provider lists no NS records for its apex");
+        let own = Duration::from_secs(former.apex_ttls().await?.get(&RecordType::NS).copied().ok_or_else(unlisted)?.into());
+        let served = match delegation.apex_lifetime(&self.resolver).await {
+            Err(_) if is_whole => own,
+            served => served?.max(own),
+        };
+        Ok(referred + served)
     }
 
     async fn redelegation(&self, record: &Move, enclosing: &Name) -> Result<Option<(&ZoneClient, RecordChange)>, DnsError> {
@@ -410,7 +422,7 @@ impl ZoneClient {
             Err(content) => Err(content.bound(key)),
         };
         let refused = by_key(rows).into_iter().filter_map(|(key, rows)| check(&key, &rows).err());
-        let signature = DelegationSigner::Absent.observe(&delegation, Timestamp::now())?.obstacle(&delegation.referrals, capacity.is_signed);
+        let signature = DelegationSigner::Absent.observe(delegation.ds_ttl(&self.resolver).await?, Timestamp::now()).obstacle(&delegation, capacity.is_signed);
         Ok(signature.into_iter().chain(refused).collect())
     }
 
@@ -435,20 +447,7 @@ impl ZoneClient {
 async fn prove(destination: &ZoneClient, record: &Move) -> Result<(), DnsError> {
     let cuts = record.records.iter().map(RecordSet::key).filter(|key| key.kind == RecordType::NS).map(|key| &key.name).collect_vec();
     let is_answered = |key: &RecordKey| cuts.iter().all(|cut| !cut.zone_of(&key.name) || **cut == key.name && [RecordType::DS, RecordType::NS].contains(&key.kind));
-    let expected = record.records.iter().filter(|set| is_answered(set.key())).cloned().map(Expectation::Published).collect();
-    let unproven = destination.unproven(expected).await?;
-    unproven.is_empty().ok_or_else(|| destination.unconfirmed(unproven, None))
-}
-
-async fn lifetime(delegation: &Delegation, is_whole: bool, former: Option<&ZoneClient>) -> Result<Duration, DnsError> {
-    let referred = delegation.referral_lifetime()?;
-    let Some(former) = former else { return Ok(referred) };
-    let own = Duration::from_secs(former.apex_ttls().await?.name_servers.into());
-    let served = match delegation.apex_lifetime() {
-        Err(_) if is_whole => own,
-        served => served?.max(own),
-    };
-    Ok(referred + served)
+    destination.prove(record.records.iter().filter(|set| is_answered(set.key())).cloned().map(Expectation::Published).collect()).await
 }
 
 // --- [RECORDS]

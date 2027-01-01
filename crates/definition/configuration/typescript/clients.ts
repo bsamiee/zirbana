@@ -8,21 +8,13 @@ import { pipeline } from "node:stream";
 
 type Content = "bytes" | "json" | "text";
 
-type Encoding = "delimited" | "exploded" | "json" | "verbatim";
+type Encoding = "bytes" | "delimited" | "exploded" | "items" | "json" | "verbatim";
 
-type Place = "cookie" | "header" | "path" | "query";
-
-type Fields = readonly (readonly [name: string, kind: Content, isRepeated: boolean, mediaType: string | null])[];
+type Place = "body" | "cookie" | "form" | "header" | "multipart" | "path" | "query";
 
 type Answers = Readonly<Record<string, Content | "none">>;
 
 type Events = readonly (readonly [name: string | null, kind: Content])[];
-
-interface RequestBody {
-    readonly kind: Content | "form" | "multipart";
-    readonly mediaType: string;
-    readonly fields: Fields;
-}
 
 interface Stream {
     readonly status: string;
@@ -33,8 +25,8 @@ interface Stream {
 interface Call {
     readonly method: string;
     readonly path: string;
-    readonly parameters: readonly (readonly [argument: string, location: Place, name: string, encoding: Encoding])[];
-    readonly body: RequestBody | null;
+    readonly parameters: readonly (readonly [argument: string, location: Place, name: string, encoding: Encoding, mediaType: string | null])[];
+    readonly requiredForm: "form" | "multipart" | null;
     readonly accept: string | null;
     readonly results: Answers;
     readonly failures: Answers;
@@ -52,21 +44,17 @@ type Input = Readonly<Record<string, any>>;
 
 type Body = AsyncIterable<Uint8Array<ArrayBuffer>> | null;
 
-type Members = readonly (readonly string[])[];
+type Members = readonly (readonly any[])[];
 
 interface Parameter {
     readonly encoding: Encoding;
     readonly location: Place;
+    readonly mediaType: string | null;
     readonly members: Members;
     readonly name: string;
 }
 
-interface Part {
-    readonly item: any;
-    readonly kind: Content;
-    readonly mediaType: string | null;
-    readonly name: string;
-}
+type Parameters = { readonly [Location in Place]?: readonly Parameter[] };
 
 interface Target {
     readonly authority: RequestOptions["ca"];
@@ -119,50 +107,41 @@ const http = {
     // --- [PARAMETERS]
 
     isStated: (value: unknown): boolean => value !== undefined && value !== null,
-    text: (value: unknown): string => String(http.finite(value)),
+    write: (value: unknown, encoding: Encoding): unknown => {
+        if (encoding === "bytes") return value;
+        return encoding === "items" || encoding === "json" ? http.encode(value) : String(http.finite(value));
+    },
     members: (value: unknown, encoding: Encoding): Members => {
-        if (value === undefined || value === null) return [];
-        if (encoding === "json") return [[http.encode(value)]];
-        if (Array.isArray(value)) return value.filter((item) => http.isStated(item)).map((item) => [http.text(item)]);
-        if (typeof value === "object") return Object.entries(value).filter(([, part]) => http.isStated(part)).map(([name, part]) => [name, http.text(part)]);
-        return [[http.text(value)]];
+        if (!http.isStated(value)) return [];
+        if (Array.isArray(value) && encoding !== "json") return value.filter((item) => http.isStated(item)).map((item) => [http.write(item, encoding)]);
+        if (typeof value === "object" && (encoding === "delimited" || encoding === "exploded")) return Object.entries(value!).filter(([, part]) => http.isStated(part)).map(([name, part]) => [name, http.write(part, encoding)]);
+        return [[http.write(value, encoding)]];
     },
     join: (members: Members, encoding: Encoding, escape: (text: string) => string): string => members.map((member) => member.map((part) => escape(part)).join(encoding === "exploded" ? "=" : ",")).join(","),
-    parameters: ({ parameters }: Call, input: Input): { readonly [Location in Place]?: readonly Parameter[] } => {
+    parameters: ({ parameters }: Call, input: Input): Parameters => {
         const values = new Map(Object.entries(input));
-        const stated = parameters.map(([argument, location, name, encoding]) => ({ encoding, location, members: http.members(values.get(argument), encoding), name }));
+        const stated = parameters.map(([argument, location, name, encoding, mediaType]) => {
+            const value = values.get(argument);
+            return { encoding, location, mediaType, members: location === "body" && value !== undefined ? [[http.write(value, encoding)]] : http.members(value, encoding), name };
+        });
         return Object.groupBy(stated.filter(({ location, members }) => location === "path" || members.length > 0), ({ location }) => location);
     },
 
     // --- [BODIES]
 
-    parts: (value: Input, fields: Fields): readonly Part[] =>
-        Object.entries(value).flatMap(([name, stated]) => {
-            const field = fields.find(([described]) => described === name);
-            if (field === undefined) return [];
-            const [, kind, isRepeated, mediaType] = field;
-            return Array.from(isRepeated ? stated ?? [] : [stated]).filter((item) => http.isStated(item)).map((item) => ({ item, kind, mediaType, name }));
-        }),
-    write: (item: unknown, kind: Content): string => kind === "json" ? http.encode(item) : http.text(item),
     quote: (text: string): string => `"${text.replace(/[\r\n"]/g, (letter) => encodeURIComponent(letter))}"`,
-    bodies: {
-        bytes: (value: any): BlobPart[] => [value],
-        json: (value: any): BlobPart[] => [http.encode(value)],
-        text: (value: any): BlobPart[] => [value],
-        form: (value: any, fields: Fields): BlobPart[] => [String(new URLSearchParams(http.parts(value, fields).map(({ item, kind, name }) => [name, http.write(item, kind)])))],
-        multipart: (value: any, fields: Fields, boundary: string): BlobPart[] => [
-            ...http.parts(value, fields).flatMap(({ item, kind, mediaType, name }) => {
-                const file = kind === "bytes" ? `; filename=${http.quote(item instanceof File ? item.name : "blob")}` : "";
-                const type = (item instanceof Blob && item.type) || mediaType || (kind === "bytes" ? "application/octet-stream" : "");
-                const head = `--${boundary}\r\ncontent-disposition: form-data; name=${http.quote(name)}${file}\r\n${type && `content-type: ${type}\r\n`}\r\n`;
-                return [head, kind === "bytes" ? item : http.write(item, kind), "\r\n"];
-            }),
-            `--${boundary}--\r\n`,
-        ],
-    },
-    content: (value: unknown, { fields, kind, mediaType }: RequestBody): { readonly data: Blob; readonly mediaType: string } => {
+    part: ({ encoding, mediaType, members, name }: Parameter, boundary: string): BlobPart[] =>
+        members.flatMap(([item]) => {
+            const file = encoding === "bytes" ? `; filename=${http.quote(item instanceof File ? item.name : "blob")}` : "";
+            const type = (item instanceof Blob && item.type) || mediaType || (encoding === "bytes" ? "application/octet-stream" : "");
+            return [`--${boundary}\r\ncontent-disposition: form-data; name=${http.quote(name)}${file}\r\n${type && `content-type: ${type}\r\n`}\r\n`, item, "\r\n"];
+        }),
+    content: ({ requiredForm }: Call, { body: [body] = [], form = [], multipart = [] }: Parameters): { readonly parts: BlobPart[]; readonly mediaType: string | null } | undefined => {
+        if (body !== undefined) return { parts: body.members.flat(), mediaType: body.mediaType };
+        if (form.length > 0 || requiredForm === "form") return { parts: [http.pairs(form)], mediaType: "application/x-www-form-urlencoded" };
+        if (multipart.length === 0 && requiredForm === null) return undefined;
         const boundary = crypto.randomUUID();
-        return { data: new Blob(http.bodies[kind](value, fields, boundary)), mediaType: kind === "multipart" ? `${mediaType}; boundary=${boundary}` : mediaType };
+        return { parts: [...multipart.flatMap((parameter) => http.part(parameter, boundary)), `--${boundary}--\r\n`], mediaType: `multipart/form-data; boundary=${boundary}` };
     },
 
     // --- [REQUESTS]
@@ -174,20 +153,22 @@ const http = {
         if (isElsewhere) throw new RangeError(`${template} with these arguments is another path, ${path}`);
         return path;
     },
-    query: ({ encoding, members, name }: Parameter): readonly string[] =>
-        encoding === "exploded"
-            ? members.map((member) => [name, ...member].slice(-2).map((part) => encodeURIComponent(part)).join("="))
-            : [`${encodeURIComponent(name)}=${http.join(members, encoding, encodeURIComponent)}`],
+    pairs: (parameters: readonly Parameter[]): string =>
+        parameters.flatMap(({ encoding, members, name }) =>
+            encoding === "delimited"
+                ? [`${encodeURIComponent(name)}=${http.join(members, encoding, encodeURIComponent)}`]
+                : members.map((member) => [name, ...member].slice(-2).map((part) => encodeURIComponent(part)).join("="))).join("&"),
     request: ({ call, input, options, url }: Exchange): Sent => {
-        const { cookie = [], header = [], path = [], query = [] } = http.parameters(call, input);
-        const search = query.flatMap((parameter) => http.query(parameter)).join("&");
+        const parameters = http.parameters(call, input);
+        const { cookie = [], header = [], path = [], query = [] } = parameters;
+        const search = http.pairs(query);
         const cookies = cookie.map(({ encoding, members, name }) => `${name}=${http.join(members, encoding, encoding === "verbatim" ? String : encodeURIComponent)}`).join("; ");
-        const content = call.body === null || input["body"] === undefined ? undefined : http.content(input["body"], call.body);
+        const content = http.content(call, parameters);
         const headers = new Headers();
         for (const [name, value] of Object.entries({ accept: call.accept, "content-type": content?.mediaType, cookie: cookies })) if (value) headers.set(name, value);
         for (const { encoding, members, name } of header) headers.set(name, http.join(members, encoding, String));
         for (const stated of options) new Headers(stated?.headers).forEach((value, name) => { headers.set(name, value); });
-        return { data: content?.data, headers, method: call.method, url: `${url.replace(/\/$/, "")}${http.path(call.path, path)}${search && `?${search}`}` };
+        return { data: content && new Blob(content.parts), headers, method: call.method, url: `${url.replace(/\/$/, "")}${http.path(call.path, path)}${search && `?${search}`}` };
     },
 
     // --- [TRANSPORT]
@@ -328,16 +309,16 @@ const http = {
         }
     },
     operation: (target: Target, operation: string, call: Call) => (...given: any[]): unknown => {
-        const [input, options] = call.body === null && call.parameters.length === 0 ? [{}, ...given] : given;
+        const [input, options] = call.parameters.length === 0 ? [{}, ...given] : given;
         const stated = [target.options, options];
         const signal = AbortSignal.any(stated.flatMap((option) => option?.signal ?? []));
         const exchange = { ...target, call, input: input ?? {}, operation, options: stated, signal };
         const { stream } = call;
         return stream === null ? http.result(exchange) : { [Symbol.asyncIterator]: () => http.items(exchange, stream) };
     },
-    client: ({ authority, url }: Address, calls: Readonly<Record<string, Call>>, options?: CallOptions): any => {
-        const trusted = authority !== null && url.startsWith("https:") ? readFileSync(authority) : undefined;
-        return Object.fromEntries(Object.entries(calls).map(([operation, call]) => [operation, http.operation({ authority: trusted, calls, options, url }, operation, call)]));
+    client: (connection: Address, calls: Readonly<Record<string, Call>>, options?: CallOptions): any => {
+        const target = { authority: readAuthority(connection), calls, options, url: connection.url };
+        return Object.fromEntries(Object.entries(calls).map(([operation, call]) => [operation, http.operation(target, operation, call)]));
     },
 };
 

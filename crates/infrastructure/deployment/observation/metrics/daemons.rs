@@ -9,13 +9,12 @@ use zirbana::daemon::HostDuty;
 use zirbana_service_manager::liveness::{Kind, Record, Records};
 use zirbana_service_manager::{ActiveState, ProcessState, ServiceId, ServiceStatus, supervision::Scope};
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge};
-use zirbana_telemetry::metrics::number;
 
 use super::{Reading, Sampler, Source, Subject};
 use crate::host::each;
 use crate::host::ownership::Component;
 use crate::machines::daemons::{UnitName, manager, service_prefix};
-use crate::machines::supervisor;
+use crate::observation::supervisor;
 use crate::observation::{unit, workload};
 use crate::operator::Context;
 use crate::{DeploymentError, FailureClass};
@@ -57,7 +56,7 @@ impl Sampler<'_> {
         let scopes = chain!([Scope::System], services.iter().map(|id| id.scope)).collect::<BTreeSet<_>>();
         let sampled = each(scopes, self.parallel, async |scope| {
             let supervisor = self.subject([attribute(scope)]);
-            let expected = services.iter().filter(|id| id.scope == scope).map(|id| id.name.clone()).collect::<BTreeSet<_>>();
+            let expected = services.iter().filter(|id| id.scope == scope).cloned().collect::<BTreeSet<_>>();
             let reported = Box::pin(self.within(Source::Daemon, manager.statuses(scope, &prefix, login.as_deref()))).await;
             let statuses = reported.and_then(|statuses| {
                 let known = statuses.or_else(|| expected.is_empty().then(BTreeMap::new));
@@ -68,10 +67,10 @@ impl Sampler<'_> {
                 Err(error) => return vec![supervisor.failed(Source::Daemon, error)],
             };
             let listing = supervisor.measured(Source::Daemon, listed.len());
-            let current = expected.into_iter().map(|name| (name, ServiceStatus::default())).chain(listed).collect::<BTreeMap<_, _>>();
-            let daemons = current.into_iter().map(|(instance, status)| {
-                let hangs = records.as_ref().ok().map(|records| records.of(Kind::Service).get(&instance).map_or(0, |record| record.restarts));
-                Subject { identity: unit(&self.identity, self.project, &instance), ..supervisor.clone() }.daemon(&status, hangs)
+            let current = expected.into_iter().map(|id| (id, ServiceStatus::default())).chain(listed).collect::<BTreeMap<_, _>>();
+            let daemons = current.into_iter().map(|(ServiceId { name, .. }, status)| {
+                let hangs = records.as_ref().ok().map(|records| records.of(Kind::Service).get(&name).map_or(0, |record| record.restarts));
+                Subject { identity: unit(&self.identity, self.project, &name), ..supervisor.clone() }.daemon(&status, hangs)
             });
             chain!([listing], daemons).collect::<Vec<_>>()
         });
@@ -87,7 +86,7 @@ impl Sampler<'_> {
             None => unit(&self.identity, self.project, name),
         };
         let program = Subject::new(identity, []);
-        program.measured(Source::Liveness, program.metrics([("liveness.restarts", "{restart}", Counter, Some(number((*restarts).into())))]))
+        program.measured(Source::Liveness, program.metrics([Counter.integer("liveness.restarts", "{restart}", u64::from(*restarts))]))
     }
 }
 
@@ -95,8 +94,8 @@ impl Subject {
     fn daemon(&self, status: &ServiceStatus, hangs: Option<u32>) -> Reading {
         let measured = (status.active != Some(ActiveState::Other)).then(|| {
             let is_active = status.active.map_or(matches!(status.process, ProcessState::Running { .. }), |_| status.is_active());
-            let restarts = status.restarts.zip(hangs).map(|(crashes, hangs)| number(crashes.saturating_add(hangs).into()));
-            self.metrics([("daemon.active", "1", Gauge, Some(number(is_active.into()))), ("daemon.restarts", "{restart}", Counter, restarts)])
+            let restarts = status.restarts.zip(hangs).map(|(crashes, hangs)| u64::from(crashes.saturating_add(hangs)));
+            self.metrics([Gauge.integer("daemon.active", "1", u64::from(is_active)), Counter.integer("daemon.restarts", "{restart}", restarts)])
         });
         self.reading(Source::Daemon, measured.ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, "the supervisor did not recognize the state of the daemon")))
     }

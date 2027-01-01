@@ -50,7 +50,7 @@ impl Routes {
     pub(crate) fn due(&self, is_due: impl Fn(&str, &Route) -> bool) -> Vec<String> { self.names.iter().filter(|(name, route)| is_due(name, route)).map(|(name, _)| name.clone()).collect() }
 
     pub(crate) fn is_drained(&self, live: &Live) -> bool {
-        let is_open = |name: &str| live.routes.names.get(name).is_some_and(|held| !held.traffic.waits());
+        let is_open = |name: &str| live.routes.names.get(name).is_some_and(|held| held.traffic == Traffic::Open);
         self.due(|name, route| route.traffic == Traffic::Draining && (is_open(name) || live.is_used(name))).is_empty()
     }
 
@@ -84,25 +84,12 @@ pub struct Route {
     pub traffic: Traffic,
 }
 
-impl Route {
-    pub(crate) fn is_beside(&self, other: &Self) -> bool { (&self.host, self.port) == (&other.host, other.port) }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Traffic {
     Open,
     Paused,
     Draining,
-}
-
-impl Traffic {
-    pub(crate) const fn waits(self) -> bool {
-        match self {
-            Self::Open => false,
-            Self::Paused | Self::Draining => true,
-        }
-    }
 }
 
 #[derive(Debug)]

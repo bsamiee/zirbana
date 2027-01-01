@@ -36,6 +36,7 @@ pub(super) struct Builder {
     pub(super) variant: Option<usize>,
     pub(super) source: String,
     pub(super) tag: Option<String> = None,
+    pub(super) case: String,
     pub(super) handle: String,
     pub(super) description: Option<String>,
     pub(super) outputs: Option<Outputs>,
@@ -76,12 +77,14 @@ impl Builder {
         let (arguments, named): (Vec<_>, Vec<_>) = parameters.into_iter().partition(|parameter| position(parameter).is_some());
         let (constants, named): (Vec<_>, Vec<_>) = named.into_iter().partition(|parameter| parameter.role() == Some(Annotation::Version));
         let (parts, options) = named.into_iter().partition(|parameter| definitions.part(&parameter.schema).is_some_and(|name| uses.get(name) == Some(&1)));
+        let handle = handle_name(definitions, source, variant.map(|_| label.as_str()));
         Ok(Self {
             definition: definition.to_owned(),
             variant,
             source: source.to_owned(),
             tag: tag.cloned(),
-            handle: handle_name(definitions, source, variant.map(|_| label.as_str())),
+            case: handle.clone(),
+            handle,
             description: schema.description.as_ref().or(description).cloned(),
             outputs,
             is_expression: definitions.is_expression(definition),
@@ -101,10 +104,11 @@ impl Builder {
                 definition: definition.to_owned(),
                 variant: Some(index),
                 source: format!("{module}.{kind}"),
+                case: handle.clone(),
                 handle,
                 description: schema.description.clone(),
                 outputs: Some(outputs),
-                arguments: vec![Parameter { key: "address".to_owned(), place, schema: Subschema { description: None, ..schema.clone() }, is_required: true }],
+                arguments: vec![Parameter { key: "id".to_owned(), place, schema: Subschema { description: None, ..schema.clone() }, is_required: true }],
                 ..
             }
         });
@@ -119,23 +123,18 @@ impl Builder {
     pub(super) fn fields(&self) -> impl Iterator<Item = &Parameter> { self.parameters().chain(&self.constants).chain(&self.parts) }
     pub(super) fn encoding(&self) -> Option<Encoding> { Encoding::deserialize(StrDeserializer::<Error>::new(self.tag.as_deref().filter(|_| self.is_expression)?)).ok() }
     pub(super) fn is_private(&self) -> bool { self.encoding().is_some_and(|encoding| !encoding.is_public()) }
-    pub(super) fn is_recorded(&self) -> bool { matches!(self.identity(), Some((_, None))) }
-
-    pub(super) fn identity(&self) -> Option<(&Parameter, Option<&str>)> {
-        self.parameters().find_map(|parameter| match parameter.role() {
-            Some(Annotation::Kind { word, .. }) => Some((parameter, Some(word))),
-            Some(Annotation::Recorded { .. }) => Some((parameter, None)),
-            Some(_) | None => None,
-        })
-    }
-
-    pub(super) fn shared(&self) -> Option<(&Parameter, &str)> {
-        self.parameters().find_map(|parameter| if let Some(Annotation::Named(kind)) = parameter.role() { Some((parameter, kind)) } else { None })
-    }
+    pub(super) fn is_recorded(&self) -> bool { matches!(self.identity().and_then(Parameter::role), Some(Annotation::Recorded { .. })) }
+    pub(super) fn identity(&self) -> Option<&Parameter> { self.arguments.iter().find(|argument| argument.key == "id") }
 
     pub(super) fn naming(&self) -> Option<&Parameter> {
-        let is_name = |argument: &&Parameter| argument.schema.form == Form::Scalar(Scalar::String) && matches!(argument.role(), Some(Annotation::Named(_)) | None);
-        self.arguments.last().filter(|argument| !argument.is_required).filter(is_name)
+        self.arguments.last().filter(|argument| !argument.is_required && argument.role().is_none() && argument.schema.form == Form::Scalar(Scalar::String))
+    }
+
+    fn address_kind(&self) -> Option<&str> {
+        match self.identity().and_then(Parameter::role) {
+            Some(Annotation::Kind { word, .. }) if self.tag.is_none() => Some(word),
+            Some(_) | None => self.naming().and(self.outputs.as_ref()).map(|outputs| outputs.segment.as_str()),
+        }
     }
 
     pub(super) fn forms(&self) -> Vec<(&[Parameter], Option<bool>)> {
@@ -156,7 +155,15 @@ pub(super) struct Parameter {
 
 impl Parameter {
     pub(super) fn role(&self) -> Option<Annotation<'_>> { annotation(&self.schema) }
-    pub(super) fn name(&self) -> &str { if let Some(Annotation::Kind { part, .. }) = self.role() { part } else { &self.key } }
+
+    pub(super) fn name(&self) -> &str {
+        match self.role() {
+            Some(Annotation::Kind { part, .. }) => part,
+            Some(Annotation::Recorded { .. }) => "address",
+            Some(_) | None => &self.key,
+        }
+    }
+
     pub(super) const fn is_list(&self) -> bool { matches!(self.schema.form, Form::Array { .. }) }
     pub(super) fn description(&self) -> Option<&str> { self.schema.description.as_deref() }
     pub(super) fn group(&self) -> Option<&str> { self.schema.extensions.get(GROUP)?.as_str() }
@@ -223,8 +230,11 @@ impl Annotations {
             Some(Builder::new(&definitions, &outputs, definition, variant, schema, &positional))
         });
         let (builders, errors): (Vec<_>, Vec<_>) = declared.partition_result();
+        let cases = builders.iter().filter(|built| built.variant.is_some() && built.outputs.is_none()).counts_by(|built| built.definition.clone());
+        let is_whole = |definition: &str| definitions.0.get(definition).is_some_and(|schema| cases.get(definition) == Some(&members(schema).len()));
+        let builders = builders.into_iter().map(|built| if is_whole(&built.definition) { Builder { handle: built.definition.clone(), ..built } } else { built });
         let recorded = definitions.0.iter().flat_map(|(definition, schema)| Builder::recorded(definition, schema));
-        let builders = builders.into_iter().chain(recorded).collect();
+        let builders = builders.chain(recorded).collect();
         (Self { definitions, outputs, builders }, errors)
     }
 
@@ -237,13 +247,22 @@ impl Annotations {
     pub(super) fn children(&self) -> impl Iterator<Item = Child<'_>> { self.builders.iter().filter_map(|built| self.child(built)) }
 
     pub(super) fn handle(&self, definition: &str, variant: Option<usize>) -> Option<&str> {
-        self.builders.iter().find(|built| built.definition == definition && built.variant == variant).map(|built| built.handle.as_str())
+        self.builders.iter().find(|built| built.definition == definition && (built.variant == variant || built.handle == definition)).map(|built| built.handle.as_str())
     }
+
+    pub(super) fn description<'schema>(&'schema self, built: &'schema Builder) -> Option<&'schema str> {
+        let declared = self.definitions.0.get(&built.definition).filter(|_| built.handle == built.definition);
+        declared.map_or(&built.description, |schema| &schema.description).as_deref()
+    }
+
+    pub(super) fn handles(&self, definition: &str) -> impl Iterator<Item = &str> { self.builders.iter().filter(move |built| built.definition == definition).map(|built| built.handle.as_str()) }
+
+    fn row<'schema>(&'schema self, schema: &'schema Subschema) -> Option<(&'schema str, &'schema Subschema)> { self.definitions.target(row(schema)?) }
 
     pub(super) fn child<'schema>(&'schema self, parent: &'schema Builder) -> Option<Child<'schema>> {
         parent.parameters().find_map(|parameter| {
             let Some(Annotation::Children { kind, implied }) = parameter.role() else { return None };
-            let (definition, _) = self.definitions.target(row(&parameter.schema)?)?;
+            let (definition, _) = self.row(&parameter.schema)?;
             Some(Child { parent, field: &parameter.key, kind, implied, definition, outputs: self.outputs.get(kind) })
         })
     }
@@ -251,7 +270,7 @@ impl Annotations {
     pub(super) fn rows<'schema>(&'schema self, built: &'schema Builder) -> impl Iterator<Item = Rows<'schema>> {
         built.parameters().filter_map(|parameter| {
             let Some(Annotation::Rows(word)) = parameter.role() else { return None };
-            let definition = row(&parameter.schema).and_then(|row| self.definitions.target(row)).map(|(name, _)| name).filter(|name| !self.definitions.is_expression(name));
+            let definition = self.row(&parameter.schema).map(|(name, _)| name).filter(|name| !self.definitions.is_expression(name));
             Some(Rows { parameter, word, definition })
         })
     }
@@ -262,8 +281,7 @@ impl Annotations {
         let rows = self.builders.iter().flat_map(|built| self.rows(built)).collect_vec();
         let cases = iproduct!(kinds, &self.builders).flat_map(|(kind, built)| {
             let child = self.child(built).filter(|child| child.kind == *kind);
-            let own = built.shared().map(|(_, own)| own).or_else(|| built.identity().filter(|_| built.tag.is_none())?.1);
-            let is_named = own == Some(*kind) || rows.iter().any(|rows| rows.word == *kind && rows.definition == Some(built.definition.as_str()));
+            let is_named = built.address_kind() == Some(*kind) || rows.iter().any(|rows| rows.word == *kind && rows.definition == Some(built.definition.as_str()));
             let title = child.filter(|_| is_sole(kinds, built)).map(|child| split_qualified(child.definition).1.to_owned());
             let own = (is_named || child.is_some()).then(|| Subschema { title, ..handed(&built.handle) });
             own.into_iter().chain(child.map(|child| handed(&child.handle())))
@@ -271,17 +289,19 @@ impl Annotations {
         cases.collect()
     }
 
-    pub(super) fn linked(&self, row: &Subschema) -> Option<(&str, Vec<Subschema>)> {
-        let (_, target) = self.definitions.target(row)?;
-        members(target).iter().filter(|case| annotation(case).is_none()).find_map(|case| {
-            let (tag, property) = fields(case)?.properties.first_key_value()?;
-            let handles = match annotation(self.definitions.resolve(property)) {
-                Some(Annotation::Reference(kinds)) if self.has_sole(&kinds) => self.cases(&kinds),
-                Some(Annotation::Recorded { module, bound, .. }) => bound.iter().map(|kind| handed(&recorded_name(module, kind))).collect(),
-                Some(_) | None => return None,
-            };
-            Some((tag.as_str(), handles))
-        })
+    pub(super) fn linked<'schema>(&self, case: &'schema Subschema) -> Option<(&'schema str, Vec<Subschema>)> {
+        let (tag, property) = fields(case).filter(|_| annotation(case).is_none())?.properties.first_key_value()?;
+        let handles = match annotation(self.definitions.resolve(property)) {
+            Some(Annotation::Reference(kinds)) if self.has_sole(&kinds) => self.cases(&kinds),
+            Some(Annotation::Recorded { module, bound, .. }) => bound.iter().map(|kind| handed(&recorded_name(module, kind))).collect(),
+            Some(_) | None => return None,
+        };
+        Some((tag.as_str(), handles))
+    }
+
+    pub(super) fn link(&self, definition: &str) -> Option<&str> {
+        let is_row = self.builders.iter().flat_map(Builder::fields).filter_map(|field| self.row(&field.schema)).any(|(name, _)| name == definition);
+        members(self.definitions.0.get(definition).filter(|_| is_row)?).iter().find_map(|case| self.linked(case)).map(|(tag, _)| tag)
     }
 
     pub(super) fn conversion<'schema>(&'schema self, parameter: &'schema Parameter) -> Option<Conversion<'schema>> {
@@ -294,7 +314,7 @@ impl Annotations {
                 Some(Conversion::Copied { tag, dropped: dropped.collect() })
             }
             (role, Form::Object(_)) => {
-                let linked = row(schema).and_then(|row| self.linked(row)).map(|(tag, _)| Conversion::Linked(tag));
+                let linked = self.row(schema).and_then(|(name, _)| self.link(name)).map(Conversion::Linked);
                 linked.or_else(|| matches!(role, Some(Annotation::Rows(_))).then_some(Conversion::Rows))
             }
             (None, Form::Reference(_)) => matches!(annotation(self.definitions.resolve(schema)), Some(Annotation::Tree)).then_some(Conversion::Tree),

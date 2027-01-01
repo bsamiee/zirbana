@@ -3,14 +3,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use uuid::Uuid;
 use zirbana_machine::commands::shell;
 use zirbana_machine::{Machine, MachineError};
 
+use crate::directory::{Access, CATALOG, Directory, Ledger, Page};
 use crate::errors::{MountRefusal, VolumeError, VolumeRefusal};
 use crate::folders::{Contents, Direction, Kind, Permissions, Record};
-use crate::ledger::{Access, CATALOG, Directory, Ledger, Page};
 use crate::mounts::{Mount, Source};
 use crate::server::Table;
 use crate::trees::{Depth, Tree};
@@ -51,16 +50,40 @@ impl<C: Kind> Volume<C> {
         }
     }
 
+    pub async fn change_owner(mut self, owner: &impl Serialize) -> Result<Self, VolumeError> {
+        let owner = serde_json::to_value(owner)?;
+        let changing = |record: &mut Record<C>| {
+            record.owner = owner;
+            Ok(())
+        };
+        self.change(changing).await?;
+        Ok(self)
+    }
+
     pub(crate) async fn change<T>(&mut self, work: impl FnOnce(&mut Record<C>) -> Result<T, VolumeRefusal>) -> Result<T, VolumeError> {
         let changing = async |directory: &Directory, record: &mut Record<C>| work(record).map_err(|refusal| directory.refused(refusal));
         self.edit(changing).await.map(|(outcome, _)| outcome)
     }
 
     pub(crate) async fn edit<T>(&mut self, work: impl AsyncFnOnce(&Directory, &mut Record<C>) -> Result<T, VolumeError>) -> Result<(T, BTreeSet<Uuid>), VolumeError> {
-        let Self { contents, directory } = self;
-        let (edited, outcome, unnamed) = directory.edit(async |record: &mut Record<C>| work(directory, record).await).await?;
-        *contents = edited;
-        Ok((outcome, unnamed))
+        let (contents, directory) = (&mut self.contents, &self.directory);
+        let editing = async |ledger: Ledger| {
+            let former = ledger.open::<C>()?;
+            let mut record = former.clone();
+            let outcome = work(directory, &mut record).await?;
+            let is_former = |direction: &Direction, folder: &Uuid| former.transfers.get(direction) == Some(folder);
+            record.transfers.retain(|direction, folder| !is_former(direction, folder) || ledger.page.transfers.contains(direction));
+            let is_read = record.transfers.iter().any(|(direction, folder)| is_former(direction, folder));
+            let (edited, named) = (record.contents.clone(), record.folders());
+            let present = ledger.page.folders.iter().flatten().copied().chain(former.folders());
+            let unnamed = present.filter(|folder| !is_read && !named.contains(folder)).collect::<BTreeSet<_>>();
+            if record != former || !unnamed.is_empty() {
+                ledger.save(&Record { contents: record.contents.into(), ..record }).await?;
+            }
+            *contents = edited;
+            Ok::<_, VolumeError>((outcome, unnamed))
+        };
+        directory.while_locked(Access::Change, editing).await
     }
 
     // --- [TRANSFERS]
@@ -72,6 +95,7 @@ impl<C: Kind> Volume<C> {
         fill: impl AsyncFnOnce(&mut Self, Uuid) -> Result<S, E>,
         admit: impl FnOnce(&mut C, Uuid, S) -> T,
     ) -> Result<T, E> {
+        const MAKE: &str = r#"exec mkdir -- "${1%/*}" "$1""#;
         let directory = self.directory.clone();
         let transferring = Box::pin(async {
             let folder = Uuid::new_v4();
@@ -85,7 +109,14 @@ impl<C: Kind> Volume<C> {
                 return Ok(present);
             }
             drop(directory.delete(&abandoned).await);
-            match self.fill(folder, fill).await {
+            let filling = async {
+                let stage = directory.tree(folder);
+                stage.machine.exec(shell(MAKE).args([&stage.path])).await.map_err(VolumeError::from)?;
+                let filled = fill(self, folder).await?;
+                stage.flush().await?;
+                Ok::<_, E>(filled)
+            };
+            match filling.await {
                 Ok(filled) => Ok(self.finish(folder, |contents| admit(contents, folder, filled)).await?),
                 Err(failure) => {
                     drop(self.finish(folder, |_| ()).await);
@@ -94,15 +125,6 @@ impl<C: Kind> Volume<C> {
             }
         });
         directory.machine.while_locked(directory.path().with_extension(format!("{direction}.transfer")), transferring).await.map_err(VolumeError::from)?
-    }
-
-    async fn fill<S, E: From<VolumeError>>(&mut self, folder: Uuid, fill: impl AsyncFnOnce(&mut Self, Uuid) -> Result<S, E>) -> Result<S, E> {
-        const MAKE: &str = r#"exec mkdir -- "${1%/*}" "$1""#;
-        let stage = self.directory.tree(folder);
-        stage.machine.exec(shell(MAKE).args([&stage.path])).await.map_err(VolumeError::from)?;
-        let filled = fill(self, folder).await?;
-        stage.machine.exec([Path::new("sync"), Path::new("--file-system"), Path::new("--"), &stage.path]).await.map_err(VolumeError::from)?;
-        Ok(filled)
     }
 
     async fn finish<T>(&mut self, folder: Uuid, admit: impl FnOnce(&mut C) -> T) -> Result<T, VolumeError> {
@@ -121,7 +143,6 @@ impl<C: Kind> Volume<C> {
 pub struct Listing<T> {
     pub owner: Option<T>,
     pub contents: Result<Contents, VolumeRefusal>,
-    pub is_filling: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -144,7 +165,7 @@ impl Mount {
         let pages = Page::read_catalog(machine, &self.path.join(CATALOG)).await?.into_iter().filter(|page| page.record != Err(VolumeRefusal::Vacant));
         let listings = pages.map(|page| {
             let owner = page.record.as_ref().ok().map(|record| decoded(machine, record)).transpose()?;
-            Ok((page.id, Listing { owner, contents: page.open().map(|record| record.contents.clone()), is_filling: !page.transfers.is_empty() }))
+            Ok((page.id, Listing { owner, contents: page.open().map(|record| record.contents.clone()) }))
         });
         listings.collect()
     }
@@ -155,7 +176,7 @@ impl Mount {
         const MAKE: &str = r#"exec mkdir -p -- "$@""#;
         const SETTLE: &str = r#"exec find "$1" -type d -exec sync -- {} +"#;
         let directory = self.locate(machine, id).await?;
-        let owner = encoded(&directory.machine, owner)?;
+        let owner = serde_json::to_value(owner)?;
         let creating = async |ledger: Ledger| {
             if ledger.page.record != Err(VolumeRefusal::Vacant) {
                 let record = ledger.open::<C>()?;
@@ -172,17 +193,6 @@ impl Mount {
             Ok::<_, VolumeError>(contents)
         };
         let contents = directory.while_locked(Access::Create, creating).await?;
-        Ok(Volume { contents, directory })
-    }
-
-    pub async fn assign<C: Kind>(&self, machine: &Machine, id: Uuid, owner: &impl Serialize) -> Result<Volume<C>, VolumeError> {
-        let directory = self.locate(machine, id).await?;
-        let owner = encoded(&directory.machine, owner)?;
-        let assigning = async |record: &mut Record<C>| {
-            record.owner = owner;
-            Ok::<_, VolumeError>(())
-        };
-        let (contents, (), _) = directory.edit(assigning).await?;
         Ok(Volume { contents, directory })
     }
 
@@ -214,18 +224,14 @@ impl Mount {
     pub(crate) async fn locate(&self, machine: &Machine, id: Uuid) -> Result<Directory, VolumeError> {
         let machine = machine.root();
         self.filesystem(&machine).await?;
-        let is_exported = match &self.source {
-            Source::Device(_) => Table::read(&machine).await?.serves(&self.path),
-            Source::Nfs(_) => false,
-        };
-        (!is_exported).ok_or_else(|| VolumeError::Mount { host: machine.host().into_owned(), path: self.path.clone(), refusal: MountRefusal::Exported })?;
-        let site = Tree::new(machine.clone(), self.directory(id));
-        Ok(Directory { machine, mount: self.clone(), id, site })
+        match &self.source {
+            Source::Device(_) if Table::read(&machine).await?.serves(&self.path) => Err(self.refused(&machine, MountRefusal::Exported)),
+            Source::Device(_) | Source::Nfs(_) => {
+                let site = Tree::new(machine.clone(), self.directory(id));
+                Ok(Directory { machine, mount: self.clone(), id, site })
+            }
+        }
     }
-}
-
-fn encoded(machine: &Machine, owner: &impl Serialize) -> Result<Value, MachineError> {
-    serde_json::to_value(owner).map_err(|source| machine.failed("encode the owner of a volume", Some(source.into())))
 }
 
 fn decoded<T: DeserializeOwned>(machine: &Machine, record: &Record) -> Result<T, MachineError> {

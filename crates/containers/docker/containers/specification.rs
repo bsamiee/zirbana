@@ -17,7 +17,7 @@ use zirbana_registry::{PinnedImage, sha256};
 use zirbana_service_manager::supervision::{Reload, Signal};
 
 use super::comparison::record;
-use super::files::{self, Contents, Upload, UploadChange};
+use super::files::{Contents, Upload, UploadChange};
 use super::liveness::Liveness;
 use super::revision::Revision;
 use super::succession::Order;
@@ -52,8 +52,8 @@ pub struct ContainerSpec {
     pub started: bool = true,
     pub probe: Probe = Probe { .. },
     pub liveness: Option<Liveness> = None,
-    #[serde(with = "files")]
     pub uploads: Vec<Upload> = Vec::new(),
+    pub initial: Vec<Upload> = Vec::new(),
     pub reload: Reload = Reload::Signal(Signal::Hup),
     pub revision: Option<Revision> = None,
     pub drain: Duration = Duration::from_secs(10),
@@ -114,9 +114,8 @@ impl ContainerSpec {
 
     pub fn labels(&self, project: &Project) -> Result<HashMap<String, String>, DockerError> {
         let namespace = &project.namespace;
-        let keyed = |stated: [(Label, Option<String>); 3]| namespace.keyed(stated.into_iter().filter_map(|(label, value)| Some((label, value?))));
-        let (readiness, liveness) = (serde_json::to_string(&self.probe)?, self.liveness.as_ref().map(serde_json::to_string).transpose()?);
-        let own = keyed([(Label::Name, Some(self.identity.clone())), (Label::Readiness, Some(readiness)), (Label::Liveness, liveness)]);
+        let liveness = self.liveness.as_ref().map(serde_json::to_string).transpose()?.map(|liveness| (Label::Liveness, liveness));
+        let own = namespace.keyed(iter::chain([(Label::Name, self.identity.clone()), (Label::Readiness, serde_json::to_string(&self.probe)?)], liveness));
         let compared = self.body.labels.clone().into_iter().flatten().chain(self.project(project).labels()).chain(own).collect::<BTreeMap<_, _>>();
         let deadline = namespace.key(Label::Deadline);
         let labels = compared.iter().map(|(label, value)| (format!("Config.Labels.{label}"), json!((*label != deadline).then_some(value))));
@@ -124,8 +123,8 @@ impl ContainerSpec {
         let files = self.uploads.iter().map(|upload| (&upload.path, upload.mode, &upload.owner, digest(upload))).collect::<Vec<_>>();
         let settings = record(self.settings()?.chain(labels).chain([("Files".to_owned(), json!(files))]))?;
         let contents = Some(Contents::declared(self)).filter(|contents| *contents != Contents::default()).as_ref().map(serde_json::to_string).transpose()?;
-        let uncompared = keyed([(Label::ConfigHash, Some(settings)), (Label::Drain, Some(self.drain.as_millis().to_string())), (Label::Contents, contents)]);
-        Ok(self.provenance.labels.clone().into_iter().chain(compared).chain(uncompared).collect())
+        let uncompared = iter::chain([(Label::ConfigHash, settings), (Label::Drain, self.drain.as_millis().to_string())], contents.map(|contents| (Label::Contents, contents)));
+        Ok(self.provenance.labels.clone().into_iter().chain(compared).chain(namespace.keyed(uncompared)).collect())
     }
 
     pub fn volumes(&self) -> impl Iterator<Item = &str> {
@@ -260,7 +259,8 @@ impl Docker {
             let options = UploadToContainerOptions { path: "/".to_owned(), copy_uidgid: Some("true".to_owned()), ..UploadToContainerOptions::default() };
             self.extract(container, options, fs_err::tokio::File::open(archive).await?).await?;
         }
-        self.upload(container, &spec.uploads).await
+        self.upload(container, &spec.uploads).await?;
+        self.upload(container, &spec.initial).await
     }
 }
 

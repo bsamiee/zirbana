@@ -1,9 +1,7 @@
 """Lease the services of an app for the scope of a test."""
 
-import atexit
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
-from concurrent.futures import Future
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, ExitStack, suppress
 from dataclasses import dataclass
 from functools import partial
 from inspect import getmembers_static
@@ -11,21 +9,15 @@ from io import BufferedReader, BufferedWriter
 import json
 from operator import itemgetter
 import os
-from pathlib import Path
-from subprocess import CalledProcessError, PIPE
-from threading import Lock, Thread
+from subprocess import PIPE
+from threading import Lock
 from types import TracebackType
-from typing import Any, cast, Final, Literal, overload, override, Protocol
-lazy from asyncio import wrap_future
+from typing import Any, cast, Literal, overload, override, Protocol
+lazy from asyncio import to_thread
 from zirbana._values import Declaration, ServiceRequest
-from zirbana.engine import Engine
+from zirbana.engine import Engine, EngineError
 lazy from zirbana.connections import CONNECTIONS, Fixture, Program
 lazy from zirbana.operations import FailureClass
-
-# --- [VALUES] ---------------------------------------------------------------------------
-
-_SESSIONS: Final[dict[tuple[object, ...], _Session]] = {}
-_OPENING: Final = Lock()
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -136,8 +128,8 @@ class RunningApp[Resources, Processes, Outcome](Controls[Outcome]):
 # --- [ENGINE]
 
 
-class _Session:
-    """Engine process that answers any number of requests at once, from every thread and event loop."""
+class _Holder:
+    """Engine of one fixture, which answers requests in their order. What it leased goes back when it ends."""
 
     def __init__(self, engine: Engine, /) -> None:
         self._child = engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
@@ -146,71 +138,38 @@ class _Session:
                 self._requests, self._replies = requests, replies
             case _:
                 raise ValueError("The engine was started without its pipes")
-        self._pending: dict[int, Future[Any]] = {}
-        self._last = 0
-        self._ended: Exception | None = None
-        self._writing = Lock()
-        self._reader = Thread(target=self._read, daemon=True)
-        self._reader.start()
+        self._owner = os.getpid()
+        self._turn = Lock()
 
-    @property
-    def is_open(self) -> bool:
-        return self._ended is None
-
-    def ask(self, method: str, params: Mapping[str, object], encode: Callable[[object], object] | None = None, /) -> Future[Any]:
-        """Send a request. Its reply cannot be cancelled, as the engine finishes what it began."""
-        reply = Future[Any]()
-        reply.set_running_or_notify_cancel()
-        with self._writing:
-            if self._ended is not None:
-                reply.set_exception(self._ended)
-                return reply
-            request = self._last + 1
-            line = json.dumps({"jsonrpc": "2.0", "id": request, "method": method, "params": params}, default=encode, allow_nan=False)
-            self._last = request
-            self._pending[request] = reply
-            with suppress(OSError, ValueError):
+    def ask(self, method: str, params: Mapping[str, object], /) -> Any:
+        """Return the engine's answer, or raise its refusal."""
+        if self._owner != os.getpid():
+            raise RuntimeError("The engine of this fixture belongs to the process that forked this one")
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        with self._turn:
+            with suppress(BrokenPipeError):
                 self._requests.write(line.encode() + b"\n")
                 self._requests.flush()
-        return reply
+            reply = self._replies.readline()
+        if not reply.endswith(b"\n"):
+            raise EngineError("The engine of this fixture", self._child.wait())
+        answer: object = None
+        with suppress(ValueError):
+            answer = json.loads(reply)
+        match answer:
+            case {"result": result}:
+                return result
+            case {"error": {"code": int(code), "message": str(message), **details}}:
+                raise FixtureError(code, message, details.get("data"))
+            case _:
+                self._child.terminate()
+                raise RuntimeError(f"The engine answered with a line this package cannot read: {reply!r}")
 
     def close(self) -> None:
-        """End the engine, which releases every lease it still has."""
-        with suppress(OSError):
-            self._requests.close()
-        self._reader.join()
-
-    def abandon(self) -> None:
-        """Leave the engine to the parent of this forked process, which has none of the threads that could release a lock."""
-        self._writing = Lock()
-        self._ended = RuntimeError("The engine of this fixture belongs to the process that forked this one")
-        self._requests.raw.close()
-        self._replies.raw.close()
-
-    def _read(self) -> None:
-        try:
-            cause = self._answer()
-        except (KeyError, ValueError) as unreadable:
-            cause = RuntimeError(f"The engine wrote a line this package cannot read: {unreadable}")
-        with self._writing, suppress(OSError):
-            self._ended = cause
-            self._requests.close()
-        self._replies.close()
-        self._child.wait()
-        for reply in self._pending.values():
-            reply.set_exception(cause)
-
-    def _answer(self) -> Exception:
-        """Hand each reply to its request, and return why there are no more."""
-        for line in self._replies:
-            match json.loads(line):
-                case {"id": int(request), "result": result}:
-                    self._pending.pop(request).set_result(result)
-                case {"id": int(request), "error": {"code": int(code), "message": str(message), **details}}:
-                    self._pending.pop(request).set_exception(FixtureError(code, message, details.get("data")))
-                case unknown:
-                    raise ValueError(unknown)
-        return CalledProcessError(self._child.wait(), self._child.args)
+        """End the engine."""
+        self._child.terminate()
+        with suppress(BrokenPipeError), self._child:
+            pass
 
 
 # --- [LEASES]
@@ -224,7 +183,6 @@ class _Plan:
     resources: Mapping[str, _Reader[object]]
     processes: Mapping[str, _Reader[object]]
     arrange: Callable[[Mapping[str, object], Mapping[str, object], Sequence[_Part], Callable[[Mapping[str, str]], object]], object]
-    encode: Callable[[object], object] | None = None
 
 
 class Lease[Entered, EnteredAsync]:
@@ -240,93 +198,50 @@ class Lease[Entered, EnteredAsync]:
         """Keep what the scope asks for once it is entered."""
         self._engine = engine
         self._plan = plan
-        self._held: tuple[_Session, int] | None = None
+        self._scope = ExitStack[bool | None]()
         self.variables = {}
 
     def __enter__(self) -> Entered:
         """Wait for the services and return their connections."""
-        with _acquire(self._engine, self._plan) as (session, acquiring):
-            return cast("Entered", self._connect(session, acquiring.result(), Future.result))
+        with ExitStack[bool | None]() as scope:
+            holder = scope.enter_context(closing(_Holder(self._engine)))
+            return cast("Entered", self._connect(scope, holder, holder.ask("acquire", self._plan.request), holder.ask))
 
     def __exit__(self, _kind: type[BaseException] | None, error: BaseException | None, _trace: TracebackType | None, /) -> None:
         """Release the services."""
         with _kept(error):
-            self._release().result()
+            self._scope.close()
 
     async def __aenter__(self) -> EnteredAsync:
-        """Wait for the services and return their connections. A cancelled wait releases them once they are there."""
-        with _acquire(self._engine, self._plan) as (session, acquiring):
-            return cast("EnteredAsync", self._connect(session, await wrap_future(acquiring), wrap_future))
+        """Wait for the services and return their connections. A cancelled wait ends the engine, which gives back what it has."""
+        with ExitStack[bool | None]() as scope:
+            holder = scope.enter_context(closing(_Holder(self._engine)))
+            lease = await to_thread(holder.ask, "acquire", self._plan.request)
+            return cast("EnteredAsync", self._connect(scope, holder, lease, lambda method, params: to_thread(holder.ask, method, params)))
 
     async def __aexit__(self, _kind: type[BaseException] | None, error: BaseException | None, _trace: TracebackType | None, /) -> None:
         """Release the services."""
         with _kept(error):
-            await wrap_future(self._release())
+            await to_thread(self._scope.close)
 
-    def _connect(self, session: _Session, lease: Mapping[str, Any], settle: Callable[[Future[Any]], object], /) -> object:
-        """Read every connection, and join them with the operations on their servers and processes."""
+    def _connect(self, scope: ExitStack[bool | None], holder: _Holder, lease: Mapping[str, Any], ask: Callable[[str, Mapping[str, object]], object], /) -> object:
+        """Read every connection, join them with the operations on their servers and processes, and keep the scope until the lease is left."""
         handle, values, plan = lease["handle"], lease["values"], self._plan
 
         def read(part: str, readers: Mapping[str, _Reader[object]], answers: Mapping[str, Mapping[str, str]]) -> tuple[Mapping[str, object], list[_Part]]:
             members = {name: reader.read(answers.get(reader.key, {})) for name, reader in readers.items()}
             return members, [(members[name], {part: reader.key}) for name, reader in readers.items()]
 
-        connections, servers = read("resource", plan.resources, values.get("resources", {}))
-        running, processes = read("process", plan.processes, values.get("processes", {}))
-        self._held, self.variables = (session, handle), values["variables"]
-        return plan.arrange(connections, running, [*servers, *processes], lambda action: settle(session.ask("perform", {"handle": handle, "action": action})))
-
-    def _release(self) -> Future[Any]:
-        if self._held is None:
-            raise RuntimeError("The scope of this fixture was never entered")
-        session, handle = self._held
-        return session.ask("release", {"handle": handle})
+        connections, servers = read("resource", plan.resources, values["resources"])
+        running, processes = read("process", plan.processes, values["processes"])
+        scope.callback(holder.ask, "release", {"handle": handle})
+        self._scope, self.variables = scope.pop_all(), values["variables"]
+        return plan.arrange(connections, running, [*servers, *processes], lambda action: ask("perform", {"handle": handle, "action": action}))
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
-# --- [SESSIONS]
-
-
-def _session(engine: Engine, /) -> _Session:
-    """Return the process of this engine, folder and environment, which all fixtures of the program share."""
-    key = (engine.executable, Path(engine.directory or ".").absolute(), frozendict(engine.environment))
-    with _OPENING:
-        session = _SESSIONS.get(key)
-        _SESSIONS[key] = session if session is not None and session.is_open else _Session(engine)
-        return _SESSIONS[key]
-
-
-def _close_sessions() -> None:
-    while _SESSIONS:
-        _SESSIONS.popitem()[1].close()
-
-
-def _abandon_sessions() -> None:
-    while _SESSIONS:
-        _SESSIONS.popitem()[1].abandon()
-    _OPENING.release()
-
-
-atexit.register(_close_sessions)
-os.register_at_fork(before=_OPENING.acquire, after_in_parent=_OPENING.release, after_in_child=_abandon_sessions)
-
-
-@contextmanager
-def _acquire(engine: Engine, plan: _Plan, /) -> Generator[tuple[_Session, Future[Any]]]:
-    """Ask for a lease, and release it whenever it arrives if its scope is never entered."""
-
-    def release(lease: Future[Any]) -> None:
-        if lease.exception() is None:
-            session.ask("release", {"handle": lease.result()["handle"]})
-
-    session = _session(engine)
-    acquiring = session.ask("acquire", plan.request, plan.encode)
-    try:
-        yield session, acquiring
-    except BaseException:
-        acquiring.add_done_callback(release)
-        raise
+# --- [RELEASE]
 
 
 @contextmanager
@@ -334,7 +249,7 @@ def _kept(error: BaseException | None, /) -> Generator[None]:
     """Keep the failure of a test when the release of its fixture fails as well."""
     try:
         yield
-    except (RuntimeError, CalledProcessError) as unreleased:
+    except RuntimeError as unreleased:
         if error is None:
             raise
         error.add_note(f"Its fixture was not released: {unreleased}")
@@ -382,7 +297,8 @@ def _plan_resources(members: Mapping[str, Any], instance: str, join: Callable[[M
                 return list(cast("Sequence[object]", value))
 
     arrange: Mapping[str, Callable[..., object]] = {"own": lambda connections, _, *operations: (join(connections), Controls(*operations)), "shared": lambda connections, *_: join(connections)}
-    return _Plan({"resources": entries, "instance": instance}, described, {}, arrange[instance], encode)
+    request = json.dumps({"resources": entries, "instance": instance}, default=encode, allow_nan=False)
+    return _Plan(json.loads(request), described, {}, arrange[instance])
 
 
 def _plan(source: object, instance: str, /) -> _Plan:

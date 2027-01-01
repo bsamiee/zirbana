@@ -18,11 +18,9 @@ use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::{NEBTreeSet, nev};
 use oci_spec::image::{Arch, Os};
 use serde::{Serialize, Serializer};
-use serde_with::{SerializeAs, serde_as};
 use tokio::net::lookup_host;
 use tokio::time::{Instant, timeout};
 use zirbana::machine::{Capacity, Machine};
-use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana_docker::containers::names;
@@ -36,42 +34,18 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::inventory::{Availability, Compute, Limits};
 use zirbana_placement::resources::Run;
 use zirbana_provisioning::desired::ObservedState;
+use zirbana_service_manager::ServiceManager;
 use zirbana_service_manager::supervision::Scope;
 
+use crate::definition::disclosure::Printable;
 use crate::host::ownership::{Component, ServiceRole, WorkloadLabel, labelled, process_name, service_engine};
 use crate::host::paths::{EngineHome, Location};
+use crate::machines::configuration::HostSettings;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [CONNECTIONS]
-
-pub(crate) struct Reached {
-    pub connection: zirbana_ssh::Client,
-    pub engine: Option<Engine>,
-    pub at: Instant,
-}
-
-impl Reached {
-    pub(crate) fn current(&self, within: Duration) -> Option<&Engine> { self.engine.as_ref().filter(|_| !self.connection.is_closed() && self.at.elapsed() < within) }
-}
-
-#[derive(Clone)]
-pub(crate) struct Engine {
-    pub docker: ProjectClient,
-    pub daemon: Daemon,
-    pub observed: Arc<projects::Observation>,
-}
-
-#[derive(Default, derive_more::Deref)]
-pub(crate) struct Connections(pub BTreeMap<Name, Reached>);
-
-impl Connections {
-    pub(crate) fn engine(&self, machine: &Name) -> Option<&Engine> { self.get(machine)?.engine.as_ref() }
-    pub(crate) fn engines(&self) -> BTreeMap<&Name, &Engine> { self.iter().filter_map(|(name, reached)| Some((name, reached.engine.as_ref()?))).collect() }
-}
 
 // --- [SERVERS]
 
@@ -119,23 +93,29 @@ pub struct Facts {
     pub docker: Runtime,
     pub connectivity: Fact<Vec<Interface>>,
     #[serde(skip)]
-    pub(crate) home: PathBuf,
+    pub(crate) settings: Option<HostSettings>,
     #[serde(skip)]
-    pub(crate) hostname: Arc<str>,
+    pub(crate) connection: zirbana_ssh::Client,
+    #[serde(skip)]
+    pub(crate) at: Instant,
+    #[serde(skip)]
+    pub(crate) home: PathBuf,
     #[serde(skip)]
     pub(crate) dialed: Vec<IpAddr>,
     #[serde(skip)]
     pub(crate) login: Option<(SocketAddr, SocketAddr)>,
     #[serde(skip)]
     pub(crate) ssh_port: NonZero<u16>,
-    #[serde(skip)]
-    pub(crate) host_key: Option<String>,
 }
 
 impl Facts {
     pub(crate) fn host(machine: &Machine, reached: Option<&Self>) -> Option<String> {
-        reached.map(|facts| facts.hostname.to_string()).or_else(|| if let Capacity::Ssh(ssh) = &machine.capacity { Some(ssh.host.to_string()) } else { None })
+        reached.map(|facts| facts.connection.config().host.to_string()).or_else(|| if let Capacity::Ssh(ssh) = &machine.capacity { Some(ssh.host.to_string()) } else { None })
     }
+
+    pub(crate) fn services(&self) -> ServiceManager { manager(self.connection.clone().into(), &self.home) }
+    pub(crate) fn engine(&self) -> Option<&Engine> { self.docker.answering()?.containers.as_ref().ok() }
+    pub(crate) fn current(&self, within: Duration) -> Option<&Engine> { self.engine().filter(|_| !self.connection.is_closed() && self.at.elapsed() < within) }
 
     pub(crate) fn booted(&self, observed: Timestamp) -> Option<Timestamp> {
         let uptime = SignedDuration::try_from_secs_f64(*self.machine.uptime_seconds.0.as_ref().ok()?).ok()?;
@@ -171,17 +151,16 @@ impl Facts {
     }
 
     pub(crate) fn workloads<'held>(&'held self, refreshed: Option<&'held projects::Observation>) -> impl Iterator<Item = (Address, Compute)> {
-        let observed = refreshed.or_else(|| self.docker.answering()?.containers.as_deref().ok());
+        let observed = refreshed.or_else(|| Some(&*self.engine()?.observed));
         observed.into_iter().flat_map(running_workloads).chain(self.usage().into_iter().flat_map(|usage| usage.invocations.iter().cloned()))
     }
 
     pub(crate) fn addresses(&self) -> Option<BTreeSet<IpAddr>> { self.connectivity.0.as_ref().ok().map(|interfaces| interfaces.iter().flat_map(Interface::routable_addresses).collect()) }
-    pub(crate) fn lists_containers(&self) -> bool { self.docker.answering().is_some_and(|docker| docker.containers.is_ok()) }
     pub(crate) fn lacks_registries(&self) -> bool { self.docker.answering().is_none_or(|docker| docker.missing_registries.0.as_ref().map_or(true, |missing| !missing.is_empty())) }
-    pub(crate) fn engine(&self) -> Option<&str> { self.docker.answering()?.id.as_deref() }
-    pub(crate) fn accelerators(&self) -> Option<&Accelerators> { self.docker.answering()?.accelerators.as_ref()?.as_ref().ok() }
+    pub(crate) fn engine_id(&self) -> Option<&str> { self.docker.answering()?.id.as_deref() }
+    pub(crate) fn accelerators(&self) -> Option<&Accelerators> { self.docker.answering()?.accelerators.as_ref()?.0.as_ref().ok() }
 
-    fn usage(&self) -> Option<&Usage> { self.docker.answering()?.usage.as_ref()?.as_ref().ok() }
+    fn usage(&self) -> Option<&Usage> { self.docker.answering()?.usage.as_ref()?.0.as_ref().ok() }
 }
 
 impl fmt::Display for Facts {
@@ -256,9 +235,9 @@ impl fmt::Display for Runtime {
                     missing.iter().try_for_each(|host| write!(out, ", `apply` lets its Docker reach {host} as `registries` states"))
                 })?;
                 known(out, "containers of this project", containers, |_, _| Ok(()))?;
-                usage.iter().try_for_each(|usage| known(out, "memory and ports of other projects and programs", usage, |_, _| Ok(())))?;
+                usage.iter().try_for_each(|usage| known(out, "memory and ports of other projects and programs", &usage.0, |_, _| Ok(())))?;
                 accelerators.iter().try_for_each(|observed| {
-                    known(out, "GPU availability", observed, |out, Accelerators { assignable, inventory }| write!(out, ", {assignable} of {} GPUs allocatable", inventory.devices.len()))
+                    known(out, "GPU availability", &observed.0, |out, Accelerators { assignable, inventory }| write!(out, ", {assignable} of {} GPUs allocatable", inventory.devices.len()))
                 })
             }
             Self::Absent { reason, .. } => write!(out, "Docker unknown ({}), `apply` prepares Docker and then reads its disk", Report::new(reason)),
@@ -268,7 +247,6 @@ impl fmt::Display for Runtime {
     }
 }
 
-#[serde_as]
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Docker {
@@ -281,20 +259,25 @@ pub struct Docker {
     pub memory_bytes: Option<u64>,
     pub filesystem: Fact<Filesystem>,
     pub missing_registries: Fact<BTreeSet<String>>,
-    #[serde_as(as = "Option<Outcome>")]
-    #[schemars(with = "Option<zirbana_machine::facts::Reading<Accelerators>>")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub accelerators: Option<Result<Accelerators, DockerError>>,
-    #[serde(serialize_with = "current_containers")]
-    #[schemars(with = "zirbana_machine::facts::Reading<BTreeMap<String, Container>>")]
-    containers: Result<Arc<projects::Observation>, DeploymentError>,
-    #[serde_as(as = "Option<Outcome>")]
-    #[schemars(with = "Option<zirbana_machine::facts::Reading<Usage>>")]
+    pub accelerators: Option<Fact<Accelerators, DockerError>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Result<Usage, DeploymentError>>,
+    pub usage: Option<Fact<Usage, DeploymentError>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(serialize_with = "current_containers")]
+    #[schemars(with = "zirbana_machine::facts::Reading<BTreeMap<String, Container>>")]
+    containers: Result<Engine, DeploymentError>,
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct Engine {
+    pub docker: ProjectClient,
+    pub daemon: Daemon,
+    pub observed: Arc<projects::Observation>,
+}
+
+impl Printable for Engine {}
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Accelerators {
@@ -380,16 +363,10 @@ impl From<&zirbana_docker::containers::Container> for Container {
     }
 }
 
-struct Outcome;
-
-impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
-    fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> { zirbana_machine::facts::outcome(outcome, serializer) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    pub(crate) async fn observe_host(&self, connection: zirbana_ssh::Client, requests: Option<&BTreeMap<String, NonZero<u16>>>) -> Result<(Facts, Reached), DeploymentError> {
+    pub(crate) async fn observe_host(&self, connection: zirbana_ssh::Client, requests: Option<&BTreeMap<String, NonZero<u16>>>) -> Result<Facts, DeploymentError> {
         let (host, at) = (zirbana_machine::Machine::from(connection.clone()), Instant::now());
         let answering = OptionFuture::from(requests.map(|requests| Box::pin(self.observe_engine(&connection, &host, requests))));
         let dialed = lookup_host((&*connection.config().host, connection.config().port.get()));
@@ -399,41 +376,27 @@ impl Operator<'_> {
         (*system == Os::Linux).ok_or_else(|| DeploymentError::refused(&connection.config().host, format!("needs Linux, got {system}")))?;
         let login = login.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the machine did not say from where this login comes"));
         let dialed = dialed.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the host name of the machine leads to no address"));
-        let dialed = dialed.into_iter().flatten().map(|address| address.ip()).collect();
-        let (docker, engine) = answered.transpose()?.unwrap_or((Runtime::Unused, None));
-        let (login, config) = (login.ok().flatten(), connection.config());
-        let facts = Facts {
-            machine,
-            docker,
-            connectivity: connectivity.into(),
-            home: home?,
-            hostname: config.host.clone(),
-            dialed,
-            login,
-            ssh_port: login.and_then(|(_, address)| NonZero::new(address.port())).unwrap_or(config.port),
-            host_key: connection.host_key().to_openssh().ok(),
-        };
-        Ok((facts, Reached { connection, engine, at }))
+        let (dialed, login) = (dialed.into_iter().flatten().map(|address| address.ip()).collect(), login.ok().flatten());
+        let ssh_port = login.and_then(|(_, address)| NonZero::new(address.port())).unwrap_or(connection.config().port);
+        Ok(Facts { machine, docker: answered.transpose()?.unwrap_or(Runtime::Unused), connectivity: connectivity.into(), settings: None, connection, at, home: home?, dialed, login, ssh_port })
     }
 
-    async fn observe_engine(&self, connection: &zirbana_ssh::Client, host: &zirbana_machine::Machine, requests: &BTreeMap<String, NonZero<u16>>) -> Result<(Runtime, Option<Engine>), DeploymentError> {
+    async fn observe_engine(&self, connection: &zirbana_ssh::Client, host: &zirbana_machine::Machine, requests: &BTreeMap<String, NonZero<u16>>) -> Result<Runtime, DeploymentError> {
         const ANSWER_TIME: Duration = Duration::from_secs(30);
         let docker = self.engine(connection)?;
         let Ok((daemon, observed)) = timeout(ANSWER_TIME, join(docker.daemon(), docker.observe())).await else {
             let reason = DeploymentError::reported(FailureClass::Unavailable, format!("its Docker engine did not answer within {}s", ANSWER_TIME.as_secs()));
-            return Ok((Runtime::Unread { reason }, None));
+            return Ok(Runtime::Unread { reason });
         };
         let daemon = match daemon {
             Ok(daemon) => daemon,
-            Err(error @ DockerError::ImageStore { .. }) => return Ok((Runtime::Unread { reason: error.into() }, None)),
-            Err(error) => {
-                let runtime = match Installation::observe(host).await {
+            Err(error @ DockerError::ImageStore { .. }) => return Ok(Runtime::Unread { reason: error.into() }),
+            Err(error) =>
+                return Ok(match Installation::observe(host).await {
                     Ok(installation) if installation.changes(&RELEASE).is_empty() => Runtime::Unread { reason: error.into() },
                     Ok(installation) => Runtime::Absent { reason: error.into(), is_installed: installation.release.is_some() },
                     Err(unread) => Runtime::Unread { reason: DeploymentError::from(nev![DeploymentError::from(error), unread.into()]) },
-                };
-                return Ok((runtime, None));
-            }
+                }),
         };
         let info = &daemon.info;
         let memory_bytes = info.mem_total.and_then(|bytes| u64::try_from(bytes).ok()).filter(|&bytes| bytes > 0);
@@ -454,8 +417,6 @@ impl Operator<'_> {
         let usage = OptionFuture::from(observed.as_ref().ok().map(|observed| Usage::observe(&docker, &entrance, host, observed, memory_bytes)));
         let (owner, registry) = (host.root(), self.registry()?);
         let (filesystem, accelerators, missing, usage) = tokio::join!(storage, accelerators, Configuration::System.missing(&owner, &registry.connections), usage);
-        let containers = observed.map(Arc::new).map_err(DeploymentError::from);
-        let observed = containers.as_ref().ok().cloned();
         let facts = Docker {
             id: Some(daemon.id.clone()),
             name: info.name.clone(),
@@ -465,12 +426,12 @@ impl Operator<'_> {
             memory_bytes,
             filesystem: filesystem.into(),
             missing_registries: missing.into(),
-            accelerators,
-            containers,
-            usage,
+            accelerators: accelerators.map(Fact),
+            usage: usage.map(Fact),
             warnings: info.warnings.clone().unwrap_or_default(),
+            containers: observed.map(|observed| Engine { docker, daemon, observed: observed.into() }).map_err(DeploymentError::from),
         };
-        Ok((Runtime::Answering(facts.into()), observed.map(|observed| Engine { docker, daemon, observed })))
+        Ok(Runtime::Answering(facts.into()))
     }
 }
 
@@ -499,12 +460,12 @@ fn current_name<'held>(project: &Project, labels: Option<&'held HashMap<String, 
     (is_copy || names.any(|name| name == unit)).then_some(unit)
 }
 
-fn current_containers<S: Serializer>(containers: &Result<Arc<projects::Observation>, DeploymentError>, serializer: S) -> Result<S::Ok, S::Error> {
-    let current = containers.as_ref().map(|observed| {
+fn current_containers<S: Serializer>(containers: &Result<Engine, DeploymentError>, serializer: S) -> Result<S::Ok, S::Error> {
+    let current = containers.as_ref().map(|Engine { observed, .. }| {
         let named = observed.containers.iter().filter_map(|native| Some((unit(&observed.project, native)?, Container::from(native))));
         named.sorted_by_key(|(_, container)| container.running).collect::<BTreeMap<_, _>>()
     });
-    Outcome::serialize_as(&current, serializer)
+    Fact(current).serialize(serializer)
 }
 
 fn running_workloads(observed: &projects::Observation) -> impl Iterator<Item = (Address, Compute)> {

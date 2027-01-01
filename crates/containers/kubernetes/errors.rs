@@ -79,20 +79,16 @@ impl KubernetesError {
             Self::Failed { source: CommandError { status: ExitStatus::Exited(129..) | ExitStatus::Signalled(_), .. }, .. }
             | Self::Disconnected { .. }
             | Self::Api(kube::Error::HyperError(_) | kube::Error::Service(_) | kube::Error::ReadEvents(_)) => ErrorKind::ConnectionAborted,
-            Self::Kubeconfig(_) | Self::Failed { .. } | Self::Refused { .. } => ErrorKind::InvalidInput,
+            Self::Api(kube::Error::Auth(_)) | Self::RolloutFailed { obstacle: Obstacle::Refused(_), .. } => ErrorKind::PermissionDenied,
+            Self::Kubeconfig(_) | Self::Failed { .. } | Self::Refused { .. } | Self::RolloutFailed { .. } => ErrorKind::InvalidInput,
             Self::Room { .. } => ErrorKind::StorageFull,
-            Self::Pending { obstacle, .. } => obstacle.kind(),
-            Self::RolloutFailed { obstacle, .. } => match obstacle.kind() {
-                ErrorKind::ResourceBusy | ErrorKind::TimedOut => ErrorKind::InvalidInput,
-                kind => kind,
-            },
             Self::Input(source) => source.kind(),
             Self::Absent { .. } | Self::Replaced { .. } => ErrorKind::NotFound,
             Self::InUse { .. } => ErrorKind::ResourceBusy,
             Self::Unreadable { .. } => ErrorKind::InvalidData,
             Self::Foreign { .. } | Self::Exists { .. } | Self::Occupied { .. } => ErrorKind::AlreadyExists,
             Self::Fenced(_) => ErrorKind::Interrupted,
-            Self::TimedOut { .. } => ErrorKind::TimedOut,
+            Self::Pending { .. } | Self::TimedOut { .. } => ErrorKind::TimedOut,
             Self::Log { source, .. } => source.kind(),
             Self::Terminal(failure) => failure.source.kind(),
             Self::Status(status) => match status.code {
@@ -104,7 +100,6 @@ impl KubernetesError {
                 400..=499 => ErrorKind::InvalidInput,
                 _ => ErrorKind::Other,
             },
-            Self::Api(kube::Error::Auth(_)) => ErrorKind::PermissionDenied,
             Self::Api(_) => ErrorKind::Other,
         }
     }

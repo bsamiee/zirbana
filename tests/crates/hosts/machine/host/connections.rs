@@ -16,7 +16,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use zirbana_machine::commands::shell;
-use zirbana_machine::facts::network::{Interface, Route};
+use zirbana_machine::facts::network::Interface;
 use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError, Privilege, ShellSession};
 use zirbana_ssh::{Client, ClientConfig};
@@ -33,7 +33,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 // --- [REACH]
 
 #[tokio::test]
-async fn a_host_is_reached_at_its_loopback_and_leaves_through_an_interface_with_its_address() -> Result<(), Box<dyn Error>> {
+async fn a_host_is_reached_at_its_loopback_and_names_the_address_others_reach_it_at() -> Result<(), Box<dyn Error>> {
     let (_container, machine) = start().await?;
     let mut greeting = [0; 4];
     let [open, closed] = [22, 9].map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
@@ -65,10 +65,9 @@ async fn a_host_is_reached_at_its_loopback_and_leaves_through_an_interface_with_
     assert_eq!(read?, b"ready", "the host reaches a port of this computer");
 
     machine.ensure_program("ip", "iproute2", Duration::from_mins(2)).await?;
-    let (route, interfaces) = tokio::join!(Route::to(&machine, Ipv4Addr::new(192, 0, 2, 1).into()), Interface::observe(&machine));
-    let (route, interfaces) = (route?, interfaces?);
-    let sources = interfaces.iter().filter(|interface| interface.name == route.interface).flat_map(Interface::routable_addresses).collect::<Vec<_>>();
-    assert!(route.gateway.is_some() && route.source.is_some_and(|source| sources.contains(&source)), "{route:?} through {interfaces:?}");
+    let (_, reached) = machine.ssh_connection().await?.ok_or("the host has no SSH connection")?;
+    let interfaces = Interface::observe(&machine).await?;
+    assert_eq!(interfaces.iter().flat_map(Interface::routable_addresses).collect::<Vec<_>>(), [reached.ip()], "{interfaces:?}");
     Ok(())
 }
 

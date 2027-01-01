@@ -130,10 +130,9 @@ impl PostgresError {
         }
     }
 
-    pub fn code(&self) -> Option<&str> { self.database_error().map(PgDatabaseError::code) }
+    pub fn code(&self) -> Option<&str> { postgres_error(self.query()?).map(PgDatabaseError::code) }
 
     pub(crate) fn is_unreachable(&self) -> bool { self.query().map(kind) == Some(ErrorKind::HostUnreachable) }
-    pub(crate) fn database_error(&self) -> Option<&PgDatabaseError> { postgres_error(self.query()?) }
 
     pub(crate) fn with_session_context(self, role: &str, database: &str) -> Self {
         match self {

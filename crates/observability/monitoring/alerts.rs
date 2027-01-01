@@ -23,10 +23,9 @@ cfg_select! {
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum Severity {
     Info,
     #[default]
@@ -35,10 +34,9 @@ pub enum Severity {
     Critical,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum AlertState {
     Clear,
     Undetermined,
@@ -59,9 +57,9 @@ impl From<bool> for AlertState {
     fn from(is_firing: bool) -> Self { Self::decided(is_firing, is_firing) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{name}={condition}")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "{Condition}Rule"))]
+#[schemars(rename = "{Condition}Rule")]
 pub struct Rule<Condition> {
     pub name: String,
     pub severity: Severity,
@@ -81,8 +79,7 @@ impl<Condition: FromStr<Err = InvalidSetting>> FromStr for Rule<Condition> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{rule} · {definition}{}", labels(subject))]
 pub struct AlertIdentity {
     pub definition: String,
@@ -90,22 +87,24 @@ pub struct AlertIdentity {
     pub subject: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Alert<Evidence> {
     pub rule: String,
     pub subject: BTreeMap<String, String>,
     pub state: AlertState,
     pub severity: Severity,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
     pub since: Option<Timestamp>,
     pub evidence: Evidence,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(unevaluated_default_field_value, reason = "Every instance evaluates the empty collections alike")]
 pub struct Evaluation<Evidence> {
-    pub rules: BTreeSet<String>,
-    pub alerts: Vec<Alert<Evidence>>,
+    pub definition: String,
+    pub through: Timestamp,
+    pub rules: BTreeSet<String> = BTreeSet::new(),
+    pub alerts: Vec<Alert<Evidence>> = Vec::new(),
     pub coverage: Coverage,
 }
 
@@ -116,16 +115,6 @@ pub enum Coverage {
     Continued,
 }
 
-impl Coverage {
-    pub fn is_unread(&self, subject: &BTreeMap<String, String>) -> bool {
-        let covers = |source: &BTreeMap<String, String>| source.iter().all(|(label, value)| subject.get(label).is_some_and(|stated| lies_within(stated, value)));
-        match self {
-            Self::Except(unread) => unread.iter().any(covers),
-            Self::Only(_) | Self::Continued => false,
-        }
-    }
-}
-
 impl Default for Coverage {
     fn default() -> Self { Self::Except(BTreeSet::new()) }
 }
@@ -133,8 +122,6 @@ impl Default for Coverage {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn labels(subject: &BTreeMap<String, String>) -> impl fmt::Display { fmt::from_fn(move |out| subject.iter().try_for_each(|(name, value)| write!(out, " · {name}={value}"))) }
-
-pub(crate) fn lies_within(path: &str, parent: &str) -> bool { path.strip_prefix(parent).is_some_and(|rest| parent.is_empty() || rest.is_empty() || rest.starts_with('/')) }
 
 pub(crate) fn parse_duration(text: &str) -> Option<Duration> { text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).ok() }
 pub(crate) fn format_duration(length: Duration) -> impl fmt::Display { fmt::from_fn(move |out| SpanPrinter::new().print_unsigned_duration(&length, StdFmtWrite(out)).map_err(|_| fmt::Error)) }

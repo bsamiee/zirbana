@@ -86,14 +86,13 @@ pub struct Host {
     pub home: PathBuf,
     pub path: OsString,
     pub engine: Engine,
-    pub started: Timestamp,
     pub workspace: Option<PathBuf> = None,
     pub sql: Option<Arc<Sql>> = None,
     pub retained: Option<Blob> = None,
 }
 
 impl Host {
-    pub fn new(root: PathBuf, home: PathBuf, engine: Engine) -> Self { Self { root, home, path: engine.search_path(), engine, started: Timestamp::now(), .. } }
+    pub fn new(root: PathBuf, home: PathBuf, engine: Engine) -> Self { Self { root, home, path: engine.search_path(), engine, .. } }
 
     pub(crate) fn workspace(&self) -> &Path { self.workspace.as_deref().unwrap_or(&self.root) }
 
@@ -104,8 +103,6 @@ impl Host {
         let files = sql.0.get(folder).cloned().unwrap_or_else(|| Err("the run did not capture this SQL folder".to_owned()));
         files.map_err(|reason| PostgresError::Refused { subject: folder.display().to_string(), reason })
     }
-
-    pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,6 +122,7 @@ pub(crate) struct Attempt {
 #[derive(Clone)]
 pub struct Run {
     pub parallel: NonZero<usize>,
+    pub mut(self) started: Timestamp,
     pub mut(self) timeout: Option<Duration>,
     pub mut(self) cancellation: CancellationToken,
     pub mut(self) directory: Option<PathBuf>,
@@ -143,17 +141,17 @@ pub struct Run {
 impl Run {
     const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
 
-    pub fn new(command: &'static str, started: Timestamp) -> Self {
-        let (now, elapsed) = (Instant::now(), Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs());
+    pub fn new(command: &'static str) -> Self {
         Self {
             parallel: processors(),
+            started: Timestamp::now(),
             timeout: None,
             cancellation: CancellationToken::new(),
             directory: None,
             attempt: None,
             waits: true,
             command,
-            began: now.checked_sub(elapsed).unwrap_or(now),
+            began: Instant::now(),
             signals: pending().boxed().shared(),
             progress: Arc::new(|event| event.trace()),
             terminal: None,
@@ -161,6 +159,11 @@ impl Run {
             connections: Pool::default(),
             cleanups: TaskTracker::new(),
         }
+    }
+
+    pub fn since(self, started: Timestamp) -> Self {
+        let (now, elapsed) = (Instant::now(), Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs());
+        Self { started, began: now.checked_sub(elapsed).unwrap_or(now), ..self }
     }
 
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
@@ -179,6 +182,7 @@ impl Run {
     pub(crate) fn with_attempt(self, attempt: Option<Attempt>) -> Self { Self { attempt, ..self } }
     pub(crate) fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
     pub(crate) fn over(&self, connections: &Pool<Server>) -> Self { Self { connections: connections.clone(), ..self.clone() } }
+    pub(crate) fn extended(&self, by: core::time::Duration) -> Self { Self { began: self.began + by, ..self.clone() } }
     pub(crate) fn renewed(&self) -> Self { Self { began: Instant::now(), reads: Cache::default(), ..self.clone() } }
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
     pub(crate) fn without_waiting(self) -> Self { Self { waits: false, ..self } }
@@ -189,6 +193,16 @@ impl Run {
             watch(&event);
             earlier(event);
         })
+    }
+
+    pub(crate) fn claimant(&self, command: impl Display) -> Holder {
+        Holder {
+            user: rustix::process::getuid().as_raw().to_string(),
+            host: rustix::system::uname().nodename().to_string_lossy().into_owned(),
+            program: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).to_owned(),
+            command: command.to_string(),
+            started: self.started,
+        }
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> { self.began.checked_add(self.timeout?.into()) }
@@ -217,12 +231,7 @@ impl Run {
         run.settling(boxed(|| work(&run)), leaving).await
     }
 
-    pub async fn serve(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        match self.unlimited().bounded(work).await {
-            Err(error) if error.cancel().is_some() => Ok(()),
-            done => done,
-        }
-    }
+    pub async fn serve(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> { DeploymentError::interrupted(self.unlimited().bounded(work).await).map(drop) }
 
     pub(crate) async fn pause(&self, time: core::time::Duration) -> Result<(), DeploymentError> {
         let sleeping = async || {
@@ -315,15 +324,5 @@ pub(crate) async fn take_turns<Subject: Clone + Ord, Turn: Future<Output = Resul
         if working.is_empty() {
             return DeploymentError::all(failures.into_values());
         }
-    }
-}
-
-pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
-    Holder {
-        user: rustix::process::getuid().as_raw().to_string(),
-        host: rustix::system::uname().nodename().to_string_lossy().into_owned(),
-        program: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).to_owned(),
-        command: command.to_string(),
-        started,
     }
 }

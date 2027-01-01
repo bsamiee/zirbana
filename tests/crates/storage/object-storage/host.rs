@@ -9,7 +9,7 @@ use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
 use zirbana_object_storage::REGION;
-use zirbana_object_storage::servers::{Engine, Server};
+use zirbana_object_storage::{Engine, servers::Server};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -76,13 +76,9 @@ fn config(key: AccessKey<'_>, endpoint: &str, point: &Arc<Failpoint>) -> sdk_con
     key.config(endpoint, REGION).http_client(client).retry_config(RetryConfig::disabled())
 }
 
-async fn swept(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Failpoint>) -> Result<(), Failure>) -> Result<(), Failure> {
-    sweep(fault, width, run).await.map_err(|broken| format!("{}: {:?}", broken.point, broken.source).into())
-}
-
 async fn every_fault(width: usize, run: impl AsyncFn(&Arc<Failpoint>) -> Result<(), Failure>) -> Result<(), Failure> {
     for fault in [Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter] {
-        swept(fault, width, &run).await?;
+        sweep(fault, width, &run).await?;
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ const api = app('api', node('./api'), {
     },
 });
 
-const host = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }));
+const host = machine('web', ssh('203.0.113.7', { user: 'deploy' }));
 
 export default backend('shop', api, environment('production', host, place(api.processes.web, { replicas: 2 })));
 ```
@@ -34,13 +34,14 @@ Omitting `processes` gives an app one continuous process named `web`. An explici
 |  [04]   | `port`                   | 8787 for a file server             | Listening port and default `PORT`                                  |
 |  [05]   | `api`                    | Address alone for callers          | [Typed calls](definition.md#062-described_processes)               |
 |  [06]   | `memory`, `cpus`, `gpus` | No request                         | Capacity per replica                                               |
-|  [07]   | `keep.ready`             | [Image or port](#02-readiness)     | Startup probe and deadline                                         |
-|  [08]   | `keep.live`              | [Routed copies](#021-liveness)     | Restart of a program that hangs                                    |
-|  [09]   | `keep.reload`            | Signal `HUP`                       | [Reload of files](#012-files)                                      |
-|  [10]   | `keep.drain`             | `keep.stop.within`                 | Time for open connections of a [leaving copy](#032-leaving_copies) |
-|  [11]   | `keep.stop`              | Image signal or `TERM`, 10 seconds | Shutdown signal and grace                                          |
-|  [12]   | `run`                    | `continuous`                       | When the process runs                                              |
-|  [13]   | `timeout`                | No limit                           | Deadline for one task                                              |
+|  [07]   | `keep.ready`             | [Image or port](#02-readiness)     | Startup probe                                                      |
+|  [08]   | `keep.startTimeout`      | One minute                         | Time to become ready after a start                                 |
+|  [09]   | `keep.live`              | [Routed copies](#021-liveness)     | Restart of a program that hangs                                    |
+|  [10]   | `keep.reload`            | Signal `HUP`                       | [Reload of files](#012-files)                                      |
+|  [11]   | `keep.drain`             | `keep.stop.within`                 | Time for open connections of a [leaving copy](#032-leaving_copies) |
+|  [12]   | `keep.stop`              | Image signal or `TERM`, 10 seconds | Shutdown signal and grace                                          |
+|  [13]   | `run`                    | `continuous`                       | When the process runs                                              |
+|  [14]   | `timeout`                | No limit                           | Deadline for one task                                              |
 
 Only continuous app processes take replicas. `place` selects one copy by default, a count or `replicas: 'each'` for one on every eligible machine. It can override resources for a process in one environment. `cpus` accepts up to 3 decimal places from 0.01. Tasks accept neither a port nor a probe. File servers supply their own program and run continuously.
 
@@ -56,7 +57,7 @@ State records each retained volume's owner, machine and native identity. Removin
 
 Plans list unused image volumes and refuse to move their owner to another machine or start it over missing storage. To accept an empty replacement, apply once without that workload or replica, then declare it again. Use `destroy --delete` with a process, replica or container address for [unused data](machines.md#051-volumes). Locally, `up` and `apply` warn about a missing container volume and can start empty at once.
 
-For a temporary container, `lifetime: expiring('2h', { renew: true })` extends its deadline when cleanup detects new incoming TCP connections from outside its network. Omit `renew` for a fixed deadline. Renaming a running container keeps the remaining time when the duration and renewal policy stay the same. Cleanup records the expired lifetime and removes the container and its temporary image volumes. Applying that same lifetime leaves it expired. Volumes retained before adding a deadline stay.
+For a temporary container, `lifetime: { time: '2h', renew: true }` extends its deadline when cleanup detects new incoming TCP connections from outside its network. Omit `renew` for a fixed deadline. Renaming a running container keeps the remaining time when the duration and renewal policy stay the same. Cleanup records the expired lifetime and removes the container and its temporary image volumes. Applying that same lifetime leaves it expired. Volumes retained before adding a deadline stay.
 
 ### [01.2]-[FILES]
 
@@ -91,11 +92,11 @@ const broker = daemon('broker', {
 - For a container, a restart is a replacement, as after a changed variable. Another path, owner or mode always needs one
 - For a daemon, `change` covers another path, owner or mode too
 - `keep.reload` says how it reloads: `{ signal: 'HUP' }` by default, or `{ command: ['nginx', '-s', 'reload'] }`
-- Daemons with systemd's reload protocol take `keep.reload: 'notify'`, which needs `keep.ready: 'notify'` too
-- Plans refuse that `reload` on a host with a systemd older than 253, as in Debian 12 and Ubuntu 22.04
+- Daemons with systemd's reload protocol take `notify: 'reload'` in its place, as in `daemon('broker', { command, notify: 'reload' })`
+- Plans refuse that `notify` on a host with a systemd older than 253, as in Debian 12 and Ubuntu 22.04
 - All files change before one reload. When it or the readiness probe after it fails, the former contents return
 - When the program of a container does not handle the signal, none of its files change
-- Nothing answers a signal, so only a command and `'notify'` report a file that the program refuses
+- Nothing answers a signal, so only a command and `notify: 'reload'` report a file that the program refuses
 - Release, scheduled and on-demand tasks get the same files. A scheduled daemon reads them at each run, so its files take no `change`
 - No file can lie inside or above a mount of its workload
 - File servers run no program that could read a file, so definitions refuse one there
@@ -137,7 +138,7 @@ Row 7 holds on machines and in a [cluster](clusters.md#05-guarantees). If such a
 
 Processes with [`api: grpc(...)`](definition.md#062-described_processes) are asked through the gRPC health protocol by default, before rows 5 through 7. Without a health service, such a server is ready once it answers. A declared probe with a slash needs that service, and `{ grpc: '/' }` asks it about the whole server. HTTP and gRPC probes default to the workload port. Use `:9100/health` to probe another port. Listen on all container interfaces. A loopback listener cannot answer a network probe, and attaching network names during replacement can change the container's address.
 
-Startup has a 60-second deadline by default. Change it with `keep.ready.within`. During that interval after a restart, the engine requires fresh evidence of readiness. It recognizes a restart from Docker's restart count or a previous finish time, even after an explicit restart with a count of zero. Docker can repeat a command health check after startup. A failed check alone leaves the program running.
+Startup has a 60-second deadline by default. Change it with `keep.startTimeout`, also where the engine chooses the probe. During that interval after a restart, the engine requires fresh evidence of readiness. It recognizes a restart from Docker's restart count or a previous finish time, even after an explicit restart with a count of zero. Docker can repeat a command health check after startup. A failed check alone leaves the program running.
 
 ### [02.1]-[LIVENESS]
 
@@ -152,16 +153,15 @@ const mail = app('mail', node('./mail'), {
         worker: { entry: ['node', 'worker.ts'], keep: { live: { exec: ['node', 'alive.ts'], every: '15s', failures: 2 } } },
     },
 });
-const sync = daemon('sync', { command: ['syncd'], keep: { ready: 'notify', live: { notify: '30s' } } });
+const sync = daemon('sync', { command: ['syncd'], notify: 'ready', watchdog: '30s' });
 ```
 
-| [INDEX] | [FIELD]                         | [DEFAULT] | [MEANING]                                                  |
-| :-----: | :------------------------------ | :-------- | :--------------------------------------------------------- |
-|  [01]   | `http`, `grpc`, `tcp` or `exec` | None      | One probe, as for [readiness](#02-readiness)               |
-|  [02]   | `every`                         | `10s`     | Time between probes                                        |
-|  [03]   | `within`                        | `2s`      | Time one probe has to pass                                 |
-|  [04]   | `failures`                      | 3         | Failures in a row before the restart                       |
-|  [05]   | `notify`                        | None      | For a daemon, longest time between `WATCHDOG=1` to systemd |
+| [INDEX] | [FIELD]                         | [DEFAULT] | [MEANING]                                    |
+| :-----: | :------------------------------ | :-------- | :------------------------------------------- |
+|  [01]   | `http`, `grpc`, `tcp` or `exec` | None      | One probe, as for [readiness](#02-readiness) |
+|  [02]   | `every`                         | `10s`     | Time between probes                          |
+|  [03]   | `within`                        | `2s`      | Time one probe has to pass                   |
+|  [04]   | `failures`                      | 3         | Failures in a row before the restart         |
 
 - Failures count once the readiness probe passed after a start, or once its time is over
 - Without a readiness probe, the first liveness probe that passes ends the start
@@ -170,8 +170,8 @@ const sync = daemon('sync', { command: ['syncd'], keep: { ready: 'notify', live:
 - Programs that start anew between probes, or get another address, have their whole time again. Paused ones are not asked
 - Containers and daemons get their stop signal and the time of `keep.stop` to end
 - Commands for a daemon run as its `user`, without its variables. In a container, one that takes too long is killed
-- `notify` leaves the work to systemd, which ends and restarts a silent daemon. `launchd` refuses it
-- Probes of a daemon need system scope in a named environment, and a restart policy other than `never`
+- `watchdog` is the longest silence between `WATCHDOG=1` messages of a daemon, after which systemd restarts it. It can stand beside a probe
+- Probes of a daemon need system scope in a named environment. They and `watchdog` need a `restart` other than `never`
 - Tasks take no liveness probe
 - Local runs do not probe. They accept the declaration, so that `local` and an environment can share it
 
@@ -227,7 +227,7 @@ Rounds end when the recorded number serves and nothing is left to replace. The `
 - Copies that no record names end before that, such as those Docker starts again on a machine that was lost
 - On a server that was replaced, the ports its callers use open again before it is in service, also for apps that run elsewhere
 - Nobody waits for a copy that is still starting. A newer release takes over meanwhile and removes it
-- New copies that end, or are not ready within `keep.ready.within`, are removed and fail the release, which then goes back to the former version
+- New copies that end, or are not ready within `keep.startTimeout`, are removed and fail the release, which then goes back to the former version
 - When a machine starts anew while a copy starts there, that copy starts again with its whole time
 - Copies with the former place of a volume are replaced one after another within the `surge`, without a release
 - So are copies with a port at an address their machine no longer has, or with the former address of a server they call
@@ -374,11 +374,11 @@ For manual, extra and scheduled container runs, the engine records the container
 
 After an interruption, the engine first looks for a saved result of that attempt. Otherwise a replacement worker can start a prepared command, follow a running container or read its exit status and retained logs. It never repeats a recorded start. If Docker still shows an unstarted container without a start error after that decision, the worker tries to remove it without force. For a container that is gone, it reads the end from Docker's recent events. Without evidence of the outcome, the receipt shows `unknown`.
 
-Workers count runtime from Docker's recorded start time across worker restarts. When Docker reports both timestamps, a command that finished before `timeout` counts as on time even if the exit notification arrived late. If Docker confirms a forced stop at the deadline, the worker records a timeout. A command that ended with status 0 all the same has finished, and its receipt shows no timeout.
+Workers count runtime from Docker's recorded start time across worker restarts. When Docker reports both timestamps, a command that finished before `timeout` counts as on time even if the exit notification arrived late. If Docker confirms a forced stop at the deadline, the worker records a timeout. A command that ended with status 0 all the same has finished, and its receipt shows no cause.
 
-For scheduled daemons, systemd enforces the runtime limit. On macOS, launchd starts a supervisor that sends `SIGKILL` to the child at expiry and exits by `SIGALRM`. The engine treats that signal as a timeout. It also asks an overdue daemon to stop when it observes one. When a removal or recovery stops a daemon, the receipt keeps its exit code or signal. If the machine kept neither, it shows `exited` and says so in `reason`.
+For scheduled daemons, systemd enforces the runtime limit. On macOS, launchd starts a supervisor that sends `SIGKILL` to the child at expiry and exits by `SIGALRM`. The engine treats that signal as a timeout. It also asks an overdue daemon to stop when it observes one. When a removal or recovery stops a daemon, the receipt keeps its `exit`. If the machine kept none, it shows `exited` without one and says so in `reason`.
 
-`exited` receipts report the end time, timeout status and available exit code or signal. Docker can report why it refused to start a container without giving an exit code. Capture keeps up to 32 KiB at each end of the combined output and marks omitted bytes. For daemons it reads the last 1,000 log lines.
+`exited` receipts report the end time and, as for a task, the `exit`: its `status`, where a signal adds 128 to its number, and a `cause` such as the time limit or the memory limit. Docker can report why it refused to start a container without giving an exit status. Capture keeps up to 32 KiB at each end of the combined output and marks omitted bytes. For daemons it reads the last 1,000 log lines.
 
 Once the worker knows the container exited, it waits up to 60 seconds for remaining output. Reading retained logs after an interruption or failed capture gets a separate 60 seconds, including the response body. If output remains unavailable, the receipt keeps the exit result and explains the read failure in `reason`. Time spent collecting output does not count toward `timeout`.
 
@@ -400,8 +400,8 @@ Scheduled receipts outside both groups expire. Older manual and extra requests l
 
 `daemon` runs one `command` on one host. Name an installed program or give `binary` a project file to upload under the command's name. Runs of a named environment take that file along even when Git ignores it. Where it is missing, only a run that installs this daemon fails. Named Linux environments default to system scope and `root` unless `user` selects another login. On your computer a daemon defaults to your user and starts at login. User scope on Linux depends on a systemd user session. Without a reachable user manager locally, the engine can install files and report that it could not start them.
 
-- `launchd` refuses `'notify'` for `keep.ready` and `keep.reload`, and `notify` in `keep.live`
-- `launchd` refuses finite `keep.attempts`, other daemons in `after` and stop signals other than `TERM`
+- `notify: 'ready'` waits for the `READY=1` of the daemon in place of a probe in `keep.ready`, up to `keep.startTimeout`
+- `launchd` refuses `notify`, `watchdog`, finite `attempts`, other daemons in `after` and stop signals other than `TERM`
 - `launchd` refuses `limits.memory` and `limits.cpus` in either scope and `limits.files` in system scope
 - `launchd` refuses `files` and `cwd` below `~/Desktop`, `~/Documents` and `~/Downloads`
 - `systemd` uses the journal and refuses `logs`
@@ -425,7 +425,7 @@ Machines get it for a declared liveness probe, a routed copy, the ingress or a v
 
 Docker restarts continuous processes and containers after exits under `unless-stopped`. It starts them after a reboot if they were running. Tasks stay ended. Apps must retry service connections or exit because Docker can start them before their dependencies.
 
-Continuous daemons restart after failure by default. From version 254, systemd backs off from one second to 32 seconds, and older ones wait one second each time. launchd throttles starts to one every ten seconds. `keep.restart: 'always'` includes successful exits. A finite `keep.attempts` limits starts under systemd without a reset interval. System daemons normally start at boot and user daemons at login. Set `keep.start: 'manual'` for manual start. Scheduled daemons omit readiness and run once per invocation.
+Continuous daemons restart after failure by default. From version 254, systemd backs off from one second to 32 seconds, and older ones wait one second each time. launchd throttles starts to one every ten seconds. `restart: 'always'` includes successful exits. A finite `attempts` limits starts under systemd without a reset interval. System daemons normally start at boot and user daemons at login. Set `start: 'manual'` for manual start. Scheduled daemons omit readiness and run once per invocation.
 
 ## [07]-[NOT_BUILT]
 

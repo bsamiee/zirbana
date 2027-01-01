@@ -60,10 +60,14 @@ impl WorkingTree {
             let mut store = earlier.map_or_else(|| Store::create(hash), |earlier| Ok(earlier.source.store.clone()))?;
             let worktree = worktree.map_or_else(|| Worktree::plain(&store, folder), Ok)?;
             let baseline = worktree.capture(&mut store, earlier.map(|earlier| &*earlier.baseline))?;
-            let source = Snapshot { tree: baseline.tree, store };
-            let files = source.files(earlier)?;
+            let (former, mut files) = earlier.map_or_else(|| (ObjectId::empty_tree(hash), RedBlackTreeMapSync::new_sync()), |earlier| (earlier.tree(), earlier.files.clone()));
+            difference(&store.repository(), former, baseline.tree)?.into_iter().for_each(|(path, file)| match file {
+                Some(file) => files.insert_mut(path, file),
+                None => drop(files.remove_mut(&path)),
+            });
             let readings = earlier.map_or_default(|earlier| Arc::clone(&earlier.readings));
-            Ok(Self { source, files, refusals: Arc::new(baseline.refusals.clone()), baseline: Arc::new(baseline), manifests: OnceCell::new(), readings })
+            let refusals = baseline.refusals().map(|(path, refusal)| (path.clone(), refusal)).collect();
+            Ok(Self { source: Snapshot { tree: baseline.tree, store }, files, refusals: Arc::new(refusals), baseline: Arc::new(baseline), manifests: OnceCell::new(), readings })
         });
         reading.await
     }
@@ -102,8 +106,6 @@ impl WorkingTree {
         self.manifests.get_or_try_init(reading).await
     }
 
-    pub async fn archive(&self) -> Result<ArchivedTree, SourceError> { ArchivedTree::new(&self.source, BTreeMap::clone(&self.refusals)).await }
-
     pub(crate) const fn baseline(&self) -> &Arc<Baseline> { &self.baseline }
     pub(crate) fn refusal(&self, path: &Path) -> Option<Refusal> { self.refusals.get(path).copied() }
 
@@ -115,11 +117,10 @@ impl WorkingTree {
         let is_input = move |path: &Path| folders.iter().any(|folder| is_around(folder, path)) || projects.iter().any(|project| project.role(path).is_some());
         let writing = blocking(move || {
             let (view, repository) = (tempfile::tempdir()?, self.source.store.repository());
-            let (_, unwritten) = populate(&repository, self.files.iter().filter(|(path, file)| file.kind == EntryKind::Link || is_input(path)), view.path())?;
-            let source = self.source.at(edit_tree(&repository, self.source.tree, unwritten.keys().map(|path| (path, None)))?);
-            let files = source.files(Some(&self))?;
+            let written = self.files.iter().filter(|(path, file)| file.kind == EntryKind::Link || is_input(path)).map(|(path, file)| (path, Some(*file)));
+            let (_, unwritten) = populate(&repository, edit_tree(&repository, ObjectId::empty_tree(repository.object_hash()), written)?, view.path())?;
             let refusals = Arc::new(BTreeMap::clone(&self.refusals).into_iter().chain(unwritten).collect());
-            Ok((Self { source, files, refusals, manifests: OnceCell::new(), ..self }, view))
+            Ok((Self { refusals, manifests: OnceCell::new(), ..self }, view))
         });
         writing.await
     }
@@ -180,18 +181,6 @@ pub(crate) struct Reading {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Snapshot {
-    fn files(&self, earlier: Option<&WorkingTree>) -> Result<RedBlackTreeMapSync<PathBuf, File>, SourceError> {
-        let from = earlier.map_or_else(|| ObjectId::empty_tree(self.tree.kind()), WorkingTree::tree);
-        let mut files = earlier.map_or_else(RedBlackTreeMapSync::new_sync, |earlier| earlier.files.clone());
-        difference(&self.store.repository(), from, self.tree)?.into_iter().for_each(|(path, file)| match file {
-            Some(file) => files.insert_mut(path, file),
-            None => drop(files.remove_mut(&path)),
-        });
-        Ok(files)
-    }
-}
 
 fn text(repository: &Repository, tree: ObjectId, refusals: &BTreeMap<PathBuf, Refusal>, path: &Path) -> Result<Option<String>, SourceError> {
     refuse(refusals.iter().filter(|(refused, _)| path.starts_with(refused)))?;

@@ -1,6 +1,5 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::{fs, io};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -17,16 +16,15 @@ use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::{Action, Change};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::procedure::Next;
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::record::Record;
 use zirbana_valkey::Changes;
 
-use super::data::{Captured, Opened, bucket_error};
+use super::data::{Captured, Opened};
 use crate::DeploymentError;
 use crate::changes::execution::Executor;
 use crate::operator::{Claimed, Context};
-use crate::plan::Original;
 use crate::services::{object_storage, valkey};
-use crate::state::copies::{CopiedResource, DataCopy};
+use crate::state::copies::{CopiedResource, DataCopy, Original};
 use crate::state::work::Infrastructure;
 use crate::state::work::branches::ServerBranch;
 use crate::state::work::continuity::{Cleared, Load, LoadStage, Omission, Resource};
@@ -41,9 +39,9 @@ struct Loading<'held> {
 
 impl Loading<'_> {
     async fn perform(&self, load: Change<Infrastructure>) -> Result<(), DeploymentError> {
-        let performing = async |step: &mut Step<'_, Infrastructure, DeploymentError>| {
+        let performing = async |step: &mut Step<'_, Infrastructure>| {
             let load = step.work::<Load>()?;
-            step.proceed(LoadStage::Loading { overwritten: 0 }, async |step, stage| step.bounded(self.advance(load, stage)).await?, LoadStage::undo).await?;
+            step.proceed(LoadStage::Loading { overwritten: 0 }, async |step, stage| step.bounded(self.advance(load, stage)).await?).await?;
             Ok(Outputs::of::<Load>(()))
         };
         let executor = Executor { claimed: self.claimed, .. };
@@ -112,7 +110,7 @@ impl Loading<'_> {
 
 impl Context<'_> {
     pub(super) async fn finish_copy(&self) -> Result<(), DeploymentError> {
-        if unfinished(&self.state().await?).is_none() {
+        if self.state().await?.open_works::<Load>().next().is_none() {
             return Ok(());
         }
         self.claimed(environment_scope(), "finish an interrupted copy", async |claimed| claimed.settle_copy().await).await
@@ -146,9 +144,9 @@ impl Claimed<'_, Context<'_>> {
 
     pub(crate) async fn settle_copy(&self) -> Result<(), DeploymentError> {
         let state = self.state();
-        let Some((address, request, _)) = unfinished(&state) else { return Ok(()) };
+        let Some((address, request, _)) = state.open_works::<Load>().next() else { return Ok(()) };
         let settled = Loading { claimed: *self, captured: BTreeMap::new() }.perform(request.resumed(address.clone())).await;
-        if unfinished(&self.state()).is_some() { settled } else { Ok(()) }
+        if self.state().open_works::<Load>().next().is_some() { settled } else { Ok(()) }
     }
 
     async fn with_resource<T>(&self, resource: &Resource, work: impl AsyncFnOnce(Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -156,28 +154,21 @@ impl Claimed<'_, Context<'_>> {
         let working = async {
             let docker = self.claim.fenced(resource.data.docker(self, &state).await?);
             self.claim.admit().await?;
-            work(resource.data.open(&docker, self.home(), &state).await?).await
+            work(resource.data.open(&docker, self.home(), &state, None).await?).await
         };
         working.await.map_err(|error: DeploymentError| error.at(resource.owner.clone()))
     }
 
     async fn with_database<T>(&self, resource: &Resource, work: impl AsyncFnOnce(&docker::Instance<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let working = self.with_resource(resource, async |opened| {
-            let Opened::Postgres { target, .. } = opened else { return Err(DeploymentError::refused(opened, "holds no database")) };
+            let Opened::Postgres { target, .. } = opened else { return Err(DeploymentError::refused(&resource.data, "is no database")) };
             work(&target.postgres()?).await
         });
         Box::pin(working).await
     }
 }
 
-pub(crate) fn interrupted(state: &Snapshot) -> impl Iterator<Item = Address> { unfinished(state).into_iter().flat_map(|(.., load)| &load.resources).map(|resource| resource.owner.clone()) }
-
-fn unfinished(state: &Snapshot) -> Option<(&Address, &Request<Infrastructure>, &Load)> {
-    state.records.iter().find_map(|(address, record)| {
-        let request = record.open()?;
-        Some((address, request, request.work_of::<Load>()?))
-    })
-}
+pub(crate) fn interrupted(state: &Snapshot) -> impl Iterator<Item = Address> { state.open_works::<Load>().flat_map(|(.., load)| &load.resources).map(|resource| resource.owner.clone()) }
 
 // --- [PREVIEWS]
 
@@ -196,7 +187,7 @@ impl Claimed<'_> {
         &self,
         original: Option<Original<'_>>,
         instances: &[Instance<Hosting>],
-        step: &Step<'_, Infrastructure, DeploymentError>,
+        step: &Step<'_, Infrastructure>,
         create: impl AsyncFnOnce(&BTreeSet<Address>) -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
         self.context().settle_copy().await?;
@@ -206,7 +197,7 @@ impl Claimed<'_> {
             return Ok(());
         }
         let original = original.ok_or(DeploymentError::unresolved("environment whose data this preview starts from"))?;
-        let branched = state.hosted_servers().filter_map(|server| server.branch.as_ref()).flat_map(ServerBranch::copies).filter(|(owner, _)| awaited.contains(*owner));
+        let branched = state.hosted_servers().filter_map(|server| server.branch.as_deref()).flat_map(ServerBranch::copies).filter(|(owner, _)| awaited.contains(*owner));
         let branched = branched.map(|(owner, copied)| (owner.clone(), copied)).collect::<BTreeMap<_, _>>();
         let loaded = awaited.into_iter().filter(|owner| !branched.contains_key(owner)).collect::<BTreeSet<_>>();
         step.admit().await?;
@@ -229,9 +220,10 @@ impl Claimed<'_> {
 
 impl Opened<'_> {
     async fn overwrite(self, contents: Option<&NamedTempFile>) -> Result<(), DeploymentError> {
+        let reopened = || contents.map(NamedTempFile::reopen).transpose().map(|contents| contents.map(File::from_std));
         match self {
             Self::Keys { target, namespace } => {
-                let mut input = contents.map(NamedTempFile::reopen).transpose()?.map(File::from_std);
+                let mut input = reopened()?;
                 let importing = valkey::connected(target, async |server| {
                     server.reconcile(&Changes { erased_namespaces: [namespace].into(), .. }).await?;
                     Ok(OptionFuture::from(input.as_mut().map(|input| server.import_keys(namespace, input))).await.transpose()?)
@@ -242,25 +234,22 @@ impl Opened<'_> {
                 let writing = object_storage::connected(target, async |server| {
                     let store = server.storage();
                     let Some(file) = contents else { return Ok(store.empty(name).await?) };
-                    let plan = store.stage_bucket(name, file.path()).await.map_err(bucket_error)?;
-                    store.install_bucket(file.path(), &plan).await.map(drop).map_err(bucket_error)
+                    let plan = store.stage_bucket(name, file.path()).await?;
+                    Ok(store.install_bucket(file.path(), &plan).await.map(drop)?)
                 });
                 writing.await
             }
             Self::Volume { docker, observed, subpath, .. } => {
-                let archive = contents.map_or_else(empty_archive, NamedTempFile::reopen)?;
-                Ok(docker.extract_volume(&observed, subpath.as_deref(), archive).await?)
+                let archive = reopened()?;
+                let writing = docker.with_volume(&observed, subpath.as_deref(), async |mounted| match archive {
+                    Some(archive) => mounted.extract(archive).await,
+                    None => mounted.clear().await,
+                });
+                Ok(writing.await?)
             }
-            Self::Postgres { .. } | Self::Server(_) | Self::KeyValue { .. } | Self::Claim(_) => Err(DeploymentError::refused(self, "a copy loads it another way")),
+            Self::Postgres { .. } | Self::Server(_) | Self::KeyValue { .. } | Self::Claim(_) => Err(DeploymentError::refused("a copy", "loads this data another way")),
         }
     }
-}
-
-fn empty_archive() -> io::Result<fs::File> {
-    const END: u64 = 1024;
-    let archive = tempfile::tempfile()?;
-    archive.set_len(END)?;
-    Ok(archive)
 }
 
 // --- [REPORT]

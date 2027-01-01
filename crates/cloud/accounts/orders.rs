@@ -61,10 +61,10 @@ impl Idempotency {
 // --- [INTENTS]
 
 #[derive(Debug, strum::EnumDiscriminants)]
-#[strum_discriminants(name(Act), derive(Serialize, Deserialize), serde(rename_all = "camelCase"))]
+#[strum_discriminants(name(Act), derive(Serialize, Deserialize, strum::Display), serde(rename_all = "camelCase"), strum(serialize_all = "lowercase"))]
 pub enum Intent<'call, 'input, T: Resource> {
     Create(&'call T::Request<'input>),
-    Adopt { id: &'call str, lost: Option<Uuid> },
+    Adopt { id: &'call str, immutable: Option<&'call str>, lost: Option<Uuid> },
     Release(&'call ObjectReference),
     Change { object: &'call ObjectReference, change: &'call T::Change<'input>, forced: Option<&'call T::Change<'input>> },
     Remove(&'call ObjectReference),
@@ -73,15 +73,16 @@ pub enum Intent<'call, 'input, T: Resource> {
 impl<'call, T: Resource> Intent<'call, '_, T> {
     pub fn order(&self, id: Uuid) -> Result<Order, serde_json::Error> {
         let (immutable, change) = match self {
-            Self::Create(_) | Self::Adopt { .. } => (None, None),
-            Self::Release(object) | Self::Remove(object) => (Some(&object.identity.immutable), None),
-            Self::Change { object, change, .. } => (Some(&object.identity.immutable), Some(*change)),
+            Self::Create(_) => (None, None),
+            Self::Adopt { immutable, .. } => (*immutable, None),
+            Self::Release(object) | Self::Remove(object) => (Some(object.identity.immutable.as_str()), None),
+            Self::Change { object, change, .. } => (Some(object.identity.immutable.as_str()), Some(*change)),
         };
         let digest = Uuid::new_v5(&Uuid::NAMESPACE_OID, &serde_json::to_vec(&(self.id(), immutable, change))?);
         Ok(Order { id, kind: Cow::Borrowed(T::KIND), act: self.into(), digest, stage: Stage::Unsent })
     }
 
-    pub(crate) const fn id(self) -> Option<&'call str> {
+    const fn id(self) -> Option<&'call str> {
         match self {
             Self::Create(_) => None,
             Self::Adopt { id, .. } => Some(id),
@@ -89,24 +90,25 @@ impl<'call, T: Resource> Intent<'call, '_, T> {
         }
     }
 
-    pub(crate) fn compare(&self, supplier: &dyn Supplier<T>, found: Option<&Observation<T>>, request: Uuid) -> Comparison {
+    fn compare(&self, supplier: &dyn Supplier<T>, found: Option<&Observation<T>>, request: Uuid) -> Comparison {
         let absent = |status| Comparison::of(status, Difference::new("object", true, false));
+        let owned = |object: &ObjectReference, comparison: Comparison| {
+            let unowned = (object.owner.is_none() && comparison.status() == SyncStatus::OutOfSync).then_some(Refusal::UNOWNED);
+            Comparison { refusal: unowned.or(comparison.refusal), ..comparison }
+        };
         match (self, found) {
             (Self::Create(_), None) => absent(SyncStatus::OutOfSync),
             (Self::Create(_), Some(found)) => Comparison { is_changing: !found.is_ready(), ..Comparison::default() },
             (Self::Adopt { .. } | Self::Change { .. }, None) => absent(SyncStatus::Refused(Refusal::Absent)),
             (Self::Release(_) | Self::Remove(_), None) => Comparison::default(),
             (Self::Adopt { lost, .. }, Some(found)) => Comparison::of(supplier.adoption(found, request, *lost), Difference::new("owner", Some(request), &found.owner)),
-            (Self::Release(object), Some(found)) => {
-                let is_ours = supplier.guarantees().ownership == Ownership::Writable && object.owner.is_some() && supplier.conflict(object, found).is_none();
-                Comparison::of(if is_ours { SyncStatus::OutOfSync } else { SyncStatus::Synced }, Difference::new("owner", None::<Uuid>, &found.owner))
-            }
-            (Self::Change { object, change, .. }, Some(found)) => supplier.permitted(object, found, supplier.compare(found, change)),
-            (Self::Remove(object), Some(found)) => supplier.permitted(object, found, Comparison::of(T::removal(found), Difference::new("object", Value::Null, T::remainder(found)))),
+            (Self::Release(_), Some(found)) => Comparison::of(SyncStatus::OutOfSync, Difference::new("owner", None::<Uuid>, &found.owner)),
+            (Self::Change { object, change, .. }, Some(found)) => owned(object, supplier.compare(found, change)),
+            (Self::Remove(object), Some(found)) => owned(object, Comparison::of(T::removal(found), Difference::new("object", Value::Null, T::remainder(found)))),
         }
     }
 
-    pub(crate) async fn send(&self, supplier: &dyn Supplier<T>, found: Option<&Observation<T>>, request: Uuid) -> Result<Submission, ProviderError> {
+    async fn send(&self, supplier: &dyn Supplier<T>, found: Option<&Observation<T>>, request: Uuid) -> Result<Submission, ProviderError> {
         let sent = match (self, found) {
             (Self::Create(order), _) => return supplier.create((*order).clone(), request).await,
             (Self::Adopt { .. }, Some(found)) => supplier.mark(found, request).await,
@@ -204,12 +206,6 @@ impl Order {
     fn answer(&mut self, reply: Reply) {
         if let Stage::Sent(dispatch) = &mut self.stage {
             dispatch.reply = Some(reply)
-        }
-    }
-
-    const fn expire(&mut self) {
-        if let Stage::Sent(dispatch) = &mut self.stage {
-            dispatch.is_overdue = true
         }
     }
 }

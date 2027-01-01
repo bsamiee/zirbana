@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, error::Report};
 use aws_sdk_s3::types::{BucketVersioningStatus, CorsRule};
 use itertools::Itertools;
 use serde::{Serialize, Serializer};
-use zirbana_accounts::{Status, aws_sdk::policies::Policy};
+use zirbana_accounts::Status;
 
 use super::Bucket;
 use super::access::{PublicAccess, PublicAccessBlock};
@@ -21,7 +21,7 @@ pub struct BucketSettings<'bucket> {
     pub expiration_days: Option<BTreeSet<u32>>,
     pub origins: Option<BTreeSet<&'bucket str>>,
     pub object_lock: Option<&'bucket ObjectLock>,
-    pub public_access_block: Option<BTreeSet<PublicAccessBlock>>,
+    pub public_access_block: Option<&'bucket BTreeSet<PublicAccessBlock>>,
     pub encryption: Option<&'bucket BTreeSet<String>>,
     pub unresolved: Vec<String>,
 }
@@ -54,7 +54,7 @@ impl Bucket {
             expiration_days,
             origins: cors.as_ref().ok().map(|rules| rules.iter().flat_map(CorsRule::allowed_origins).map(String::as_str).collect()),
             object_lock: retention.as_ref().ok().map(|retention| &retention.lock),
-            public_access_block: public_access_block.as_ref().ok().map(|block| PublicAccessBlock::among(block.as_ref())),
+            public_access_block: public_access_block.as_ref().ok(),
             encryption: encryption.as_ref().ok(),
             unresolved: unread.chain(unscoped.into_iter().flatten().map(str::to_owned)).collect(),
         }
@@ -62,13 +62,13 @@ impl Bucket {
 
     fn is_public(&self) -> Option<bool> {
         let admits_everyone = match self.access.as_ref().ok()? {
-            PublicAccess::Switch(is_public) => return Some(*is_public),
-            PublicAccess::Served(_) => return Some(true),
-            PublicAccess::Policy(policy) => policy.as_ref().is_some_and(Policy::admits_everyone),
+            PublicAccess::Switch(is_public) => *is_public,
+            PublicAccess::Served => true,
+            PublicAccess::Policy(policy) => policy.admits_everyone(),
         };
         match &self.public_access_block {
             Err(error) if admits_everyone && error.status() != Status::Unsupported => None,
-            block => Some(admits_everyone && !block.as_ref().is_ok_and(|block| PublicAccessBlock::among(block.as_ref()).contains(&PublicAccessBlock::RestrictPublicBuckets))),
+            block => Some(admits_everyone && !block.as_ref().is_ok_and(|block| block.contains(&PublicAccessBlock::RestrictPublicBuckets))),
         }
     }
 }

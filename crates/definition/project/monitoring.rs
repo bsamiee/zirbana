@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use url::Url;
 
 use crate::names::{Endpoint, Name};
-use crate::quantities::{Duration, Interval};
+use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind};
 use crate::schema::{Annotation, builder, record, words};
 use crate::telemetry::Severity;
@@ -25,8 +25,6 @@ pub struct Monitoring {
     pub keep: Option<Duration> = None,
     #[schemars(description = "Ping an external uptime receiver after a successful evaluation.")]
     pub heartbeat: Option<Heartbeat> = None,
-    #[schemars(description = "Restore scheduled copies into disposable instances, and with `continuous` replay each PostgreSQL server to its newest instant beside it. Reports stale rehearsals.")]
-    pub rehearsals: Option<Rehearsals> = None,
 }
 
 #[words(strum::VariantArray)]
@@ -73,19 +71,6 @@ pub struct Heartbeat {
     pub endpoint: Endpoint,
     #[schemars(description = "Minimum time between successful pings.")]
     pub every: Duration,
-}
-
-#[record]
-pub struct Rehearsals {
-    #[schemars(description = "Time between rehearsal attempts for each archive subject.")]
-    pub every: Interval,
-    #[schemars(description = "Time since the last successful rehearsal before the alert fires.")]
-    pub fresh_for: Duration,
-    #[schemars(description = "Maximum time for one rehearsal. Defaults to the interval between attempts.")]
-    pub within: Option<Duration> = None,
-    #[schemars(description = "Machine that runs disposable restorations. Defaults to the first shared store, or the first reachable machine in name order. \
-        Continuous archives are replayed on the disk of their own server.")]
-    pub on: Option<Id<{ Kind::Machine }>> = None,
 }
 
 #[record]

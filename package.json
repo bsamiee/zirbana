@@ -8,7 +8,7 @@
     "@connectrpc/connect-node": "2.4.2",
     "@opentelemetry/api": "catalog:",
     "@types/node": "catalog:",
-    "oxlint": "1.99.0",
+    "oxlint": "1.100.0",
     "oxlint-tsgolint": "7.1.2000",
     "postgres": "catalog:",
     "typescript": "catalog:",

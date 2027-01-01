@@ -17,10 +17,10 @@ pub(super) enum Nullability {
     Nonnullable,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub(super) struct Attribute {
     pub(super) modifier: Option<i32>,
-    nullability: Nullability,
+    pub(super) nullability: Nullability,
 }
 
 #[derive(Deserialize)]
@@ -81,9 +81,9 @@ impl Query {
         Ok(query)
     }
 
-    pub(super) fn described<'query>(&'query self, definitions: &'query Definitions) -> impl Iterator<Item = Target> {
+    pub(super) fn described<'query>(&'query self, definitions: &'query Definitions) -> impl Iterator<Item = Attribute> {
         let scope = Scope { query: self, outer: None, visit: None, definitions };
-        self.targets().map(move |target| Target { type_modifier: target.expr.type_modifier(), nullability: scope.target(target.resno) })
+        self.targets().map(move |target| Attribute { nullability: scope.column(target.resno), ..scope.expression(&target.expr) })
     }
 
     fn targets(&self) -> impl Iterator<Item = &TargetEntry> { self.returning_list.as_ref().or(self.target_list.as_ref()).into_iter().flatten().filter(|target| !target.resjunk) }
@@ -142,11 +142,10 @@ enum Expression {
         funcformat: CoercionForm,
         args: Option<Vec<Self>>,
     },
+    #[serde(alias = "WINDOWFUNC")]
     Aggref {
+        #[serde(alias = "winfnoid")]
         aggfnoid: u32,
-    },
-    WindowFunc {
-        winfnoid: u32,
     },
     CoalesceExpr {
         args: Vec<Self>,
@@ -169,31 +168,6 @@ enum Expression {
     Other,
 }
 
-impl Expression {
-    fn type_modifier(&self) -> Option<i32> {
-        let modifier = match self {
-            Self::Var(Var { vartypmod, .. }) => Some(*vartypmod),
-            Self::RelabelType { resulttypmod, .. } => *resulttypmod,
-            Self::FuncExpr { funcformat: CoercionForm::ExplicitCast | CoercionForm::ImplicitCast, args: Some(args) } => match &**args {
-                [_, Self::Const { constvalue: Some(datum), .. }] | [_, Self::Const { constvalue: Some(datum), .. }, _] =>
-                    datum.first_chunk().map(|bytes| i32::from_le_bytes(bytes.map(|byte: i16| byte.to_le_bytes()[0]))),
-                _ => None,
-            },
-            Self::Const { .. }
-            | Self::SubLink { .. }
-            | Self::FuncExpr { .. }
-            | Self::Aggref { .. }
-            | Self::WindowFunc { .. }
-            | Self::CoalesceExpr { .. }
-            | Self::MinMaxExpr { .. }
-            | Self::CaseExpr { .. }
-            | Self::NullTest
-            | Self::Other => None,
-        };
-        modifier.filter(|modifier| !modifier.is_negative())
-    }
-}
-
 #[derive(Deserialize)]
 struct Var {
     varno: usize,
@@ -210,12 +184,6 @@ struct CaseWhen {
 }
 
 // --- [SCOPES]
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Target {
-    pub(super) type_modifier: Option<i32>,
-    pub(super) nullability: Nullability,
-}
 
 struct Visit<'scope> {
     table: &'scope CommonTableExpr,
@@ -235,10 +203,10 @@ impl Scope<'_> {
     const fn nested<'scope>(&'scope self, query: &'scope Query) -> Scope<'scope> { Scope { query, outer: Some(self), ..*self } }
     fn enclosing(&self, levels: usize) -> Option<&Self> { iter::successors(Some(self), |scope| scope.outer).nth(levels) }
 
-    fn target(&self, column: i16) -> Nullability {
+    fn column(&self, number: i16) -> Nullability {
         match &self.query.set_operations {
-            Some(operation) => self.set_operation(operation, column),
-            None => self.query.targets().find(|target| target.resno == column).map_or_default(|target| self.expression(&target.expr)),
+            Some(operation) => self.set_operation(operation, number),
+            None => self.query.targets().find(|target| target.resno == number).map_or_default(|target| self.expression(&target.expr).nullability),
         }
     }
 
@@ -258,9 +226,9 @@ impl Scope<'_> {
 
     fn relation(&self, number: usize, column: i16) -> Nullability {
         match self.query.rtable.as_ref().and_then(|entries| entries.get(number.checked_sub(1)?)) {
-            Some(RangeTableEntry::Subquery { subquery }) => self.nested(subquery).target(column),
+            Some(RangeTableEntry::Subquery { subquery }) => self.nested(subquery).column(column),
             Some(RangeTableEntry::CommonTable { ctename, ctelevelsup }) => self.common_table(ctename, *ctelevelsup, column).unwrap_or_default(),
-            Some(RangeTableEntry::Group { groupexprs }) => iter::zip(1.., groupexprs).find(|(number, _)| *number == column).map_or_default(|(_, expression)| self.expression(expression)),
+            Some(RangeTableEntry::Group { groupexprs }) => iter::zip(1.., groupexprs).find(|(number, _)| *number == column).map_or_default(|(_, expression)| self.expression(expression).nullability),
             Some(RangeTableEntry::Relation { .. }) if column < 0 => Nullability::Nonnullable,
             Some(RangeTableEntry::Relation { relid }) => self.definitions.attribute(*relid, column).map_or_default(|attribute| attribute.nullability),
             Some(RangeTableEntry::Other(_)) | None => Nullability::Nullable,
@@ -272,21 +240,26 @@ impl Scope<'_> {
         let table = scope.query.cte_list.iter().flatten().find(|table| table.ctename == *name)?;
         let recursion = iter::successors(self.visit, |visit| visit.previous).find(|visit| ptr::eq(visit.table, table) && visit.column == column);
         let visit = Visit { table, column, previous: self.visit };
-        Some(recursion.map_or_else(|| Scope { visit: Some(&visit), ..scope.nested(&table.ctequery) }.target(column), |_| Nullability::Nonnullable))
+        Some(recursion.map_or_else(|| Scope { visit: Some(&visit), ..scope.nested(&table.ctequery) }.column(column), |_| Nullability::Nonnullable))
     }
 
-    fn expression(&self, expression: &Expression) -> Nullability {
-        match expression {
-            Expression::Const { constisnull: false, .. } | Expression::SubLink { sub_link_type: SubLinkType::Exists | SubLinkType::Array } | Expression::NullTest => Nullability::Nonnullable,
-            Expression::Aggref { aggfnoid: function } | Expression::WindowFunc { winfnoid: function } if self.definitions.nonnullable_functions.contains(function) => Nullability::Nonnullable,
-            Expression::Var(variable) => self.variable(variable).unwrap_or_default(),
-            Expression::RelabelType { arg, .. } => self.expression(arg),
-            Expression::CoalesceExpr { args } => args.iter().map(|argument| self.expression(argument)).find(|nullability| *nullability != Nullability::Nullable).unwrap_or_default(),
-            Expression::MinMaxExpr { args } => args.iter().map(|argument| self.expression(argument)).max().unwrap_or_default(),
-            Expression::CaseExpr { args, defresult } => args.iter().map(|branch| self.expression(&branch.result)).fold(self.expression(defresult), Nullability::min),
-            Expression::Const { .. } | Expression::SubLink { .. } | Expression::FuncExpr { .. } | Expression::Aggref { .. } | Expression::WindowFunc { .. } | Expression::Other =>
-                Nullability::Nullable,
-        }
+    fn expression(&self, expression: &Expression) -> Attribute {
+        let of = |part: &Expression| self.expression(part).nullability;
+        let (nullability, modifier) = match expression {
+            Expression::Const { constisnull: false, .. } | Expression::SubLink { sub_link_type: SubLinkType::Exists | SubLinkType::Array } | Expression::NullTest => (Nullability::Nonnullable, None),
+            Expression::Aggref { aggfnoid } if self.definitions.nonnullable_functions.contains(aggfnoid) => (Nullability::Nonnullable, None),
+            Expression::Var(variable) => (self.variable(variable).unwrap_or_default(), Some(variable.vartypmod)),
+            Expression::RelabelType { arg, resulttypmod } => (of(arg), *resulttypmod),
+            Expression::CoalesceExpr { args } => (args.iter().map(of).find(|nullability| *nullability != Nullability::Nullable).unwrap_or_default(), None),
+            Expression::MinMaxExpr { args } => (args.iter().map(of).max().unwrap_or_default(), None),
+            Expression::CaseExpr { args, defresult } => (args.iter().map(|branch| of(&branch.result)).fold(of(defresult), Nullability::min), None),
+            Expression::FuncExpr { funcformat: CoercionForm::ExplicitCast | CoercionForm::ImplicitCast, args: Some(args) } => {
+                let datum = args.get(1).and_then(|argument| if let Expression::Const { constvalue, .. } = argument { constvalue.as_ref()?.first_chunk() } else { None });
+                (Nullability::Nullable, datum.map(|bytes| i32::from_le_bytes(bytes.map(|byte: i16| byte.to_le_bytes()[0]))))
+            }
+            Expression::Const { .. } | Expression::SubLink { .. } | Expression::FuncExpr { .. } | Expression::Aggref { .. } | Expression::Other => (Nullability::Nullable, None),
+        };
+        Attribute { modifier: modifier.filter(|modifier| !modifier.is_negative()), nullability }
     }
 
     fn variable(&self, variable: &Var) -> Option<Nullability> {

@@ -30,10 +30,10 @@ async fn start() -> Outcome<(Container, Machine)> {
 #[case::by_dnf("almalinux_9", None)]
 #[case::in_place_of_the_one_it_had("debian_12", Some("docker.io"))]
 #[tokio::test]
-async fn a_host_gets_docker_with_a_receipt_only_where_it_had_none_and_loses_it_again(#[case] system: &str, #[case] former: Option<&str>) -> Outcome<()> {
+async fn a_host_gets_docker_with_a_receipt_only_where_it_had_none_and_loses_it_without_its_data(#[case] system: &str, #[case] former: Option<&str>) -> Outcome<()> {
     let within = Duration::from_mins(5);
     let (_container, client) = Container::on(system).await?;
-    let (machine, receipt) = (Machine::from(client), Path::new("/var/lib/engine/docker"));
+    let (machine, [receipt, volumes]) = (Machine::from(client), ["/var/lib/engine/docker", "/var/lib/docker/volumes"].map(Path::new));
     machine.ensure_program("curl", "curl", within).await?;
     machine.root().exec(shell("mkdir /var/lib/docker /var/lib/containerd && mount -t tmpfs tmpfs /var/lib/docker && mount -t tmpfs tmpfs /var/lib/containerd")).await?;
     machine.ensure_packages(former.as_slice(), within).await?;
@@ -43,8 +43,8 @@ async fn a_host_gets_docker_with_a_receipt_only_where_it_had_none_and_loses_it_a
     let is_receipted = !machine.root().observe::<()>([receipt]).await?.is_empty();
     assert_eq!(is_receipted, former.is_none(), "a receipt lets the engine remove a Docker, so one that was there before gets none");
     remove(&machine, receipt, within).await?;
-    let left = machine.root().observe::<()>([receipt]).await?;
-    assert_eq!((Installation::observe(&machine).await?.release, left), (None, BTreeMap::new()));
+    let left = machine.root().observe::<()>([receipt, volumes]).await?;
+    assert_eq!((Installation::observe(&machine).await?.release, left), (None, [(volumes.to_owned(), Node::Folder)].into()));
     Ok(())
 }
 
