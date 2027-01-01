@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <DirectoryBuildTargetsPath>$(MSBuildThisFileDirectory)../../examples/Directory.Build.targets</DirectoryBuildTargetsPath>
+  </PropertyGroup>
+  <Import Project="../../examples/Directory.Build.props" />
+</Project>

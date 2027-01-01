@@ -1,0 +1,7 @@
+<Project>
+  <ItemGroup>
+    <ProjectReference Include="@(PackageReference->'$(MSBuildThisFileDirectory)../sdks/dotnet/%(Identity)/%(Identity).csproj'->Exists())" />
+    <PackageReference Remove="@(ProjectReference->'%(Filename)')" />
+  </ItemGroup>
+  <Import Project="../sdks/dotnet/*/*.targets" />
+</Project>

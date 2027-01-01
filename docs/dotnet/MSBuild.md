@@ -106,6 +106,9 @@ Our engine package adds a target to the build of every app that uses it. It runs
 - References to a project bring its assembly alone. Files under `runtimes/` and `buildTransitive/` reach consumers of the package
 - Analyzers of a package reach every project behind it, whatever `PrivateAssets` says, as the SDK takes them from the lock file
 - Remove such analyzers from `Analyzer` in `buildTransitive/<PackageId>.targets`, and import that file beside a project reference
+- References to our packages in `examples/` and `tests/fixtures/` become [references to their projects](../../examples/Directory.Build.targets)
+- Definitions in both folders turn `PublishAot` off, as the engine does. NuGet.org lacks the packages Native AOT needs from an SDK preview
+- Copies of an example outside the checkout restore our packages from `vendor/zirbana`
 - Pass `Version` as a global property. The referenced library then packs with it and becomes a dependency on that version or a later one
 - `DeterministicTimestamp`, which our `Directory.Build.props` takes from `SOURCE_DATE_EPOCH`, makes archives reproducible. An empty one turns that off
 - Programs in a package can arrive without execute permission. Set `UnixFileMode.UserExecute` before the start
